@@ -1,6 +1,7 @@
-import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CHAT_EVENTS, MessagingGateway } from './messaging.gateway';
+import { PushService } from '../push/push.service';
 
 /** The channel migration 038's triggers notify on. */
 export const REALTIME_CHANNEL = 'fixhome_changes';
@@ -201,6 +202,7 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
   constructor(
     private readonly dataSource: DataSource,
     private readonly gateway: MessagingGateway,
+    @Optional() private readonly push?: PushService,
   ) {}
 
   /** Tests swap the connection for a fake. */
@@ -528,6 +530,9 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
         createdAt: new Date(row.created_at).toISOString(),
       });
     }
+    // The same rows, read once and only after commit, also go to the owners' phones (PO 28/11/2026).
+    // Every notice of every module passes through here, so no module calls the push itself.
+    this.push?.dispatchNotifications(rows);
   }
 
   private async publishWallets(batch: ChangeBatch, at: string): Promise<void> {

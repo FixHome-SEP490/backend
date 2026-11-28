@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-11-28 18:22 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/strike-stats-318
+> Cập nhật lần cuối: 2026-11-29 00:11 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/onesignal-push
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -370,6 +370,8 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 - Ảnh tải lên qua `POST /media/upload` (multipart); `avatarUrl` gửi lên phải là URL http(s) đã host.
 - Khách rút ví (PO 14/10/2026): KYC khách ở `/customer/verification`, duyệt ở `/admin/customer-verifications`, tài khoản và lệnh rút ở `/customer/wallet/*`; chi tiết ở mục 3. Thông báo mới: `CUSTOMER_KYC_APPROVED`, `CUSTOMER_KYC_REJECTED`; rút của khách dùng chung `WALLET_WITHDRAWAL_PAID`, `WALLET_WITHDRAWAL_FAILED`.
 
+- Thông báo đẩy trên điện thoại (PO 28/11/2026, module `src/modules/push`): backend gửi qua OneSignal REST, nối máy với tài khoản bằng OneSignal `external_id` = id người dùng (app mobile gọi `OneSignal.login(user.id)`), không có bảng hay cột lưu token. Ba nguồn: (1) mọi hàng mới của `notifications`, gửi từ `RealtimeChangeListener.publishNotifications` sau commit bằng chính các hàng listener đã đọc (không thêm query; hàng giống hệt nội dung gộp một request, tối đa 2000 người); (2) tin nhắn chat gửi qua `POST /conversations/:id/messages` và `/attachments` (không đẩy dòng tự động như lời chào, nhật ký cuộc gọi); (3) cuộc gọi đến (`call:invite`). Payload `data`: `{kind:'notification', notificationId, type, referenceId, referenceType}` (notificationId rỗng khi một push gộp nhiều người), `{kind:'chat', conversationId, messageId}`, `{kind:'call', conversationId, callId}`. Kênh Android do app tạo, backend gọi bằng `existing_android_channel_id`: `fh_calls` (chuông, TTL 45s), `fh_messages` (chat, cuộc gọi nhỡ), `fh_system`. Đổi hành vi gọi: khi push đã cấu hình, người nhận không có socket nào mà OneSignal báo có máy nhận được thì cuộc gọi đổ chuông 45s như thường thay vì trả `offline` ngay; không máy nào nhận thì vẫn `offline` + cuộc gọi nhỡ như cũ. Socket mới kết nối của người đang được gọi nhận lại `call:incoming`. Push lỗi hay thiếu key chỉ ghi log, không chặn gì. Giới hạn: listener mất kết nối thì thông báo trong lúc đó không có push (giống realtime); chạy nhiều instance backend sẽ đẩy trùng (hiện AWS chỉ một).
+
 ### Với `ai-service`
 
 - Gọi `${AI_SERVICE_URL}/api/v1/diagnosis/analyze`, `/api/v1/chat/ask`, `/api/v1/chat/acknowledgements`, timeout 30 giây.
@@ -388,7 +390,7 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 
 ### Biến môi trường (chỉ tên, xem `.env.example`)
 
-`PORT`, `CORS_ORIGIN`, `FRONTEND_URL`; `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_SSL`; `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `JWT_ACCESS_EXPIRES_IN`, `JWT_REFRESH_EXPIRES_IN`; `AI_SERVICE_URL`, `AI_SERVICE_URL_DOCKER`; `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_KYC_BUCKET`, `SUPABASE_KYC_SIGNED_URL_TTL_SECONDS`; `FACE_MATCH_ENABLED`, `FACE_MATCH_THRESHOLD`, `FACE_CHECKIN_ENFORCE`, `FACE_CHECKIN_REVIEW_ENABLED`, `FACE_CHECKIN_ALERT_BELOW`, `AWS_REGION`; `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`; `MAPTILER_API_KEY`; `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `GOOGLE_ALLOWED_APP_REDIRECTS`; `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAYMENT_URL`, `VNPAY_RETURN_URL`, `VNPAY_QUERYDR_URL`; `PAYOUT_PROVIDER`, `PAYOS_PAYOUT_CLIENT_ID`, `PAYOS_PAYOUT_API_KEY`, `PAYOS_PAYOUT_CHECKSUM_KEY`, `PAYOUT_RECONCILE_INTERVAL_MS`; `WEBRTC_ICE_URLS`; `BACKGROUND_JOBS_INTERVAL_MS`; `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM`; `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VERIFY_SID` (OTP qua SMS, Twilio Verify); `MAIL_TRANSPORT=json` chỉ dùng cho test (CI e2e), cấm ở production.
+`PORT`, `CORS_ORIGIN`, `FRONTEND_URL`; `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_SSL`; `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `JWT_ACCESS_EXPIRES_IN`, `JWT_REFRESH_EXPIRES_IN`; `AI_SERVICE_URL`, `AI_SERVICE_URL_DOCKER`; `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_KYC_BUCKET`, `SUPABASE_KYC_SIGNED_URL_TTL_SECONDS`; `FACE_MATCH_ENABLED`, `FACE_MATCH_THRESHOLD`, `FACE_CHECKIN_ENFORCE`, `FACE_CHECKIN_REVIEW_ENABLED`, `FACE_CHECKIN_ALERT_BELOW`, `AWS_REGION`; `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`; `MAPTILER_API_KEY`; `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `GOOGLE_ALLOWED_APP_REDIRECTS`; `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAYMENT_URL`, `VNPAY_RETURN_URL`, `VNPAY_QUERYDR_URL`; `PAYOUT_PROVIDER`, `PAYOS_PAYOUT_CLIENT_ID`, `PAYOS_PAYOUT_API_KEY`, `PAYOS_PAYOUT_CHECKSUM_KEY`, `PAYOUT_RECONCILE_INTERVAL_MS`; `WEBRTC_ICE_URLS`; `BACKGROUND_JOBS_INTERVAL_MS`; `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM`; `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VERIFY_SID` (OTP qua SMS, Twilio Verify); `ONESIGNAL_APP_ID`, `ONESIGNAL_REST_API_KEY`, `ONESIGNAL_API_URL` (thông báo đẩy; thiếu hai biến đầu thì không gửi push); `MAIL_TRANSPORT=json` chỉ dùng cho test (CI e2e), cấm ở production.
 
 ## 6. Chạy, kiểm thử và cổng chất lượng
 
@@ -549,6 +551,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-11-29 00:11 (UTC+7) | ToanAltF4 | feat/onesignal-push | Thông báo đẩy OneSignal cho mọi thông báo, tin nhắn chat và cuộc gọi đến (module push, gửi sau commit, không bảng mới); cuộc gọi tới máy đã tắt app đổ chuông qua push; env ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY
 - 2026-11-28 18:22 (UTC+7) | ToanAltF4 | fix/strike-stats-318 | BUG 318: thêm GET /reputation/stats (đếm thẻ thống kê và số theo vai trò trên toàn bộ tài khoản, một query) và bộ lọc state cho GET /reputation.
 - 2026-11-28 15:05 (UTC+7) | Hgnv11 | dev | Thợ đặt/đổi lịch lên trụ sở nhận email xác nhận kèm nhắc mang bản công chứng bằng cấp; lỗi gửi mail chỉ ghi log; CHƯA KIỂM CHỨNG gửi mail thật qua SMTP
 - 2026-11-28 14:18 (UTC+7) | Hgnv11 | dev | PO 28/11: SM xác nhận nhận linh kiện hỏng theo từng dòng và số lượng, gửi hãng rồi ghi kết quả của hãng (bỏ faulty-inspection); trừ ví chỉ phần chưa nhận; migration 1795100000000 đã chạy trên Supabase; chưa kiểm chứng trên PostgreSQL ngoài migration, chưa deploy
@@ -589,4 +592,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-20 17:29 (UTC+7) | Hgnv11 | dev | `GET /auth/availability` kiểm tra trùng email/SĐT lúc đăng ký; đăng ký lại tài khoản chưa xác thực cập nhật vai trò và chặn SĐT trùng
 - 2026-11-15 02:19 (UTC+7) | ToanAltF4 | fix/bugs-153-156 | BUG 153/154/156 + R-2
 - 2026-11-13 18:21 (UTC+7) | ToanAltF4 | fix/w3-paid-read | W3 có phí: GET /part-requests/:id/delivery chiếu điều khoản có phí (quote, đồng ý, phí thực tế) để khối Giao linh kiện trên web thao tác được
-- 2026-11-13 15:19 (UTC+7) | ToanAltF4 | fix/stop-replace-close-rebook | GET /service-orders/:id/part-requests có w3DeliveryStage (trang thợ/khách biết phiếu W3 đã giao)
