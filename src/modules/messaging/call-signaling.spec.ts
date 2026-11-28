@@ -490,3 +490,116 @@ describe('MessagingGateway voice call signalling', () => {
     });
   });
 });
+
+describe('MessagingGateway phone push for calls and chat (PO 28/11/2026)', () => {
+  let gateway: MessagingGateway;
+  let registry: CallRegistryService;
+  let emits: Emit[];
+  let online: Set<string>;
+  let notifications: { createNotification: ReturnType<typeof vi.fn> };
+  let push: { enabled: boolean; dispatch: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> };
+  const eventsNamed = (event: string) => emits.filter((e) => e.event === event);
+
+  beforeEach(() => {
+    emits = [];
+    registry = new CallRegistryService();
+    online = new Set([CUSTOMER.id, TECHNICIAN.id]);
+    notifications = { createNotification: vi.fn(async () => ({})) };
+    push = { enabled: true, dispatch: vi.fn(), send: vi.fn(async () => true) };
+    gateway = new MessagingGateway(
+      {
+        resolveCallPeer: vi.fn(async (conversationId: string, userId: string) => (conversationId !== CONVERSATION_ID ? null : userId === CUSTOMER.id ? TECHNICIAN.id : CUSTOMER.id)),
+        recordCallLog: vi.fn(async () => null),
+        participantIds: async () => [CUSTOMER.id, TECHNICIAN.id],
+        listConversationIdsForUser: async () => [CONVERSATION_ID],
+      } as unknown as MessagingService,
+      registry,
+      { verifyAsync: async (token: string) => ({ sub: token }) } as never,
+      { get: () => undefined, getOrThrow: () => 'secret' } as never,
+      { findOne: async ({ where }: { where: { id: string } }) => ({ id: where.id, fullName: where.id === CUSTOMER.id ? 'Khách Một' : 'Thợ Một', role: where.id === CUSTOMER.id ? Role.CUSTOMER : Role.TECHNICIAN, status: 'active', isActive: true }) } as never,
+      notifications as never,
+      push as never,
+    );
+    gateway.server = {
+      to: (room: string) => ({ emit: (event: string, payload: Record<string, unknown>) => { emits.push({ room, event, payload }); } }),
+      in: (room: string) => ({ fetchSockets: async () => (online.has(room.replace('user:', '')) ? [{ id: 'socket' }] : []) }),
+    } as never;
+  });
+
+  it('rings the phone as well when the callee has a socket open (the app may be in the background)', async () => {
+    const result = await gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID });
+    expect(result).toEqual({ ok: true, callId: expect.any(String) });
+    expect(eventsNamed(CALL_SERVER_EVENTS.INCOMING)).toHaveLength(1);
+    expect(push.dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Cuộc gọi đến', body: 'Khách Một đang gọi cho bạn. Chạm để nghe máy.', channel: 'fh_calls', data: { kind: 'call', conversationId: CONVERSATION_ID, callId: result.callId } }),
+      [TECHNICIAN.id],
+    );
+    expect(push.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps ringing a closed app the push reached, instead of answering offline', async () => {
+    online.delete(TECHNICIAN.id);
+    const result = await gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID });
+    expect(result).toEqual({ ok: true, callId: expect.any(String) });
+    expect(push.send).toHaveBeenCalledWith(expect.objectContaining({ channel: 'fh_calls' }), [TECHNICIAN.id]);
+    expect(registry.findByUser(TECHNICIAN.id)?.state).toBe('ringing');
+    expect(notifications.createNotification).not.toHaveBeenCalled();
+  });
+
+  it('answers offline and leaves a missed call when no phone of theirs could be reached', async () => {
+    online.delete(TECHNICIAN.id);
+    push.send.mockResolvedValueOnce(false);
+    const result = await gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID });
+    expect(result).toEqual({ ok: false, reason: 'offline' });
+    expect(registry.findByUser(CUSTOMER.id)).toBeUndefined();
+    expect(registry.findByUser(TECHNICIAN.id)).toBeUndefined();
+    await vi.waitFor(() => expect(notifications.createNotification).toHaveBeenCalledWith(expect.objectContaining({ userId: TECHNICIAN.id, type: 'CALL_MISSED' })));
+  });
+
+  it('without push configured a closed app is refused at once as before', async () => {
+    push.enabled = false;
+    online.delete(TECHNICIAN.id);
+    await expect(gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID })).resolves.toEqual({ ok: false, reason: 'offline' });
+    expect(push.send).not.toHaveBeenCalled();
+    expect(push.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('replays a call still ringing to the callee\'s socket when the app opens, and to nobody else', async () => {
+    online.delete(TECHNICIAN.id);
+    const { callId } = await gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID });
+    const connect = (userId: string) => {
+      const socket = { handshake: { auth: { token: userId }, headers: {} }, data: {} as Record<string, unknown>, join: vi.fn(async () => undefined), emit: vi.fn(), disconnect: vi.fn() };
+      return socket;
+    };
+
+    const callee = connect(TECHNICIAN.id);
+    await gateway.handleConnection(callee as never);
+    expect(callee.emit).toHaveBeenCalledWith(CALL_SERVER_EVENTS.INCOMING, { callId, conversationId: CONVERSATION_ID, fromUserId: CUSTOMER.id });
+
+    const caller = connect(CUSTOMER.id);
+    await gateway.handleConnection(caller as never);
+    expect(caller.emit).not.toHaveBeenCalledWith(CALL_SERVER_EVENTS.INCOMING, expect.anything());
+
+    gateway.onCallAccept(makeSocket(TECHNICIAN), { callId: callId as string });
+    const later = connect(TECHNICIAN.id);
+    await gateway.handleConnection(later as never);
+    expect(later.emit).not.toHaveBeenCalledWith(CALL_SERVER_EVENTS.INCOMING, expect.anything());
+  });
+
+  it('pushes a new message to the other participant with the sender\'s name', () => {
+    const people = [{ id: CUSTOMER.id, fullName: 'Khách Một' }, { id: TECHNICIAN.id, fullName: 'Thợ Một' }];
+    gateway.pushMessage({ id: 'm1', conversationId: CONVERSATION_ID, senderId: TECHNICIAN.id, content: 'Em đang tới', isAutomated: false, isDeleted: false, attachment: null } as never, people);
+    expect(push.dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Thợ Một', body: 'Em đang tới', data: { kind: 'chat', conversationId: CONVERSATION_ID, messageId: 'm1' } }),
+      [CUSTOMER.id],
+    );
+  });
+
+  it('does not push automated lines or when push is off', () => {
+    const people = [{ id: CUSTOMER.id, fullName: 'Khách Một' }, { id: TECHNICIAN.id, fullName: 'Thợ Một' }];
+    gateway.pushMessage({ id: 'm1', conversationId: CONVERSATION_ID, senderId: TECHNICIAN.id, content: 'Chào', isAutomated: true, isDeleted: false, attachment: null } as never, people);
+    push.enabled = false;
+    gateway.pushMessage({ id: 'm2', conversationId: CONVERSATION_ID, senderId: TECHNICIAN.id, content: 'Chào', isAutomated: false, isDeleted: false, attachment: null } as never, people);
+    expect(push.dispatch).not.toHaveBeenCalled();
+  });
+});

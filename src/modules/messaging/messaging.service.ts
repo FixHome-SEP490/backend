@@ -823,6 +823,29 @@ export class MessagingService {
     return [conversation.customerId, conversation.technicianId];
   }
 
+  /**
+   * Both participants with their names, in the one query participantIds makes: a sent message
+   * fans out the thread-list update and names its sender on the other person's phone.
+   */
+  async participants(conversationId: string): Promise<Array<{ id: string; fullName: string | null }>> {
+    const conversation = await this.conversationRepo.findOne({
+      where: { id: conversationId },
+      relations: { customer: true, technician: true },
+      select: {
+        id: true,
+        customerId: true,
+        technicianId: true,
+        customer: { id: true, fullName: true },
+        technician: { id: true, fullName: true },
+      },
+    });
+    if (!conversation) return [];
+    return [
+      { id: conversation.customerId, fullName: conversation.customer?.fullName ?? null },
+      { id: conversation.technicianId, fullName: conversation.technician?.fullName ?? null },
+    ];
+  }
+
   async conversationsByIds(ids: string[]): Promise<Conversation[]> {
     if (ids.length === 0) return [];
     return this.conversationRepo.find({ where: { id: In(ids) } });

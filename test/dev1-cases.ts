@@ -1876,8 +1876,30 @@ export function registerDev1Cases(context: () => Context) {
         // One order that is not the customer's refuses the whole read, so nothing leaks beside the owned ones.
         denied(await get(`/warranties/mine?orderIds=${order.id},${randomUUID()}`, f.owner));
         for (const bad of ['', 'not-a-uuid', Array.from({ length: 51 }, () => randomUUID()).join(',')]) denied(await get(`/warranties/mine?orderIds=${bad}`, f.owner));
-        await post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh ơi vòi lại rỉ ạ' }).expect(201);
-        await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Chiều nay em ghé xem' }).expect(201);
+        // Phone push (PO 28/11/2026): with OneSignal configured, each sent message goes to the other
+        // participant only, named after its sender; OneSignal's answer never changes the 201.
+        const { PushService } = runtimeRequire('./dist/modules/push/push.service.js');
+        const pushService = context().app.get(PushService);
+        const pushed: any[] = [];
+        Object.assign(pushService, { appId: 'e2e-app', apiKey: 'e2e-key' });
+        pushService.useFetch(async (_url: string, init: { body: string }) => {
+          pushed.push(JSON.parse(init.body));
+          return { ok: pushed.length === 1, status: pushed.length === 1 ? 200 : 503, json: async () => ({ id: 'push-1' }) };
+        });
+        try {
+          await post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh ơi vòi lại rỉ ạ' }).expect(201);
+          await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Chiều nay em ghé xem' }).expect(201);
+          await vi.waitFor(() => expect(pushed.filter((b) => b.data?.kind === 'chat')).toHaveLength(2));
+          const [toTech, toOwner] = pushed.filter((b) => b.data?.kind === 'chat');
+          expect(toTech).toMatchObject({ app_id: 'e2e-app', include_aliases: { external_id: [f.tech.user.id] }, contents: { vi: 'Anh ơi vòi lại rỉ ạ' }, existing_android_channel_id: 'fh_messages', data: { conversationId: conversation.id } });
+          expect(toOwner).toMatchObject({ include_aliases: { external_id: [f.owner.user.id] }, contents: { vi: 'Chiều nay em ghé xem' } });
+          const names = await db.query('SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])', [[f.owner.user.id, f.tech.user.id]]);
+          const nameOf = (id: string) => names.find((u: { id: string }) => u.id === id)?.full_name;
+          expect(toTech.headings.vi).toBe(nameOf(f.owner.user.id) || 'Tin nhắn mới');
+          expect(toOwner.headings.vi).toBe(nameOf(f.tech.user.id) || 'Tin nhắn mới');
+        } finally {
+          Object.assign(pushService, { appId: '', apiKey: '' });
+        }
 
         // Rejected by the manager: closed again.
         const manager = await context().register();

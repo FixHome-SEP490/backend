@@ -329,3 +329,42 @@ describe('RealtimeChangeListener', () => {
     expect(gateway.emitToEveryone).not.toHaveBeenCalled();
   });
 });
+
+describe('RealtimeChangeListener phone push (PO 28/11/2026)', () => {
+  const NOTICE = { id: 'n1', user_id: TECH, title: 'Lời mời mới', message: 'Bạn có lời mời nhận việc', type: 'BOOKING_INVITATION', reference_id: BOOKING, reference_type: 'BOOKING', is_read: false, created_at: new Date('2026-11-28T10:00:00Z') };
+
+  function withPush(rows: unknown[], dispatchNotifications = vi.fn()) {
+    const query = vi.fn(async () => rows);
+    const gateway = { server: {}, emitToUsers: vi.fn(), emitToEveryone: vi.fn(), emitConversationTouched: vi.fn(), emitToStaff: vi.fn() } as any;
+    const listener = new RealtimeChangeListener({ options: {}, query } as any, gateway, { dispatchNotifications } as any);
+    return { listener, query, gateway, dispatchNotifications };
+  }
+
+  it('hands the committed notices it already read to the push, with no extra query', async () => {
+    const { listener, query, gateway, dispatchNotifications } = withPush([NOTICE]);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]));
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(gateway.emitToUsers).toHaveBeenCalledWith([TECH], CHAT_EVENTS.NOTIFICATION_NEW, expect.objectContaining({ id: 'n1' }));
+    expect(dispatchNotifications).toHaveBeenCalledWith([NOTICE]);
+  });
+
+  it('pushes nothing for a notice marked read', async () => {
+    const { listener, query, dispatchNotifications } = withPush([NOTICE]);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'update', id: 'n1', u: TECH }]));
+    expect(query).not.toHaveBeenCalled();
+    expect(dispatchNotifications).not.toHaveBeenCalled();
+  });
+
+  it('a push that throws never stops the other live updates', async () => {
+    const { listener } = withPush([NOTICE], vi.fn(() => { throw new Error('push down'); }));
+    await expect(listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]))).resolves.toBeUndefined();
+  });
+
+  it('still works without a push service', async () => {
+    const query = vi.fn(async () => [NOTICE]);
+    const gateway = { server: {}, emitToUsers: vi.fn() } as any;
+    const listener = new RealtimeChangeListener({ options: {}, query } as any, gateway);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(1);
+  });
+});
