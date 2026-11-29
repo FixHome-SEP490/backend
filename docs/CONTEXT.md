@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-11-29 09:34 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-11-29 10:49 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-11-29 10:49 (UTC+7) | Hgnv11 | dev | Bảo hành: `GET /warranty-claims/:id/checkin-face/challenge` chỉ phát thử thách liveness khi `FACE_CHECKIN_ENFORCE` hoặc `FACE_CHECKIN_REVIEW_ENABLED` bật (như check-in đơn thường); cờ tắt thì `challenge: null`, app chụp một ảnh khuôn mặt và không so khớp
 - 2026-11-29 09:34 (UTC+7) | Hgnv11 | dev | PO 28/11: thêm bằng chứng hiện trường bảo hành (env WARRANTY_PROOF_ENFORCE, migration 1795200000000, tracking en-route, geofence GPS, khuôn mặt check-in, ảnh before/after riêng tư, view khách/quản lý); migration trên DB thật và thiết bị thật CHƯA KIỂM CHỨNG
 - 2026-11-29 00:11 (UTC+7) | ToanAltF4 | feat/onesignal-push | Thông báo đẩy OneSignal cho mọi thông báo, tin nhắn chat và cuộc gọi đến (module push, gửi sau commit, không bảng mới); cuộc gọi tới máy đã tắt app đổ chuông qua push; env ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY
 - 2026-11-28 18:22 (UTC+7) | ToanAltF4 | fix/strike-stats-318 | BUG 318: thêm GET /reputation/stats (đếm thẻ thống kê và số theo vai trò trên toàn bộ tài khoản, một query) và bộ lọc state cho GET /reputation.
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-20 20:43 (UTC+7) | Hgnv11 | dev | Thêm tác vụ nền dọn ảnh Cloudinary của upload booking hết hạn và file KYC mồ côi trên Supabase Storage
 - 2026-11-20 19:25 (UTC+7) | Hgnv11 | dev | Onboarding thợ: khóa sửa hồ sơ khi đang chờ duyệt, khóa thông tin cá nhân sau khi nộp KYC, chặn SĐT trùng ở bước 1
 - 2026-11-20 17:29 (UTC+7) | Hgnv11 | dev | `GET /auth/availability` kiểm tra trùng email/SĐT lúc đăng ký; đăng ký lại tài khoản chưa xác thực cập nhật vai trò và chặn SĐT trùng
-- 2026-11-15 02:19 (UTC+7) | ToanAltF4 | fix/bugs-153-156 | BUG 153/154/156 + R-2

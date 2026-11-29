@@ -339,7 +339,10 @@ export class WarrantyVisitProofService {
   ): Promise<{ challenge: FaceChallenge | null; token?: string; expiresAt?: string }> {
     const claim = await findOwnWarrantyClaim(this.claimRepo, claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
     const visit = await findLatestWarrantyVisit(this.visitRepo, claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
-    return this.checkinFace?.issueChallenge(visit.id, technician.id) ?? { challenge: null };
+    // Same rule as the booking check-in: the face is still photographed, but the liveness challenge
+    // (two photos, real matching) is only asked once FACE_CHECKIN_ENFORCE or the review rule is on.
+    if (!this.checkinFace?.enforced) return { challenge: null };
+    return this.checkinFace.issueChallenge(visit.id, technician.id);
   }
 
   async uploadFace(
