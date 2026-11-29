@@ -30,7 +30,7 @@ import {
 } from './call.types';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PushService } from '../push/push.service';
-import { callPush, chatPush } from '../push/push-payload';
+import { callEndedPush, callPush, chatPush } from '../push/push-payload';
 import { consumeRiskRateLimit } from '../../common/rate-limit/risk-rate-limit';
 
 /** Why a call did not get through to the person it rang. */
@@ -165,6 +165,13 @@ export class MessagingGateway
       this.callRegistry.peerOf(call, userId),
     ]);
     void this.logCall(call, 'disconnected');
+    // The caller closed the app or lost the network while it was still ringing:
+    // for the person rung that is the same as the caller hanging up, so they get
+    // the missed call (and its push) instead of a ringing notice left behind.
+    if (call.state === 'ringing') this.stopPhoneRinging(call);
+    if (call.state === 'ringing' && call.callerId === userId) {
+      void this.recordMissedCall(call.calleeId, call.callerId, call.conversationId, 'cancelled');
+    }
   }
 
   private async hasLiveSocket(userId: string): Promise<boolean> {
@@ -336,6 +343,7 @@ export class MessagingGateway
           expired.callerId,
           expired.calleeId,
         ]);
+        this.stopPhoneRinging(expired);
         void this.recordMissedCall(expired.calleeId, expired.callerId, expired.conversationId, 'no_answer');
         void this.logCall(expired, 'timeout');
       },
@@ -432,6 +440,8 @@ export class MessagingGateway
     if (!actor || !call || call.calleeId !== actor.id) return { ok: false };
 
     if (!this.callRegistry.markConnected(call.id)) return { ok: false };
+    // Picked up on the web or in the open app: the phone's ringing notice stops too.
+    this.stopPhoneRinging(call);
 
     // The caller creates the offer, so it is told the moment someone picks up.
     this.server?.to(userRoom(call.callerId)).emit(CALL_SERVER_EVENTS.ACCEPTED, {
@@ -531,6 +541,7 @@ export class MessagingGateway
 
     this.callRegistry.remove(call.id);
     this.notifyCallEnded(call, reason, [call.callerId, call.calleeId]);
+    if (call.state === 'ringing') this.stopPhoneRinging(call);
     void this.logCall(call, reason);
     if (reason === 'cancelled') {
       void this.recordMissedCall(call.calleeId, call.callerId, call.conversationId, 'cancelled');
@@ -616,6 +627,12 @@ export class MessagingGateway
       ?.to(userRoom(this.callRegistry.peerOf(call, actor.id)))
       .emit(event, { callId: call.id, data: body.data });
     return { ok: true };
+  }
+
+  /** Tells the phone of the person rung to stop ringing for this call (see callEndedPush). Fire and forget. */
+  private stopPhoneRinging(call: Pick<CallSession, 'id' | 'conversationId' | 'calleeId'>): void {
+    if (!this.push?.enabled) return;
+    this.push.dispatch(callEndedPush({ conversationId: call.conversationId, callId: call.id }), [call.calleeId]);
   }
 
   private notifyCallEnded(

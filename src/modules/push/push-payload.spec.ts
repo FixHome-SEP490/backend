@@ -3,6 +3,7 @@ import {
   CALL_PUSH_TTL_SECONDS,
   MAX_ALIASES_PER_REQUEST,
   PUSH_CHANNELS,
+  callEndedPush,
   callPush,
   chatPush,
   clip,
@@ -46,13 +47,13 @@ describe('clip', () => {
 });
 
 describe('notificationPush', () => {
-  it('carries what the app needs to open the notice, on the system channel', () => {
+  it('carries what the app needs to open the notice, on the system channel, high priority', () => {
     const push = notificationPush(row());
     expect(push).toEqual({
       title: 'Báo giá mới',
       body: 'Kỹ thuật viên đã gửi báo giá cho đơn FH-1.',
       channel: PUSH_CHANNELS.system,
-      highPriority: false,
+      highPriority: true,
       data: { kind: 'notification', notificationId: 'n1', type: 'QUOTATION_SUBMITTED', referenceId: ORDER, referenceType: 'SERVICE_ORDER' },
     });
   });
@@ -102,7 +103,7 @@ describe('callPush', () => {
       channel: PUSH_CHANNELS.call,
       highPriority: true,
       ttlSeconds: CALL_PUSH_TTL_SECONDS,
-      data: { kind: 'call', conversationId: CONV, callId: 'c1' },
+      data: { kind: 'call', conversationId: CONV, callId: 'c1', callerName: 'Khách Một' },
     });
   });
 });
@@ -143,8 +144,8 @@ describe('oneSignalRequest', () => {
       headings: { en: 'Báo giá mới', vi: 'Báo giá mới' },
       contents: { en: 'Kỹ thuật viên đã gửi báo giá cho đơn FH-1.', vi: 'Kỹ thuật viên đã gửi báo giá cho đơn FH-1.' },
       data: { kind: 'notification', notificationId: 'n1', type: 'QUOTATION_SUBMITTED', referenceId: ORDER, referenceType: 'SERVICE_ORDER' },
-      existing_android_channel_id: 'fh_system',
-      priority: 5,
+      existing_android_channel_id: 'fh_updates',
+      priority: 10,
     });
   });
 
@@ -160,5 +161,17 @@ describe('oneSignalRequest', () => {
     const call = oneSignalRequest('app-1', callPush({ callerName: 'A', conversationId: CONV, callId: 'c1' }), [U1]);
     expect(call.android_group).toBe('call-c1');
     expect(call.android_group).not.toBe(`conv-${CONV}`);
+  });
+
+  it('sends the stop-ringing push in the same group and collapse id as the call it ends', () => {
+    const end = oneSignalRequest('app-1', callEndedPush({ conversationId: CONV, callId: 'c1' }), [U1]);
+    expect(end).toMatchObject({
+      android_group: 'call-c1',
+      collapse_id: 'call-c1',
+      ttl: CALL_PUSH_TTL_SECONDS,
+      priority: 10,
+      existing_android_channel_id: 'fh_calls',
+      data: { kind: 'call_end', conversationId: CONV, callId: 'c1' },
+    });
   });
 });

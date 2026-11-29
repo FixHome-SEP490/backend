@@ -461,6 +461,30 @@ describe('MessagingGateway voice call signalling', () => {
       })));
     });
 
+    it('leaves a missed call when the caller drops off (app closed, network lost) while it rings', async () => {
+      await placeCall();
+
+      online.delete(CUSTOMER.id);
+      await gateway.handleDisconnect(makeSocket(CUSTOMER));
+
+      expect(eventsNamed(CALL_SERVER_EVENTS.ENDED).map((e) => e.payload.reason)).toEqual(['disconnected']);
+      await vi.waitFor(() => expect(notifications.createNotification).toHaveBeenCalledWith(expect.objectContaining({
+        userId: TECHNICIAN.id, type: 'CALL_MISSED', referenceType: 'conversation', referenceId: CONVERSATION_ID,
+      })));
+    });
+
+    it('a drop-off is not a missed call once answered, nor when the person rung drops off', async () => {
+      await answeredCall();
+      online.delete(CUSTOMER.id);
+      await gateway.handleDisconnect(makeSocket(CUSTOMER));
+      online.add(CUSTOMER.id);
+      await placeCall();
+      online.delete(TECHNICIAN.id);
+      await gateway.handleDisconnect(makeSocket(TECHNICIAN));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(notifications.createNotification).not.toHaveBeenCalled();
+    });
+
     it('leaves a missed call when nobody picks up in time', async () => {
       vi.useFakeTimers();
       try {
@@ -531,10 +555,63 @@ describe('MessagingGateway phone push for calls and chat (PO 28/11/2026)', () =>
     expect(result).toEqual({ ok: true, callId: expect.any(String) });
     expect(eventsNamed(CALL_SERVER_EVENTS.INCOMING)).toHaveLength(1);
     expect(push.dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({ title: 'Cuộc gọi đến', body: 'Khách Một đang gọi cho bạn. Chạm để nghe máy.', channel: 'fh_calls', data: { kind: 'call', conversationId: CONVERSATION_ID, callId: result.callId } }),
+      expect.objectContaining({ title: 'Cuộc gọi đến', body: 'Khách Một đang gọi cho bạn. Chạm để nghe máy.', channel: 'fh_calls', data: { kind: 'call', conversationId: CONVERSATION_ID, callId: result.callId, callerName: 'Khách Một' } }),
       [TECHNICIAN.id],
     );
     expect(push.send).not.toHaveBeenCalled();
+  });
+
+  describe('stops the phone ringing (call_end push) once the call stops ringing', () => {
+    const callEnds = () => push.dispatch.mock.calls.filter(([p]) => p.data.kind === 'call_end');
+    const invite = async () => (await gateway.onCallInvite(makeSocket(CUSTOMER), { conversationId: CONVERSATION_ID })).callId as string;
+    const expectStop = (callId: string) => expect(callEnds()).toEqual([[expect.objectContaining({ channel: 'fh_calls', data: { kind: 'call_end', conversationId: CONVERSATION_ID, callId } }), [TECHNICIAN.id]]]);
+
+    it('when the caller hangs up', async () => {
+      const callId = await invite();
+      gateway.onCallCancel(makeSocket(CUSTOMER), { callId });
+      expectStop(callId);
+    });
+
+    it('when the caller drops off', async () => {
+      const callId = await invite();
+      online.delete(CUSTOMER.id);
+      await gateway.handleDisconnect(makeSocket(CUSTOMER));
+      expectStop(callId);
+    });
+
+    it('when nobody answers in time', async () => {
+      vi.useFakeTimers();
+      try {
+        const callId = await invite();
+        vi.advanceTimersByTime(45_000);
+        expectStop(callId);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('when it is declined, or answered (on the web or in the app)', async () => {
+      const declined = await invite();
+      gateway.onCallReject(makeSocket(TECHNICIAN), { callId: declined });
+      expect(callEnds().map(([p]) => p.data.callId)).toEqual([declined]);
+      const answered = await invite();
+      gateway.onCallAccept(makeSocket(TECHNICIAN), { callId: answered });
+      expect(callEnds().map(([p]) => p.data.callId)).toEqual([declined, answered]);
+    });
+
+    it('not again when a call that was answered ends', async () => {
+      const callId = await invite();
+      gateway.onCallAccept(makeSocket(TECHNICIAN), { callId });
+      gateway.onCallEnd(makeSocket(CUSTOMER), { callId });
+      expect(callEnds()).toHaveLength(1);
+    });
+
+    it('never when push is off', async () => {
+      push.enabled = false;
+      const callId = await invite();
+      gateway.onCallCancel(makeSocket(CUSTOMER), { callId });
+      expect(callEnds()).toHaveLength(0);
+    });
   });
 
   it('keeps ringing a closed app the push reached, instead of answering offline', async () => {
