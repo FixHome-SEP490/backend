@@ -354,7 +354,8 @@ export class ProposeWarrantyInspectionDto {
   findings: string;
 
   @ApiPropertyOptional({ type: [String], description: 'At least one item is required for not_covered and covered_part (FixHome pays the part)' })
-  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.NOT_COVERED || o.result === WarrantyInspectionResult.COVERED_PART || o.evidenceRefs !== undefined)
+  // Whether photos are required is decided by the service (field-proof visits use private photos instead of these links).
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.evidenceRefs !== undefined)
   @IsArray()
   @ArrayMinSize(0)
   @ArrayMaxSize(WARRANTY_CLAIM_MAX_EVIDENCE_REFS)

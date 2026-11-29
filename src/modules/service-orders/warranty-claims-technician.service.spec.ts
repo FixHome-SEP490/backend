@@ -455,14 +455,14 @@ describe('technician warranty commands', () => {
 });
 
 describe('technician warranty DTOs and routing', () => {
-  it('requires a reason code and an evidence list for a not-covered proposal', async () => {
+  it('requires a reason code for a not-covered proposal (photo links are checked by the service)', async () => {
     const errors = await validate(
       Object.assign(new ProposeWarrantyInspectionDto(), {
         result: WarrantyInspectionResult.NOT_COVERED,
         findings: 'Khách tự tháo lắp van sau khi sửa',
       }),
     );
-    expect(errors.map((e) => e.property)).toEqual(expect.arrayContaining(['notCoveredReasonCode', 'evidenceRefs']));
+    expect(errors.map((e) => e.property)).toEqual(['notCoveredReasonCode']);
 
     const covered = await validate(
       Object.assign(new ProposeWarrantyInspectionDto(), {
