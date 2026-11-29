@@ -142,7 +142,7 @@ export class WarrantyClaimsTechnicianService {
           lat: dto.lat,
           lng: dto.lng,
           accuracyMeters: dto.accuracyMeters,
-          deviceInfo: dto.deviceInfo,
+          deviceInfo: dto.deviceInfo ? { device: dto.deviceInfo } : undefined,
         });
       }
       return this.viewOf(claim.id);

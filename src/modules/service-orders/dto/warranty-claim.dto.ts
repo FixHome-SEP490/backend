@@ -294,10 +294,11 @@ export class CheckInWarrantyVisitDto {
   @Max(100000)
   accuracyMeters?: number;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  @ApiPropertyOptional({ description: 'Which device checked in ("web", "ios", "android")' })
   @IsOptional()
-  @IsObject()
-  deviceInfo?: Record<string, unknown>;
+  @IsString()
+  @MaxLength(160)
+  deviceInfo?: string;
 }
 
 export class UpdateWarrantyLocationDto {
