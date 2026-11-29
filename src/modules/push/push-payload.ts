@@ -12,8 +12,10 @@ export const PUSH_CHANNELS = {
   call: 'fh_calls',
   /** Chat messages and missed calls. */
   message: 'fh_messages',
-  /** Every other notice the backend writes (orders, invitations, quotes, wallet...). */
-  system: 'fh_system',
+  /** Every other notice the backend writes (orders, invitations, quotes, wallet...): heads-up like chat.
+   *  Was fh_system (default importance, no banner) until 29/11/2026; an app without the new channel
+   *  falls back to OneSignal's own channel, so nothing is lost while phones update. */
+  system: 'fh_updates',
 } as const;
 export type PushChannel = (typeof PUSH_CHANNELS)[keyof typeof PUSH_CHANNELS];
 
@@ -28,11 +30,13 @@ const MAX_BODY = 240;
  * What the app reads when the push is tapped. `kind` decides the screen:
  * notification -> the role's notification feed opens that notice, chat -> the thread,
  * call -> the thread (the call screen shows by itself while it still rings).
+ * call_end -> nothing to open: it tells the phone to stop ringing for that call (the app discards it).
  */
 export type PushData =
   | { kind: 'notification'; notificationId: string; type: string; referenceId: string | null; referenceType: string | null }
   | { kind: 'chat'; conversationId: string; messageId: string }
-  | { kind: 'call'; conversationId: string; callId: string };
+  | { kind: 'call'; conversationId: string; callId: string; callerName: string }
+  | { kind: 'call_end'; conversationId: string; callId: string };
 
 export interface PushMessage {
   title: string;
@@ -41,7 +45,7 @@ export interface PushMessage {
   data: PushData;
   /** Seconds the push service keeps trying; unset = OneSignal default. */
   ttlSeconds?: number;
-  /** High priority wakes a phone in Doze; used for calls and chat. */
+  /** High priority wakes a phone in Doze; every push FixHome sends is user-visible and timely. */
   highPriority: boolean;
 }
 
@@ -73,7 +77,9 @@ export function notificationPush(row: NotificationRow): PushMessage {
     title: clip(row.title, MAX_TITLE) || 'FixHome',
     body: clip(row.message, MAX_BODY) || 'Bạn có thông báo mới.',
     channel: isCall ? PUSH_CHANNELS.message : PUSH_CHANNELS.system,
-    highPriority: isCall,
+    // Every notice is shown as a banner (29/11/2026), so it is sent high priority too: a phone in
+    // Doze would otherwise get an order or quote update late.
+    highPriority: true,
     data: {
       kind: 'notification',
       notificationId: row.id,
@@ -112,7 +118,26 @@ export function callPush(input: { callerName: string | null | undefined; convers
     channel: PUSH_CHANNELS.call,
     highPriority: true,
     ttlSeconds: CALL_PUSH_TTL_SECONDS,
-    data: { kind: 'call', conversationId: input.conversationId, callId: input.callId },
+    // The app draws its own ringing call notification from this, with the caller's name on it.
+    data: { kind: 'call', conversationId: input.conversationId, callId: input.callId, callerName: name },
+  };
+}
+
+/**
+ * Sent to the person rung once a call stops ringing without them answering on the phone (the caller
+ * hung up or dropped off, nobody answered, or they picked up somewhere else). The app turns an
+ * incoming-call push into a ringing call notification that only it can take down, so a closed app
+ * needs this to stop ringing at once instead of at the 45 s timeout. The app never shows it; the
+ * text is only for an old build that would, and it replaces the ringing notice there (same collapse id).
+ */
+export function callEndedPush(input: { conversationId: string; callId: string }): PushMessage {
+  return {
+    title: 'Cuộc gọi đã kết thúc',
+    body: 'Người gọi đã dừng cuộc gọi.',
+    channel: PUSH_CHANNELS.call,
+    highPriority: true,
+    ttlSeconds: CALL_PUSH_TTL_SECONDS,
+    data: { kind: 'call_end', conversationId: input.conversationId, callId: input.callId },
   };
 }
 
@@ -162,7 +187,7 @@ export function oneSignalRequest(appId: string, push: PushMessage, userIds: stri
   if (push.ttlSeconds) body.ttl = push.ttlSeconds;
   // Several messages in one thread stack under one heading instead of filling the shade.
   if (push.data.kind === 'chat') body.android_group = `conv-${push.data.conversationId}`;
-  if (push.data.kind === 'call') {
+  if (push.data.kind === 'call' || push.data.kind === 'call_end') {
     // A call has its own group so the app can clear it once the call is answered, declined or over
     // without touching the thread's messages. A later push for the same call replaces the earlier one.
     body.android_group = `call-${push.data.callId}`.slice(0, 64);
