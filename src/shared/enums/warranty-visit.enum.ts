@@ -43,3 +43,9 @@ export enum WarrantyCustomerPrompt {
   CONCLUSION = 'conclusion',
   COMPLETION = 'completion',
 }
+
+export enum WarrantyEvidenceType {
+  CHECKIN_FACE = 'checkin_face',
+  BEFORE = 'before',
+  AFTER = 'after',
+}

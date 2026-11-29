@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
 import { DataSource } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
+import { Role } from '../../shared/enums';
 import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { User } from '../users/entities/user.entity';
@@ -18,6 +19,7 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
+import { WarrantyVisitProofService, type WarrantyEvidenceItemView } from './warranty-visit-proof.service';
 
 type Person = { id: string; fullName: string } | null;
 
@@ -83,6 +85,7 @@ export interface WarrantyClaimDetailDto extends StaffWarrantyClaimDto {
       }[];
     } | null;
     otherClaims: { id: string; status: string; submittedAt: Date; itemDescription: string }[];
+    evidence?: WarrantyEvidenceItemView[];
   };
 }
 
@@ -92,6 +95,7 @@ export class WarrantyClaimDetailService {
     private readonly dataSource: DataSource,
     @InjectRepository(WarrantyClaim) private readonly claimRepo: Repository<WarrantyClaim>,
     private readonly reader: WarrantyClaimReadService,
+    @Optional() private readonly proof?: WarrantyVisitProofService,
   ) {}
 
   async get(claimId: string): Promise<WarrantyClaimDetailDto> {
@@ -126,6 +130,12 @@ export class WarrantyClaimDetailService {
       const itemId = otherCoverages.find((c) => c.id === coverageId)?.invoiceItemId;
       return lines.find((l) => l.id === itemId)?.description ?? 'Bảo hành dịch vụ';
     };
+
+    const visitMap = new Map(visits.map((v) => [v.id, v]));
+    const [proofByVisit, evidence] = await Promise.all([
+      this.proof && visits.length ? this.proof.summaryOf(visits.map((v) => v.id), visitMap) : Promise.resolve(new Map()),
+      this.proof ? this.proof.listEvidence(claimId, { id: 'system', role: Role.SERVICE_MANAGER }).catch(() => []) : Promise.resolve([]),
+    ]);
 
     return {
       ...view,
@@ -167,7 +177,7 @@ export class WarrantyClaimDetailService {
               warrantyDays: coverage.warrantyDaysSnapshot, status: effectiveWarrantyStatus(coverage),
             }
           : null,
-        visits: visits.map((v) => ({ ...toVisitView(v), technician: person(v.technicianId) })),
+        visits: visits.map((v) => ({ ...toVisitView(v, proofByVisit.get(v.id) ?? null), technician: person(v.technicianId) })),
         partRequest: request
           ? {
               id: request.id, status: request.status, chargeTechnician: request.chargeTechnician,
@@ -187,6 +197,7 @@ export class WarrantyClaimDetailService {
             }
           : null,
         otherClaims: others.map((c) => ({ id: c.id, status: c.status, submittedAt: c.submittedAt, itemDescription: lineLabel(c.warrantyCoverageId) })),
+        evidence,
       },
     };
   }

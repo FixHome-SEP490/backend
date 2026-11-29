@@ -27,6 +27,8 @@ export const CONFIG_SEED: ConfigSeedItem[] = [
   { key: 'geofence.min_gps_accuracy_meters', value: '5000', valueType: 'int', description: 'Minimum GPS accuracy for valid check-in' },
   { key: 'evidence.before.min_count', value: '1', valueType: 'int', description: 'Minimum BEFORE evidence photos required' },
   { key: 'evidence.after.min_count', value: '1', valueType: 'int', description: 'Minimum AFTER evidence photos required' },
+  { key: 'warranty.before.min_count', value: '1', valueType: 'int', description: 'Minimum BEFORE evidence photos required for a warranty visit' },
+  { key: 'warranty.after.min_count', value: '1', valueType: 'int', description: 'Minimum AFTER evidence photos required for a warranty visit' },
   { key: 'evidence.max_file_mb', value: '10', valueType: 'int', description: 'Maximum file size for evidence uploads (MB)' },
   { key: 'strike.window.days', value: '30', valueType: 'int', description: 'Strike expiration window in days' },
   { key: 'strike.customer.threshold', value: '2', valueType: 'int', description: 'Customer strike threshold before suspension' },

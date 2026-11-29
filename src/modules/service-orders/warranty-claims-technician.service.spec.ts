@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
+import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
   PartRequestStatus,
@@ -42,7 +43,19 @@ const makeVisit = (overrides: Record<string, unknown> = {}) => ({
 const LINE_1 = '11111111-1111-4111-8111-111111111111';
 const LINE_2 = '22222222-2222-4222-8222-222222222222';
 
-const makeService = (options: { claim?: unknown; visits?: unknown[]; profile?: unknown; coverage?: unknown; booking?: unknown; partLines?: unknown[]; partRequest?: unknown; partItems?: unknown[] } = {}) => {
+const makeService = (options: {
+  claim?: unknown;
+  visits?: unknown[];
+  profile?: unknown;
+  coverage?: unknown;
+  booking?: unknown;
+  partLines?: unknown[];
+  partRequest?: unknown;
+  partItems?: unknown[];
+  enforced?: boolean;
+  site?: { lat: number; lng: number } | null;
+  proofFail?: 'proposal' | 'completion';
+} = {}) => {
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const visitTx = {
     update: vi.fn().mockResolvedValue({ affected: 1 }),
@@ -91,8 +104,26 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; profile?: u
     toUser: vi.fn().mockResolvedValue(undefined),
     toManagers: vi.fn().mockResolvedValue(undefined),
   };
-  const service = new WarrantyClaimsTechnicianService(claimRepo as any, visitRepo as any, reader as any, notifier as any);
-  return { service, claimRepo, claimTx, visitTx, visitRepo, reader, notifier };
+  const proof = {
+    enforced: options.enforced ?? false,
+    siteOf: vi.fn().mockResolvedValue('site' in options ? options.site : { lat: 10.77, lng: 106.7 }),
+    recordArrival: vi.fn().mockResolvedValue({ result: 'valid', distanceMeters: 10, arrivalVerifiedAt: new Date().toISOString() }),
+    assertReadyForProposal: vi.fn(async (visit: { proofRequired?: boolean }) => {
+      if (visit.proofRequired && options.proofFail === 'proposal') {
+        const { BusinessException } = await import('../../common/exceptions/business.exception');
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần chụp ảnh trước khi xử lý.');
+      }
+    }),
+    assertReadyForCompletion: vi.fn(async (visit: { proofRequired?: boolean }) => {
+      if (visit.proofRequired && options.proofFail === 'completion') {
+        const { BusinessException } = await import('../../common/exceptions/business.exception');
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần chụp ảnh sau khi xử lý.');
+      }
+    }),
+    recordCompletionPosition: vi.fn().mockResolvedValue(undefined),
+  };
+  const service = new WarrantyClaimsTechnicianService(claimRepo as any, visitRepo as any, reader as any, notifier as any, proof as any);
+  return { service, claimRepo, claimTx, visitTx, visitRepo, reader, notifier, proof };
 };
 
 describe('technician reads one claim', () => {
@@ -420,5 +451,76 @@ describe('technician warranty DTOs and routing', () => {
 
   it('is limited to technicians', () => {
     expect(Reflect.getMetadata(ROLES_KEY, WarrantyClaimsTechnicianController)).toEqual([Role.TECHNICIAN]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController)).toEqual(['order:read_related']);
+    for (const method of ['uploadCheckinFace', 'getCheckinFaceChallenge', 'uploadEvidence', 'deleteEvidence'] as const) {
+      expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController.prototype[method])).toEqual(['evidence:upload']);
+    }
+    for (const method of ['enRoute', 'updateLocation', 'listEvidence'] as const) {
+      expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController.prototype[method])).toBeUndefined();
+    }
+  });
+});
+
+describe('warranty proof enforcement on technician commands', () => {
+  it('blocks accept when enforced and the original order has no verified coordinates', async () => {
+    const { service, claimTx } = makeService({ enforced: true, site: null });
+    await expect(service.accept('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({
+      response: { code: ErrorCodes.CONFLICT },
+    });
+    expect(claimTx.update).not.toHaveBeenCalled();
+  });
+
+  it('requires GPS coordinates and delegates to proof.recordArrival when proofRequired is true', async () => {
+    const missingGps = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.SCHEDULED, proofRequired: true })],
+    });
+    await expect(missingGps.service.checkIn('claim-1', { lat: 10.77, lng: 106.7 }, TECH)).rejects.toMatchObject({
+      response: { code: ErrorCodes.VALIDATION_FAILED },
+    });
+
+    const validGps = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.SCHEDULED, proofRequired: true })],
+    });
+    await validGps.service.checkIn('claim-1', { lat: 10.77, lng: 106.7, accuracyMeters: 15 }, TECH);
+    expect(validGps.proof.recordArrival).toHaveBeenCalledTimes(1);
+    expect(validGps.visitRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('requires before evidence on propose when proofRequired is true without needing public evidenceRefs', async () => {
+    const missing = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN, proofRequired: true })],
+      proofFail: 'proposal',
+    });
+    await expect(
+      missing.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH),
+    ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+
+    const ok = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN, proofRequired: true })],
+    });
+    await ok.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH);
+    expect(ok.claimTx.update).toHaveBeenCalled();
+  });
+
+  it('requires after evidence on complete and records completion position', async () => {
+    const missing = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED, proofRequired: true })],
+      proofFail: 'completion',
+    });
+    await expect(
+      missing.service.complete('claim-1', { notes: 'Đã thay thế xong van cấp nước' }, TECH),
+    ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+
+    const ok = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED, proofRequired: true })],
+    });
+    await ok.service.complete('claim-1', { notes: 'Đã thay thế xong van cấp nước', lat: 10.77, lng: 106.7, accuracyMeters: 20 }, TECH);
+    expect(ok.proof.recordCompletionPosition).toHaveBeenCalledTimes(1);
   });
 });

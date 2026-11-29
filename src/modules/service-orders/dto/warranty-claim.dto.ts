@@ -10,6 +10,7 @@ import {
   IsInt,
   IsLatitude,
   IsLongitude,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -24,8 +25,10 @@ import {
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import {
+  CheckInResult,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
+  WarrantyEvidenceType,
   WarrantyInspectionResult,
   WarrantyNotCoveredReason,
 } from '../../../shared/enums';
@@ -117,6 +120,61 @@ export class WarrantyInspectionResultDto {
   completedAt: Date | null;
 }
 
+export class WarrantyVisitProofDto {
+  @ApiProperty()
+  proofRequired: boolean;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  enRouteAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  departAvailableAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  arrivalVerifiedAt: string | null;
+
+  @ApiPropertyOptional({ enum: CheckInResult, nullable: true })
+  arrivalResult: CheckInResult | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  distanceMeters: number | null;
+
+  @ApiProperty({ enum: ['none', 'pending', 'approved', 'rejected', 'retake'] })
+  faceStatus: 'none' | 'pending' | 'approved' | 'rejected' | 'retake';
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  faceClearedAt: string | null;
+
+  @ApiProperty()
+  beforeCount: number;
+
+  @ApiProperty()
+  afterCount: number;
+
+  @ApiPropertyOptional({ nullable: true })
+  completeDistanceMeters: number | null;
+}
+
+export class WarrantyCustomerProofDto {
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  enRouteAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  arrivedAt: string | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Distance rounded to nearest 10 m' })
+  distanceMeters: number | null;
+
+  @ApiProperty()
+  faceVerified: boolean;
+
+  @ApiProperty({ type: [String] })
+  beforePhotos: string[];
+
+  @ApiProperty({ type: [String] })
+  afterPhotos: string[];
+}
+
 export class WarrantyClaimViewDto {
   @ApiProperty({ format: 'uuid' })
   id: string;
@@ -168,6 +226,9 @@ export class WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
+
+  @ApiPropertyOptional({ type: WarrantyCustomerProofDto, nullable: true })
+  proof?: WarrantyCustomerProofDto | null;
 }
 
 export class AcceptWarrantyClaimDto {
@@ -186,6 +247,53 @@ export class CheckInWarrantyVisitDto {
   @IsOptional()
   @IsLongitude()
   lng?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
+
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  @IsOptional()
+  @IsObject()
+  deviceInfo?: Record<string, unknown>;
+}
+
+export class UpdateWarrantyLocationDto {
+  @ApiProperty()
+  @IsLatitude()
+  lat: number;
+
+  @ApiProperty()
+  @IsLongitude()
+  lng: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
+}
+
+export class WarrantyEvidenceDto {
+  @ApiProperty({ enum: [WarrantyEvidenceType.BEFORE, WarrantyEvidenceType.AFTER] })
+  @IsIn([WarrantyEvidenceType.BEFORE, WarrantyEvidenceType.AFTER])
+  type: WarrantyEvidenceType.BEFORE | WarrantyEvidenceType.AFTER;
+
+  @ApiPropertyOptional({ maxLength: 2000 })
+  @IsOptional()
+  @IsString()
+  @Transform(trim)
+  @MaxLength(2000)
+  note?: string;
+
+  @ApiPropertyOptional({ format: 'date-time' })
+  @IsOptional()
+  @IsDateString()
+  capturedAt?: string;
 }
 
 export class ProposeWarrantyInspectionDto {
@@ -245,6 +353,23 @@ export class CompleteWarrantyReServiceDto {
   @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
   @Transform(trimEach)
   evidenceRefs?: string[];
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsLatitude()
+  lat?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsLongitude()
+  lng?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
 }
 
 export class WarrantyVisitViewDto {
@@ -286,6 +411,9 @@ export class WarrantyVisitViewDto {
 
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   completedAt: Date | null;
+
+  @ApiPropertyOptional({ type: WarrantyVisitProofDto, nullable: true })
+  proof?: WarrantyVisitProofDto | null;
 }
 
 export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {

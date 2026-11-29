@@ -11,7 +11,7 @@ import { KycStorageService } from '../technician-verifications/kyc-storage.servi
 import { VerificationDocument } from '../technician-verifications/entities/verification-document.entity';
 import { DocumentType } from '../../shared/enums';
 import { CheckinFaceOutcome } from './checkin-face-clearance';
-import { CheckinFaceReviewService } from './checkin-face-review.service';
+import { CheckinFaceReviewService, type FaceScope } from './checkin-face-review.service';
 
 /** `review` is set only under the review rule: what to record next to the evidence. */
 export type CheckinFaceResult = { note?: string; review?: CheckinFaceOutcome };
@@ -83,10 +83,12 @@ export class CheckinFaceService {
    * Returns the note to store on the evidence and, when the review rule is on, what to record for it;
    * throws a retryable validation error when the challenge fails or the face must be retaken.
    */
-  async verify(input: { orderId: string; userId: string; token?: string; plain: Buffer; challengePhoto?: Buffer }): Promise<CheckinFaceResult> {
+  async verify(input: { orderId: string; visitId?: string; userId: string; token?: string; plain: Buffer; challengePhoto?: Buffer }): Promise<CheckinFaceResult> {
     if (!this.enabled) return {};
     if (!this.secret()) throw this.fail('Chưa cấu hình khóa ký phiên xác minh khuôn mặt.');
-    const challenge = this.readToken(input.orderId, input.userId, input.token);
+    const subject = input.visitId ?? input.orderId;
+    const scope: FaceScope = input.visitId ? { visitId: input.visitId } : { orderId: input.orderId };
+    const challenge = this.readToken(subject, input.userId, input.token);
     if (!challenge || !input.challengePhoto) throw this.fail('Phiên xác minh khuôn mặt đã hết hạn hoặc thiếu ảnh thứ hai. Vui lòng chụp lại.');
 
     const [plain, moved] = await Promise.all([this.faceMatch.analyze(input.plain), this.faceMatch.analyze(input.challengePhoto)]);
@@ -121,9 +123,9 @@ export class CheckinFaceService {
     // Below the threshold: one retake, then the face waits for a service manager. Retake is free, but a clearly
     // different face tells the managers right away.
     const alert = match.similarity < this.alertBelow;
-    if (this.reviews && (await this.reviews.retakeCount(input.orderId, input.userId)) < 1) {
-      await this.reviews.recordRetake(input.orderId, input.userId, match.similarity);
-      if (alert) await this.reviews.notifyFlagged(input.orderId, input.userId, match.similarity);
+    if (this.reviews && (await this.reviews.retakeCount(scope, input.userId)) < 1) {
+      await this.reviews.recordRetake(scope, input.userId, match.similarity);
+      if (alert) await this.reviews.notifyFlagged(scope, input.userId, match.similarity);
       throw this.fail('Khuôn mặt chưa khớp ảnh đăng ký. Vui lòng chụp lại ở nơi đủ sáng, nhìn thẳng vào camera, bỏ khẩu trang và kính.');
     }
     return { note: match.note, review: { similarity: match.similarity, pending: true } };

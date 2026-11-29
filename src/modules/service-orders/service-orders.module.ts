@@ -22,9 +22,12 @@ import { WarrantyClaimsManagerService } from './warranty-claims-manager.service'
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantySweepService } from './warranty-sweep.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import { PartRequestsModule } from '../part-requests/part-requests.module';
 import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
+import { WarrantyVisitCheckIn } from './entities/warranty-visit-check-in.entity';
+import { WarrantyVisitEvidence } from './entities/warranty-visit-evidence.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { SupportCasesModule } from '../support-cases/support-cases.module';
 import { ServiceOrder } from './entities/service-order.entity';
@@ -81,6 +84,8 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
       AdditionalCostItem,
       WarrantyClaim,
       WarrantyVisit,
+      WarrantyVisitCheckIn,
+      WarrantyVisitEvidence,
       Booking,
       Quotation,
       QuotationItem,
@@ -109,7 +114,8 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
     WarrantyNotifier,
     WarrantyCostService,
     WarrantySweepService,
+    WarrantyVisitProofService,
   ],
-  exports: [ServiceOrdersService],
+  exports: [ServiceOrdersService, WarrantyVisitProofService],
 })
 export class ServiceOrdersModule {}

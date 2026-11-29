@@ -36,4 +36,29 @@ describe('customer warranty claim view', () => {
     expect(toCustomerClaimView(claim(), undefined).inspection).toBeUndefined();
     expect(toCustomerClaimView(claim({ finalResult: null }), visit()).inspection).toBeUndefined();
   });
+
+  it('shows customer proof immediately while claim is accepted without leaking similarity, lat/lng or face photo', () => {
+    const view = toCustomerClaimView(
+      claim({ status: WarrantyClaimStatus.ACCEPTED, finalResult: null, outcomeCode: null }),
+      visit(),
+      {
+        enRouteAt: '2026-11-22T00:50:00.000Z',
+        arrivedAt: '2026-11-22T01:05:00.000Z',
+        distanceMeters: 30,
+        faceVerified: true,
+        beforePhotos: ['https://signed/before-1.jpg'],
+        afterPhotos: [],
+      },
+    );
+    expect(view.proof).toEqual({
+      enRouteAt: '2026-11-22T00:50:00.000Z',
+      arrivedAt: '2026-11-22T01:05:00.000Z',
+      distanceMeters: 30,
+      faceVerified: true,
+      beforePhotos: ['https://signed/before-1.jpg'],
+      afterPhotos: [],
+    });
+    const json = JSON.stringify(view);
+    expect(json).not.toMatch(/similarity|checkin_face|lastLat|lastLng/);
+  });
 });

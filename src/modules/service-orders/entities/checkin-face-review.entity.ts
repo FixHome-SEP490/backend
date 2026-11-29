@@ -9,12 +9,16 @@ export type CheckinFaceReviewStatus = 'retake' | 'pending' | 'approved' | 'rejec
  */
 @Entity('checkin_face_reviews')
 @Index('idx_checkin_face_reviews_order_tech', ['serviceOrderId', 'technicianId', 'createdAt'])
+@Index('idx_checkin_face_reviews_visit_tech', ['warrantyVisitId', 'technicianId', 'createdAt'])
 export class CheckinFaceReview extends BaseEntity {
   @Column({ name: 'group_id', type: 'uuid' })
   groupId: string;
 
-  @Column({ name: 'service_order_id', type: 'uuid' })
-  serviceOrderId: string;
+  @Column({ name: 'service_order_id', type: 'uuid', nullable: true })
+  serviceOrderId: string | null;
+
+  @Column({ name: 'warranty_visit_id', type: 'uuid', nullable: true })
+  warrantyVisitId?: string | null;
 
   @Column({ name: 'technician_id', type: 'uuid' })
   technicianId: string;

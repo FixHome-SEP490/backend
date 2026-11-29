@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, IsNull, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -28,6 +28,7 @@ import { presentCoverages } from './warranty-coverage-status';
 import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 @Injectable()
 export class WarrantyClaimsService {
@@ -37,6 +38,7 @@ export class WarrantyClaimsService {
     private readonly claimRepo: Repository<WarrantyClaim>,
     private readonly partRequests: PartRequestsService,
     private readonly notifier: WarrantyNotifier,
+    @Optional() private readonly proof?: WarrantyVisitProofService,
   ) {}
 
   async create(
@@ -136,7 +138,24 @@ export class WarrantyClaimsService {
       order: { submittedAt: 'DESC' },
     });
     const visits = await this.latestVisits(claims.map((claim) => claim.id));
-    return claims.map((claim) => toCustomerClaimView(claim, visits.get(claim.id)));
+    const proofs = this.proof ? await this.proof.customerProofsOf(claims, visits) : new Map();
+    return claims.map((claim) => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id)));
+  }
+
+  async tracking(claimId: string, customer: OrderActor): Promise<{
+    technicianLocation: { lat: number; lng: number; updatedAt: string | null } | null;
+    destination: { lat: number; lng: number } | null;
+  }> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId } });
+    if (!claim || claim.customerId !== customer.id) {
+      throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    }
+    const visits = await this.latestVisits([claim.id]);
+    const visit = visits.get(claim.id) ?? null;
+    return {
+      technicianLocation: this.proof ? this.proof.trackingOf(visit, claim) : null,
+      destination: this.proof ? await this.proof.siteOf(claim.serviceOrderId) : null,
+    };
   }
 
   /**
@@ -158,10 +177,11 @@ export class WarrantyClaimsService {
       this.claimRepo.find({ where: { serviceOrderId: In(ids) }, relations: ['technician'], order: { submittedAt: 'DESC' } }),
     ]);
     const [views, visits] = await Promise.all([presentCoverages(manager, coverages), this.latestVisits(claims.map(claim => claim.id))]);
+    const proofs = this.proof ? await this.proof.customerProofsOf(claims, visits) : new Map();
     return ids.map(orderId => ({
       orderId,
       coverages: views.filter(view => view.serviceOrderId === orderId),
-      claims: claims.filter(claim => claim.serviceOrderId === orderId).map(claim => toCustomerClaimView(claim, visits.get(claim.id))),
+      claims: claims.filter(claim => claim.serviceOrderId === orderId).map(claim => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id))),
     }));
   }
 
@@ -254,7 +274,8 @@ export class WarrantyClaimsService {
   private async viewById(id: string): Promise<WarrantyClaimViewDto> {
     const claim = await this.claimRepo.findOneOrFail({ where: { id }, relations: ['technician'] });
     const visits = await this.latestVisits([id]);
-    return toCustomerClaimView(claim, visits.get(id));
+    const proofs = this.proof ? await this.proof.customerProofsOf([claim], visits) : new Map();
+    return toCustomerClaimView(claim, visits.get(id), proofs.get(id));
   }
 
   /** The newest visit per claim, for the customer's view (inspection time and, once decided, the result). */

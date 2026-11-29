@@ -67,6 +67,16 @@ export class WarrantyClaimsController {
     return { data: await this.claimsService.customerWarranties(parseIdList(orderIds), req.user) };
   }
 
+  @Get('warranty-claims/:claimId/tracking')
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @Roles(Role.CUSTOMER)
+  @RequirePermission('order:read_related')
+  @ApiOperation({ summary: 'Customer: live technician location while en route to a warranty inspection' })
+  @ApiNotFoundResponse({ description: 'Claim not found' })
+  async tracking(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.claimsService.tracking(claimId, req.user) };
+  }
+
   @Get('service-orders/:id/warranty-claims')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('order:read_related')

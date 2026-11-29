@@ -293,7 +293,7 @@ export class ServiceOrdersController {
       result.review,
     );
     if (result.review?.pending) {
-      await this.checkinFaceReviews?.notifyReviewRequired(id, req.user.id, result.review.similarity);
+      await this.checkinFaceReviews?.notifyReviewRequired({ orderId: id }, req.user.id, result.review.similarity);
     }
     return { data: { ...evidence, reviewStatus: result.review?.pending ? 'pending' : null } };
   }
