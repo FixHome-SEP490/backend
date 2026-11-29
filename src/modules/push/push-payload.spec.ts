@@ -155,4 +155,10 @@ describe('oneSignalRequest', () => {
     const call = oneSignalRequest('app-1', callPush({ callerName: 'A', conversationId: CONV, callId: 'c1' }), [U1]);
     expect(call).toMatchObject({ ttl: 45, collapse_id: 'call-c1', priority: 10, existing_android_channel_id: 'fh_calls' });
   });
+
+  it('gives a call its own group, apart from the thread messages, so the app can clear it alone', () => {
+    const call = oneSignalRequest('app-1', callPush({ callerName: 'A', conversationId: CONV, callId: 'c1' }), [U1]);
+    expect(call.android_group).toBe('call-c1');
+    expect(call.android_group).not.toBe(`conv-${CONV}`);
+  });
 });

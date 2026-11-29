@@ -161,8 +161,12 @@ export function oneSignalRequest(appId: string, push: PushMessage, userIds: stri
   };
   if (push.ttlSeconds) body.ttl = push.ttlSeconds;
   // Several messages in one thread stack under one heading instead of filling the shade.
-  if (push.data.kind === 'chat' || push.data.kind === 'call') body.android_group = `conv-${push.data.conversationId}`;
-  // A later push for the same call replaces the earlier one.
-  if (push.data.kind === 'call') body.collapse_id = `call-${push.data.callId}`.slice(0, 64);
+  if (push.data.kind === 'chat') body.android_group = `conv-${push.data.conversationId}`;
+  if (push.data.kind === 'call') {
+    // A call has its own group so the app can clear it once the call is answered, declined or over
+    // without touching the thread's messages. A later push for the same call replaces the earlier one.
+    body.android_group = `call-${push.data.callId}`.slice(0, 64);
+    body.collapse_id = `call-${push.data.callId}`.slice(0, 64);
+  }
   return body;
 }
