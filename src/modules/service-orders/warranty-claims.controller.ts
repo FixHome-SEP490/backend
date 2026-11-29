@@ -28,6 +28,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../shared/enums';
 import {
   CreateWarrantyClaimDto,
+  RescheduleWarrantyClaimDto,
   RespondWarrantyClaimDto,
   WarrantyClaimViewDto,
 } from './dto/warranty-claim.dto';
@@ -65,6 +66,48 @@ export class WarrantyClaimsController {
   @ApiOperation({ summary: 'Customer: coverages and claims of several of their orders (one page of the warranties screen)' })
   async mine(@Query('orderIds') orderIds: string, @Req() req: Req) {
     return { data: await this.claimsService.customerWarranties(parseIdList(orderIds), req.user) };
+  }
+
+  @Get('service-orders/:id/warranty-claims/available-slots')
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @Roles(Role.CUSTOMER)
+  @RequirePermission('order:read_related')
+  @ApiOperation({ summary: 'Customer: free and busy visit sessions of the technician who did the job' })
+  async availableSlots(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('days') days: string | undefined,
+    @Query('excludeClaimId') excludeClaimId: string | undefined,
+    @Req() req: Req,
+  ) {
+    return { data: await this.claimsService.availableSlots(id, req.user, Number(days) || 14, excludeClaimId) };
+  }
+
+  // Under /customer so it never shares a path with the technician's GET/POST warranty-claims/:claimId routes.
+  @Get('customer/warranty-claims/:claimId')
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @Roles(Role.CUSTOMER)
+  @RequirePermission('order:read_related')
+  @ApiOperation({ summary: 'Customer: one warranty claim with the order it is about' })
+  @ApiOkResponse({ type: WarrantyClaimViewDto })
+  @ApiNotFoundResponse({ description: 'Claim not found' })
+  async getOne(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.claimsService.get(claimId, req.user) };
+  }
+
+  @Post('customer/warranty-claims/:claimId/reschedule')
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @Roles(Role.CUSTOMER)
+  @RequirePermission('order:read_related')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Customer: move the warranty visit to another free session' })
+  @ApiOkResponse({ type: WarrantyClaimViewDto })
+  @ApiConflictResponse({ description: 'The visit can no longer be moved, or the session was taken' })
+  async reschedule(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Body() dto: RescheduleWarrantyClaimDto,
+    @Req() req: Req,
+  ) {
+    return { data: await this.claimsService.customerReschedule(claimId, dto, req.user) };
   }
 
   @Get('warranty-claims/:claimId/tracking')

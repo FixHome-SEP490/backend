@@ -1,3 +1,4 @@
+import { slotWindow } from '../bookings/booking-slots';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -71,8 +72,9 @@ export class WarrantyClaimsTechnicianService {
   }
 
   async accept(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const scheduledAt = futureTime(dto.scheduledAt);
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
+    // The customer chose the session from the technician's free calendar; the technician only confirms it.
+    const scheduledAt = claim.preferredSlot ? chosenSession(claim) : futureTime(dto.scheduledAt ?? '');
     const proofRequired = this.proof.enforced;
     if (proofRequired) {
       const site = await this.proof.siteOf(claim.serviceOrderId);
@@ -109,8 +111,9 @@ export class WarrantyClaimsTechnicianService {
 
   /** The customer cannot make the agreed time: move it, as long as the technician has not checked in yet. */
   async reschedule(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const scheduledAt = futureTime(dto.scheduledAt);
+    const scheduledAt = futureTime(dto.scheduledAt ?? '');
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
+    if (claim.preferredSlot) throw conflict('Khách hàng chọn buổi hẹn, kỹ thuật viên không đổi lịch. Hãy từ chối nếu không đến được.');
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
     const updated = await this.visitRepo.update({ id: visit.id, status: WarrantyVisitStatus.SCHEDULED }, { scheduledAt });
     if (updated.affected !== 1) throw conflict('Lượt kiểm tra đã bắt đầu, không thể đổi lịch.');
@@ -333,6 +336,13 @@ export class WarrantyClaimsTechnicianService {
     const [view] = await this.reader.toStaffViews([claim]);
     return view;
   }
+}
+
+/** Start of the session the customer chose, or ten minutes from now when it has already begun. */
+function chosenSession(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): Date {
+  const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
+  if (!window || window.end.getTime() <= Date.now()) throw conflict('Khung giờ khách chọn đã qua, khách cần chọn lại.');
+  return new Date(Math.max(window.start.getTime(), Date.now() + 10 * 60_000));
 }
 
 function futureTime(value: string): Date {

@@ -81,6 +81,18 @@ describe('groupChanges', () => {
     expect([...batch.orderTechnicians.get(ORDER)!]).toEqual([OLD_TECH]);
   });
 
+  it('follows a warranty visit like an order: its changes refresh the claim page, its position move only the map', () => {
+    const batch = groupChanges([
+      { t: 'warranty_visits', op: 'update', id: 'visit', so: ORDER, wc: 'claim', tech: TECH },
+      { t: 'warranty_visit_evidences', op: 'insert', id: 'photo', so: ORDER, wc: 'claim' },
+      { t: 'warranty_visits', op: 'update', id: 'visit2', so: ORDER, wc: 'claim', loc: true },
+    ]);
+    expect([...batch.orders.get(ORDER)!]).toEqual(['warranty']);
+    expect([...batch.orderWarrantyClaims.get(ORDER)!]).toEqual(['claim']);
+    expect([...batch.orderTechnicians.get(ORDER)!]).toEqual([TECH]);
+    expect([...batch.warrantyLocations]).toEqual(['visit2']);
+  });
+
   it('routes bookings, invitations, notifications and both kinds of wallet', () => {
     const batch = groupChanges([
       { t: 'service_orders', op: 'insert', id: ORDER, b: BOOKING },
@@ -172,6 +184,20 @@ describe('RealtimeChangeListener', () => {
     expect(emitToUsers).toHaveBeenCalledTimes(1);
     expect(emitToUsers).toHaveBeenCalledWith([CUSTOMER], CHAT_EVENTS.ORDER_LOCATION, {
       serviceOrderId: ORDER, lat: 10.7712, lng: 106.7001, updatedAt: '2026-10-18T01:00:00.000Z',
+    });
+  });
+
+  it('sends the warranty visit position only to the customer, on its own event', async () => {
+    const { listener, emitToUsers } = setup({
+      'FROM warranty_visits v': [
+        { claim_id: 'claim', service_order_id: ORDER, customer_id: CUSTOMER, lat: '10.5', lng: '106.5', updated_at: new Date('2026-11-29T01:00:00Z') },
+        { claim_id: 'other', service_order_id: ORDER, customer_id: CUSTOMER, lat: null, lng: null, updated_at: null },
+      ],
+    });
+    await listener.publish(groupChanges([{ t: 'warranty_visits', op: 'update', id: 'visit', so: ORDER, wc: 'claim', loc: true }]));
+    expect(emitToUsers).toHaveBeenCalledTimes(1);
+    expect(emitToUsers).toHaveBeenCalledWith([CUSTOMER], CHAT_EVENTS.WARRANTY_LOCATION, {
+      warrantyClaimId: 'claim', serviceOrderId: ORDER, lat: 10.5, lng: 106.5, updatedAt: '2026-11-29T01:00:00.000Z',
     });
   });
 

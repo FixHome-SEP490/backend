@@ -101,6 +101,7 @@ describe('Rescheduling keeps a technician who is free at the new time', () => {
       }),
       count: vi.fn(async () => (state.unpaidDue ? 1 : 0)),
       find: vi.fn(async (entity: { name?: string }) => entity.name === 'TechnicianSchedule' ? [{ dayOfWeek: 2, startTime: '08:00', endTime: '18:00' }] : []),
+      query: vi.fn().mockResolvedValue([]),
       createQueryBuilder: vi.fn((entity: unknown) => {
         const qb = {
           select: vi.fn(() => qb), addSelect: vi.fn(() => qb), innerJoin: vi.fn(() => qb), where: vi.fn(() => qb), andWhere: vi.fn(() => qb),

@@ -34,7 +34,9 @@ export interface ChangeNotice {
   u?: string;
   tech?: string;
   w?: string;
-  /** Only the technician's position moved on this service order. */
+  /** The warranty claim a visit, its photos or its arrival attempts belong to. */
+  wc?: string;
+  /** Only the technician's position moved on this service order, or on this warranty visit. */
   loc?: boolean;
 }
 
@@ -65,6 +67,9 @@ const ORDER_KIND: Record<string, OrderChangeKind> = {
   part_request_items: 'part',
   part_custodies: 'part',
   warranty_claims: 'warranty',
+  warranty_visits: 'warranty',
+  warranty_visit_evidences: 'warranty',
+  warranty_visit_check_ins: 'warranty',
   technician_assignments: 'assignment',
 };
 
@@ -73,6 +78,10 @@ export interface ChangeBatch {
   /** A technician who just lost or got an order also sees it change. */
   orderTechnicians: Map<string, Set<string>>;
   locations: Set<string>;
+  /** Visits whose technician moved on the way to a warranty visit. */
+  warrantyLocations: Set<string>;
+  /** Warranty claims touched per order, so a claim page ignores the other claims of its order. */
+  orderWarrantyClaims: Map<string, Set<string>>;
   bookings: Set<string>;
   invitations: Set<string>;
   notifications: Set<string>;
@@ -88,6 +97,8 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
     orders: new Map(),
     orderTechnicians: new Map(),
     locations: new Set(),
+    warrantyLocations: new Set(),
+    orderWarrantyClaims: new Map(),
     bookings: new Set(),
     invitations: new Set(),
     notifications: new Set(),
@@ -131,9 +142,15 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
       default: {
         const kind = ORDER_KIND[notice.t];
         if (!kind || !notice.so) break;
+        // A visit that only moved is a map update, not a change of the screen (a ping every 20 s).
+        if (notice.t === 'warranty_visits' && notice.loc) {
+          if (notice.id) batch.warrantyLocations.add(notice.id);
+          break;
+        }
+        if (notice.wc) add(batch.orderWarrantyClaims, notice.so, notice.wc);
         add(batch.orders, notice.so, kind);
         // The technician named on an assignment or a warranty claim follows the order even when not its active one.
-        if ((notice.t === 'technician_assignments' || notice.t === 'warranty_claims' || notice.t === 'part_custodies') && notice.tech) add(batch.orderTechnicians, notice.so, notice.tech);
+        if ((notice.t === 'technician_assignments' || notice.t === 'warranty_claims' || notice.t === 'warranty_visits' || notice.t === 'part_custodies') && notice.tech) add(batch.orderTechnicians, notice.so, notice.tech);
       }
     }
   }
@@ -421,7 +438,8 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
     for (const row of rows) {
       const kinds = [...(batch.orders.get(row.id) ?? [])].sort();
       const recipients = [...new Set([row.customer_id, ...(row.technician_ids ?? []), ...(batch.orderTechnicians.get(row.id) ?? [])])];
-      const payload = { serviceOrderId: row.id, bookingId: row.booking_id, status: row.status, kinds, at };
+      const warrantyClaimIds = [...(batch.orderWarrantyClaims.get(row.id) ?? [])].sort();
+      const payload = { serviceOrderId: row.id, bookingId: row.booking_id, status: row.status, kinds, at, ...(warrantyClaimIds.length ? { warrantyClaimIds } : {}) };
       this.gateway.emitToUsers(recipients, CHAT_EVENTS.ORDER_UPDATED, payload);
       // Console screens (orders, part requests, returns, warranty, cash) follow too, same payload, no extra query.
       this.gateway.emitToStaff(CHAT_EVENTS.ORDER_UPDATED, payload);
@@ -437,6 +455,7 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
   }
 
   private async publishLocations(batch: ChangeBatch): Promise<void> {
+    await this.publishWarrantyLocations(batch);
     const ids = [...batch.locations];
     if (!ids.length) return;
     const rows: Array<{ id: string; customer_id: string; lat: string | null; lng: string | null; updated_at: Date | null }> =
@@ -455,6 +474,32 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       // Only the customer follows the technician on the map.
       this.gateway.emitToUsers([row.customer_id], CHAT_EVENTS.ORDER_LOCATION, {
         serviceOrderId: row.id,
+        lat,
+        lng,
+        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+      });
+    }
+  }
+
+  /** The customer follows the technician to a warranty visit on the claim page, until arrival is confirmed. */
+  private async publishWarrantyLocations(batch: ChangeBatch): Promise<void> {
+    const ids = [...batch.warrantyLocations];
+    if (!ids.length) return;
+    const rows: Array<{ claim_id: string; service_order_id: string; customer_id: string; lat: string | null; lng: string | null; updated_at: Date | null }> =
+      await this.dataSource.query(
+        `SELECT c.id AS claim_id, c.service_order_id, c.customer_id, v.last_lat AS lat, v.last_lng AS lng, v.location_updated_at AS updated_at
+           FROM warranty_visits v
+           JOIN warranty_claims c ON c.id = v.warranty_claim_id
+          WHERE v.id = ANY($1::uuid[]) AND v.en_route_at IS NOT NULL AND v.arrival_verified_at IS NULL`,
+        [ids],
+      );
+    for (const row of rows) {
+      const lat = Number(row.lat);
+      const lng = Number(row.lng);
+      if (row.lat === null || row.lng === null || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      this.gateway.emitToUsers([row.customer_id], CHAT_EVENTS.WARRANTY_LOCATION, {
+        warrantyClaimId: row.claim_id,
+        serviceOrderId: row.service_order_id,
         lat,
         lng,
         updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,

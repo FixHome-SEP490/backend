@@ -23,6 +23,7 @@ import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantySweepService } from './warranty-sweep.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { WarrantySlotsService } from './warranty-slots.service';
 import { PartRequestsModule } from '../part-requests/part-requests.module';
 import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
@@ -115,6 +116,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
     WarrantyCostService,
     WarrantySweepService,
     WarrantyVisitProofService,
+    WarrantySlotsService,
   ],
   exports: [ServiceOrdersService, WarrantyVisitProofService],
 })

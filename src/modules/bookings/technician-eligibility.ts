@@ -10,7 +10,7 @@ import { Address } from '../users/entities/address.entity';
 import { CommissionDue } from '../service-orders/entities/commission-due.entity';
 import { AccountStatus, CommissionDueStatus, Role, VerificationStatus } from '../../shared/enums';
 import { hasAvailableArrival, type ArrivalInterval } from './arrival-window';
-import { bookingSession, sameSession, slotAt } from './booking-slots';
+import { bookingSession, sameSession, slotAt, slotWindow } from './booking-slots';
 import { distanceToBooking, servesArea, technicianOrigin } from './technician-location';
 import { TechnicianServiceArea } from '../technicians/entities/technician-service-area.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
@@ -21,12 +21,35 @@ import { InterruptionRebookSource } from './entities/interruption-rebook.entity'
 
 type HeldOrderRow = { orderId: string; status: string; slot: string | null; mode: string | null; busyStart: Date | string | null; busyEnd: Date | string | null };
 
+
+/**
+ * Warranty visits hold a session for the technician too (PO 29/11/2026): a claim the customer scheduled that
+ * is not over yet counts like a scheduled order in that session, so bookings and warranty see each other.
+ */
+const WARRANTY_HOLDING_STATUSES = ['submitted', 'accepted', 'inspected', 'in_progress', 'awaiting_customer'];
+
+async function heldWarranty(manager: EntityManager, technicianIds: string[], excludeClaimId?: string): Promise<Array<HeldOrderRow & { technicianId: string }>> {
+  if (!technicianIds.length) return [];
+  const rows: Array<{ technicianId: string; claimId: string; date: string | Date; slot: 'morning' | 'afternoon' | 'evening' }> = await manager.query(
+    `SELECT c.technician_id AS "technicianId", c.id AS "claimId", c.preferred_date::text AS date, c.preferred_slot AS slot
+       FROM warranty_claims c
+      WHERE c.technician_id = ANY($1::uuid[]) AND c.preferred_slot IS NOT NULL
+        AND c.status::text = ANY($2::text[])
+        AND ($3::uuid IS NULL OR c.id <> $3::uuid)`,
+    [technicianIds, WARRANTY_HOLDING_STATUSES, excludeClaimId ?? null],
+  );
+  return rows.flatMap((r) => {
+    const w = slotWindow(String(r.date).slice(0, 10), r.slot);
+    return w ? [{ technicianId: r.technicianId, orderId: r.claimId, status: 'warranty', slot: r.slot, mode: 'scheduled', busyStart: w.start, busyEnd: w.end }] : [];
+  });
+}
+
 /**
  * Every order the technician holds that is not cancelled, optionally leaving one out.
  * The devices of one visit (PO 21/10/2026) share their session, so the orders of
  * the visit being asked about never clash with each other.
  */
-async function heldOrders(manager: EntityManager, technicianId: string, excludeOrderId?: string, visitGroupId?: string | null): Promise<HeldOrderRow[]> {
+async function heldOrders(manager: EntityManager, technicianId: string, excludeOrderId?: string, visitGroupId?: string | null, excludeWarrantyClaimId?: string): Promise<HeldOrderRow[]> {
   const held = manager.createQueryBuilder('technician_assignments', 'a')
     .select('o.id', 'orderId')
     .addSelect('o.status', 'status')
@@ -40,7 +63,8 @@ async function heldOrders(manager: EntityManager, technicianId: string, excludeO
     .andWhere("o.status <> 'cancelled'");
   if (excludeOrderId) held.andWhere('o.id != :excludeOrderId', { excludeOrderId });
   if (visitGroupId) held.andWhere('(b.visit_group_id IS NULL OR b.visit_group_id != :visitGroupId)', { visitGroupId });
-  return held.getRawMany<HeldOrderRow>();
+  const warranty = (await heldWarranty(manager, [technicianId], excludeWarrantyClaimId)).map(({ technicianId: _t, ...row }) => row);
+  return [...(await held.getRawMany<HeldOrderRow>()), ...warranty];
 }
 
 /**
@@ -58,7 +82,7 @@ export interface EligibilityPreload {
 }
 
 export async function loadEligibilityPreload(
-  manager: EntityManager, technicianId: string, range: { start: Date; end: Date }, excludeOrderId?: string, visitGroupId?: string | null,
+  manager: EntityManager, technicianId: string, range: { start: Date; end: Date }, excludeOrderId?: string, visitGroupId?: string | null, excludeWarrantyClaimId?: string,
 ): Promise<EligibilityPreload> {
   const user = await manager.findOneBy(User, { id: technicianId });
   const profile = await manager.findOneBy(TechnicianProfile, { userId: technicianId });
@@ -68,7 +92,7 @@ export async function loadEligibilityPreload(
       .where('t.technicianId = :id', { id: profile.id })
       .andWhere('t.startAt < :end AND t.endAt > :start', { start: range.start, end: range.end }).getMany()
     : [];
-  const orders = await heldOrders(manager, technicianId, excludeOrderId, visitGroupId);
+  const orders = await heldOrders(manager, technicianId, excludeOrderId, visitGroupId, excludeWarrantyClaimId);
   return { user, profile, schedules, timeOff, orders };
 }
 
@@ -159,7 +183,7 @@ async function heldOrdersFor(manager: EntityManager, technicianIds: string[], ex
   if (excludeOrderId) held.andWhere('o.id != :excludeOrderId', { excludeOrderId });
   if (visitGroupId) held.andWhere('(b.visit_group_id IS NULL OR b.visit_group_id != :visitGroupId)', { visitGroupId });
   const map = new Map<string, HeldOrderRow[]>();
-  for (const row of await held.getRawMany<HeldOrderRow & { technicianId: string }>()) map.set(row.technicianId, [...(map.get(row.technicianId) ?? []), row]);
+  for (const row of [...(await held.getRawMany<HeldOrderRow & { technicianId: string }>()), ...(await heldWarranty(manager, technicianIds))]) map.set(row.technicianId, [...(map.get(row.technicianId) ?? []), row]);
   return map;
 }
 
@@ -182,6 +206,8 @@ export async function technicianEligibility(
      * must have been used to load it.
      */
     preload?: EligibilityPreload;
+    /** A warranty claim being moved: its own held session must not block the new one. */
+    excludeWarrantyClaimId?: string;
     /** Data of many technicians read at once (candidate list); covers every lookup below, so no query is run per technician. */
     bulk?: EligibilityBulk;
   },
@@ -250,7 +276,7 @@ export async function technicianEligibility(
 
   // Every order the technician holds that is not cancelled, completed ones included:
   // a session counts as taken even after its order is done (one scheduled booking per session).
-  const orders = (preload ? preload.orders : await heldOrders(manager, technicianId, excludeOrderId, booking.visitGroupId))
+  const orders = (preload ? preload.orders : await heldOrders(manager, technicianId, excludeOrderId, booking.visitGroupId, options?.excludeWarrantyClaimId))
     .map((o) => ({ ...o, session: o.mode === 'urgent' ? null : bookingSession({ slot: o.slot, preferredStartAt: o.busyStart, preferredEndAt: o.busyEnd }) }));
   const running = orders.filter((o) => o.status !== 'completed');
 

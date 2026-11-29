@@ -10,11 +10,13 @@ import {
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
   WarrantyStatus,
+  WarrantyVisitStatus,
 } from '../../shared/enums';
 import { PartRequestsService } from '../part-requests/part-requests.service';
 import { User } from '../users/entities/user.entity';
 import {
   CreateWarrantyClaimDto,
+  RescheduleWarrantyClaimDto,
   RespondWarrantyClaimDto,
   WarrantyClaimViewDto,
 } from './dto/warranty-claim.dto';
@@ -29,6 +31,9 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { WarrantySlotsService } from './warranty-slots.service';
+import { BusinessConfigService } from '../system-config/business-config.service';
+import { slotWindow } from '../bookings/booking-slots';
 
 @Injectable()
 export class WarrantyClaimsService {
@@ -39,6 +44,8 @@ export class WarrantyClaimsService {
     private readonly partRequests: PartRequestsService,
     private readonly notifier: WarrantyNotifier,
     @Optional() private readonly proof?: WarrantyVisitProofService,
+    @Optional() private readonly slots?: WarrantySlotsService,
+    @Optional() private readonly config?: BusinessConfigService,
   ) {}
 
   async create(
@@ -97,9 +104,15 @@ export class WarrantyClaimsService {
       const original = assignment?.technicianId
         ? await manager.getRepository(User).findOne({ where: { id: assignment.technicianId, status: AccountStatus.ACTIVE, isActive: true }, select: ['id'] })
         : null;
+      // The session is held for the technician from now on: a clash means someone took it a moment ago.
+      if (dto.preferredSlot && this.slots) {
+        await this.slots.reserve(manager, orderId, original?.id ?? null, dto.preferredDate, dto.preferredSlot);
+      }
       const now = new Date();
       return claims.save(claims.create({
         serviceOrderId: orderId,
+        preferredDate: dto.preferredDate ?? null,
+        preferredSlot: dto.preferredSlot ?? null,
         warrantyCoverageId: coverage.id,
         customerId: customer.id,
         technicianId: original?.id ?? null,
@@ -275,7 +288,68 @@ export class WarrantyClaimsService {
     const claim = await this.claimRepo.findOneOrFail({ where: { id }, relations: ['technician'] });
     const visits = await this.latestVisits([id]);
     const proofs = this.proof ? await this.proof.customerProofsOf([claim], visits) : new Map();
-    return toCustomerClaimView(claim, visits.get(id), proofs.get(id));
+    const max = await this.maxReschedules();
+    return { ...toCustomerClaimView(claim, visits.get(id), proofs.get(id)), canReschedule: this.canReschedule(claim, visits.get(id), max) };
+  }
+
+  private async maxReschedules(): Promise<number> {
+    return this.config ? this.config.getInt('warranty.customer_reschedule.max_count', 1) : 1;
+  }
+
+  /** The customer may move a visit the technician has not set out for yet, a limited number of times. */
+  private canReschedule(claim: WarrantyClaim, visit: WarrantyVisit | undefined | null, max: number): boolean {
+    if (!claim.preferredSlot || claim.customerRescheduleCount >= max) return false;
+    if (claim.status === WarrantyClaimStatus.SUBMITTED) return true;
+    return claim.status === WarrantyClaimStatus.ACCEPTED && !!visit && visit.status === WarrantyVisitStatus.SCHEDULED && !visit.enRouteAt;
+  }
+
+  /** One claim of the customer, with the order it is about (the warranty page opens on it). */
+  async get(claimId: string, customer: OrderActor): Promise<WarrantyClaimViewDto> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId } });
+    if (!claim || claim.customerId !== customer.id) {
+      throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    }
+    const order = await this.claimRepo.manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
+    return { ...(await this.viewById(claim.id)), order: order ? { id: order.id, code: order.code } : null };
+  }
+
+  /** Free and busy sessions of the technician who did the job, same shape as a booking's calendar. */
+  async availableSlots(orderId: string, customer: OrderActor, days: number, excludeClaimId?: string) {
+    if (!this.slots) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy lịch.');
+    return this.slots.availableSessions(orderId, customer, days, excludeClaimId);
+  }
+
+  /** The customer moves the visit to another free session; the held session follows. */
+  async customerReschedule(claimId: string, dto: RescheduleWarrantyClaimDto, customer: OrderActor): Promise<WarrantyClaimViewDto> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId } });
+    if (!claim || claim.customerId !== customer.id) {
+      throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    }
+    const visit = (await this.latestVisits([claim.id])).get(claim.id);
+    const max = await this.maxReschedules();
+    if (!this.canReschedule(claim, visit, max)) {
+      throw new BusinessException(ErrorCodes.CONFLICT, claim.customerRescheduleCount >= max ? 'Bạn đã hết lượt đổi lịch bảo hành.' : 'Không thể đổi lịch ở trạng thái này.');
+    }
+    const window = slotWindow(dto.date, dto.slot);
+    if (!window || !this.slots) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Ngày hẹn không hợp lệ');
+    const scheduledAt = new Date(Math.max(window.start.getTime(), Date.now() + 10 * 60_000));
+    await this.dataSource.transaction('READ COMMITTED', async (manager) => {
+      await this.slots!.reserve(manager, claim.serviceOrderId, claim.technicianId, dto.date, dto.slot, claim.id);
+      const moved = await manager.getRepository(WarrantyClaim).update(
+        { id: claim.id, customerRescheduleCount: claim.customerRescheduleCount, status: claim.status },
+        { preferredDate: dto.date, preferredSlot: dto.slot, customerRescheduleCount: claim.customerRescheduleCount + 1 },
+      );
+      if (moved.affected !== 1) throw new BusinessException(ErrorCodes.CONFLICT, 'Yêu cầu bảo hành vừa thay đổi, vui lòng tải lại.');
+      if (visit) {
+        const visitMoved = await manager.getRepository(WarrantyVisit).update(
+          { id: visit.id, status: WarrantyVisitStatus.SCHEDULED, enRouteAt: IsNull() },
+          { scheduledAt },
+        );
+        if (visitMoved.affected !== 1) throw new BusinessException(ErrorCodes.CONFLICT, 'Kỹ thuật viên đã xuất phát, không thể đổi lịch.');
+      }
+    });
+    await this.notifier.toUser(claim.technicianId, 'Khách đổi lịch bảo hành', 'Khách hàng vừa đổi buổi hẹn bảo hành. Vui lòng xem lịch mới.', 'WARRANTY_RESCHEDULED', claim.serviceOrderId);
+    return this.viewById(claim.id);
   }
 
   /** The newest visit per claim, for the customer's view (inspection time and, once decided, the result). */

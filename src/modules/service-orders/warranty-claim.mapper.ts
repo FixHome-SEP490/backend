@@ -26,6 +26,9 @@ export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date |
     technician: claim.technician
       ? { id: claim.technician.id, fullName: claim.technician.fullName }
       : null,
+    preferredDate: claim.preferredDate ? String(claim.preferredDate).slice(0, 10) : null,
+    preferredSlot: claim.preferredSlot ?? null,
+    rescheduleCount: claim.customerRescheduleCount ?? 0,
     ...(inspectionScheduledAt !== undefined ? { inspectionScheduledAt } : {}),
   };
 }

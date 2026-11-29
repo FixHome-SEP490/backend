@@ -163,6 +163,30 @@ describe('technician warranty commands', () => {
     expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_ACCEPTED', 'order-1');
   });
 
+  it('uses the session the customer chose and ignores any time the technician sends', async () => {
+    const day = new Date(Date.now() + 3 * 86_400_000 + 7 * 3_600_000).toISOString().slice(0, 10);
+    const { service, visitTx } = makeService({ claim: makeClaim({ preferredDate: day, preferredSlot: 'afternoon' }) });
+    await service.accept('claim-1', {}, TECH);
+    // Afternoon starts 13:00 Vietnam time = 06:00 UTC.
+    expect(visitTx.save).toHaveBeenCalledWith(expect.objectContaining({ scheduledAt: new Date(`${day}T06:00:00.000Z`) }));
+  });
+
+  it('asks the customer to choose again when the chosen session is over', async () => {
+    const { service } = makeService({ claim: makeClaim({ preferredDate: '2020-01-01', preferredSlot: 'morning' }) });
+    await expect(service.accept('claim-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+  });
+
+  it('does not let the technician move a session the customer chose', async () => {
+    const { service, visitRepo } = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED, preferredDate: '2030-01-01', preferredSlot: 'morning' }) });
+    await expect(service.reschedule('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    expect(visitRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('still needs a time from the technician on claims made before customers chose the session', async () => {
+    const { service } = makeService();
+    await expect(service.accept('claim-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+  });
+
   it('refuses an inspection time that is not in the future', async () => {
     const { service } = makeService();
     await expect(service.accept('claim-1', { scheduledAt: '2020-01-01T00:00:00.000Z' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });

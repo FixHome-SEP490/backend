@@ -16,6 +16,7 @@ import {
   IsString,
   IsUUID,
   Max,
+  Matches,
   MaxLength,
   Min,
   MinLength,
@@ -69,6 +70,25 @@ export class CreateWarrantyClaimDto {
   @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
   @Transform(trimEach)
   evidenceRefs?: string[];
+
+  @ApiProperty({ example: '2026-12-01', description: 'Day of the visit session the customer picked from the technician calendar (Vietnam time)' })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày hẹn phải có dạng YYYY-MM-DD' })
+  preferredDate: string;
+
+  @ApiProperty({ enum: ['morning', 'afternoon', 'evening'] })
+  @IsIn(['morning', 'afternoon', 'evening'])
+  preferredSlot: 'morning' | 'afternoon' | 'evening';
+}
+
+/** The customer moves the warranty visit to another free session. */
+export class RescheduleWarrantyClaimDto {
+  @ApiProperty({ example: '2026-12-01' })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày hẹn phải có dạng YYYY-MM-DD' })
+  date: string;
+
+  @ApiProperty({ enum: ['morning', 'afternoon', 'evening'] })
+  @IsIn(['morning', 'afternoon', 'evening'])
+  slot: 'morning' | 'afternoon' | 'evening';
 }
 
 export class RespondWarrantyClaimDto {
@@ -229,12 +249,28 @@ export class WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ type: WarrantyCustomerProofDto, nullable: true })
   proof?: WarrantyCustomerProofDto | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Visit day the customer chose (YYYY-MM-DD); null on claims made before customers picked the session' })
+  preferredDate?: string | null;
+
+  @ApiPropertyOptional({ enum: ['morning', 'afternoon', 'evening'], nullable: true })
+  preferredSlot?: 'morning' | 'afternoon' | 'evening' | null;
+
+  @ApiPropertyOptional({ description: 'How many times the customer moved the visit' })
+  rescheduleCount?: number;
+
+  @ApiPropertyOptional({ description: 'Customer-facing views only: the customer may still move the visit' })
+  canReschedule?: boolean;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
+  order?: { id: string; code: string } | null;
 }
 
 export class AcceptWarrantyClaimDto {
-  @ApiProperty({ format: 'date-time', description: 'Inspection time the technician agrees with the customer' })
+  @ApiPropertyOptional({ format: 'date-time', description: 'Only for claims made before customers chose the session; otherwise the session the customer chose is used' })
+  @IsOptional()
   @IsDateString()
-  scheduledAt: string;
+  scheduledAt?: string;
 }
 
 export class CheckInWarrantyVisitDto {

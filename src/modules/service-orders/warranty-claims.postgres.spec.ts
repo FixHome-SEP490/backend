@@ -155,7 +155,7 @@ describe.skipIf(process.env.WARRANTY_CLAIMS_ISOLATED_PG !== '1')('warranty claim
       serviceOrderId: order.id, expiresAt: new Date(Date.now() + 86400000), status: WarrantyStatus.ACTIVE,
     })));
     const dto = (index = 0): CreateWarrantyClaimDto => ({ warrantyCoverageId: coverages[index].id,
-      description: 'Thiết bị lại gặp lỗi sau khi sửa chữa' });
+      description: 'Thiết bị lại gặp lỗi sau khi sửa chữa', preferredDate: '2030-01-01', preferredSlot: 'morning' });
     return { customer, technicianId, order, coverages, dto };
   }
 

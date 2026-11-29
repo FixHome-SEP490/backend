@@ -48,6 +48,8 @@ export const CHAT_EVENTS = {
   TYPING: 'typing',
   ORDER_UPDATED: 'order:updated',
   ORDER_LOCATION: 'order:location',
+  /** The technician's position on the way to a warranty visit (its own event: the order map filters by order). */
+  WARRANTY_LOCATION: 'warranty:location',
   BOOKING_UPDATED: 'booking:updated',
   INVITATION_UPDATED: 'invitation:updated',
   NOTIFICATION_NEW: 'notification:new',

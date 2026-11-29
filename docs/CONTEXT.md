@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-11-29 11:14 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/push-call-group
+> Cập nhật lần cuối: 2026-11-29 11:20 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-11-29 11:20 (UTC+7) | Hgnv11 | dev | PO 29/11: bảo hành do khách chọn buổi hẹn từ lịch rảnh của thợ gốc (migration 1795300000000: preferred_date/slot, GET service-orders/:id/warranty-claims/available-slots, GET warranty-claims/:id, POST warranty-claims/:id/reschedule); buổi được giữ ngay khi gửi và tính vào lịch bận của booking (heldOrders); thợ chỉ xác nhận, không đổi lịch claim mới; realtime bảo hành như booking (migration 1795400000000: trigger cho warranty_visits/evidences/check_ins, event warranty:location, order:updated kèm warrantyClaimIds); migration chưa chạy trên DB thật
 - 2026-11-29 11:14 (UTC+7) | ToanAltF4 | fix/push-call-group | Thông báo cuộc gọi đến tách nhóm Android riêng call-<callId>, không gộp với tin nhắn của cuộc trò chuyện
 - 2026-11-29 10:49 (UTC+7) | Hgnv11 | dev | Bảo hành: `GET /warranty-claims/:id/checkin-face/challenge` chỉ phát thử thách liveness khi `FACE_CHECKIN_ENFORCE` hoặc `FACE_CHECKIN_REVIEW_ENABLED` bật (như check-in đơn thường); cờ tắt thì `challenge: null`, app chụp một ảnh khuôn mặt và không so khớp
 - 2026-11-29 09:34 (UTC+7) | Hgnv11 | dev | PO 28/11: thêm bằng chứng hiện trường bảo hành (env WARRANTY_PROOF_ENFORCE, migration 1795200000000, tracking en-route, geofence GPS, khuôn mặt check-in, ảnh before/after riêng tư, view khách/quản lý); migration trên DB thật và thiết bị thật CHƯA KIỂM CHỨNG
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-21 15:10 (UTC+7) | Hgnv11 | dev | Service manager xử lý lịch hẹn lên trụ sở (mở /admin/technician-office-visits cho cả service_manager, audit đúng vai trò) và nhận OFFICE_VISIT_BOOKED khi thợ đặt/đổi lịch; tác vụ nền tự ghi nhận vắng khi quá office.auto_missed_grace_minutes (mặc định 120) và nhắc lịch OFFICE_VISIT_REMINDER trước 24 giờ; admin mở lại hồ sơ bị từ chối bằng PATCH /admin/technician-profile-reviews/:id/reopen
 - 2026-11-20 23:16 (UTC+7) | Hgnv11 | dev | Duyệt khuôn mặt check-in: chụp lại 1 lần rồi chờ quản lý dịch vụ duyệt khi lệch ảnh đăng ký (cờ FACE_CHECKIN_REVIEW_ENABLED, bảng checkin_face_reviews, endpoint service-manager/checkin-face-reviews)
 - 2026-11-20 20:43 (UTC+7) | Hgnv11 | dev | Thêm tác vụ nền dọn ảnh Cloudinary của upload booking hết hạn và file KYC mồ côi trên Supabase Storage
-- 2026-11-20 19:25 (UTC+7) | Hgnv11 | dev | Onboarding thợ: khóa sửa hồ sơ khi đang chờ duyệt, khóa thông tin cá nhân sau khi nộp KYC, chặn SĐT trùng ở bước 1
