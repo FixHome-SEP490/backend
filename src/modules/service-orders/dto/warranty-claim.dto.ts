@@ -256,6 +256,9 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ enum: ['morning', 'afternoon', 'evening'], nullable: true })
   preferredSlot?: 'morning' | 'afternoon' | 'evening' | null;
 
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Customer-facing views only: when the technician checked in (also for visits without field proof)' })
+  visitCheckedInAt?: Date | null;
+
   @ApiPropertyOptional({ description: 'How many times the customer moved the visit' })
   rescheduleCount?: number;
 

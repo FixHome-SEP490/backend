@@ -107,8 +107,9 @@ export class WarrantyVisitProofService {
     @Optional() @Inject(forwardRef(() => CheckinFaceReviewService)) private readonly checkinFaceReviews?: CheckinFaceReviewService,
   ) {}
 
+  /** Like the booking check-in, every new warranty visit needs GPS, face and photos (PO 29/11/2026): no switch. */
   get enforced(): boolean {
-    return this.config.get<string>('WARRANTY_PROOF_ENFORCE') === 'true';
+    return true;
   }
 
   async siteOf(serviceOrderId: string): Promise<{ lat: number; lng: number } | null> {
