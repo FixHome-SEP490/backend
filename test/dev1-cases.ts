@@ -1864,7 +1864,9 @@ export function registerDev1Cases(context: () => Context) {
 
         // A warranty claim opens it again for as long as the claim is in progress.
         const [coverage] = unwrap((await get(`/service-orders/${order.id}/warranties`, f.owner).expect(200)).body);
-        const claim = unwrap((await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau hai ngày' }).expect(201)).body);
+        const { sessions } = unwrap((await get(`/service-orders/${order.id}/warranty-claims/available-slots`, f.owner).expect(200)).body);
+        const picked = sessions.find((s: { available: boolean }) => s.available);
+        const claim = unwrap((await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau hai ngày', preferredDate: picked.date, preferredSlot: picked.slot }).expect(201)).body);
         expect(await thread(f.owner)).toMatchObject({ canSend: true, closedReason: null });
         // The warranties page reads a whole page of orders at once, exactly as the two per-order endpoints answer.
         const bulk = unwrap((await get(`/warranties/mine?orderIds=${order.id},${order.id.toUpperCase()}`, f.owner).expect(200)).body);
@@ -1975,7 +1977,7 @@ export function registerDev1Cases(context: () => Context) {
       // Read only: the stored row is not rewritten by a GET.
       expect((await db.query('SELECT status FROM warranty_coverages WHERE id = $1', [coverage.id]))[0].status).toBe('active');
       // A claim after expiry is refused (PO 27/11/2026).
-      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau ba tháng' });
+      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau ba tháng', preferredDate: new Date(Date.now() + 86_400_000).toISOString().slice(0, 10), preferredSlot: 'morning' });
       expect(claim.status, JSON.stringify(claim.body)).toBe(422);
 
       // A voided coverage stays voided whatever its end date.
