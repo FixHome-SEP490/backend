@@ -54,7 +54,8 @@ describe('CheckinFaceService', () => {
     const call = (over: object) => service.verify({ orderId: ORDER, userId: USER, token, plain: buf, challengePhoto: buf, ...over });
     await expect(call({ orderId: 'other' })).rejects.toThrow(/hết hạn/);
     await expect(call({ userId: 'other' })).rejects.toThrow(/hết hạn/);
-    await expect(call({ token: token.slice(0, -2) + 'AA' })).rejects.toThrow(/hết hạn/);
+    // The signature ends with 'AA' once in 4096 tokens; then 'AA' was no forgery and CI failed (PR #246).
+    await expect(call({ token: token.slice(0, -2) + (token.endsWith('AA') ? 'BB' : 'AA') })).rejects.toThrow(/hết hạn/);
     await expect(call({ challengePhoto: undefined })).rejects.toThrow(/hết hạn/);
     service.now = () => Date.now() + 6 * 60 * 1000;
     await expect(call({})).rejects.toThrow(/hết hạn/);
@@ -140,14 +141,31 @@ describe('CheckinFaceService review rule', () => {
   it('asks for a retake once when the match is weak but not clearly another person', async () => {
     const m = weak(70);
     await expect(verify(m, 'turn_left')).rejects.toThrow(/chụp lại/);
-    expect(m.reviews.recordRetake).toHaveBeenCalledWith(ORDER, USER, 70);
+    expect(m.reviews.recordRetake).toHaveBeenCalledWith({ orderId: ORDER }, USER, 70);
     expect(m.reviews.notifyFlagged).not.toHaveBeenCalled();
   });
 
   it('tells the managers at once when the match is under the alert score', async () => {
     const m = weak(50);
     await expect(verify(m, 'turn_left')).rejects.toThrow(/chụp lại/);
-    expect(m.reviews.notifyFlagged).toHaveBeenCalledWith(ORDER, USER, 50);
+    expect(m.reviews.notifyFlagged).toHaveBeenCalledWith({ orderId: ORDER }, USER, 50);
+  });
+
+  it('scopes retake and token checks by visitId when provided for a warranty visit', async () => {
+    const m = weak(70);
+    let token: string | undefined;
+    for (let i = 0; i < 500; i++) {
+      const t = m.service.issueChallenge('visit-1', USER);
+      if (t.challenge === 'turn_left') {
+        token = t.token;
+        break;
+      }
+    }
+    await expect(
+      m.service.verify({ orderId: ORDER, visitId: 'visit-1', userId: USER, token, plain: buf, challengePhoto: buf }),
+    ).rejects.toThrow(/chụp lại/);
+    expect(m.reviews.retakeCount).toHaveBeenCalledWith({ visitId: 'visit-1' }, USER);
+    expect(m.reviews.recordRetake).toHaveBeenCalledWith({ visitId: 'visit-1' }, USER, 70);
   });
 
   it('holds the face for a manager when it is still weak after the retake', async () => {

@@ -31,6 +31,7 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimDetailService } from './warranty-claim-detail.service';
 import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 type Req = { user: { id: string; role: string } };
 
@@ -44,6 +45,7 @@ export class WarrantyClaimsManagerController {
   constructor(
     private readonly service: WarrantyClaimsManagerService,
     private readonly detail: WarrantyClaimDetailService,
+    private readonly proof: WarrantyVisitProofService,
   ) {}
 
   @Get()
@@ -73,6 +75,13 @@ export class WarrantyClaimsManagerController {
   @ApiOperation({ summary: 'Manager: active technicians a claim can be assigned to' })
   async eligibleTechnicians() {
     return { data: await this.service.eligibleTechnicians() };
+  }
+
+  @Get(':claimId/evidence')
+  @ApiOperation({ summary: 'Manager: list signed field-proof photos for a warranty claim' })
+  @ApiNotFoundResponse({ description: 'Claim not found' })
+  async listEvidence(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.proof.listEvidence(claimId, req.user) };
   }
 
   @Get(':claimId')

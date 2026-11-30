@@ -1,17 +1,32 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   Req,
+  UploadedFile,
+  UploadedFiles,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiConflictResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FileFieldsInterceptor, FileInterceptor } from '@nestjs/platform-express';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiConflictResponse,
+  ApiConsumes,
+  ApiNotFoundResponse,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import { IsEnum, IsInt, IsOptional, Max, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -20,15 +35,18 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role, WarrantyClaimStatus } from '../../shared/enums';
+import type { EvidenceFile } from '../media/order-evidence-storage.service';
 import {
   AcceptWarrantyClaimDto,
   CheckInWarrantyVisitDto,
   CompleteWarrantyReServiceDto,
-  DeclineWarrantyClaimDto,
   ProposeWarrantyInspectionDto,
   StaffWarrantyClaimDto,
+  UpdateWarrantyLocationDto,
+  WarrantyEvidenceDto,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 class QueryMyWarrantyClaimsDto {
   @IsOptional()
@@ -51,7 +69,10 @@ type Req = { user: { id: string; role: string } };
 @RequirePermission('order:read_related')
 @ApiBearerAuth()
 export class WarrantyClaimsTechnicianController {
-  constructor(private readonly service: WarrantyClaimsTechnicianService) {}
+  constructor(
+    private readonly service: WarrantyClaimsTechnicianService,
+    private readonly proof: WarrantyVisitProofService,
+  ) {}
 
   @Get('mine')
   @ApiOperation({ summary: 'Technician: warranty claims assigned to me' })
@@ -96,15 +117,22 @@ export class WarrantyClaimsTechnicianController {
     return { data: await this.service.reschedule(claimId, dto, req.user) };
   }
 
-  @Post(':claimId/decline')
+  @Post(':claimId/en-route')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Technician: cannot take the claim; the service manager reassigns it' })
-  async decline(
+  @ApiOperation({ summary: 'Technician: mark departing to the warranty inspection site' })
+  async enRoute(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.proof.depart(claimId, req.user) };
+  }
+
+  @Patch(':claimId/location')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: update live GPS coordinates while en route to warranty visit' })
+  async updateLocation(
     @Param('claimId', ParseUUIDPipe) claimId: string,
-    @Body() dto: DeclineWarrantyClaimDto,
+    @Body() dto: UpdateWarrantyLocationDto,
     @Req() req: Req,
   ) {
-    return { data: await this.service.decline(claimId, dto, req.user) };
+    return { data: await this.proof.updateLocation(claimId, dto, req.user) };
   }
 
   @Post(':claimId/check-in')
@@ -116,6 +144,79 @@ export class WarrantyClaimsTechnicianController {
     @Req() req: Req,
   ) {
     return { data: await this.service.checkIn(claimId, dto, req.user) };
+  }
+
+  @Get(':claimId/checkin-face/challenge')
+  @RequirePermission('evidence:upload')
+  @ApiOperation({ summary: 'Technician: random liveness challenge for warranty check-in face' })
+  async getCheckinFaceChallenge(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.proof.issueFaceChallenge(claimId, req.user) };
+  }
+
+  @Post(':claimId/checkin-face')
+  @UseInterceptors(
+    FileFieldsInterceptor(
+      [{ name: 'file', maxCount: 1 }, { name: 'challengeFile', maxCount: 1 }],
+      { limits: { fileSize: 10 * 1024 * 1024, files: 2, fields: 5 } },
+    ),
+  )
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Technician: upload warranty check-in face with optional liveness challenge' })
+  async uploadCheckinFace(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Body() body: { challengeToken?: string; capturedAt?: string },
+    @Req() req: Req,
+    @UploadedFiles() files?: { file?: EvidenceFile[]; challengeFile?: EvidenceFile[] },
+  ) {
+    return { data: await this.proof.uploadFace(claimId, req.user, files, body) };
+  }
+
+  @Post(':claimId/evidence')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 4 } }))
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['type', 'file'],
+      properties: {
+        type: { type: 'string', enum: ['before', 'after'], example: 'before' },
+        file: { type: 'string', format: 'binary' },
+        note: { type: 'string', maxLength: 2000 },
+        capturedAt: { type: 'string', format: 'date-time' },
+      },
+    },
+  })
+  @ApiOperation({ summary: 'Technician: upload private BEFORE or AFTER evidence photo for warranty visit' })
+  async uploadEvidence(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Body() body: WarrantyEvidenceDto,
+    @Req() req: Req,
+    @UploadedFile() file?: EvidenceFile,
+  ) {
+    return { data: await this.proof.uploadEvidence(claimId, req.user, body, file) };
+  }
+
+  @Get(':claimId/evidence')
+  @ApiOperation({ summary: 'Technician: list signed evidence photos of my warranty claim' })
+  async listEvidence(@Param('claimId', ParseUUIDPipe) claimId: string, @Req() req: Req) {
+    return { data: await this.proof.listEvidence(claimId, req.user) };
+  }
+
+  @Delete(':claimId/evidence/:evidenceId')
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: delete BEFORE evidence photo before proposing' })
+  async deleteEvidence(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('evidenceId', ParseUUIDPipe) evidenceId: string,
+    @Req() req: Req,
+  ) {
+    await this.proof.deleteEvidence(claimId, evidenceId, req.user);
+    return { data: { success: true } };
   }
 
   @Post(':claimId/propose')

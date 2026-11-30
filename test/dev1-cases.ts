@@ -1864,7 +1864,9 @@ export function registerDev1Cases(context: () => Context) {
 
         // A warranty claim opens it again for as long as the claim is in progress.
         const [coverage] = unwrap((await get(`/service-orders/${order.id}/warranties`, f.owner).expect(200)).body);
-        const claim = unwrap((await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau hai ngày' }).expect(201)).body);
+        const { sessions } = unwrap((await get(`/service-orders/${order.id}/warranty-claims/available-slots`, f.owner).expect(200)).body);
+        const picked = sessions.find((s: { available: boolean }) => s.available);
+        const claim = unwrap((await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau hai ngày', preferredDate: picked.date, preferredSlot: picked.slot }).expect(201)).body);
         expect(await thread(f.owner)).toMatchObject({ canSend: true, closedReason: null });
         // The warranties page reads a whole page of orders at once, exactly as the two per-order endpoints answer.
         const bulk = unwrap((await get(`/warranties/mine?orderIds=${order.id},${order.id.toUpperCase()}`, f.owner).expect(200)).body);
@@ -1876,8 +1878,30 @@ export function registerDev1Cases(context: () => Context) {
         // One order that is not the customer's refuses the whole read, so nothing leaks beside the owned ones.
         denied(await get(`/warranties/mine?orderIds=${order.id},${randomUUID()}`, f.owner));
         for (const bad of ['', 'not-a-uuid', Array.from({ length: 51 }, () => randomUUID()).join(',')]) denied(await get(`/warranties/mine?orderIds=${bad}`, f.owner));
-        await post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh ơi vòi lại rỉ ạ' }).expect(201);
-        await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Chiều nay em ghé xem' }).expect(201);
+        // Phone push (PO 28/11/2026): with OneSignal configured, each sent message goes to the other
+        // participant only, named after its sender; OneSignal's answer never changes the 201.
+        const { PushService } = runtimeRequire('./dist/modules/push/push.service.js');
+        const pushService = context().app.get(PushService);
+        const pushed: any[] = [];
+        Object.assign(pushService, { appId: 'e2e-app', apiKey: 'e2e-key' });
+        pushService.useFetch(async (_url: string, init: { body: string }) => {
+          pushed.push(JSON.parse(init.body));
+          return { ok: pushed.length === 1, status: pushed.length === 1 ? 200 : 503, json: async () => ({ id: 'push-1' }) };
+        });
+        try {
+          await post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh ơi vòi lại rỉ ạ' }).expect(201);
+          await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Chiều nay em ghé xem' }).expect(201);
+          await vi.waitFor(() => expect(pushed.filter((b) => b.data?.kind === 'chat')).toHaveLength(2));
+          const [toTech, toOwner] = pushed.filter((b) => b.data?.kind === 'chat');
+          expect(toTech).toMatchObject({ app_id: 'e2e-app', include_aliases: { external_id: [f.tech.user.id] }, contents: { vi: 'Anh ơi vòi lại rỉ ạ' }, existing_android_channel_id: 'fh_messages', data: { conversationId: conversation.id } });
+          expect(toOwner).toMatchObject({ include_aliases: { external_id: [f.owner.user.id] }, contents: { vi: 'Chiều nay em ghé xem' } });
+          const names = await db.query('SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])', [[f.owner.user.id, f.tech.user.id]]);
+          const nameOf = (id: string) => names.find((u: { id: string }) => u.id === id)?.full_name;
+          expect(toTech.headings.vi).toBe(nameOf(f.owner.user.id) || 'Tin nhắn mới');
+          expect(toOwner.headings.vi).toBe(nameOf(f.tech.user.id) || 'Tin nhắn mới');
+        } finally {
+          Object.assign(pushService, { appId: '', apiKey: '' });
+        }
 
         // Rejected by the manager: closed again.
         const manager = await context().register();
@@ -1937,7 +1961,7 @@ export function registerDev1Cases(context: () => Context) {
       expect(legacyLedger.map((t: any) => t.type)).toEqual(['ONLINE_EARNING']);
     });
 
-    it('reads a coverage past its end date as expired and still takes a claim on it (found 01/11/2026, TC-WAR-003)', async () => {
+    it('reads a coverage past its end date as expired and refuses a claim on it (found 01/11/2026, TC-WAR-003; PO 27/11/2026 no claim after expiry)', async () => {
       const f = await fixture(), db = context().db;
       const { order, invoice } = await completedOrder(f);
       await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
@@ -1952,10 +1976,9 @@ export function registerDev1Cases(context: () => Context) {
       }
       // Read only: the stored row is not rewritten by a GET.
       expect((await db.query('SELECT status FROM warranty_coverages WHERE id = $1', [coverage.id]))[0].status).toBe('active');
-      // A claim after expiry is still saved, flagged for the manager (TC-WAR-003).
-      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau ba tháng' });
-      expect(claim.status, JSON.stringify(claim.body)).toBe(201);
-      expect(unwrap(claim.body)).toMatchObject({ status: 'submitted', submittedAfterExpiry: true });
+      // A claim after expiry is refused (PO 27/11/2026).
+      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau ba tháng', preferredDate: new Date(Date.now() + 86_400_000).toISOString().slice(0, 10), preferredSlot: 'morning' });
+      expect(claim.status, JSON.stringify(claim.body)).toBe(422);
 
       // A voided coverage stays voided whatever its end date.
       await db.query("UPDATE warranty_coverages SET status = 'voided' WHERE id = $1", [coverage.id]);

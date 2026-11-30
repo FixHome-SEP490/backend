@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { CostItemType } from '../../shared/enums';
@@ -14,6 +14,7 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { toClaimView, toVisitView } from './warranty-claim.mapper';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -25,6 +26,7 @@ export class WarrantyClaimReadService {
     @InjectRepository(WarrantyCoverage) private readonly coverageRepo: Repository<WarrantyCoverage>,
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
     @InjectRepository(InvoiceItem) private readonly invoiceItemRepo: Repository<InvoiceItem>,
+    @Optional() private readonly proof?: WarrantyVisitProofService,
   ) {}
 
   async toStaffViews(claims: WarrantyClaim[]): Promise<StaffWarrantyClaimDto[]> {
@@ -71,6 +73,10 @@ export class WarrantyClaimReadService {
     for (const visit of visits) {
       if (!latestVisit.has(visit.warrantyClaimId)) latestVisit.set(visit.warrantyClaimId, visit);
     }
+    const visitMap = new Map([...latestVisit.values()].map((v) => [v.id, v]));
+    const proofByVisit = this.proof && visitMap.size
+      ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
+      : new Map();
 
     return claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
@@ -100,7 +106,7 @@ export class WarrantyClaimReadService {
               expiresAt: coverage.expiresAt,
             }
           : null,
-        visit: visit ? toVisitView(visit) : null,
+        visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
         declineReview: claim.declineReview ?? null,
         declineReasonCode: claim.declineReasonCode ?? null,
         outcomeCode: claim.outcomeCode ?? null,
@@ -114,7 +120,7 @@ export class WarrantyClaimReadService {
                 id: r.id, status: r.status, faultyReturnDueAt: r.faultyReturnDueAt ?? null, faultyReturnedAt: r.faultyReturnedAt ?? null,
                 faultyReturnChargedAt: r.faultyReturnChargedAt ?? null, faultyInspectionResult: r.faultyInspectionResult ?? null,
                 chargeTechnician: r.chargeTechnician,
-                items: requestItems.filter((i) => i.partRequestId === r.id).map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, usageStatus: i.usageStatus })),
+                items: requestItems.filter((i) => i.partRequestId === r.id).map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, usageStatus: i.usageStatus, faultyStatus: i.faultyStatus ?? null, faultyReceivedQty: i.faultyReceivedQty ?? 0 })),
               };
             })()
           : null,

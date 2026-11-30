@@ -1,5 +1,10 @@
 import { WarrantyClaimStatus } from '../../shared/enums';
-import { WarrantyClaimViewDto, WarrantyVisitViewDto } from './dto/warranty-claim.dto';
+import {
+  WarrantyClaimViewDto,
+  WarrantyCustomerProofDto,
+  WarrantyVisitProofDto,
+  WarrantyVisitViewDto,
+} from './dto/warranty-claim.dto';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 
@@ -21,6 +26,9 @@ export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date |
     technician: claim.technician
       ? { id: claim.technician.id, fullName: claim.technician.fullName }
       : null,
+    preferredDate: claim.preferredDate ? String(claim.preferredDate).slice(0, 10) : null,
+    preferredSlot: claim.preferredSlot ?? null,
+    rescheduleCount: claim.customerRescheduleCount ?? 0,
     ...(inspectionScheduledAt !== undefined ? { inspectionScheduledAt } : {}),
   };
 }
@@ -31,12 +39,20 @@ const DECIDED = new Set<string>([
   WarrantyClaimStatus.RESOLVED, WarrantyClaimStatus.REJECTED,
 ]);
 
-/** The customer's view: the claim plus, once decided, the approved result with the technician's findings and the outcome. */
-export function toCustomerClaimView(claim: WarrantyClaim, visit?: WarrantyVisit | null): WarrantyClaimViewDto {
-  const view = toClaimView(claim, visit ? visit.scheduledAt ?? null : null);
-  if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return view;
+/**
+ * The customer's view: the claim, immediate field-proof timeline/photos when available,
+ * and, once decided, the approved result with the technician's findings and the outcome.
+ */
+export function toCustomerClaimView(
+  claim: WarrantyClaim,
+  visit?: WarrantyVisit | null,
+  proof?: WarrantyCustomerProofDto | null,
+): WarrantyClaimViewDto {
+  const view = { ...toClaimView(claim, visit ? visit.scheduledAt ?? null : null), visitCheckedInAt: visit?.checkedInAt ?? null };
+  const withProof = proof !== undefined ? { ...view, proof } : view;
+  if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return withProof;
   return {
-    ...view,
+    ...withProof,
     inspection: {
       result: claim.finalResult,
       reasonCode: claim.finalReasonCode ?? null,
@@ -52,7 +68,7 @@ export function toCustomerClaimView(claim: WarrantyClaim, visit?: WarrantyVisit 
   };
 }
 
-export function toVisitView(visit: WarrantyVisit): WarrantyVisitViewDto {
+export function toVisitView(visit: WarrantyVisit, proof?: WarrantyVisitProofDto | null): WarrantyVisitViewDto {
   return {
     id: visit.id,
     status: visit.status,
@@ -67,5 +83,6 @@ export function toVisitView(visit: WarrantyVisit): WarrantyVisitViewDto {
     reServiceNotes: visit.reServiceNotes ?? null,
     reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
     completedAt: visit.completedAt ?? null,
+    ...(proof !== undefined ? { proof } : {}),
   };
 }

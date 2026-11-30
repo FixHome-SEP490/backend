@@ -10,11 +10,13 @@ import {
   IsInt,
   IsLatitude,
   IsLongitude,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
   IsUUID,
   Max,
+  Matches,
   MaxLength,
   Min,
   MinLength,
@@ -24,9 +26,10 @@ import {
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import {
+  CheckInResult,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
-  WarrantyDeclineReason,
+  WarrantyEvidenceType,
   WarrantyInspectionResult,
   WarrantyNotCoveredReason,
 } from '../../../shared/enums';
@@ -67,6 +70,25 @@ export class CreateWarrantyClaimDto {
   @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
   @Transform(trimEach)
   evidenceRefs?: string[];
+
+  @ApiProperty({ example: '2026-12-01', description: 'Day of the visit session the customer picked from the technician calendar (Vietnam time)' })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày hẹn phải có dạng YYYY-MM-DD' })
+  preferredDate: string;
+
+  @ApiProperty({ enum: ['morning', 'afternoon', 'evening'] })
+  @IsIn(['morning', 'afternoon', 'evening'])
+  preferredSlot: 'morning' | 'afternoon' | 'evening';
+}
+
+/** The customer moves the warranty visit to another free session. */
+export class RescheduleWarrantyClaimDto {
+  @ApiProperty({ example: '2026-12-01' })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày hẹn phải có dạng YYYY-MM-DD' })
+  date: string;
+
+  @ApiProperty({ enum: ['morning', 'afternoon', 'evening'] })
+  @IsIn(['morning', 'afternoon', 'evening'])
+  slot: 'morning' | 'afternoon' | 'evening';
 }
 
 export class RespondWarrantyClaimDto {
@@ -116,6 +138,61 @@ export class WarrantyInspectionResultDto {
 
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   completedAt: Date | null;
+}
+
+export class WarrantyVisitProofDto {
+  @ApiProperty()
+  proofRequired: boolean;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  enRouteAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  departAvailableAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  arrivalVerifiedAt: string | null;
+
+  @ApiPropertyOptional({ enum: CheckInResult, nullable: true })
+  arrivalResult: CheckInResult | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  distanceMeters: number | null;
+
+  @ApiProperty({ enum: ['none', 'pending', 'approved', 'rejected', 'retake'] })
+  faceStatus: 'none' | 'pending' | 'approved' | 'rejected' | 'retake';
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  faceClearedAt: string | null;
+
+  @ApiProperty()
+  beforeCount: number;
+
+  @ApiProperty()
+  afterCount: number;
+
+  @ApiPropertyOptional({ nullable: true })
+  completeDistanceMeters: number | null;
+}
+
+export class WarrantyCustomerProofDto {
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  enRouteAt: string | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true })
+  arrivedAt: string | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Distance rounded to nearest 10 m' })
+  distanceMeters: number | null;
+
+  @ApiProperty()
+  faceVerified: boolean;
+
+  @ApiProperty({ type: [String] })
+  beforePhotos: string[];
+
+  @ApiProperty({ type: [String] })
+  afterPhotos: string[];
 }
 
 export class WarrantyClaimViewDto {
@@ -169,26 +246,34 @@ export class WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
+
+  @ApiPropertyOptional({ type: WarrantyCustomerProofDto, nullable: true })
+  proof?: WarrantyCustomerProofDto | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Visit day the customer chose (YYYY-MM-DD); null on claims made before customers picked the session' })
+  preferredDate?: string | null;
+
+  @ApiPropertyOptional({ enum: ['morning', 'afternoon', 'evening'], nullable: true })
+  preferredSlot?: 'morning' | 'afternoon' | 'evening' | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Customer-facing views only: when the technician checked in (also for visits without field proof)' })
+  visitCheckedInAt?: Date | null;
+
+  @ApiPropertyOptional({ description: 'How many times the customer moved the visit' })
+  rescheduleCount?: number;
+
+  @ApiPropertyOptional({ description: 'Customer-facing views only: the customer may still move the visit' })
+  canReschedule?: boolean;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
+  order?: { id: string; code: string } | null;
 }
 
 export class AcceptWarrantyClaimDto {
-  @ApiProperty({ format: 'date-time', description: 'Inspection time the technician agrees with the customer' })
+  @ApiPropertyOptional({ format: 'date-time', description: 'Only for claims made before customers chose the session; otherwise the session the customer chose is used' })
+  @IsOptional()
   @IsDateString()
-  scheduledAt: string;
-}
-
-export class DeclineWarrantyClaimDto {
-  @ApiProperty({ enum: WarrantyDeclineReason })
-  @IsEnum(WarrantyDeclineReason)
-  reasonCode: WarrantyDeclineReason;
-
-  @ApiPropertyOptional({ description: 'Required when the reason is "other"' })
-  @ValidateIf((o: DeclineWarrantyClaimDto) => o.reasonCode === WarrantyDeclineReason.OTHER || o.note !== undefined)
-  @IsString()
-  @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
-  note?: string;
+  scheduledAt?: string;
 }
 
 export class CheckInWarrantyVisitDto {
@@ -201,6 +286,54 @@ export class CheckInWarrantyVisitDto {
   @IsOptional()
   @IsLongitude()
   lng?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
+
+  @ApiPropertyOptional({ description: 'Which device checked in ("web", "ios", "android")' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  deviceInfo?: string;
+}
+
+export class UpdateWarrantyLocationDto {
+  @ApiProperty()
+  @IsLatitude()
+  lat: number;
+
+  @ApiProperty()
+  @IsLongitude()
+  lng: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
+}
+
+export class WarrantyEvidenceDto {
+  @ApiProperty({ enum: [WarrantyEvidenceType.BEFORE, WarrantyEvidenceType.AFTER] })
+  @IsIn([WarrantyEvidenceType.BEFORE, WarrantyEvidenceType.AFTER])
+  type: WarrantyEvidenceType.BEFORE | WarrantyEvidenceType.AFTER;
+
+  @ApiPropertyOptional({ maxLength: 2000 })
+  @IsOptional()
+  @IsString()
+  @Transform(trim)
+  @MaxLength(2000)
+  note?: string;
+
+  @ApiPropertyOptional({ format: 'date-time' })
+  @IsOptional()
+  @IsDateString()
+  capturedAt?: string;
 }
 
 export class ProposeWarrantyInspectionDto {
@@ -221,7 +354,8 @@ export class ProposeWarrantyInspectionDto {
   findings: string;
 
   @ApiPropertyOptional({ type: [String], description: 'At least one item is required for not_covered and covered_part (FixHome pays the part)' })
-  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.NOT_COVERED || o.result === WarrantyInspectionResult.COVERED_PART || o.evidenceRefs !== undefined)
+  // Whether photos are required is decided by the service (field-proof visits use private photos instead of these links).
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.evidenceRefs !== undefined)
   @IsArray()
   @ArrayMinSize(0)
   @ArrayMaxSize(WARRANTY_CLAIM_MAX_EVIDENCE_REFS)
@@ -260,6 +394,23 @@ export class CompleteWarrantyReServiceDto {
   @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
   @Transform(trimEach)
   evidenceRefs?: string[];
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsLatitude()
+  lat?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsLongitude()
+  lng?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100000)
+  accuracyMeters?: number;
 }
 
 export class WarrantyVisitViewDto {
@@ -301,6 +452,9 @@ export class WarrantyVisitViewDto {
 
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   completedAt: Date | null;
+
+  @ApiPropertyOptional({ type: WarrantyVisitProofDto, nullable: true })
+  proof?: WarrantyVisitProofDto | null;
 }
 
 export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
@@ -351,7 +505,7 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
     faultyInspectionResult: string | null;
     chargeTechnician: boolean;
     /** The replacement parts and whether the technician has recorded them as used or returned. */
-    items: { id: string; name: string; quantity: number; usageStatus: string }[];
+    items: { id: string; name: string; quantity: number; usageStatus: string; faultyStatus: string | null; faultyReceivedQty: number }[];
   } | null;
 }
 

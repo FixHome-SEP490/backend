@@ -112,6 +112,33 @@ describe('WarrantyClaimReadService', () => {
     expect(await service.toStaffViews([])).toEqual([]);
     expect(find).not.toHaveBeenCalled();
   });
+
+  it('batches proof.summaryOf in a single call and attaches arrivalResult flags for staff', async () => {
+    const find = (rows: unknown[]) => ({ find: vi.fn().mockResolvedValue(rows) });
+    const proof = {
+      summaryOf: vi.fn().mockResolvedValue(
+        new Map([
+          ['v-1', { proofRequired: true, enRouteAt: null, departAvailableAt: null, arrivalVerifiedAt: null, arrivalResult: 'out_of_geofence', distanceMeters: 8500, faceStatus: 'none', faceClearedAt: null, beforeCount: 0, afterCount: 0, completeDistanceMeters: null }],
+        ]),
+      ),
+    };
+    const service = new WarrantyClaimReadService(
+      { ...find([{ id: 'order-1', code: 'SO-1', bookingId: 'booking-1' }]), manager: MANAGER() } as any,
+      find([{ id: 'booking-1', customerId: 'customer-1' }]) as any,
+      find([{ id: 'customer-1', fullName: 'Khách A' }]) as any,
+      find([{ id: 'cov-1', invoiceItemId: null, note: null, expiresAt: new Date() }]) as any,
+      find([{ id: 'v-1', warrantyClaimId: 'c-1', status: 'scheduled', createdAt: new Date() }]) as any,
+      find([]) as any,
+      proof as any,
+    );
+
+    const [view] = await service.toStaffViews([
+      { id: 'c-1', serviceOrderId: 'order-1', warrantyCoverageId: 'cov-1', technician: null, status: 'accepted', submittedAt: new Date() } as any,
+    ]);
+    expect(proof.summaryOf).toHaveBeenCalledTimes(1);
+    expect(view.visit?.proof?.arrivalResult).toBe('out_of_geofence');
+    expect(view.visit?.proof?.distanceMeters).toBe(8500);
+  });
 });
 
 describe('WarrantyNotifier', () => {

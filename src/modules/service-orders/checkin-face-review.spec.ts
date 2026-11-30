@@ -4,6 +4,9 @@ import { assertCheckinFaceCleared, recordCheckinFaceOutcome } from './checkin-fa
 import { CheckinFaceReviewService } from './checkin-face-review.service';
 import { CheckinFaceReview } from './entities/checkin-face-review.entity';
 
+import { WarrantyClaim } from './entities/warranty-claim.entity';
+import { WarrantyVisit } from './entities/warranty-visit.entity';
+
 const ORDER = 'order-1';
 const TECH = 'tech-1';
 
@@ -39,12 +42,20 @@ describe('recordCheckinFaceOutcome', () => {
 });
 
 describe('CheckinFaceReviewService.review', () => {
-  function make(row: Partial<CheckinFaceReview> | null) {
+  function make(row: Partial<CheckinFaceReview> | null, warrantyProof?: { tryClearCheckIn: ReturnType<typeof vi.fn> }) {
     const update = vi.fn();
-    const manager = { findOne: vi.fn().mockResolvedValue(row), update, findOneBy: vi.fn().mockResolvedValue(null) } as any;
+    const manager = {
+      findOne: vi.fn().mockResolvedValue(row),
+      update,
+      findOneBy: vi.fn(async (entity: unknown) => {
+        if (entity === WarrantyVisit) return { id: 'visit-1', warrantyClaimId: 'claim-1' };
+        if (entity === WarrantyClaim) return { id: 'claim-1', serviceOrderId: ORDER };
+        return null;
+      }),
+    } as any;
     const dataSource = { transaction: (fn: (m: unknown) => unknown) => fn(manager), manager } as any;
     const notifications = { createNotification: vi.fn() } as any;
-    const service = new CheckinFaceReviewService({} as any, {} as any, dataSource, notifications, {} as any, {} as any, {} as any);
+    const service = new CheckinFaceReviewService({} as any, {} as any, dataSource, notifications, {} as any, {} as any, {} as any, warrantyProof as any);
     return { service, update, notifications };
   }
 
@@ -66,5 +77,19 @@ describe('CheckinFaceReviewService.review', () => {
     await service.review('r', 'sm', { approve: false, note: 'Không phải kỹ thuật viên' });
     expect(notifications.createNotification).toHaveBeenCalledWith(expect.objectContaining({ type: 'CHECKIN_FACE_REJECTED', message: expect.stringContaining('Không phải kỹ thuật viên') }));
     await expect(make({ id: 'r', status: 'approved' }).service.review('r', 'sm', { approve: true })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('clears warranty visit face and tries check-in completion on approve, and notifies using WARRANTY_CLAIM', async () => {
+    const warrantyProof = { tryClearCheckIn: vi.fn().mockResolvedValue(true) };
+    const { service, update, notifications } = make(
+      { id: 'r-w', status: 'pending', groupId: 'g-w', serviceOrderId: null, warrantyVisitId: 'visit-1', technicianId: TECH },
+      warrantyProof,
+    );
+    await service.review('r-w', 'sm', { approve: true });
+    expect(update).toHaveBeenCalledWith(WarrantyVisit, { id: 'visit-1' }, expect.objectContaining({ faceClearedAt: expect.any(Date) }));
+    expect(warrantyProof.tryClearCheckIn).toHaveBeenCalledWith('visit-1');
+    expect(notifications.createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'CHECKIN_FACE_APPROVED', referenceType: 'WARRANTY_CLAIM', referenceId: 'claim-1' }),
+    );
   });
 });

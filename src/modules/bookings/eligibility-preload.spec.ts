@@ -20,6 +20,7 @@ function fixture() {
     findOneBy: vi.fn(async (entity: { name?: string }) => (entity.name === 'User' ? user : entity.name === 'TechnicianProfile' ? profile : null)),
     find: vi.fn(async (entity: { name?: string }) => (entity.name === 'TechnicianSchedule' ? schedules : [])),
     count: vi.fn(async () => 0),
+    query: vi.fn().mockResolvedValue([]),
     createQueryBuilder: vi.fn((entity: unknown) => {
       const qb = {
         select: vi.fn(() => qb), addSelect: vi.fn(() => qb), innerJoin: vi.fn(() => qb),

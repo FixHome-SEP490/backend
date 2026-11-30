@@ -29,6 +29,8 @@ import {
   callLogText,
 } from './call.types';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PushService } from '../push/push.service';
+import { callEndedPush, callPush, chatPush } from '../push/push-payload';
 import { consumeRiskRateLimit } from '../../common/rate-limit/risk-rate-limit';
 
 /** Why a call did not get through to the person it rang. */
@@ -46,6 +48,8 @@ export const CHAT_EVENTS = {
   TYPING: 'typing',
   ORDER_UPDATED: 'order:updated',
   ORDER_LOCATION: 'order:location',
+  /** The technician's position on the way to a warranty visit (its own event: the order map filters by order). */
+  WARRANTY_LOCATION: 'warranty:location',
   BOOKING_UPDATED: 'booking:updated',
   INVITATION_UPDATED: 'invitation:updated',
   NOTIFICATION_NEW: 'notification:new',
@@ -99,6 +103,7 @@ export class MessagingGateway
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly push?: PushService,
   ) {}
 
   // ---------------------------------------------------------------- lifecycle
@@ -128,6 +133,17 @@ export class MessagingGateway
       conversationIds,
       iceServers: this.iceServers(actor.id),
     });
+
+    // Opened from the incoming-call push, or back from the background: a call
+    // still ringing for them shows on this device too.
+    const ringing = this.callRegistry.findByUser(actor.id);
+    if (ringing && ringing.state === 'ringing' && ringing.calleeId === actor.id) {
+      client.emit(CALL_SERVER_EVENTS.INCOMING, {
+        callId: ringing.id,
+        conversationId: ringing.conversationId,
+        fromUserId: ringing.callerId,
+      });
+    }
   }
 
   async handleDisconnect(client: ChatSocket): Promise<void> {
@@ -149,6 +165,13 @@ export class MessagingGateway
       this.callRegistry.peerOf(call, userId),
     ]);
     void this.logCall(call, 'disconnected');
+    // The caller closed the app or lost the network while it was still ringing:
+    // for the person rung that is the same as the caller hanging up, so they get
+    // the missed call (and its push) instead of a ringing notice left behind.
+    if (call.state === 'ringing') this.stopPhoneRinging(call);
+    if (call.state === 'ringing' && call.callerId === userId) {
+      void this.recordMissedCall(call.calleeId, call.callerId, call.conversationId, 'cancelled');
+    }
   }
 
   private async hasLiveSocket(userId: string): Promise<boolean> {
@@ -305,14 +328,11 @@ export class MessagingGateway
     );
     if (!peerId) return { ok: false, reason: 'forbidden' };
 
-    // Nothing of theirs is connected, so nothing can ring: say so at once
-    // instead of letting the caller listen to 45 seconds of nothing, and leave
-    // them a missed call to find when they come back.
-    if (!(await this.isOnline(peerId))) {
-      void this.recordMissedCall(peerId, actor.id, conversationId, 'offline');
-      void this.logCall({ conversationId, callerId: actor.id }, 'offline');
-      return { ok: false, reason: 'offline' };
-    }
+    const online = await this.isOnline(peerId);
+    // Nothing of theirs is connected and no phone can be rung either: say so at
+    // once instead of letting the caller listen to 45 seconds of nothing, and
+    // leave them a missed call to find when they come back.
+    if (!online && !this.push?.enabled) return this.refuseOffline(peerId, actor.id, conversationId);
 
     const created = this.callRegistry.create(
       conversationId,
@@ -323,6 +343,7 @@ export class MessagingGateway
           expired.callerId,
           expired.calleeId,
         ]);
+        this.stopPhoneRinging(expired);
         void this.recordMissedCall(expired.calleeId, expired.callerId, expired.conversationId, 'no_answer');
         void this.logCall(expired, 'timeout');
       },
@@ -353,7 +374,40 @@ export class MessagingGateway
       conversationId,
       fromUserId: actor.id,
     });
-    return { ok: true, callId: call.id };
+    if (!this.push?.enabled) return { ok: true, callId: call.id };
+
+    // The phone rings too (PO 28/11/2026): a socket may still be connected from
+    // an app in the background that cannot show anything, and a closed app has
+    // no socket at all. The push opens the app, whose socket then gets the call
+    // replayed (handleConnection) while it still rings.
+    const push = callPush({ callerName: await this.callerName(actor.id), conversationId, callId: call.id });
+    if (online) {
+      this.push.dispatch(push, [peerId]);
+      return { ok: true, callId: call.id };
+    }
+    // Closed app: worth ringing only if OneSignal has a phone signed in as them.
+    if (await this.push.send(push, [peerId])) return { ok: true, callId: call.id };
+    if (this.callRegistry.get(call.id)) {
+      this.callRegistry.remove(call.id);
+      return this.refuseOffline(peerId, actor.id, conversationId);
+    }
+    // The call already ended while we waited on OneSignal (the caller hung up).
+    return { ok: false, reason: 'offline' };
+  }
+
+  private refuseOffline(peerId: string, callerId: string, conversationId: string): { ok: false; reason: 'offline' } {
+    void this.recordMissedCall(peerId, callerId, conversationId, 'offline');
+    void this.logCall({ conversationId, callerId }, 'offline');
+    return { ok: false, reason: 'offline' };
+  }
+
+  private async callerName(userId: string): Promise<string | null> {
+    try {
+      const caller = await this.userRepo.findOne({ where: { id: userId }, select: { id: true, fullName: true } });
+      return caller?.fullName?.trim() || null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -386,6 +440,8 @@ export class MessagingGateway
     if (!actor || !call || call.calleeId !== actor.id) return { ok: false };
 
     if (!this.callRegistry.markConnected(call.id)) return { ok: false };
+    // Picked up on the web or in the open app: the phone's ringing notice stops too.
+    this.stopPhoneRinging(call);
 
     // The caller creates the offer, so it is told the moment someone picks up.
     this.server?.to(userRoom(call.callerId)).emit(CALL_SERVER_EVENTS.ACCEPTED, {
@@ -485,6 +541,7 @@ export class MessagingGateway
 
     this.callRegistry.remove(call.id);
     this.notifyCallEnded(call, reason, [call.callerId, call.calleeId]);
+    if (call.state === 'ringing') this.stopPhoneRinging(call);
     void this.logCall(call, reason);
     if (reason === 'cancelled') {
       void this.recordMissedCall(call.calleeId, call.callerId, call.conversationId, 'cancelled');
@@ -572,6 +629,12 @@ export class MessagingGateway
     return { ok: true };
   }
 
+  /** Tells the phone of the person rung to stop ringing for this call (see callEndedPush). Fire and forget. */
+  private stopPhoneRinging(call: Pick<CallSession, 'id' | 'conversationId' | 'calleeId'>): void {
+    if (!this.push?.enabled) return;
+    this.push.dispatch(callEndedPush({ conversationId: call.conversationId, callId: call.id }), [call.calleeId]);
+  }
+
   private notifyCallEnded(
     call: CallSession,
     reason: CallEndReason,
@@ -593,6 +656,28 @@ export class MessagingGateway
     this.server
       ?.to(conversationRoom(message.conversationId))
       .emit(CHAT_EVENTS.MESSAGE_NEW, message);
+  }
+
+  /**
+   * The new message on the other participant's phone (PO 28/11/2026). Called after the write
+   * committed; fire and forget. Automated lines (greeting, call log) are not pushed: the
+   * notice or the call itself already told them.
+   */
+  pushMessage(message: MessageView, people: Array<{ id: string; fullName: string | null }>): void {
+    if (!this.push?.enabled || message.isAutomated || message.isDeleted) return;
+    const sender = people.find((p) => p.id === message.senderId);
+    const recipients = people.map((p) => p.id).filter((id) => id && id !== message.senderId);
+    if (!recipients.length) return;
+    this.push.dispatch(
+      chatPush({
+        senderName: sender?.fullName,
+        conversationId: message.conversationId,
+        messageId: message.id,
+        content: message.content,
+        attachmentKind: message.attachment?.kind ?? null,
+      }),
+      recipients,
+    );
   }
 
   emitMessageUpdated(message: MessageView): void {

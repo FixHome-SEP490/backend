@@ -14,8 +14,9 @@ const claim = (overrides: Record<string, unknown> = {}) => ({
 });
 
 /** `found` is what the candidate query returns; `locked` is what the row looks like once locked (it may have changed). */
-const make = (options: { found?: unknown[]; locked?: unknown; visits?: unknown[]; requests?: unknown[]; config?: Record<string, number> } = {}) => {
+const make = (options: { found?: unknown[]; locked?: unknown; visits?: unknown[]; requests?: unknown[]; items?: unknown[]; config?: Record<string, number> } = {}) => {
   const tx = {
+    find: vi.fn(async () => options.items ?? [{ quantity: 1, faultyReceivedQty: 0 }]),
     findOne: vi.fn(async () => ('locked' in options ? options.locked : claim())),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
@@ -36,15 +37,16 @@ const make = (options: { found?: unknown[]; locked?: unknown; visits?: unknown[]
 };
 
 describe('technician who never answers', () => {
-  it('takes the claim back, remembers who was silent and asks a manager to reassign and judge', async () => {
+  it('keeps the technician on the claim, flags the silence for a manager and nudges the technician', async () => {
     const { service, tx, notifier } = make();
 
     await service.sweepUnresponded(NOW);
 
-    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', expect.objectContaining({
-      technicianId: null, declinedByTechnicianId: 'tech-1', declineReasonCode: 'no_response', declineReview: 'pending', declinedAt: NOW,
-    }));
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', {
+      declinedByTechnicianId: 'tech-1', declineReasonCode: 'no_response', declineReview: 'pending', declinedAt: NOW,
+    });
     expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1');
   });
 
   it('uses the configured window', async () => {
@@ -58,11 +60,34 @@ describe('technician who never answers', () => {
     for (const locked of [
       claim({ status: WarrantyClaimStatus.ACCEPTED }),
       claim({ technicianId: null }),
+      claim({ declineReview: 'pending' }),
       claim({ updatedAt: ago(1) }),
       null,
     ]) {
       const { service, tx, notifier } = make({ locked });
       await service.sweepUnresponded(NOW);
+      expect(tx.update).not.toHaveBeenCalled();
+      expect(notifier.toManagers).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('claim stuck in re-service', () => {
+  const working = (overrides: Record<string, unknown> = {}) => claim({ status: WarrantyClaimStatus.IN_PROGRESS, updatedAt: ago(200), ...overrides });
+
+  it('reminds the managers once', async () => {
+    const { service, tx, notifier } = make({ found: [working()], locked: working() });
+
+    await service.sweepStalled(NOW);
+
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { lastReminderAt: NOW });
+    expect(notifier.toManagers).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a claim already reminded, moved on or touched while it waited for the lock', async () => {
+    for (const locked of [working({ lastReminderAt: ago(1) }), claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER }), working({ updatedAt: ago(1) }), null]) {
+      const { service, tx, notifier } = make({ locked });
+      await service.sweepStalled(NOW);
       expect(tx.update).not.toHaveBeenCalled();
       expect(notifier.toManagers).not.toHaveBeenCalled();
     }
@@ -251,12 +276,24 @@ describe('faulty part that must come back', () => {
     expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_FAULTY_PART_OVERDUE', 'order-1');
   });
 
-  it('leaves a part that came back or was charged while it waited for the lock', async () => {
-    for (const locked of [part({ faultyReturnDueAt: ago(2), faultyReturnedAt: ago(1) }), part({ faultyReturnDueAt: ago(2), faultyReturnChargedAt: ago(1) }), null]) {
+  it('leaves a part that was charged while it waited for the lock', async () => {
+    for (const locked of [part({ faultyReturnDueAt: ago(2), faultyReturnChargedAt: ago(1) }), null]) {
       const { service, cost, notifier } = make({ requests: [part({ faultyReturnDueAt: ago(2) })], locked });
       await service.sweepFaultyReturn(NOW);
       expect(cost.chargeUnreturned).not.toHaveBeenCalled();
       expect(notifier.toUser).not.toHaveBeenCalled();
     }
+  });
+
+  it('keeps the clock running after the technician reports the hand-in: only the manager counting every unit in stops it', async () => {
+    const reported = part({ faultyReturnDueAt: ago(2), faultyReturnedAt: ago(3) });
+    const open = make({ requests: [reported], locked: reported });
+    await open.service.sweepFaultyReturn(NOW);
+    expect(open.cost.chargeUnreturned).toHaveBeenCalledWith(expect.anything(), reported);
+
+    const counted = make({ requests: [reported], locked: reported, items: [{ quantity: 2, faultyReceivedQty: 2 }] });
+    await counted.service.sweepFaultyReturn(NOW);
+    expect(counted.cost.chargeUnreturned).not.toHaveBeenCalled();
+    expect(counted.notifier.toUser).not.toHaveBeenCalled();
   });
 });

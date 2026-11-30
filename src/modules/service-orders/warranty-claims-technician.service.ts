@@ -1,6 +1,7 @@
+import { slotWindow } from '../bookings/booking-slots';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -9,18 +10,12 @@ import {
   PartUsageStatus,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
-  WarrantyDeclineReason,
   WarrantyInspectionResult,
   WarrantyStatus,
   WarrantyVisitStatus,
 } from '../../shared/enums';
 import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
-import { Address } from '../users/entities/address.entity';
-import { Booking } from '../bookings/entities/booking.entity';
-import { distanceToBooking, servesArea, technicianOrigin } from '../bookings/technician-location';
-import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
-import { TechnicianServiceArea } from '../technicians/entities/technician-service-area.entity';
 import { Invoice } from './entities/invoice.entity';
 import { InvoiceItem } from './entities/invoice-item.entity';
 import { ServiceOrder } from './entities/service-order.entity';
@@ -29,7 +24,6 @@ import {
   AcceptWarrantyClaimDto,
   CheckInWarrantyVisitDto,
   CompleteWarrantyReServiceDto,
-  DeclineWarrantyClaimDto,
   ProposeWarrantyInspectionDto,
   StaffWarrantyClaimDto,
 } from './dto/warranty-claim.dto';
@@ -37,10 +31,8 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import type { OrderActor } from './order-access';
-
-// ponytail: fixed window; make it a system_configs key if the ops team wants to tune it.
-const LATE_DECLINE_WINDOW_MS = 24 * 3600_000;
 
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
@@ -56,6 +48,7 @@ export class WarrantyClaimsTechnicianService {
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
     private readonly reader: WarrantyClaimReadService,
     private readonly notifier: WarrantyNotifier,
+    private readonly proof: WarrantyVisitProofService,
   ) {}
 
   /** Newest first; without paging the first 100 as before (the app reads it that way). */
@@ -79,8 +72,14 @@ export class WarrantyClaimsTechnicianService {
   }
 
   async accept(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const scheduledAt = futureTime(dto.scheduledAt);
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
+    // The customer chose the session from the technician's free calendar; the technician only confirms it.
+    const scheduledAt = claim.preferredSlot ? chosenSession(claim) : futureTime(dto.scheduledAt ?? '');
+    const proofRequired = this.proof.enforced;
+    if (proofRequired) {
+      const site = await this.proof.siteOf(claim.serviceOrderId);
+      if (!site) throw conflict('Địa chỉ sửa chữa chưa có tọa độ xác thực.');
+    }
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager
         .getRepository(WarrantyClaim)
@@ -96,6 +95,7 @@ export class WarrantyClaimsTechnicianService {
           technicianId: technician.id,
           status: WarrantyVisitStatus.SCHEDULED,
           scheduledAt,
+          proofRequired,
         }),
       );
     });
@@ -111,8 +111,9 @@ export class WarrantyClaimsTechnicianService {
 
   /** The customer cannot make the agreed time: move it, as long as the technician has not checked in yet. */
   async reschedule(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const scheduledAt = futureTime(dto.scheduledAt);
+    const scheduledAt = futureTime(dto.scheduledAt ?? '');
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
+    if (claim.preferredSlot) throw conflict('Khách hàng chọn buổi hẹn, kỹ thuật viên không đổi lịch. Hãy từ chối nếu không đến được.');
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
     const updated = await this.visitRepo.update({ id: visit.id, status: WarrantyVisitStatus.SCHEDULED }, { scheduledAt });
     if (updated.affected !== 1) throw conflict('Lượt kiểm tra đã bắt đầu, không thể đổi lịch.');
@@ -126,66 +127,27 @@ export class WarrantyClaimsTechnicianService {
     return this.viewOf(claim.id);
   }
 
-  async decline(claimId: string, dto: DeclineWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
-    const verdict = await this.declineVerdict(this.claimRepo.manager, claim, technician.id, dto.reasonCode);
-    // Close to expiry only a reason the system can verify lets the technician step back.
-    const coverage = await this.claimRepo.manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId });
-    if (verdict === 'pending' && coverage && new Date(coverage.expiresAt).getTime() - Date.now() < LATE_DECLINE_WINDOW_MS) {
-      throw invalid('Sát hạn bảo hành, chỉ được từ chối khi đang nghỉ phép hoặc ngoài khu vực phục vụ. Vui lòng liên hệ quản lý dịch vụ.');
-    }
-    const updated = await this.claimRepo.update(
-      { id: claim.id, status: WarrantyClaimStatus.SUBMITTED, technicianId: technician.id },
-      {
-        technicianId: null,
-        declinedByTechnicianId: technician.id,
-        declineReasonCode: dto.reasonCode,
-        declineNote: dto.note ?? null,
-        declinedAt: new Date(),
-        // A decline the system could not verify waits for a manager to judge it before it costs reputation.
-        declineReview: verdict === 'valid' ? 'valid' : 'pending',
-      },
-    );
-    if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
-    await this.notifier.toManagers(
-      'Cần phân công lại yêu cầu bảo hành',
-      `Kỹ thuật viên không nhận yêu cầu bảo hành (lý do: ${dto.reasonCode}${verdict === 'pending' ? ', chưa xác minh được' : ', đã xác minh'}). Vui lòng phân công kỹ thuật viên khác.`,
-      'WARRANTY_REASSIGN_NEEDED',
-      claim.serviceOrderId,
-    );
-    return this.viewOf(claim.id);
-  }
-
-  /** On leave and out of area can be checked against the technician's own records; the rest cannot. */
-  private async declineVerdict(manager: EntityManager, claim: WarrantyClaim, technicianId: string, reason: WarrantyDeclineReason): Promise<'valid' | 'pending'> {
-    const profile = await manager.findOneBy(TechnicianProfile, { userId: technicianId });
-    if (!profile) return 'pending';
-    if (reason === WarrantyDeclineReason.ON_LEAVE) {
-      const suspended = profile.workSuspendedUntil && new Date(profile.workSuspendedUntil) > new Date();
-      return !profile.isAvailable || suspended ? 'valid' : 'pending';
-    }
-    if (reason === WarrantyDeclineReason.OUT_OF_AREA) {
-      const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
-      const booking = order ? await manager.findOneBy(Booking, { id: order.bookingId }) : null;
-      if (!booking) return 'pending';
-      const address = await manager.findOneBy(Address, { userId: technicianId, isDefault: true });
-      const areas = await manager.find(TechnicianServiceArea, { where: { technicianId: profile.id } });
-      const origin = technicianOrigin('scheduled', profile, address, 0);
-      const distance = distanceToBooking(origin, booking);
-      const outside = !servesArea(areas, booking) || (distance != null && distance > Number(profile.serviceRadiusKm));
-      return outside ? 'valid' : 'pending';
-    }
-    return 'pending';
-  }
-
   async checkIn(claimId: string, dto: CheckInWarrantyVisitDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
     const visit = await this.latestVisit(claim.id, technician.id, [
       WarrantyVisitStatus.SCHEDULED,
       WarrantyVisitStatus.CHECKED_IN,
     ]);
+    if (visit.proofRequired) {
+      if (visit.status === WarrantyVisitStatus.SCHEDULED) {
+        if (dto.lat === undefined || dto.lng === undefined || dto.accuracyMeters === undefined) {
+          throw invalid('Cần vị trí GPS để xác nhận đã đến.');
+        }
+        await this.proof.recordArrival(visit, claim, {
+          lat: dto.lat,
+          lng: dto.lng,
+          accuracyMeters: dto.accuracyMeters,
+          deviceInfo: dto.deviceInfo ? { device: dto.deviceInfo } : undefined,
+        });
+      }
+      return this.viewOf(claim.id);
+    }
     if (visit.status === WarrantyVisitStatus.SCHEDULED) {
-      // ponytail: location is recorded, not geofenced; reuse the order geofence check when SM asks for it
       await this.visitRepo.update(
         { id: visit.id, status: WarrantyVisitStatus.SCHEDULED },
         {
@@ -201,14 +163,17 @@ export class WarrantyClaimsTechnicianService {
 
   async propose(claimId: string, dto: ProposeWarrantyInspectionDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
-    const notCovered = dto.result === WarrantyInspectionResult.NOT_COVERED;
-    if (notCovered && !dto.evidenceRefs?.length) {
-      throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
-    }
-    if (dto.result === WarrantyInspectionResult.COVERED_PART && !dto.evidenceRefs?.length) {
-      throw invalid('Cần ít nhất một ảnh hoặc video của linh kiện hỏng khi kết luận lỗi linh kiện.');
-    }
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.CHECKED_IN]);
+    await this.proof.assertReadyForProposal(visit, dto.result);
+    const notCovered = dto.result === WarrantyInspectionResult.NOT_COVERED;
+    if (!visit.proofRequired) {
+      if (notCovered && !dto.evidenceRefs?.length) {
+        throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
+      }
+      if (dto.result === WarrantyInspectionResult.COVERED_PART && !dto.evidenceRefs?.length) {
+        throw invalid('Cần ít nhất một ảnh hoặc video của linh kiện hỏng khi kết luận lỗi linh kiện.');
+      }
+    }
     const faulty = dto.result === WarrantyInspectionResult.COVERED_PART ? await this.faultyPartLines(claim.serviceOrderId, dto.faultyInvoiceItemIds ?? [], dto.faultyQuantities) : null;
 
     // A workmanship fault with no part costs FixHome nothing and runs against the technician's own interest:
@@ -300,6 +265,7 @@ export class WarrantyClaimsTechnicianService {
   async complete(claimId: string, dto: CompleteWarrantyReServiceDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.IN_PROGRESS);
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
+    await this.proof.assertReadyForCompletion(visit);
 
     // The replacement part has to be received and declared fitted (or returned) first; the faulty part can be handed in afterwards.
     const request = await this.claimRepo.manager.findOneBy(PartRequest, { warrantyClaimId: claim.id });
@@ -332,6 +298,7 @@ export class WarrantyClaimsTechnicianService {
         },
       );
     });
+    await this.proof.recordCompletionPosition(visit, claim, dto);
     await this.notifier.toUser(
       claim.customerId,
       'Vui lòng xác nhận bảo hành đã hoàn tất',
@@ -369,6 +336,13 @@ export class WarrantyClaimsTechnicianService {
     const [view] = await this.reader.toStaffViews([claim]);
     return view;
   }
+}
+
+/** Start of the session the customer chose, or ten minutes from now when it has already begun. */
+function chosenSession(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): Date {
+  const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
+  if (!window || window.end.getTime() <= Date.now()) throw conflict('Khung giờ khách chọn đã qua, khách cần chọn lại.');
+  return new Date(Math.max(window.start.getTime(), Date.now() + 10 * 60_000));
 }
 
 function futureTime(value: string): Date {

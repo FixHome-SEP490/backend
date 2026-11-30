@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
+import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
   PartRequestStatus,
@@ -9,14 +10,12 @@ import {
   Role,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
-  WarrantyDeclineReason,
   WarrantyInspectionResult,
   WarrantyStatus,
   WarrantyNotCoveredReason,
   WarrantyVisitStatus,
 } from '../../shared/enums';
 import {
-  DeclineWarrantyClaimDto,
   ProposeWarrantyInspectionDto,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsTechnicianController } from './warranty-claims-technician.controller';
@@ -44,7 +43,19 @@ const makeVisit = (overrides: Record<string, unknown> = {}) => ({
 const LINE_1 = '11111111-1111-4111-8111-111111111111';
 const LINE_2 = '22222222-2222-4222-8222-222222222222';
 
-const makeService = (options: { claim?: unknown; visits?: unknown[]; profile?: unknown; coverage?: unknown; booking?: unknown; partLines?: unknown[]; partRequest?: unknown; partItems?: unknown[] } = {}) => {
+const makeService = (options: {
+  claim?: unknown;
+  visits?: unknown[];
+  profile?: unknown;
+  coverage?: unknown;
+  booking?: unknown;
+  partLines?: unknown[];
+  partRequest?: unknown;
+  partItems?: unknown[];
+  enforced?: boolean;
+  site?: { lat: number; lng: number } | null;
+  proofFail?: 'proposal' | 'completion';
+} = {}) => {
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const visitTx = {
     update: vi.fn().mockResolvedValue({ affected: 1 }),
@@ -61,7 +72,6 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; profile?: u
       transaction: vi.fn(async (cb: any) =>
         cb({ getRepository: (entity: { name: string }) => (entity.name === 'WarrantyVisit' ? visitTx : claimTx) }),
       ),
-      // The technician's own records a decline reason is checked against.
       findOneBy: vi.fn(async (entity: { name: string }) => {
         switch (entity.name) {
           case 'TechnicianProfile':
@@ -94,8 +104,26 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; profile?: u
     toUser: vi.fn().mockResolvedValue(undefined),
     toManagers: vi.fn().mockResolvedValue(undefined),
   };
-  const service = new WarrantyClaimsTechnicianService(claimRepo as any, visitRepo as any, reader as any, notifier as any);
-  return { service, claimRepo, claimTx, visitTx, visitRepo, reader, notifier };
+  const proof = {
+    enforced: options.enforced ?? false,
+    siteOf: vi.fn().mockResolvedValue('site' in options ? options.site : { lat: 10.77, lng: 106.7 }),
+    recordArrival: vi.fn().mockResolvedValue({ result: 'valid', distanceMeters: 10, arrivalVerifiedAt: new Date().toISOString() }),
+    assertReadyForProposal: vi.fn(async (visit: { proofRequired?: boolean }) => {
+      if (visit.proofRequired && options.proofFail === 'proposal') {
+        const { BusinessException } = await import('../../common/exceptions/business.exception');
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần chụp ảnh trước khi xử lý.');
+      }
+    }),
+    assertReadyForCompletion: vi.fn(async (visit: { proofRequired?: boolean }) => {
+      if (visit.proofRequired && options.proofFail === 'completion') {
+        const { BusinessException } = await import('../../common/exceptions/business.exception');
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần chụp ảnh sau khi xử lý.');
+      }
+    }),
+    recordCompletionPosition: vi.fn().mockResolvedValue(undefined),
+  };
+  const service = new WarrantyClaimsTechnicianService(claimRepo as any, visitRepo as any, reader as any, notifier as any, proof as any);
+  return { service, claimRepo, claimTx, visitTx, visitRepo, reader, notifier, proof };
 };
 
 describe('technician reads one claim', () => {
@@ -135,6 +163,30 @@ describe('technician warranty commands', () => {
     expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_ACCEPTED', 'order-1');
   });
 
+  it('uses the session the customer chose and ignores any time the technician sends', async () => {
+    const day = new Date(Date.now() + 3 * 86_400_000 + 7 * 3_600_000).toISOString().slice(0, 10);
+    const { service, visitTx } = makeService({ claim: makeClaim({ preferredDate: day, preferredSlot: 'afternoon' }) });
+    await service.accept('claim-1', {}, TECH);
+    // Afternoon starts 13:00 Vietnam time = 06:00 UTC.
+    expect(visitTx.save).toHaveBeenCalledWith(expect.objectContaining({ scheduledAt: new Date(`${day}T06:00:00.000Z`) }));
+  });
+
+  it('asks the customer to choose again when the chosen session is over', async () => {
+    const { service } = makeService({ claim: makeClaim({ preferredDate: '2020-01-01', preferredSlot: 'morning' }) });
+    await expect(service.accept('claim-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+  });
+
+  it('does not let the technician move a session the customer chose', async () => {
+    const { service, visitRepo } = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED, preferredDate: '2030-01-01', preferredSlot: 'morning' }) });
+    await expect(service.reschedule('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    expect(visitRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('still needs a time from the technician on claims made before customers chose the session', async () => {
+    const { service } = makeService();
+    await expect(service.accept('claim-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+  });
+
   it('refuses an inspection time that is not in the future', async () => {
     const { service } = makeService();
     await expect(service.accept('claim-1', { scheduledAt: '2020-01-01T00:00:00.000Z' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
@@ -158,57 +210,6 @@ describe('technician warranty commands', () => {
 
     await expect(service.accept('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
     expect(visitTx.save).not.toHaveBeenCalled();
-  });
-
-  it('declining unassigns the claim, records who declined and why, and alerts the managers', async () => {
-    const { service, claimRepo, notifier } = makeService();
-
-    await service.decline('claim-1', { reasonCode: WarrantyDeclineReason.BUSY }, TECH);
-
-    expect(claimRepo.update).toHaveBeenCalledWith(
-      { id: 'claim-1', status: WarrantyClaimStatus.SUBMITTED, technicianId: TECH.id },
-      expect.objectContaining({
-        technicianId: null,
-        declinedByTechnicianId: TECH.id,
-        declineReasonCode: WarrantyDeclineReason.BUSY,
-        declinedAt: expect.any(Date),
-        declineReview: 'pending',
-      }),
-    );
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', 'order-1');
-  });
-
-  it('verifies on-leave and out-of-area declines against the technician records; anything else waits for a manager', async () => {
-    const reviewOf = async (reason: WarrantyDeclineReason, options: Parameters<typeof makeService>[0] = {}) => {
-      const { service, claimRepo } = makeService(options);
-      await service.decline('claim-1', { reasonCode: reason, ...(reason === WarrantyDeclineReason.OTHER ? { note: 'Có việc gia đình đột xuất.' } : {}) }, TECH);
-      return claimRepo.update.mock.calls[0][1].declineReview;
-    };
-    const paused = { id: 'prof-1', isAvailable: false, workSuspendedUntil: null, serviceRadiusKm: 10 };
-    const suspended = { id: 'prof-1', isAvailable: true, workSuspendedUntil: new Date(Date.now() + 86_400_000), serviceRadiusKm: 10 };
-    const faraway = { latitudeSnapshot: 21.03, longitudeSnapshot: 105.85, provinceSnapshot: '01', districtSnapshot: '001' };
-
-    expect(await reviewOf(WarrantyDeclineReason.ON_LEAVE, { profile: paused })).toBe('valid');
-    expect(await reviewOf(WarrantyDeclineReason.ON_LEAVE, { profile: suspended })).toBe('valid');
-    expect(await reviewOf(WarrantyDeclineReason.ON_LEAVE)).toBe('pending');
-    expect(await reviewOf(WarrantyDeclineReason.OUT_OF_AREA, { booking: faraway })).toBe('valid');
-    expect(await reviewOf(WarrantyDeclineReason.OUT_OF_AREA)).toBe('pending');
-    expect(await reviewOf(WarrantyDeclineReason.BUSY)).toBe('pending');
-    expect(await reviewOf(WarrantyDeclineReason.OTHER)).toBe('pending');
-    expect(await reviewOf(WarrantyDeclineReason.ON_LEAVE, { profile: null })).toBe('pending');
-  });
-
-  it('refuses an unverifiable decline in the last day of the coverage but lets a verified one through', async () => {
-    const lastDay = { expiresAt: new Date(Date.now() + 3_600_000) };
-
-    const busy = makeService({ coverage: lastDay });
-    await expect(busy.service.decline('claim-1', { reasonCode: WarrantyDeclineReason.BUSY }, TECH))
-      .rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
-    expect(busy.claimRepo.update).not.toHaveBeenCalled();
-
-    const onLeave = makeService({ coverage: lastDay, profile: { id: 'prof-1', isAvailable: false, workSuspendedUntil: null, serviceRadiusKm: 10 } });
-    await onLeave.service.decline('claim-1', { reasonCode: WarrantyDeclineReason.ON_LEAVE }, TECH);
-    expect(onLeave.claimRepo.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ declineReview: 'valid' }));
   });
 
   it('checks in only once and records the position', async () => {
@@ -454,23 +455,14 @@ describe('technician warranty commands', () => {
 });
 
 describe('technician warranty DTOs and routing', () => {
-  it('requires a reason note when declining with "other"', async () => {
-    const errors = await validate(
-      Object.assign(new DeclineWarrantyClaimDto(), { reasonCode: WarrantyDeclineReason.OTHER }),
-    );
-    expect(errors.map((e) => e.property)).toContain('note');
-    const busy = await validate(Object.assign(new DeclineWarrantyClaimDto(), { reasonCode: WarrantyDeclineReason.BUSY }));
-    expect(busy).toHaveLength(0);
-  });
-
-  it('requires a reason code and an evidence list for a not-covered proposal', async () => {
+  it('requires a reason code for a not-covered proposal (photo links are checked by the service)', async () => {
     const errors = await validate(
       Object.assign(new ProposeWarrantyInspectionDto(), {
         result: WarrantyInspectionResult.NOT_COVERED,
         findings: 'Khách tự tháo lắp van sau khi sửa',
       }),
     );
-    expect(errors.map((e) => e.property)).toEqual(expect.arrayContaining(['notCoveredReasonCode', 'evidenceRefs']));
+    expect(errors.map((e) => e.property)).toEqual(['notCoveredReasonCode']);
 
     const covered = await validate(
       Object.assign(new ProposeWarrantyInspectionDto(), {
@@ -483,5 +475,76 @@ describe('technician warranty DTOs and routing', () => {
 
   it('is limited to technicians', () => {
     expect(Reflect.getMetadata(ROLES_KEY, WarrantyClaimsTechnicianController)).toEqual([Role.TECHNICIAN]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController)).toEqual(['order:read_related']);
+    for (const method of ['uploadCheckinFace', 'getCheckinFaceChallenge', 'uploadEvidence', 'deleteEvidence'] as const) {
+      expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController.prototype[method])).toEqual(['evidence:upload']);
+    }
+    for (const method of ['enRoute', 'updateLocation', 'listEvidence'] as const) {
+      expect(Reflect.getMetadata(PERMISSION_KEY, WarrantyClaimsTechnicianController.prototype[method])).toBeUndefined();
+    }
+  });
+});
+
+describe('warranty proof enforcement on technician commands', () => {
+  it('blocks accept when enforced and the original order has no verified coordinates', async () => {
+    const { service, claimTx } = makeService({ enforced: true, site: null });
+    await expect(service.accept('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({
+      response: { code: ErrorCodes.CONFLICT },
+    });
+    expect(claimTx.update).not.toHaveBeenCalled();
+  });
+
+  it('requires GPS coordinates and delegates to proof.recordArrival when proofRequired is true', async () => {
+    const missingGps = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.SCHEDULED, proofRequired: true })],
+    });
+    await expect(missingGps.service.checkIn('claim-1', { lat: 10.77, lng: 106.7 }, TECH)).rejects.toMatchObject({
+      response: { code: ErrorCodes.VALIDATION_FAILED },
+    });
+
+    const validGps = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.SCHEDULED, proofRequired: true })],
+    });
+    await validGps.service.checkIn('claim-1', { lat: 10.77, lng: 106.7, accuracyMeters: 15 }, TECH);
+    expect(validGps.proof.recordArrival).toHaveBeenCalledTimes(1);
+    expect(validGps.visitRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('requires before evidence on propose when proofRequired is true without needing public evidenceRefs', async () => {
+    const missing = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN, proofRequired: true })],
+      proofFail: 'proposal',
+    });
+    await expect(
+      missing.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH),
+    ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+
+    const ok = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN, proofRequired: true })],
+    });
+    await ok.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH);
+    expect(ok.claimTx.update).toHaveBeenCalled();
+  });
+
+  it('requires after evidence on complete and records completion position', async () => {
+    const missing = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED, proofRequired: true })],
+      proofFail: 'completion',
+    });
+    await expect(
+      missing.service.complete('claim-1', { notes: 'Đã thay thế xong van cấp nước' }, TECH),
+    ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+
+    const ok = makeService({
+      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
+      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED, proofRequired: true })],
+    });
+    await ok.service.complete('claim-1', { notes: 'Đã thay thế xong van cấp nước', lat: 10.77, lng: 106.7, accuracyMeters: 20 }, TECH);
+    expect(ok.proof.recordCompletionPosition).toHaveBeenCalledTimes(1);
   });
 });

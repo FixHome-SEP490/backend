@@ -61,6 +61,10 @@ export class WarrantyClaim extends BaseEntity {
   @Column({ name: 'customer_responded_at', type: 'timestamptz', nullable: true })
   customerRespondedAt: Date | null;
 
+  /** What the customer wrote when disputing the result. */
+  @Column({ name: 'customer_response_note', type: 'text', nullable: true })
+  customerResponseNote: string | null;
+
   @Column({ name: 'escalated_support_case_id', type: 'uuid', nullable: true })
   escalatedSupportCaseId: string | null;
 
@@ -113,6 +117,16 @@ export class WarrantyClaim extends BaseEntity {
 
   @Column({ name: 'refund_amount', type: 'bigint', nullable: true, transformer: { to: (v: number | null) => v, from: (v: string | null) => (v == null ? null : Number(v)) } })
   refundAmount: number | null;
+
+  /** The session the customer chose from the technician's free calendar; null on claims made before sessions existed. */
+  @Column({ name: 'preferred_date', type: 'date', nullable: true })
+  preferredDate: string | null;
+
+  @Column({ name: 'preferred_slot', type: 'varchar', length: 10, nullable: true })
+  preferredSlot: 'morning' | 'afternoon' | 'evening' | null;
+
+  @Column({ name: 'customer_reschedule_count', type: 'int', default: 0 })
+  customerRescheduleCount: number;
 
   @Column({ name: 'submitted_at', type: 'timestamptz', default: () => 'now()' })
   submittedAt: Date;
