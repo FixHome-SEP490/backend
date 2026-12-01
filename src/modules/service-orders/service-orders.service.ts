@@ -2203,9 +2203,14 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const shippingShipments = requests.some(r => r.fulfillmentMethod === 'delivery')
       ? (await manager.query('SELECT w3_invoice_shipping_source($1) AS shipments', [orderId]))[0]?.shipments ?? null
       : null;
-    const shippingFee = shippingShipments ? shippingShipments.reduce((sum: number, line: { shippingFee: number }) => sum + line.shippingFee, 0) : additionalCosts.reduce((sum, cost) => sum + (
-      requests.some(r => r.additionalCostId === cost.id && r.receivedAt && r.fulfillmentMethod === 'delivery' && ['received', 'completed'].includes(r.status))
-        ? Number(cost.shippingFee || 0) : 0), 0);
+    const shippingFee = shippingShipments
+      ? shippingShipments.reduce((sum: number, line: { shippingFee: number }) => sum + line.shippingFee, 0)
+      : additionalCosts.reduce((sum, cost) => sum + (
+          requests.some(r => r.additionalCostId === cost.id && r.receivedAt && r.fulfillmentMethod === 'delivery' && ['received', 'completed'].includes(r.status))
+            ? Number(cost.shippingFee || 0) : 0), 0)
+        + requests.reduce((sum, r) => sum + (
+          !r.additionalCostId && r.receivedAt && r.fulfillmentMethod === 'delivery' && ['received', 'completed'].includes(r.status)
+            ? Number(r.shippingFee || 0) : 0), 0);
 
     // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
     const commissionBase = 'LABOR';

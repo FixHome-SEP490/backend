@@ -17,5 +17,9 @@ export class WarehouseAllocation {
   @Column({ name: 'handed_over_at', type: 'timestamptz', nullable: true }) handedOverAt: Date | null;
   @Column({ name: 'handed_over_by', type: 'uuid', nullable: true }) handedOverBy: string | null;
   @Column({ name: 'received_at', type: 'timestamptz', nullable: true }) receivedAt: Date | null;
+  @Column({ name: 'origin_to_warehouse_km', type: 'numeric', precision: 8, scale: 2, nullable: true }) originToWarehouseKm?: string | number | null;
+  @Column({ name: 'warehouse_to_customer_km', type: 'numeric', precision: 8, scale: 2, nullable: true }) warehouseToCustomerKm?: string | number | null;
+  @Column({ name: 'total_estimated_km', type: 'numeric', precision: 8, scale: 2, nullable: true }) totalEstimatedKm?: string | number | null;
+  @Column({ name: 'selection_mode', type: 'varchar', length: 32, nullable: true }) selectionMode?: string | null;
   @Column({ name: 'created_at', type: 'timestamptz', default: () => 'now()' }) createdAt: Date;
 }

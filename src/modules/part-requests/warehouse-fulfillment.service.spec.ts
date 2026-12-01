@@ -69,19 +69,26 @@ describe('W2 physical authority and legacy safety', () => {
     expect(manager.query.mock.calls.some(([sql, params]: any[]) => sql?.startsWith('UPDATE warehouse_stock') && params?.[0] !== expected)).toBe(false);
   });
 
-  it('auto-selects nearest stock-sufficient warehouse and never holds stock in another', async () => {
+  it('auto-selects optimal T->W->C warehouse using fresh live GPS and never treats registered profile address as GPS', async () => {
     const { service, manager, request, allocation } = setup('manual_assistance');
     Object.assign(allocation, { warehouseId: null, responsibleUserId: null });
     manager.query.mockImplementation(async (sql?: string) => {
       if (sql?.startsWith('INSERT INTO warehouse_fulfillment_commands')) return [{ id: 'command' }];
-      if (sql?.includes('FROM service_orders o JOIN bookings b')) return [{
-        lastLocationAt: null, liveLatitude: null, liveLongitude: null,
-        profileLatitude: '10.810', profileLongitude: '106.740',
-        bookingLatitude: '10.770', bookingLongitude: '106.690',
+      if (sql?.includes('FROM service_orders o')) return [{
+        orderStatus: 'en_route',
+        hasValidArrival: false,
+        orderLiveLatitude: '10.810',
+        orderLiveLongitude: '106.740',
+        orderLocationAt: new Date(),
+        profileLiveLatitude: null,
+        profileLiveLongitude: null,
+        profileLocationAt: null,
+        bookingLatitude: '10.820',
+        bookingLongitude: '106.750',
       }];
       if (sql?.includes('FROM warehouses w JOIN users')) return [
-        { id: 'warehouse-a', responsibleUserId: 'sm-a', latitude: '10.770', longitude: '106.690' },
-        { id: 'warehouse-b', responsibleUserId: 'sm-b', latitude: '10.811', longitude: '106.741' },
+        { id: 'warehouse-a', responsibleUserId: 'sm-a', latitude: '10.750', longitude: '106.660' },
+        { id: 'warehouse-b', responsibleUserId: 'sm-b', latitude: '10.815', longitude: '106.745' },
       ];
       if (sql?.includes('FROM warehouse_stock s WHERE')) return [
         { warehouseId: 'warehouse-a', partId: 'sku', onHand: 4, reserved: 0 },
@@ -92,9 +99,64 @@ describe('W2 physical authority and legacy safety', () => {
     });
     await service.reserve(manager as never, request as never, { id: 'system', role: 'system' }, 'nearest', true);
     expect(allocation.warehouseId).toBe('warehouse-b');
+    expect((allocation as any).selectionMode).toBe('tech_gps_plus_customer');
+    expect((allocation as any).originToWarehouseKm).toBeGreaterThan(0);
+    expect((allocation as any).warehouseToCustomerKm).toBeGreaterThan(0);
+    expect((allocation as any).totalEstimatedKm).toBeGreaterThan(0);
     expect(manager.query.mock.calls.filter(([sql]) => sql?.startsWith('UPDATE warehouse_stock'))).toHaveLength(1);
     expect(manager.query.mock.calls.some(([sql, params]: any[]) =>
       sql?.startsWith('UPDATE warehouse_stock') && params?.[0] === 'warehouse-b')).toBe(true);
+  });
+
+  it('ignores stale/missing technician GPS (never reading registered address) and uses C->W->C when at customer', async () => {
+    const { service, manager, request, allocation } = setup('manual_assistance');
+    Object.assign(allocation, { warehouseId: null, responsibleUserId: null });
+    const sqlQueries: string[] = [];
+    manager.query.mockImplementation(async (sql?: string) => {
+      if (sql) sqlQueries.push(sql);
+      if (sql?.startsWith('INSERT INTO warehouse_fulfillment_commands')) return [{ id: 'command' }];
+      if (sql?.includes('FROM service_orders o')) return [{
+        orderStatus: 'under_repair',
+        hasValidArrival: true,
+        orderLiveLatitude: null,
+        orderLiveLongitude: null,
+        orderLocationAt: null,
+        profileLiveLatitude: '10.750',
+        profileLiveLongitude: '106.660',
+        profileLocationAt: new Date(Date.now() - 120 * 60_000), // stale >30m
+        bookingLatitude: '10.820',
+        bookingLongitude: '106.750',
+      }];
+      if (sql?.includes('FROM warehouses w JOIN users')) return [
+        { id: 'warehouse-a', responsibleUserId: 'sm-a', latitude: '10.750', longitude: '106.660' },
+        { id: 'warehouse-c', responsibleUserId: 'sm-c', latitude: '10.821', longitude: '106.751' },
+      ];
+      if (sql?.includes('FROM warehouse_stock s WHERE')) return [
+        { warehouseId: 'warehouse-a', partId: 'sku', onHand: 4, reserved: 0 },
+        { warehouseId: 'warehouse-c', partId: 'sku', onHand: 4, reserved: 0 },
+      ];
+      if (sql?.startsWith('SELECT on_hand AS')) return [{ onHand: 4, reserved: 0 }];
+      return [];
+    });
+    await service.reserve(manager as never, request as never, { id: 'system', role: 'system' }, 'at-customer', true);
+    expect(allocation.warehouseId).toBe('warehouse-c');
+    expect((allocation as any).selectionMode).toBe('customer_round_trip');
+    expect((allocation as any).originToWarehouseKm).toBe((allocation as any).warehouseToCustomerKm);
+    expect(sqlQueries.some((s) => s.includes('tp.latitude'))).toBe(false);
+  });
+
+  it('exposes SM contact info only to staff and the owning technician, stripping it for Customer', async () => {
+    const { service, manager, allocation } = setup('ready');
+    manager.findOne.mockImplementation(async (entity: unknown): Promise<any> =>
+      entity === WarehouseAllocation ? allocation :
+      entity === Warehouse ? { id: 'warehouse', responsibleUserId: 'sm', status: 'active' } :
+      entity === User ? { id: 'sm', fullName: 'Quản lý Kho A', phoneNumber: '0909123456' } : null);
+
+    const techView = await service.view(manager as never, 'request', { id: 'tech', role: Role.TECHNICIAN });
+    expect(techView).toMatchObject({ warehouseResponsibleName: 'Quản lý Kho A', warehouseResponsiblePhone: '0909123456' });
+
+    const customerView = await service.view(manager as never, 'request', { id: 'cust', role: Role.CUSTOMER });
+    expect(customerView).toMatchObject({ warehouseResponsibleName: null, warehouseResponsiblePhone: null });
   });
 
   it('notifies only the technician and never reserves or delegates when every warehouse lacks stock', async () => {
@@ -244,5 +306,40 @@ describe('W2 physical authority and legacy safety', () => {
     expect(result.qrToken).toHaveLength(64); expect(allocation.responsibleUserId).toBe('sm');
     expect(allocation.status).toBe('handed_over');
     expect(manager.query.mock.calls.some(([sql]) => /warehouse_stock|warehouse_fulfillment_movements/.test(sql ?? ''))).toBe(false);
+  });
+  it('supports delivery lifecycle: enroll -> prepareDeliveryQr (blocked if fee pending) -> dispatchDelivery (issues stock) -> acknowledgeDelivery', async () => {
+    const { service, manager, request, allocation } = setup('reserved');
+    request.fulfillmentMethod = FulfillmentMethod.DELIVERY;
+    (request as any).deliveryFeeStatus = 'pending_consent';
+    const stock = { onHand: 5, reserved: 2 };
+    manager.findOne.mockImplementation(async entity => entity === WarehouseAllocation ? allocation : entity === User ? { id: 'sm' } :
+      entity === Warehouse ? { id: 'warehouse', responsibleUserId: 'sm', status: 'active' } : request);
+    manager.query.mockImplementation(async (sql, params?: any[]) => {
+      if (sql?.startsWith('INSERT INTO warehouse_fulfillment_commands')) return [{ id: `cmd-${params?.[1]}` }];
+      if (sql?.startsWith('SELECT on_hand')) return [stock];
+      if (sql?.startsWith('UPDATE warehouse_stock')) { stock.onHand = params![2]; stock.reserved = params![3]; }
+      return [];
+    });
+    const smActor = { id: 'sm', role: Role.SERVICE_MANAGER };
+    await expect(service.prepareDeliveryQr(manager as never, request as never, smActor, 'prep-blocked')).rejects.toThrow('đồng ý phí giao');
+
+    (request as any).deliveryFeeStatus = 'agreed';
+    const prepared = await service.prepareDeliveryQr(manager as never, request as never, smActor, 'prep-1');
+    expect(prepared.qrToken).toMatch(/^FH-DEL-/);
+    expect(request.status).toBe(PartRequestStatus.READY);
+    expect(allocation.status).toBe('ready');
+
+    await service.dispatchDelivery(manager as never, request as never, smActor, {
+      idempotencyKey: 'disp-1',
+      photoRef: 'cloudinary://evidence/proof-1',
+      courierReference: 'AHM-123',
+    });
+    expect(request.status).toBe(PartRequestStatus.DELIVERING);
+    expect(allocation.status).toBe('handed_over');
+    expect(stock).toEqual({ onHand: 3, reserved: 0 });
+
+    await expect(service.acknowledgeDelivery(manager as never, request as never, 'wrong-qr')).rejects.toThrow('Mã QR giao hàng');
+    await expect(service.acknowledgeDelivery(manager as never, request as never, prepared.qrToken!)).resolves.toBe(true);
+    expect(allocation.status).toBe('received');
   });
 });

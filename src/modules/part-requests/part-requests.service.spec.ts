@@ -16,6 +16,8 @@ import { PartRequestItem } from './entities/part-request-item.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { PartRequest } from './entities/part-request.entity';
+import { Warehouse } from '../warehouses/entities';
+import { User } from '../users/entities/user.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 
 describe('PartRequestStateMachine', () => {
@@ -188,11 +190,11 @@ describe('PartRequestsService', () => {
         .resolves.toEqual({ data: [], total: 0, statusCounts: { requested: 7, ready: 2 } });
       expect(counting.groupBy).toHaveBeenCalledWith('pr.status');
       expect(qb.clone.mock.invocationCallOrder[0]).toBeLessThan(qb.andWhere.mock.invocationCallOrder[qb.andWhere.mock.calls.findIndex(([sql]: [string]) => sql === 'pr.status = :status')]);
-      // W2 pickups at this manager's warehouses, plus every request outside W2 (BUG DETECTOR 75).
+      // W2 allocations (pickup & delivery) at this manager's warehouses, plus every unallocated request (BUG DETECTOR 75).
       const scope = qb.andWhere.mock.calls.find(([sql]: [string]) => sql.includes('w2w.responsible_user_id = :warehouseSmId'));
-      expect(scope?.[0]).toContain('pr.fulfillmentMethod = :warehousePickup');
+      expect(scope?.[0]).toContain('pr.fulfillmentMethod IN (:...warehouseMethods)');
       expect(scope?.[0]).toContain('OR NOT EXISTS (SELECT 1 FROM part_request_warehouse_allocations');
-      expect(scope?.[1]).toEqual({ warehouseSmId: 'sm-owner', warehousePickup: FulfillmentMethod.PICKUP });
+      expect(scope?.[1]).toEqual({ warehouseSmId: 'sm-owner', warehouseMethods: [FulfillmentMethod.PICKUP, FulfillmentMethod.DELIVERY] });
       qb.andWhere.mockClear();
       await service.findAll({}, { id: 'admin', role: Role.ADMIN });
       expect(qb.andWhere.mock.calls.some(([sql]: [string]) => sql.includes('warehouseSmId'))).toBe(false);
@@ -537,6 +539,209 @@ describe('PartRequestsService', () => {
       );
 
       expect(result.usageStatus).toBe(PartUsageStatus.USED);
+    });
+  });
+
+  describe('W2 post-commit notifications & metadata RBAC', () => {
+    it('sends PART_REQUEST_READY after commit only when W2 qr() transitions reserved -> ready', async () => {
+      const request: any = {
+        id: 'pr-w2',
+        serviceOrderId: 'order-1',
+        technicianId: 'tech-1',
+        requestType: PartRequestType.PRE_REPAIR,
+        fulfillmentMethod: FulfillmentMethod.PICKUP,
+        status: PartRequestStatus.REQUESTED,
+        items: [],
+      };
+      const order = { id: 'order-1', code: 'SO-999', status: ServiceOrderStatus.ACCEPTED };
+      mockEntityManager.findOne.mockImplementation(async (entity: any) =>
+        entity === ServiceOrder ? order : entity === User ? { id: 'tech-1' } : request,
+      );
+      mockEntityManager.findOneOrFail.mockResolvedValue(request);
+      mockEntityManager.findOneBy.mockResolvedValue({ serviceOrderId: 'order-1', technicianId: 'tech-1', isActive: true });
+
+      const allocation = vi.fn().mockResolvedValueOnce({ status: 'reserved' }).mockResolvedValueOnce({ status: 'handed_over' });
+      const qr = vi
+        .fn()
+        .mockResolvedValueOnce({ allocation: { status: 'ready', warehouseName: 'Kho B' }, qrToken: 'pickup-1' })
+        .mockResolvedValueOnce({ allocation: { status: 'handed_over', warehouseName: 'Kho B' }, qrToken: 'receipt-2' });
+      (service as any).warehouseFulfillment = { allocation, qr };
+
+      await service.warehouseCommand('pr-w2', 'qr', { idempotencyKey: 'k1' }, { id: 'sm-1', role: Role.SERVICE_MANAGER });
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledTimes(1);
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'tech-1',
+          type: 'PART_REQUEST_READY',
+          referenceId: 'pr-w2',
+          referenceType: 'part_request',
+        }),
+      );
+
+      // Reissuing receipt token after handed_over must NOT fire PART_REQUEST_READY again.
+      mockNotificationsService.createNotification.mockClear();
+      await service.warehouseCommand('pr-w2', 'qr', { idempotencyKey: 'k2' }, { id: 'sm-1', role: Role.SERVICE_MANAGER });
+      expect(mockNotificationsService.createNotification).not.toHaveBeenCalled();
+    });
+
+    it('notifies the warehouse current Service Manager after commit on receiveByQr', async () => {
+      const request: any = {
+        id: 'pr-rec',
+        serviceOrderId: 'order-1',
+        technicianId: 'tech-1',
+        requestType: PartRequestType.PRE_REPAIR,
+        fulfillmentMethod: FulfillmentMethod.PICKUP,
+        status: PartRequestStatus.READY,
+        preparedByUserId: 'old-sm',
+        items: [],
+      };
+      const order = { id: 'order-1', code: 'SO-100', status: ServiceOrderStatus.UNDER_REPAIR };
+      mockEntityManager.findOne.mockImplementation(async (entity: any) =>
+        entity === ServiceOrder ? order :
+        entity === Warehouse ? { id: 'wh-1', responsibleUserId: 'current-sm' } :
+        request,
+      );
+      mockEntityManager.findOneOrFail.mockResolvedValue(request);
+      mockEntityManager.findOneBy.mockResolvedValue({ serviceOrderId: 'order-1', technicianId: 'tech-1', isActive: true });
+      (service as any).warehouseFulfillment = {
+        acknowledge: vi.fn().mockResolvedValue(true),
+        allocation: vi.fn().mockResolvedValue({ partRequestId: 'pr-rec', warehouseId: 'wh-1', responsibleUserId: 'old-sm' }),
+      };
+
+      await service.receiveByQr('pr-rec', { qrToken: 'valid-receipt' }, { id: 'tech-1', role: Role.TECHNICIAN });
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'current-sm',
+          type: 'PART_REQUEST_RECEIVED',
+          referenceId: 'pr-rec',
+        }),
+      );
+    });
+
+    it('strips technicianName and technicianPhone for Customer in getById while keeping serviceOrderCode', async () => {
+      const request: any = { id: 'pr-cust', serviceOrderId: 'order-1', technicianId: 'tech-1', qrToken: 'secret', items: [] };
+      mockPartRequestRepo.findOne.mockResolvedValue(request);
+      mockDataSource.manager = mockEntityManager;
+      mockDataSource.query = vi.fn().mockResolvedValue([
+        { id: 'pr-cust', serviceOrderCode: 'SO-888', technicianName: 'Anh Thợ', technicianPhone: '0901234567' },
+      ]);
+      mockEntityManager.findOne.mockResolvedValue({ id: 'order-1', bookingId: 'booking-1' });
+      mockEntityManager.findOneBy.mockResolvedValue({ customerId: 'cust-1' });
+
+      const custView: any = await service.getById('pr-cust', { id: 'cust-1', role: Role.CUSTOMER });
+      expect(custView.serviceOrderCode).toBe('SO-888');
+      expect(custView.technicianName).toBeUndefined();
+      expect(custView.technicianPhone).toBeUndefined();
+
+      mockEntityManager.findOneBy.mockResolvedValue({ technicianId: 'tech-1', isActive: true });
+      const smView: any = await service.getById('pr-cust', { id: 'sm-1', role: Role.SERVICE_MANAGER });
+      expect(smView.serviceOrderCode).toBe('SO-888');
+      expect(smView.technicianName).toBe('Anh Thợ');
+      expect(smView.technicianPhone).toBe('0901234567');
+    });
+
+    it('supports SM delivery fee adjustment, dual consent (customer + technician), prepare QR, photo-required dispatch, and QR receive', async () => {
+      const request: any = {
+        id: 'pr-del',
+        serviceOrderId: 'order-1',
+        technicianId: 'tech-1',
+        additionalCostId: 'cost-1',
+        requestType: PartRequestType.ADDITIONAL,
+        fulfillmentMethod: FulfillmentMethod.DELIVERY,
+        status: PartRequestStatus.REQUESTED,
+        shippingFee: 15000,
+        items: [],
+      };
+      const order = { id: 'order-1', code: 'SO-777', bookingId: 'booking-1', status: ServiceOrderStatus.UNDER_REPAIR };
+      const booking = { id: 'booking-1', customerId: 'cust-1' };
+      const allocation = { partRequestId: 'pr-del', warehouseId: 'wh-1', responsibleUserId: 'sm-1', technicianId: 'tech-1', status: 'reserved' };
+      mockEntityManager.findOne.mockImplementation(async (entity: any) =>
+        entity === ServiceOrder ? order :
+        entity === Warehouse ? { id: 'wh-1', responsibleUserId: 'sm-1', status: 'active' } :
+        entity?.name === 'Booking' ? booking :
+        request,
+      );
+      mockEntityManager.findOneOrFail.mockResolvedValue(request);
+      mockEntityManager.findOneBy.mockImplementation(async (_entity: any, where: any) => {
+        if (where?.customerId === 'cust-1') return booking;
+        return { serviceOrderId: 'order-1', technicianId: 'tech-1', isActive: true };
+      });
+      mockEntityManager.update = vi.fn().mockResolvedValue({});
+      (service as any).warehouseFulfillment = {
+        allocation: vi.fn().mockResolvedValue(allocation),
+        requireManager: vi.fn().mockResolvedValue({ id: 'wh-1', responsibleUserId: 'sm-1', status: 'active' }),
+        prepareDeliveryQr: vi.fn().mockImplementation(async (_m: any, req: any) => {
+          req.status = PartRequestStatus.READY;
+          req.qrToken = 'FH-DEL-pr-del-abcd';
+          req.qrGeneratedAt = new Date();
+          return { allocation: { ...allocation, status: 'ready' }, qrToken: req.qrToken, replayed: false };
+        }),
+        dispatchDelivery: vi.fn().mockImplementation(async (_m: any, req: any, _a: any, input: any) => {
+          req.status = PartRequestStatus.DELIVERING;
+          req.deliveryDispatchPhotoRef = input.photoRef;
+          req.deliveryDispatchedAt = new Date();
+          return { allocation: { ...allocation, status: 'handed_over' }, replayed: false };
+        }),
+        acknowledgeDelivery: vi.fn().mockResolvedValue(true),
+      };
+
+      // 1. SM adjusts fee -> notifies Customer & Technician
+      await service.adjustDeliveryFee('pr-del', { shippingFee: 28000, note: 'Phí Grab giao xa' }, { id: 'sm-1', role: Role.SERVICE_MANAGER });
+      expect(request.deliveryFeeStatus).toBe('pending_consent');
+      expect(request.deliveryProposedShippingFee).toBe(28000);
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledTimes(2);
+
+      // 2. Customer + Technician agree -> updates shippingFee & additionalCost and notifies SM
+      mockNotificationsService.createNotification.mockClear();
+      await service.consentDeliveryFee('pr-del', { accepted: true, expectedFee: 28000 }, { id: 'cust-1', role: Role.CUSTOMER });
+      expect(request.deliveryFeeStatus).toBe('pending_consent');
+      await service.consentDeliveryFee('pr-del', { accepted: true, expectedFee: 28000 }, { id: 'tech-1', role: Role.TECHNICIAN });
+      expect(request.deliveryFeeStatus).toBe('agreed');
+      expect(request.shippingFee).toBe(28000);
+      expect(mockEntityManager.update).toHaveBeenCalled();
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'sm-1', type: 'PART_REQUEST_SHIPPING_FEE_AGREED' }),
+      );
+
+      // 3. SM prepares parcel -> issues 1 QR
+      mockNotificationsService.createNotification.mockClear();
+      const prep = await service.prepareDelivery('pr-del', { idempotencyKey: '11111111-1111-4111-8111-111111111111' }, { id: 'sm-1', role: Role.SERVICE_MANAGER });
+      expect(prep.qrToken).toBe('FH-DEL-pr-del-abcd');
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'tech-1', type: 'PART_REQUEST_READY' }),
+      );
+
+      // 4. SM dispatches -> rejects missing storage / invalid file, succeeds with uploaded image
+      mockPartRequestRepo.findOne.mockResolvedValue(request);
+      mockDataSource.manager = mockEntityManager;
+      (service as any).orderEvidenceStorage = {
+        validate: vi.fn((file: any) => { if (!file) throw new Error('Select an image'); }),
+        upload: vi.fn().mockResolvedValue('cloudinary://evidence/dispatch-photo'),
+      };
+      await expect(
+        service.dispatchDelivery('pr-del', undefined, { idempotencyKey: '22222222-2222-4222-8222-222222222222' }, { id: 'sm-1', role: Role.SERVICE_MANAGER }),
+      ).rejects.toThrow('Select an image');
+      mockNotificationsService.createNotification.mockClear();
+      const dispatched = await service.dispatchDelivery(
+        'pr-del',
+        { buffer: Buffer.from([255, 216, 255]), mimetype: 'image/jpeg', size: 3 },
+        { idempotencyKey: '22222222-2222-4222-8222-222222222222', courierReference: 'GRAB-99' },
+        { id: 'sm-1', role: Role.SERVICE_MANAGER },
+      );
+      expect((dispatched.request as any).hasDeliveryDispatchPhoto).toBe(true);
+      expect((dispatched.request as any).deliveryDispatchPhotoRef).toBeUndefined();
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'tech-1', type: 'PART_REQUEST_DELIVERING' }),
+      );
+
+      // 5. Tech scans QR -> RECEIVED and notifies warehouse SM
+      mockNotificationsService.createNotification.mockClear();
+      await service.receiveByQr('pr-del', { qrToken: 'FH-DEL-pr-del-abcd' }, { id: 'tech-1', role: Role.TECHNICIAN });
+      expect(request.status).toBe(PartRequestStatus.RECEIVED);
+      expect(request.qrToken).toBeNull();
+      expect(mockNotificationsService.createNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'sm-1', type: 'PART_REQUEST_RECEIVED' }),
+      );
     });
   });
 });

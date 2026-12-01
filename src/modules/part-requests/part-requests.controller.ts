@@ -8,11 +8,14 @@ import {
   Body,
   Query,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
   Req,
   ParseUUIDPipe,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiTags,
   ApiOperation,
@@ -29,7 +32,14 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../shared/enums';
 import { PartRequestsService } from './part-requests.service';
 import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
-import { WarehouseCommandDto, WarehouseHandoverDto } from './dto/warehouse-fulfillment.dto';
+import {
+  DeliveryDispatchDto,
+  DeliveryFeeAdjustmentDto,
+  DeliveryFeeConsentDto,
+  WarehouseCommandDto,
+  WarehouseHandoverDto,
+} from './dto/warehouse-fulfillment.dto';
+import type { EvidenceFile } from '../media/order-evidence-storage.service';
 import {
   CreatePartRequestDto,
   ReceivePartRequestDto,
@@ -87,6 +97,69 @@ export class PartRequestsController {
   @ApiOperation({ summary: 'Rotate unreceived handover QR, invalidating the previous token' })
   async regenerateQr(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
     return { data: await this.partRequestsService.regenerateQr(id, req.user) };
+  }
+
+  @Post('part-requests/:id/delivery/fee-adjustment')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER)
+  @RiskLimit('warehouse-stock')
+  async adjustDeliveryFee(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: DeliveryFeeAdjustmentDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.adjustDeliveryFee(id, body, req.user) };
+  }
+
+  @Post('part-requests/:id/delivery/fee-consent')
+  @HttpCode(200)
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN)
+  @RiskLimit('warehouse-stock')
+  async consentDeliveryFee(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: DeliveryFeeConsentDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.consentDeliveryFee(id, body, req.user) };
+  }
+
+  @Post('part-requests/:id/delivery/prepare')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER)
+  @RiskLimit('warehouse-stock')
+  async prepareDelivery(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: WarehouseCommandDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.prepareDelivery(id, body, req.user) };
+  }
+
+  @Post('part-requests/:id/delivery/dispatch')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER)
+  @RiskLimit('warehouse-stock')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 3 },
+    }),
+  )
+  async dispatchDelivery(
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: EvidenceFile | undefined,
+    @Body() body: DeliveryDispatchDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.dispatchDelivery(id, file, body, req.user) };
+  }
+
+  @Get('part-requests/:id/delivery/dispatch-photo')
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN, Role.SERVICE_MANAGER, Role.ADMIN)
+  async deliveryDispatchPhoto(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.getDeliveryDispatchPhoto(id, req.user) };
   }
 
   // ── 1. Technician: Pre-Repair Parts Request ──

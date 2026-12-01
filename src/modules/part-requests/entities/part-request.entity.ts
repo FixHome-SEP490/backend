@@ -117,6 +117,33 @@ export class PartRequest extends BaseEntity {
   @Column({ name: 'prepared_by_user_id', type: 'uuid', nullable: true })
   preparedByUserId?: string | null;
 
+  @Column({ name: 'delivery_fee_status', type: 'varchar', length: 24, nullable: true })
+  deliveryFeeStatus?: 'not_needed' | 'pending_consent' | 'agreed' | 'rejected' | null;
+
+  @Column({ name: 'delivery_proposed_shipping_fee', type: 'bigint', nullable: true })
+  deliveryProposedShippingFee?: number | null;
+
+  @Column({ name: 'delivery_shipping_note', type: 'text', nullable: true })
+  deliveryShippingNote?: string | null;
+
+  @Column({ name: 'delivery_customer_consented_at', type: 'timestamptz', nullable: true })
+  deliveryCustomerConsentedAt?: Date | null;
+
+  @Column({ name: 'delivery_technician_consented_at', type: 'timestamptz', nullable: true })
+  deliveryTechnicianConsentedAt?: Date | null;
+
+  @Column({ name: 'delivery_dispatch_photo_ref', type: 'text', nullable: true })
+  deliveryDispatchPhotoRef?: string | null;
+
+  @Column({ name: 'delivery_courier_reference', type: 'varchar', length: 256, nullable: true })
+  deliveryCourierReference?: string | null;
+
+  @Column({ name: 'delivery_dispatched_at', type: 'timestamptz', nullable: true })
+  deliveryDispatchedAt?: Date | null;
+
+  @Column({ name: 'delivery_dispatched_by', type: 'uuid', nullable: true })
+  deliveryDispatchedBy?: string | null;
+
   @OneToMany(() => PartRequestItem, (item) => item.partRequest)
   items: PartRequestItem[];
 }

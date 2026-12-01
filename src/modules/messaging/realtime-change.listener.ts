@@ -65,6 +65,7 @@ const ORDER_KIND: Record<string, OrderChangeKind> = {
   arrival_check_ins: 'arrival',
   part_requests: 'part',
   part_request_items: 'part',
+  part_request_warehouse_allocations: 'part',
   part_custodies: 'part',
   warranty_claims: 'warranty',
   warranty_visits: 'warranty',
