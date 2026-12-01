@@ -113,10 +113,9 @@ export class ConversationsController {
     );
     // Persisted and committed before anything is broadcast (spec 8.23).
     this.gateway.emitMessageCreated(message);
-    this.gateway.emitConversationTouched(
-      await this.messagingService.participantIds(id),
-      id,
-    );
+    const people = await this.messagingService.participants(id);
+    this.gateway.emitConversationTouched(people.map((p) => p.id), id);
+    this.gateway.pushMessage(message, people);
     return { data: message };
   }
 
@@ -137,10 +136,9 @@ export class ConversationsController {
   ) {
     const { message } = await this.messagingService.sendAttachment(id, req.user, body, file);
     this.gateway.emitMessageCreated(message);
-    this.gateway.emitConversationTouched(
-      await this.messagingService.participantIds(id),
-      id,
-    );
+    const people = await this.messagingService.participants(id);
+    this.gateway.emitConversationTouched(people.map((p) => p.id), id);
+    this.gateway.pushMessage(message, people);
     return { data: message };
   }
 

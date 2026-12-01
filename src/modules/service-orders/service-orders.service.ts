@@ -1,7 +1,9 @@
+import { readInvoiceFinancialSnapshot } from '../finance/invoice-financial-snapshot';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { closeOrderPartRequests, assertPartsResolved, assertApprovedPartsResolved, usedPartQuantities, holderPartRequests, releaseOutgoingTechnicianPartRequests } from '../part-requests/part-request-lifecycle';
+import { releaseWarehouseReservations } from '../part-requests/warehouse-fulfillment.service';
 import { custodyUsageForInvoice, p1CustodyEnabled } from '../part-requests/part-custody.policy';
 import { Payment } from '../finance/entities/payment.entity';
 import { PartRequest } from '../part-requests/entities/part-request.entity';
@@ -16,10 +18,13 @@ import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { OrderStatusHistory } from './entities/order-status-history.entity';
 import { ArrivalCheckIn } from './entities/arrival-check-in.entity';
+import { CheckinFaceReview } from './entities/checkin-face-review.entity';
+import { assertCheckinFaceCleared, latestCheckinFaceReview, recordCheckinFaceOutcome, type CheckinFaceOutcome, type CheckinFaceReviewView } from './checkin-face-clearance';
 import { RepairEvidence } from './entities/repair-evidence.entity';
 import { Cancellation } from './entities/cancellation.entity';
 import { CancellationStrike } from './entities/cancellation-strike.entity';
 import { Invoice } from './entities/invoice.entity';
+import { computeInvoiceFinancialComponents } from '../finance/shipping-finance.policy';
 import { InvoiceItem } from './entities/invoice-item.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { applyOrderCompletionEffects } from './order-completion-effects';
@@ -67,7 +72,7 @@ import {
   SupportCaseType,
   AccountStatus,
 } from '../../shared/enums';
-import { orderStageSql, type RepairStage } from '../../shared/utils/customer-activity-stage';
+import { ACTIVE_RANK_ALIAS, orderActiveRankSql, orderStageSql, type RepairStage } from '../../shared/utils/customer-activity-stage';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { FinanceService, FinanceActor } from '../finance/finance.service';
@@ -84,9 +89,9 @@ import {
 import type { EntityManager } from 'typeorm';
 import { OrderEvidenceStorage, EvidenceFile, evidenceStampText } from '../media/order-evidence-storage.service';
 import { expireAdditionalCosts } from './expire-additional-costs';
-import { effectiveWarrantyStatus } from './warranty-coverage-status';
+import { presentCoverages } from './warranty-coverage-status';
 import { authorizeOrder } from './order-access';
-import { assertNoOnsiteInterruption, ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION, validAssignmentCheckIn, verifiedOnsiteInterruption } from './onsite-interruption';
+import { assertNoOnsiteInterruption, hasOnsiteInterruption, ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION, validAssignmentCheckIn, verifiedOnsiteInterruption } from './onsite-interruption';
 import { loadOnsiteStopFinance } from './onsite-stop-finance';
 import { groupSiblings, mirrorGroupStatus, recordVisitOutcome, refuseLoneGroupedBookingAction } from '../bookings/visit-group-guard';
 import { REPAIR_FAILURE_REASONS, type RepairFailedDto } from './dto/repair-failed.dto';
@@ -433,7 +438,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    return { data: await Promise.all(data.map(order => this.presentOrder(order))), total };
+    return { data: await this.presentOrders(data), total };
   }
 
   async findMyOrders(
@@ -479,21 +484,24 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     filterOrderList(qb, options);
 
-    qb.orderBy('o.createdAt', 'DESC')
+    // A customer sees the orders being worked on first, then done or cancelled; newest first in each.
+    if (role === Role.CUSTOMER) qb.addSelect(orderActiveRankSql('o'), ACTIVE_RANK_ALIAS).orderBy(ACTIVE_RANK_ALIAS, 'ASC').addOrderBy('o.createdAt', 'DESC');
+    else qb.orderBy('o.createdAt', 'DESC');
+    qb.addOrderBy('o.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
+    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data), total };
+    // A technician sees the full order only while holding it; one they stepped off is a short summary.
+    const mine = data.length
+      ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
+      : [];
+    const holding = new Set(mine.filter(a => a.isActive).map(a => a.serviceOrderId));
+    const full = new Map((await this.presentOrders(data.filter(o => holding.has(o.id)))).map(o => [o.id, o]));
     return {
-      data: await Promise.all(data.map(async order => {
-        if (role !== Role.TECHNICIAN) return this.presentOrder(order);
-        const assignment = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
-          serviceOrderId: order.id, technicianId: userId, isActive: true,
-        });
-        if (assignment) return this.presentOrder(order);
-        const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId: userId });
-        return this.presentHistoricalOrder(order, historical);
-      })),
+      data: await Promise.all(data.map(order => full.get(order.id)
+        ?? this.presentHistoricalOrder(order, mine.find(a => a.serviceOrderId === order.id) ?? null))),
       total,
     };
   }
@@ -561,7 +569,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * to avoid letting a caller enumerate order codes.
    */
   async trackPublic(orderCode: string, phone: string) {
-    const order = await this.orderRepo.findOneBy({ code: orderCode });
+    // M-27: codes are stored upper case (FH-20261112-E6DD02C0); "fh-20261112-e6dd02c0" is the same order.
+    const order = await this.orderRepo.findOneBy({ code: orderCode.trim().toUpperCase() });
     if (!order) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
     }
@@ -592,8 +601,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   private async presentOrder(order: ServiceOrder): Promise<ServiceOrder> {
     const manager = this.dataSource.manager;
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
-    const stop = await verifiedOnsiteInterruption(manager, order, booking);
-    const finance = await loadOnsiteStopFinance(manager, order, booking);
+    // Both read models start from an interruption receipt; without one (almost every order) neither reads further.
+    const interrupted = await hasOnsiteInterruption(manager, order.id);
+    const stop = interrupted ? await verifiedOnsiteInterruption(manager, order, booking) : null;
+    const finance = interrupted ? await loadOnsiteStopFinance(manager, order, booking, { proof: stop }) : null;
     // The technician holding the order now. A technician who withdrew or was
     // replaced is not shown (name, phone, last GPS); a completed order keeps
     // its finishing technician because that assignment stays active.
@@ -602,51 +613,113 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         ? await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id }, order: { assignedAt: 'DESC' } })
         : null);
     const technician = assignment ? await manager.findOneBy(User, { id: assignment.technicianId }) : null;
-    if (!assignment) {
-      order.technicianLastLat = null;
-      order.technicianLastLng = null;
-      order.technicianLocationUpdatedAt = null;
-    }
     const customer = await manager.findOneBy(User, { id: booking.customerId });
     const quotation = await manager.findOne(Quotation, { where: { serviceOrderId: order.id }, relations: ['items'], order: { version: 'DESC' } });
     const history = await this.historyRepo.find({ where: { serviceOrderId: order.id }, order: { createdAt: 'ASC' } });
     // What the customer attached when booking; bytes are read through /bookings/:id/media, which already admits the technician holding the order.
-    const bookingMedia = (await manager.find(BookingMedia, { where: { bookingId: booking.id }, order: { createdAt: 'ASC' } })).map(toBookingMediaResponse);
-    return Object.assign(order, {
-      bookingMedia,
-      // PO 31/10/2026: what the customer needs to answer a delay notice; the raw columns below name another order and a manager's case, so they never leave.
-      delayNotice: delayNoticeView(order),
-      delayCurrentOrderId: null, delaySupportCaseId: null,
-      ...(finance ? { failedWorkFinance: finance.customer } : {}),
-      ...(stop?.workStopped ? { workStopped: true, assignmentReleased: true, operationalDisposition: 'STOPPED', oldObligationsReviewRequired: true } : {}),
-      serviceName: booking.serviceNameSnapshot || '', addressSummary: booking.addressTextSnapshot || '',
-      pricingMode: booking.pricingModeSnapshot,
-      fixedUnitPrice: booking.fixedUnitPriceSnapshot ? Number(booking.fixedUnitPriceSnapshot) : null,
-      quantity: booking.quantity || 1,
-      scopeDescription: booking.scopeSnapshot || '',
-      bookingDescription: booking.description || '',
-      // One device of a visit is paid, moved and cancelled with the visit (PO 21/10/2026).
-      visitGroupId: booking.visitGroupId ?? null,
-      customerNote: booking.customerNote ?? null,
-      bookingMode: booking.bookingMode ?? 'scheduled',
-      slot: booking.slot ?? null,
-      departAvailableAt: booking.preferredStartAt
-        ? new Date(booking.preferredStartAt.getTime() - (await this.configService.getInt('order.depart_early_minutes', 60)) * 60_000).toISOString()
-        : null,
-      customerName: customer?.fullName || '', customerPhone: customer?.phoneNumber || '',
-      technician: technician ? { id: technician.id, fullName: technician.fullName, phoneNumber: technician.phoneNumber } : undefined,
-      destination: booking.latitudeSnapshot != null && booking.longitudeSnapshot != null
-        ? { lat: Number(booking.latitudeSnapshot), lng: Number(booking.longitudeSnapshot) }
-        : null,
-      technicianLocation: order.technicianLastLat != null && order.technicianLastLng != null
-        ? { lat: Number(order.technicianLastLat), lng: Number(order.technicianLastLng), updatedAt: order.technicianLocationUpdatedAt?.toISOString() ?? null }
-        : null,
-      quotation, customerConfirmed: !!await manager.findOneBy(CustomerServiceConfirmation, { serviceOrderId: order.id }),
+    const bookingMedia = await manager.find(BookingMedia, { where: { bookingId: booking.id }, order: { createdAt: 'ASC' } });
+    const departEarlyMinutes = booking.preferredStartAt ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+    return orderView(order, {
+      booking, stop, finance, assignment, technician, customer, quotation, history, bookingMedia, departEarlyMinutes,
+      customerConfirmed: !!await manager.findOneBy(CustomerServiceConfirmation, { serviceOrderId: order.id }),
       arrivalVerified: !!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: order.id, technicianId: assignment?.technicianId, result: CheckInResult.VALID }),
+      checkinFaceReview: assignment ? await latestCheckinFaceReview(manager, order.id, assignment.technicianId) : null,
       beforeEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.BEFORE } }),
       afterEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }),
-      timeline: history.map(h => ({ status: h.toStatus, title: h.reason, timestamp: h.createdAt.toISOString(), actor: h.actorRole })),
     });
+  }
+
+  /**
+   * presentOrder() for a whole page of a list, same fields: each kind of data is read once for the page
+   * instead of about 18 queries per order (20 orders were ~360 round trips to the database, 3-6 s).
+   * The rare order with an on-site interruption record keeps the per-order proof checks.
+   */
+  private async presentOrders(orders: ServiceOrder[]): Promise<ServiceOrder[]> {
+    if (!orders.length) return [];
+    const manager = this.dataSource.manager;
+    const orderIds = orders.map(o => o.id);
+    const bookingIds = [...new Set(orders.map(o => o.bookingId))];
+    const [bookings, assignments, interruptions, quotations, history, media, confirmations, checkIns, evidence] = await Promise.all([
+      manager.find(Booking, { where: { id: In(bookingIds) } }),
+      manager.find(TechnicianAssignment, { where: { serviceOrderId: In(orderIds) }, order: { assignedAt: 'DESC' } }),
+      manager.find(AuditLog, { select: { id: true, resourceId: true }, where: {
+        resourceType: 'service_order', resourceId: In(orderIds), action: In([ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION]),
+      } }),
+      manager.find(Quotation, { where: { serviceOrderId: In(orderIds) }, relations: ['items'], order: { version: 'DESC' } }),
+      this.historyRepo.find({ where: { serviceOrderId: In(orderIds) }, order: { createdAt: 'ASC' } }),
+      manager.find(BookingMedia, { where: { bookingId: In(bookingIds) }, order: { createdAt: 'ASC' } }),
+      manager.find(CustomerServiceConfirmation, { select: { id: true, serviceOrderId: true }, where: { serviceOrderId: In(orderIds) } }),
+      manager.find(ArrivalCheckIn, { select: { id: true, serviceOrderId: true, technicianId: true }, where: { serviceOrderId: In(orderIds), result: CheckInResult.VALID } }),
+      manager.createQueryBuilder(RepairEvidence, 'e')
+        .select('e.service_order_id', 'orderId').addSelect('e.type', 'type').addSelect('COUNT(*)', 'n')
+        .where('e.service_order_id IN (:...orderIds)', { orderIds })
+        .andWhere('e.type IN (:...types)', { types: [EvidenceType.BEFORE, EvidenceType.AFTER] })
+        .groupBy('e.service_order_id').addGroupBy('e.type')
+        .getRawMany<{ orderId: string; type: string; n: string }>(),
+    ]);
+    const bookingById = new Map(bookings.map(b => [b.id, b]));
+    const group = <T>(rows: T[], key: (row: T) => string) => {
+      const map = new Map<string, T[]>();
+      for (const row of rows) map.set(key(row), [...(map.get(key(row)) ?? []), row]);
+      return map;
+    };
+    const assignmentsBy = group(assignments, a => a.serviceOrderId);
+    const holder = (order: ServiceOrder) => {
+      const rows = assignmentsBy.get(order.id) ?? [];
+      return rows.find(a => a.isActive) ?? (order.status === ServiceOrderStatus.COMPLETED ? rows[0] ?? null : null);
+    };
+    const userIds = new Set<string>();
+    for (const order of orders) {
+      const technicianId = holder(order)?.technicianId;
+      if (technicianId) userIds.add(technicianId);
+      const customerId = bookingById.get(order.bookingId)?.customerId;
+      if (customerId) userIds.add(customerId);
+    }
+    const users = userIds.size ? await manager.find(User, { where: { id: In([...userIds]) } }) : [];
+    const userById = new Map(users.map(u => [u.id, u]));
+    const interrupted = new Set(interruptions.map(row => row.resourceId));
+    const quotationBy = new Map<string, Quotation>();
+    for (const q of quotations) if (!quotationBy.has(q.serviceOrderId)) quotationBy.set(q.serviceOrderId, q);
+    const historyBy = group(history, h => h.serviceOrderId);
+    const mediaBy = group(media, m => m.bookingId);
+    const confirmed = new Set(confirmations.map(c => c.serviceOrderId));
+    const checkInsBy = group(checkIns, c => c.serviceOrderId);
+    const evidenceCount = new Map(evidence.map(row => [`${row.orderId}:${row.type}`, Number(row.n)]));
+    // Newest outcome first, so the first row met for an order and technician is the current one.
+    const faceReviewBy = new Map<string, CheckinFaceReviewView>();
+    for (const row of await manager.find(CheckinFaceReview, { where: { serviceOrderId: In(orderIds), status: In(['pending', 'approved', 'rejected']) }, order: { createdAt: 'DESC' } })) {
+      const key = `${row.serviceOrderId}:${row.technicianId}`;
+      if (!faceReviewBy.has(key)) faceReviewBy.set(key, { status: row.status as 'pending' | 'approved' | 'rejected', note: row.reviewNote ?? null });
+    }
+    const departEarlyMinutes = bookings.some(b => b.preferredStartAt) ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+
+    return Promise.all(orders.map(async order => {
+      const booking = bookingById.get(order.bookingId);
+      // A missing booking fails the same way the single read does.
+      if (!booking) return this.presentOrder(order);
+      const assignment = holder(order);
+      // With no holder the single read asks for any valid check-in of the order (technicianId undefined is no filter).
+      const orderCheckIns = checkInsBy.get(order.id) ?? [];
+      // `interrupted` holds the orders with a receipt, so the proof is computed once and handed to the finance view.
+      const stop = interrupted.has(order.id) ? await verifiedOnsiteInterruption(manager, order, booking) : null;
+      return orderView(order, {
+        booking,
+        stop,
+        finance: interrupted.has(order.id) ? await loadOnsiteStopFinance(manager, order, booking, { proof: stop }) : null,
+        assignment,
+        technician: assignment ? userById.get(assignment.technicianId) ?? null : null,
+        customer: userById.get(booking.customerId) ?? null,
+        quotation: quotationBy.get(order.id) ?? null,
+        history: historyBy.get(order.id) ?? [],
+        bookingMedia: mediaBy.get(booking.id) ?? [],
+        departEarlyMinutes,
+        customerConfirmed: confirmed.has(order.id),
+        arrivalVerified: assignment ? orderCheckIns.some(c => c.technicianId === assignment.technicianId) : orderCheckIns.length > 0,
+        checkinFaceReview: assignment ? faceReviewBy.get(`${order.id}:${assignment.technicianId}`) ?? null : null,
+        beforeEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.BEFORE}`) ?? 0,
+        afterEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.AFTER}`) ?? 0,
+      });
+    }));
   }
 
   private async presentHistoricalOrder(order: ServiceOrder, assignment: TechnicianAssignment | null): Promise<HistoricalOrderSummary> {
@@ -875,6 +948,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
   async cancel(orderId: string, body: { reason: string }, actor: { id: string; role: string }): Promise<ServiceOrder> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
+    // R-2 (retest 14/11): the SM web asks for 10 to 2,000 characters; the API must hold the same floor for staff.
+    if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role) && body.reason.trim().length < 10) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lý do hủy đơn cần ít nhất 10 ký tự.');
     const reference = await authorizeOrder(this.dataSource.manager, orderId, actor);
     return this.dataSource.transaction(async manager => {
       const source = await manager.findOneByOrFail(Booking, { id: reference.bookingId });
@@ -1048,7 +1123,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         void this.notificationsService.createNotification({
           userId: assignment.technicianId,
           title: 'Đơn hàng đã bị huỷ',
-          message: `Đơn hàng #${order.code} đã bị huỷ bởi ${actor.role === Role.CUSTOMER ? 'Khách hàng' : 'Quản trị viên'}. Lý do: "${body.reason}".`,
+          message: `Đơn hàng #${order.code} đã bị huỷ bởi ${actor.role === Role.CUSTOMER ? 'Khách hàng' : actor.role === Role.SERVICE_MANAGER ? 'Quản lý dịch vụ' : 'Quản trị viên'}. Lý do: "${body.reason}".`,
           type: 'ORDER_CANCELLED',
           referenceId: order.id,
           referenceType: 'SERVICE_ORDER',
@@ -1143,6 +1218,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await this.commitTransition(manager, order, ServiceOrderStatus.CANCELLED, actor, `Không sửa được: ${reason}`, 'repair_failure');
       // Release every unreceived request on this failed order, including one
       // an earlier technician left open. RECEIVED requests retain custody.
+      await releaseWarehouseReservations(manager, { serviceOrderId: orderId });
       await manager.update(PartRequest, {
         serviceOrderId: orderId,
         status: In([PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING]),
@@ -1335,13 +1411,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_DELAY_DECISION', resourceType: 'service_order', resourceId: orderId, after: { decision, delayMinutes: order.delayNoticeMinutes } });
       return { order: await manager.findOneByOrFail(ServiceOrder, { id: orderId }), technicianId: assignment.technicianId, code: order.code };
     });
-    // Switch and cancel already notify through their own paths; only "wait" needs a word to the technician.
-    if (decision === 'wait' && result.technicianId && this.notificationsService) {
+    // Cancel already notifies the technician through its own path; "wait" and "switch" need a word to them (switch: the customer chose another technician).
+    if (decision !== 'cancel' && result.technicianId && this.notificationsService) {
       void this.notificationsService.createNotification({
         userId: result.technicianId,
-        title: 'Khách đồng ý đợi',
-        message: `Khách của đơn #${result.code} đồng ý đợi thêm. Hãy tới đúng giờ bạn đã báo.`,
-        type: 'DELAY_DECISION_WAIT',
+        ...(decision === 'wait'
+          ? { title: 'Khách đồng ý đợi', message: `Khách của đơn #${result.code} đồng ý đợi thêm. Hãy tới đúng giờ bạn đã báo.`, type: 'DELAY_DECISION_WAIT' }
+          : { title: 'Khách chọn thợ khác', message: `Khách của đơn #${result.code} đã chọn thợ khác vì bạn báo trễ. Đơn này không còn thuộc bạn.`, type: 'DELAY_DECISION_SWITCH' }),
         referenceId: orderId,
         referenceType: 'SERVICE_ORDER',
       });
@@ -1402,7 +1478,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
-  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean }, actor: { id: string; role: string }, file?: EvidenceFile): Promise<RepairEvidence> {
+  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean }, actor: { id: string; role: string }, file?: EvidenceFile, faceReview?: CheckinFaceOutcome): Promise<RepairEvidence> {
     this.evidenceStorage.validate(file);
     if (body.deferAutoStart === true && body.type !== EvidenceType.BEFORE) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'deferAutoStart is only supported for BEFORE evidence');
     if (body.capturedAt && new Date(body.capturedAt) > new Date()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence timestamp cannot be in the future');
@@ -1426,6 +1502,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (body.type === EvidenceType.BEFORE && !await manager.findOneBy(RepairEvidence, { serviceOrderId: orderId, uploaderId: actor.id, type: EvidenceType.CHECKIN_FACE })) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chụp ảnh khuôn mặt check-in trước khi chụp ảnh máy');
       }
+      if (body.type === EvidenceType.BEFORE) await assertCheckinFaceCleared(manager, orderId, actor.id);
       const count = await manager.count(RepairEvidence, { where: { serviceOrderId: orderId, type: body.type } });
       if (count >= max) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence limit exceeded');
     };
@@ -1444,9 +1521,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         // The check-in face is shown once for a visit; each device still gets its own photos.
         if (body.type === EvidenceType.CHECKIN_FACE) {
           const order = await manager.findOneByOrFail(ServiceOrder, { id: orderId });
+          const targets = [{ orderId, evidenceId: row.id }];
           for (const sibling of await this.visitSiblingOrders(manager, order, actor.id, ServiceOrderStatus.EN_ROUTE)) {
-            await manager.save(RepairEvidence, manager.create(RepairEvidence, { ...evidence, serviceOrderId: sibling.id }));
+            const copy = await manager.save(RepairEvidence, manager.create(RepairEvidence, { ...evidence, serviceOrderId: sibling.id }));
+            targets.push({ orderId: sibling.id, evidenceId: copy.id });
           }
+          // One outcome per order of the visit, written with the evidence so the face never exists without it.
+          if (faceReview) await recordCheckinFaceOutcome(manager, actor.id, faceReview, targets);
         }
         return row;
       });
@@ -1555,14 +1636,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       where: { serviceOrderId: orderId },
       order: { expiresAt: 'ASC' },
     });
-    const itemIds = coverages.map(c => c.invoiceItemId).filter((id): id is string => !!id);
-    const items = itemIds.length ? await this.dataSource.manager.findBy(InvoiceItem, { id: In(itemIds) }) : [];
-    const byId = new Map(items.map(item => [item.id, item]));
-    const now = new Date();
-    return coverages.map(coverage => {
-      const item = coverage.invoiceItemId ? byId.get(coverage.invoiceItemId) : undefined;
-      return { ...coverage, status: effectiveWarrantyStatus(coverage, now), itemType: item?.type ?? null, itemDescription: item?.description ?? null };
-    });
+    return presentCoverages(this.dataSource.manager, coverages);
   }
 
   // ── Spec v1.2: Cash Settlement & Commission Tracking ──
@@ -1700,6 +1774,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     });
     if (!cancellation) {
       throw new BusinessException(ErrorCodes.NOT_FOUND, 'Cancellation not found');
+    }
+    // BRX-034: Priority Boost chỉ dành cho lần khách huỷ sau khi thợ đã check-in (đơn đang UNDER_REPAIR),
+    // và chỉ cấp một lần; thợ tự huỷ hay quản lý huỷ thì không có Boost.
+    if (body.grantPriorityBoost) {
+      if (!isPriorityBoostEligible(cancellation)) {
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chỉ cấp Boost khi khách huỷ sau khi thợ đã đến và check-in.');
+      }
+      if (cancellation.reviewedByUserId) {
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lượt huỷ này đã được xử lý.');
+      }
     }
 
     cancellation.reviewedByUserId = actor.id;
@@ -1893,6 +1977,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       if (nextStatus === ServiceOrderStatus.UNDER_REPAIR) {
+        await assertCheckinFaceCleared(manager, orderId, actor.id);
         const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
         if (!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: orderId, technicianId: actor.id, result: CheckInResult.VALID })) throw new BusinessException(ErrorCodes.CHECKIN_OUT_OF_GEOFENCE, 'Valid arrival required');
         const required = await this.configService.getInt('evidence.before.min_count', 1);
@@ -1911,6 +1996,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     await assertNoOnsiteInterruption(manager, order.id);
     if (!ServiceOrderStateMachine.canTransition(order.status, next)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Illegal order transition');
     const previous = order.status;
+    // For W3, close/cancel released cohorts before the database validates order cancellation.
+    // Everything stays in the same transaction, including rollback if any W3 stock is still owed.
+    const [w3Cohort] = next === ServiceOrderStatus.CANCELLED && cause !== 'repair_failure'
+      ? await manager.query('SELECT EXISTS(SELECT 1 FROM warehouse_delivery_cohorts WHERE service_order_id=$1) AS present', [order.id])
+      : [];
+    const precloseW3 = w3Cohort?.present === true;
+    if (precloseW3) await closeOrderPartRequests(manager, order.id, true);
     const now = new Date();
     await manager.update(ServiceOrder, order.id, { status: next, ...(next === ServiceOrderStatus.UNDER_REPAIR ? { startedAt: now } : {}), ...(next === ServiceOrderStatus.COMPLETED ? { completedAt: now } : {}), ...(next === ServiceOrderStatus.CANCELLED ? { cancelledAt: now } : {}) });
     await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: previous, toStatus: next, actorUserId: actor.id, actorRole: actor.role, reason });
@@ -1918,7 +2010,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // A failed repair ends the work, not physical custody. The caller releases
     // unreceived outgoing requests separately; every received request stays open
     // for the warehouse, including stock held by a previous technician.
-    if (cause !== 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await closeOrderPartRequests(manager, order.id, next === ServiceOrderStatus.CANCELLED);
+    if (!precloseW3 && cause !== 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await closeOrderPartRequests(manager, order.id, next === ServiceOrderStatus.CANCELLED);
     if (next === ServiceOrderStatus.CANCELLED && cause !== 'repair_failure') {
       // #27: nothing is paid on a cancelled order; open attempts on its invoice are closed.
       await manager.createQueryBuilder().update(Payment)
@@ -2108,16 +2200,34 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
 
     const partsTotal = fixHomePartsTotal + technicianPartsTotal;
-    const shippingFee = additionalCosts.reduce((sum, cost) => sum + (
+    const shippingShipments = requests.some(r => r.fulfillmentMethod === 'delivery')
+      ? (await manager.query('SELECT w3_invoice_shipping_source($1) AS shipments', [orderId]))[0]?.shipments ?? null
+      : null;
+    const shippingFee = shippingShipments ? shippingShipments.reduce((sum: number, line: { shippingFee: number }) => sum + line.shippingFee, 0) : additionalCosts.reduce((sum, cost) => sum + (
       requests.some(r => r.additionalCostId === cost.id && r.receivedAt && r.fulfillmentMethod === 'delivery' && ['received', 'completed'].includes(r.status))
         ? Number(cost.shippingFee || 0) : 0), 0);
-    const grandTotal = laborTotal + partsTotal + technicianPartWarrantyFeeTotal + shippingFee;
 
     // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
     const commissionBase = 'LABOR';
-    const commissionRateSnapshot = (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
+    const [w3Commission] = shippingShipments
+      ? await manager.query('SELECT labor_total,rate_bps,commission_amount FROM w3_invoice_commission_source($1)', [orderId])
+      : [];
+    if (shippingShipments && (!w3Commission || Number(w3Commission.labor_total) !== laborTotal))
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Tiền công không khớp bản chụp hoa hồng đã xác nhận.');
+    const commissionRateSnapshot = shippingShipments
+      ? Number(w3Commission.rate_bps) / 10000
+      : (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
     if (commissionRateSnapshot < 0 || commissionRateSnapshot > 1) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid commission configuration');
-    const commissionAmount = Math.round(laborTotal * commissionRateSnapshot);
+    const commissionAmount = shippingShipments ? Number(w3Commission.commission_amount) : Math.round(laborTotal * commissionRateSnapshot);
+
+    const shippingPolicyVersion = shippingShipments ? 'W3_70_30_V1' as const : 'LEGACY_100_0' as const;
+    const financial = shippingShipments ? null : computeInvoiceFinancialComponents({ policyVersion: shippingPolicyVersion,
+      laborTotal, commissionAmount, fixHomePartsTotal, technicianPartsTotal,
+      technicianPartWarrantyFeeTotal, shippingFee, knownLaborDeductions: 0 });
+    const customerShippingShare = shippingShipments ? shippingShipments.reduce((sum: number, line: { customerShippingShare: number }) => sum + line.customerShippingShare, 0) : financial!.customerShippingShare;
+    const technicianShippingShare = shippingFee - customerShippingShare;
+    if (laborTotal - commissionAmount - technicianShippingShare < 0) throw new BusinessException(ErrorCodes.CONFLICT, 'Tiền công không đủ chi trả phí giao đã chốt.');
+    const grandTotal = laborTotal + partsTotal + technicianPartWarrantyFeeTotal + customerShippingShare;
 
     // Create invoice
     const invoice = manager.create(Invoice, {
@@ -2128,6 +2238,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       technicianPartsTotal,
       technicianPartWarrantyFeeTotal,
       shippingFee,
+      shippingPolicyVersion,
+      customerShippingShare,
+      technicianShippingShare,
+      shippingShipments,
       grandTotal,
       commissionBase,
       commissionRateSnapshot,
@@ -2135,6 +2249,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       paymentStatus: PaymentStatus.UNPAID,
       issuedAt: new Date(),
     });
+    if (shippingShipments) readInvoiceFinancialSnapshot(invoice, shippingShipments);
     const savedInvoice = await manager.save(Invoice, invoice);
 
     // Create invoice items
@@ -2162,4 +2277,87 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
+}
+
+/** What presentOrder() and presentOrders() read about one order; the view below is built from it alone. */
+interface OrderViewParts {
+  booking: Booking;
+  stop: Awaited<ReturnType<typeof verifiedOnsiteInterruption>>;
+  finance: Awaited<ReturnType<typeof loadOnsiteStopFinance>>;
+  assignment: TechnicianAssignment | null;
+  technician: User | null;
+  customer: User | null;
+  quotation: Quotation | null;
+  history: OrderStatusHistory[];
+  bookingMedia: BookingMedia[];
+  departEarlyMinutes: number;
+  customerConfirmed: boolean;
+  arrivalVerified: boolean;
+  /** The technician's check-in face outcome, when the review rule recorded one; null for older orders. */
+  checkinFaceReview: CheckinFaceReviewView;
+  beforeEvidenceCount: number;
+  afterEvidenceCount: number;
+}
+
+/**
+ * The status history in the order it happened. Two steps written in one transaction share the same
+ * time (a technician withdraws, then the order is cancelled), and the database returns ties in any
+ * order: the step that led to the order's current status goes last, the others keep their order.
+ */
+export function orderTimeline(order: Pick<ServiceOrder, 'status'>, history: OrderStatusHistory[]) {
+  return [...history]
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()
+      || Number(a.toStatus === order.status) - Number(b.toStatus === order.status))
+    .map(h => ({ status: h.toStatus, title: h.reason, timestamp: h.createdAt.toISOString(), actor: h.actorRole }));
+}
+
+/** The order as the apps read it, one shape for the detail and for every list. */
+function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
+  const { booking, stop, finance, assignment, technician, customer } = parts;
+  if (!assignment) {
+    order.technicianLastLat = null;
+    order.technicianLastLng = null;
+    order.technicianLocationUpdatedAt = null;
+  }
+  return Object.assign(order, {
+    bookingMedia: parts.bookingMedia.map(toBookingMediaResponse),
+    // PO 31/10/2026: what the customer needs to answer a delay notice; the raw columns below name another order and a manager's case, so they never leave.
+    delayNotice: delayNoticeView(order),
+    delayCurrentOrderId: null, delaySupportCaseId: null,
+    ...(finance ? { failedWorkFinance: finance.customer } : {}),
+    ...(stop?.workStopped ? { workStopped: true, assignmentReleased: true, operationalDisposition: 'STOPPED', oldObligationsReviewRequired: true } : {}),
+    serviceName: booking.serviceNameSnapshot || '', addressSummary: booking.addressTextSnapshot || '',
+    pricingMode: booking.pricingModeSnapshot,
+    fixedUnitPrice: booking.fixedUnitPriceSnapshot ? Number(booking.fixedUnitPriceSnapshot) : null,
+    quantity: booking.quantity || 1,
+    scopeDescription: booking.scopeSnapshot || '',
+    bookingDescription: booking.description || '',
+    // One device of a visit is paid, moved and cancelled with the visit (PO 21/10/2026).
+    visitGroupId: booking.visitGroupId ?? null,
+    customerNote: booking.customerNote ?? null,
+    bookingMode: booking.bookingMode ?? 'scheduled',
+    slot: booking.slot ?? null,
+    departAvailableAt: booking.preferredStartAt
+      ? new Date(booking.preferredStartAt.getTime() - parts.departEarlyMinutes * 60_000).toISOString()
+      : null,
+    customerName: customer?.fullName || '', customerPhone: customer?.phoneNumber || '',
+    technician: technician ? { id: technician.id, fullName: technician.fullName, phoneNumber: technician.phoneNumber } : undefined,
+    destination: booking.latitudeSnapshot != null && booking.longitudeSnapshot != null
+      ? { lat: Number(booking.latitudeSnapshot), lng: Number(booking.longitudeSnapshot) }
+      : null,
+    technicianLocation: order.technicianLastLat != null && order.technicianLastLng != null
+      ? { lat: Number(order.technicianLastLat), lng: Number(order.technicianLastLng), updatedAt: order.technicianLocationUpdatedAt?.toISOString() ?? null }
+      : null,
+    quotation: parts.quotation, customerConfirmed: parts.customerConfirmed,
+    arrivalVerified: parts.arrivalVerified,
+    checkinFaceReview: parts.checkinFaceReview,
+    beforeEvidenceCount: parts.beforeEvidenceCount,
+    afterEvidenceCount: parts.afterEvidenceCount,
+    timeline: orderTimeline(order, parts.history),
+  });
+}
+
+/** BRX-034: Priority Boost chỉ khi khách huỷ sau khi thợ đã đến và check-in (đơn đã sang UNDER_REPAIR). */
+export function isPriorityBoostEligible(cancellation: Pick<Cancellation, 'actor' | 'stateAtCancel'>): boolean {
+  return cancellation.actor === CancelActor.CUSTOMER && cancellation.stateAtCancel === ServiceOrderStatus.UNDER_REPAIR;
 }

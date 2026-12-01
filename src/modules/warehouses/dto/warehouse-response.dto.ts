@@ -11,6 +11,12 @@ export class WarehouseResponseDto {
   @ApiPropertyOptional({ nullable: true })
   address: string | null;
 
+  @ApiPropertyOptional({ nullable: true })
+  latitude: number | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  longitude: number | null;
+
   @ApiProperty({ enum: WarehouseStatus })
   status: WarehouseStatus;
 
@@ -57,4 +63,8 @@ export class StockMovementResponseDto {
 
   @ApiProperty({ format: 'date-time' })
   createdAt: Date;
+
+  /** Set for part request movements (reserve, release, issue, return); null for manual stock changes. */
+  @ApiProperty({ format: 'uuid', nullable: true, required: false })
+  partRequestId?: string | null;
 }

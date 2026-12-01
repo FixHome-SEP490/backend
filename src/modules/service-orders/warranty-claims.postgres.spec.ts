@@ -155,7 +155,7 @@ describe.skipIf(process.env.WARRANTY_CLAIMS_ISOLATED_PG !== '1')('warranty claim
       serviceOrderId: order.id, expiresAt: new Date(Date.now() + 86400000), status: WarrantyStatus.ACTIVE,
     })));
     const dto = (index = 0): CreateWarrantyClaimDto => ({ warrantyCoverageId: coverages[index].id,
-      description: 'Thiết bị lại gặp lỗi sau khi sửa chữa' });
+      description: 'Thiết bị lại gặp lỗi sau khi sửa chữa', preferredDate: '2030-01-01', preferredSlot: 'morning' });
     return { customer, technicianId, order, coverages, dto };
   }
 
@@ -281,7 +281,7 @@ describe.skipIf(process.env.WARRANTY_CLAIMS_ISOLATED_PG !== '1')('warranty claim
     await observer.getRepository(WarrantyCoverage).update(f.coverages[0].id, {
       status: WarrantyStatus.ACTIVE, expiresAt: new Date(Date.now() - 86400000),
     });
-    await expect(services[0].create(f.order.id, f.dto(), f.customer)).resolves.toMatchObject({ submittedAfterExpiry: true });
-    expect(await counts(f.order.id)).toEqual({ claims: 1, notices: 1 });
+    await expect(services[0].create(f.order.id, f.dto(), f.customer)).rejects.toMatchObject({ status: 422 });
+    expect(await counts(f.order.id)).toEqual({ claims: 0, notices: 0 });
   });
 });

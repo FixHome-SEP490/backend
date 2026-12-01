@@ -1,14 +1,20 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { CostItemType } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
+import { PartRequest } from '../part-requests/entities/part-request.entity';
+import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
+import { Invoice } from './entities/invoice.entity';
+import { InvoiceItem } from './entities/invoice-item.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { toClaimView, toVisitView } from './warranty-claim.mapper';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -19,6 +25,8 @@ export class WarrantyClaimReadService {
     @InjectRepository(User) private readonly userRepo: Repository<User>,
     @InjectRepository(WarrantyCoverage) private readonly coverageRepo: Repository<WarrantyCoverage>,
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
+    @InjectRepository(InvoiceItem) private readonly invoiceItemRepo: Repository<InvoiceItem>,
+    @Optional() private readonly proof?: WarrantyVisitProofService,
   ) {}
 
   async toStaffViews(claims: WarrantyClaim[]): Promise<StaffWarrantyClaimDto[]> {
@@ -38,10 +46,24 @@ export class WarrantyClaimReadService {
     const coverages = await this.coverageRepo.find({
       where: { id: In(unique(claims.map((c) => c.warrantyCoverageId))) },
     });
+    const itemIds = unique(coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id));
+    const items = itemIds.length ? await this.invoiceItemRepo.find({ where: { id: In(itemIds) } }) : [];
+    const itemName = new Map(items.map((item) => [item.id, item.description]));
     const visits = await this.visitRepo.find({
       where: { warrantyClaimId: In(claims.map((c) => c.id)) },
       order: { createdAt: 'DESC' },
     });
+
+    // Part lines of each order's invoice (the technician names the faulty ones) and the free warranty part, if any.
+    const manager = this.orderRepo.manager;
+    const invoices = await manager.find(Invoice, { where: { serviceOrderId: In(orders.map((o) => o.id)) } });
+    const partLines = invoices.length
+      ? await this.invoiceItemRepo.find({ where: { invoiceId: In(invoices.map((i) => i.id)), type: CostItemType.PARTS_EQUIPMENT } })
+      : [];
+    const orderOfInvoice = new Map(invoices.map((i) => [i.id, i.serviceOrderId]));
+    const requests = await manager.find(PartRequest, { where: { warrantyClaimId: In(claims.map((c) => c.id)) } });
+    const requestByClaim = new Map(requests.map((r) => [r.warrantyClaimId as string, r]));
+    const requestItems = requests.length ? await manager.find(PartRequestItem, { where: { partRequestId: In(requests.map((r) => r.id)) } }) : [];
 
     const orderById = new Map(orders.map((o) => [o.id, o]));
     const bookingById = new Map(bookings.map((b) => [b.id, b]));
@@ -51,6 +73,10 @@ export class WarrantyClaimReadService {
     for (const visit of visits) {
       if (!latestVisit.has(visit.warrantyClaimId)) latestVisit.set(visit.warrantyClaimId, visit);
     }
+    const visitMap = new Map([...latestVisit.values()].map((v) => [v.id, v]));
+    const proofByVisit = this.proof && visitMap.size
+      ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
+      : new Map();
 
     return claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
@@ -63,19 +89,41 @@ export class WarrantyClaimReadService {
         order: {
           id: claim.serviceOrderId,
           code: order?.code ?? '',
+          bookingId: order?.bookingId ?? '',
           serviceName: booking?.serviceNameSnapshot ?? '',
           addressSummary: booking?.addressTextSnapshot ?? '',
           customerName: customer?.fullName ?? '',
           customerPhone: customer?.phoneNumber ?? '',
+          partLines: partLines
+            .filter((line) => orderOfInvoice.get(line.invoiceId) === claim.serviceOrderId)
+            .map((line) => ({ id: line.id, name: line.description, quantity: line.quantity, partSource: line.partSource ?? null })),
         },
         coverage: coverage
           ? {
               id: coverage.id,
-              itemDescription: coverage.note || 'Bảo hành dịch vụ',
+              // What the customer is covered for: the invoice line, else the note, else a generic name.
+              itemDescription: itemName.get(coverage.invoiceItemId ?? '') || coverage.note || 'Bảo hành dịch vụ',
               expiresAt: coverage.expiresAt,
             }
           : null,
-        visit: visit ? toVisitView(visit) : null,
+        visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
+        declineReview: claim.declineReview ?? null,
+        declineReasonCode: claim.declineReasonCode ?? null,
+        outcomeCode: claim.outcomeCode ?? null,
+        refundAmount: claim.refundAmount ?? null,
+        noShowFlaggedAt: claim.noShowFlaggedAt ?? null,
+        autoApproved: claim.finalResult === 'covered_workmanship' && !!claim.reviewedAt && !claim.reviewedByManagerId,
+        partRequest: requestByClaim.has(claim.id)
+          ? (() => {
+              const r = requestByClaim.get(claim.id) as PartRequest;
+              return {
+                id: r.id, status: r.status, faultyReturnDueAt: r.faultyReturnDueAt ?? null, faultyReturnedAt: r.faultyReturnedAt ?? null,
+                faultyReturnChargedAt: r.faultyReturnChargedAt ?? null, faultyInspectionResult: r.faultyInspectionResult ?? null,
+                chargeTechnician: r.chargeTechnician,
+                items: requestItems.filter((i) => i.partRequestId === r.id).map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, usageStatus: i.usageStatus, faultyStatus: i.faultyStatus ?? null, faultyReceivedQty: i.faultyReceivedQty ?? 0 })),
+              };
+            })()
+          : null,
       };
     });
   }

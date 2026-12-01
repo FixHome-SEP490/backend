@@ -1,9 +1,15 @@
-import { WarrantyClaimViewDto, WarrantyVisitViewDto } from './dto/warranty-claim.dto';
+import { WarrantyClaimStatus } from '../../shared/enums';
+import {
+  WarrantyClaimViewDto,
+  WarrantyCustomerProofDto,
+  WarrantyVisitProofDto,
+  WarrantyVisitViewDto,
+} from './dto/warranty-claim.dto';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 
 /** Actor-safe claim view: only id and name of the technician, never contact or account data. */
-export function toClaimView(claim: WarrantyClaim): WarrantyClaimViewDto {
+export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date | null): WarrantyClaimViewDto {
   return {
     id: claim.id,
     serviceOrderId: claim.serviceOrderId,
@@ -20,10 +26,49 @@ export function toClaimView(claim: WarrantyClaim): WarrantyClaimViewDto {
     technician: claim.technician
       ? { id: claim.technician.id, fullName: claim.technician.fullName }
       : null,
+    preferredDate: claim.preferredDate ? String(claim.preferredDate).slice(0, 10) : null,
+    preferredSlot: claim.preferredSlot ?? null,
+    rescheduleCount: claim.customerRescheduleCount ?? 0,
+    ...(inspectionScheduledAt !== undefined ? { inspectionScheduledAt } : {}),
   };
 }
 
-export function toVisitView(visit: WarrantyVisit): WarrantyVisitViewDto {
+// Claim states after the service manager approved or closed it: only then does the customer read the inspection.
+const DECIDED = new Set<string>([
+  WarrantyClaimStatus.IN_PROGRESS, WarrantyClaimStatus.AWAITING_CUSTOMER, WarrantyClaimStatus.DISPUTED,
+  WarrantyClaimStatus.RESOLVED, WarrantyClaimStatus.REJECTED,
+]);
+
+/**
+ * The customer's view: the claim, immediate field-proof timeline/photos when available,
+ * and, once decided, the approved result with the technician's findings and the outcome.
+ */
+export function toCustomerClaimView(
+  claim: WarrantyClaim,
+  visit?: WarrantyVisit | null,
+  proof?: WarrantyCustomerProofDto | null,
+): WarrantyClaimViewDto {
+  const view = { ...toClaimView(claim, visit ? visit.scheduledAt ?? null : null), visitCheckedInAt: visit?.checkedInAt ?? null };
+  const withProof = proof !== undefined ? { ...view, proof } : view;
+  if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return withProof;
+  return {
+    ...withProof,
+    inspection: {
+      result: claim.finalResult,
+      reasonCode: claim.finalReasonCode ?? null,
+      findings: visit.findings ?? null,
+      evidenceRefs: visit.evidenceRefs ?? null,
+      reServiceNotes: visit.reServiceNotes ?? null,
+      reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
+      checkedInAt: visit.checkedInAt ?? null,
+      completedAt: visit.completedAt ?? null,
+    },
+    outcomeCode: claim.outcomeCode ?? null,
+    refundAmount: claim.refundAmount ?? null,
+  };
+}
+
+export function toVisitView(visit: WarrantyVisit, proof?: WarrantyVisitProofDto | null): WarrantyVisitViewDto {
   return {
     id: visit.id,
     status: visit.status,
@@ -33,8 +78,11 @@ export function toVisitView(visit: WarrantyVisit): WarrantyVisitViewDto {
     notCoveredReasonCode: visit.notCoveredReasonCode ?? null,
     findings: visit.findings ?? null,
     evidenceRefs: visit.evidenceRefs ?? null,
+    faultyInvoiceItemIds: visit.faultyInvoiceItemIds ?? null,
+    faultyQuantities: visit.faultyQuantities ?? null,
     reServiceNotes: visit.reServiceNotes ?? null,
     reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
     completedAt: visit.completedAt ?? null,
+    ...(proof !== undefined ? { proof } : {}),
   };
 }

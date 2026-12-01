@@ -4,6 +4,11 @@ import { BaseEntity } from '../../../database/base.entity';
 import { WarrantyInspectionResult, WarrantyVisitStatus } from '../../../shared/enums';
 import { WarrantyClaim } from './warranty-claim.entity';
 
+const nullableNumberTransformer = {
+  to: (v?: number | null) => v,
+  from: (v?: string | number | null) => (v == null ? null : Number(v)),
+};
+
 @Entity('warranty_visits')
 @Index('idx_warranty_visits_claim_status', ['warrantyClaimId', 'status'])
 export class WarrantyVisit extends BaseEntity {
@@ -55,6 +60,14 @@ export class WarrantyVisit extends BaseEntity {
   @Column({ name: 'evidence_refs', type: 'jsonb', nullable: true })
   evidenceRefs: string[] | null;
 
+  /** Invoice lines of the original job the technician says are faulty (part fault only). */
+  @Column({ name: 'faulty_invoice_item_ids', type: 'jsonb', nullable: true })
+  faultyInvoiceItemIds: string[] | null;
+
+  /** How many of each faulty line are faulty (line id → count); null means the whole line. */
+  @Column({ name: 'faulty_quantities', type: 'jsonb', nullable: true })
+  faultyQuantities: Record<string, number> | null;
+
   @Column({ name: 're_service_notes', type: 'text', nullable: true })
   reServiceNotes: string | null;
 
@@ -63,4 +76,34 @@ export class WarrantyVisit extends BaseEntity {
 
   @Column({ name: 'completed_at', type: 'timestamptz', nullable: true })
   completedAt: Date | null;
+
+  @Column({ name: 'proof_required', type: 'boolean', default: false })
+  proofRequired: boolean;
+
+  @Column({ name: 'en_route_at', type: 'timestamptz', nullable: true })
+  enRouteAt: Date | null;
+
+  @Column({ name: 'last_lat', type: 'decimal', precision: 10, scale: 7, nullable: true, transformer: nullableNumberTransformer })
+  lastLat: number | null;
+
+  @Column({ name: 'last_lng', type: 'decimal', precision: 10, scale: 7, nullable: true, transformer: nullableNumberTransformer })
+  lastLng: number | null;
+
+  @Column({ name: 'location_updated_at', type: 'timestamptz', nullable: true })
+  locationUpdatedAt: Date | null;
+
+  @Column({ name: 'arrival_verified_at', type: 'timestamptz', nullable: true })
+  arrivalVerifiedAt: Date | null;
+
+  @Column({ name: 'face_cleared_at', type: 'timestamptz', nullable: true })
+  faceClearedAt: Date | null;
+
+  @Column({ name: 'complete_lat', type: 'decimal', precision: 10, scale: 7, nullable: true, transformer: nullableNumberTransformer })
+  completeLat: number | null;
+
+  @Column({ name: 'complete_lng', type: 'decimal', precision: 10, scale: 7, nullable: true, transformer: nullableNumberTransformer })
+  completeLng: number | null;
+
+  @Column({ name: 'complete_distance_meters', type: 'decimal', precision: 10, scale: 2, nullable: true, transformer: nullableNumberTransformer })
+  completeDistanceMeters: number | null;
 }

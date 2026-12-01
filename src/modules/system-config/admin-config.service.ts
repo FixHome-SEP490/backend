@@ -1,9 +1,16 @@
 // src/modules/system-config/admin-config.service.ts
 import {
   BadRequestException,
+  ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { User } from '../users/entities/user.entity';
+import { AccountStatus, Role } from '../../shared/enums';
+import { parseW3ShippingCap, W3_SHIPPING_CAP_KEY, W3_SHIPPING_CAP_MAX } from './w3-shipping-safety-cap';
 import { BusinessConfigService } from './business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { SystemConfig } from './entities/system-config.entity';
@@ -41,7 +48,7 @@ export interface ConfigKeyMeta {
  * Enumerates the allowed range so Admin cannot submit arbitrary JSON.
  */
 interface KeyValidationRule {
-  type: 'int' | 'bigint' | 'string' | 'enum' | 'boolean';
+  type: 'int' | 'bigint' | 'string' | 'enum' | 'boolean' | 'phone';
   /** Allowed enum values (for type=enum). */
   enumValues?: string[];
   /** Inclusive min (for int/bigint). */
@@ -53,6 +60,7 @@ interface KeyValidationRule {
 }
 
 const KEY_VALIDATION: Record<string, KeyValidationRule> = {
+  [W3_SHIPPING_CAP_KEY]: { type: 'int', min: 0, max: W3_SHIPPING_CAP_MAX },
   'matching.max_shortlist':              { type: 'int', min: 1, max: 2 },
   // matching.mode was SIMULTANEOUS (stale). v1.4 canonical is SEQUENTIAL.
   // Corrected in seed. No runtime consumer currently reads this key; sequential
@@ -85,6 +93,17 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'ai.rate_limit_per_user_per_hour':    { type: 'int', min: 1, max: 1000 },
   'payment.mode':                       { type: 'enum', enumValues: ['DEMO', 'LIVE'] },
   'wallet.minimum_balance':             { type: 'bigint', min: 0, max: 100000000 },
+  'warranty.tech_response_hours':       { type: 'int', min: 1, max: 720 },
+  'warranty.inspection_hours':          { type: 'int', min: 1, max: 720 },
+  'warranty.customer_response_hours':   { type: 'int', min: 1, max: 720 },
+  'warranty.faulty_return_days':        { type: 'int', min: 1, max: 60 },
+  'warranty.faulty_return_reminder_hours': { type: 'int', min: 1, max: 240 },
+  'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
+  'office.support_phone':               { type: 'phone' },
+  'support.hotline':                    { type: 'phone' },
+  'office.max_missed_visits':           { type: 'int', min: 1, max: 5 },
+  'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
+  'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
 };
 
 /**
@@ -103,6 +122,11 @@ const KEY_EFFECT: Record<
   string,
   { status: ConfigEffectStatus; evidence: string | null }
 > = {
+  [W3_SHIPPING_CAP_KEY]: { status: 'ACTIVE', evidence: null },
+  'office.support_phone': { status: 'ACTIVE', evidence: null },
+  'office.max_missed_visits': { status: 'ACTIVE', evidence: null },
+  'office.visit_days_ahead': { status: 'ACTIVE', evidence: null },
+  'office.min_notice_hours': { status: 'ACTIVE', evidence: null },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,
@@ -224,6 +248,30 @@ const KEY_EFFECT: Record<
     evidence:
       'src/modules/service-orders/labor-warranty.ts — laborWarrantyDefault() falls back to this when the technician set no labor warranty for the service nor a default; snapshotted onto service_orders.labor_warranty_days at assignment.',
   },
+  'warranty.tech_response_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepUnresponded and sweepUnassigned.',
+  },
+  'warranty.faulty_return_days': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-cost.service.ts: startReturnClock; warranty-sweep.service.ts: sweepFaultyReturn.',
+  },
+  'warranty.faulty_return_reminder_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepFaultyReturn.',
+  },
+  'warranty.inspection_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepNoShow.',
+  },
+  'warranty.customer_response_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepCustomerSilent.',
+  },
+  'reputation.warranty_violation_points': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/reputation/reputation.service.ts: penalizeWarranty.',
+  },
   'warranty.max_days': {
     status: 'ACTIVE',
     evidence:
@@ -260,6 +308,7 @@ export class AdminConfigService {
   constructor(
     private readonly configService: BusinessConfigService,
     private readonly auditLogService: AuditLogService,
+    private readonly source: DataSource,
   ) {}
 
   /** Return all config keys with effect metadata. */
@@ -294,6 +343,7 @@ export class AdminConfigService {
     actorUserId: string,
     actorRole: string,
   ): Promise<ConfigKeyMeta> {
+    if (key === W3_SHIPPING_CAP_KEY) return this.updateShippingCap(value, actorUserId, actorRole);
     // Ensure key exists
     const all = await this.configService.getAll();
     const current = all.find((c) => c.key === key);
@@ -303,6 +353,7 @@ export class AdminConfigService {
 
     // Per-key typed validation
     this.validateValue(key, value, current.valueType);
+    this.validateWarrantyPair(key, value, all);
 
     const before = { key, value: current.value };
 
@@ -319,6 +370,47 @@ export class AdminConfigService {
     });
 
     return this.toMeta(saved);
+  }
+
+  /** W3 safety control: fresh authorization, locked before-value and strict atomic audit.
+   * Last serialized Admin write wins; each receipt records its actual predecessor. */
+  private async updateShippingCap(value: string, actorUserId: string, actorRole: string): Promise<ConfigKeyMeta> {
+    if (actorRole !== Role.ADMIN) throw new ForbiddenException();
+    if (parseW3ShippingCap(value, 'int') === null)
+      throw new BadRequestException('Giới hạn phí giao phải là số nguyên từ 0 đến 100.000.000 ₫.');
+    try {
+      const saved = await this.source.transaction('READ COMMITTED', async (manager) => {
+        const user = await manager.findOne(User, {
+          where: { id: actorUserId },
+          lock: { mode: 'pessimistic_read' },
+        });
+        if (!user || user.role !== Role.ADMIN || !user.isActive || user.status !== AccountStatus.ACTIVE)
+          throw new ForbiddenException();
+        const grants = await manager.query(`SELECT rp.role_id, rp.permission_id FROM role_permissions rp
+          INNER JOIN roles r ON r.id=rp.role_id INNER JOIN permissions p ON p.id=rp.permission_id
+          WHERE r.code=$1 AND p.code=$2 FOR SHARE OF rp,r,p`, [Role.ADMIN, 'config:update']);
+        if (grants.length !== 1) throw new ForbiddenException();
+        const current = await manager.findOne(SystemConfig, {
+          where: { key: W3_SHIPPING_CAP_KEY }, lock: { mode: 'pessimistic_write' },
+        });
+        if (!current) throw new NotFoundException('Chưa có cấu hình giới hạn phí giao.');
+        const before = { key: current.key, value: current.value };
+        current.value = value;
+        current.valueType = 'int';
+        current.updatedByUserId = actorUserId;
+        const result = await manager.save(SystemConfig, current);
+        await this.auditLogService.logWithManagerStrict(manager, {
+          actorUserId, actorRole, action: 'CONFIG_UPDATE', resourceType: 'system_config',
+          resourceId: current.key, before, after: { key: current.key, value },
+        });
+        return result;
+      });
+      this.configService.invalidateCache();
+      return this.toMeta(saved);
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException('Chưa thể lưu giới hạn phí giao. Vui lòng thử lại.');
+    }
   }
 
   private toMeta(config: SystemConfig): ConfigKeyMeta {
@@ -356,6 +448,21 @@ export class AdminConfigService {
     }
 
     this.validateByType(key, value, rule.type, rule);
+  }
+
+  /** Bảo hành mặc định không được vượt bảo hành tối đa (và ngược lại). */
+  private validateWarrantyPair(key: string, value: string, all: Array<{ key: string; value: string }>): void {
+    if (key !== 'warranty.default_days' && key !== 'warranty.max_days') return;
+    const other = (k: string) => Number(all.find((c) => c.key === k)?.value);
+    const defaultDays = key === 'warranty.default_days' ? Number(value) : other('warranty.default_days');
+    const maxDays = key === 'warranty.max_days' ? Number(value) : other('warranty.max_days');
+    if (Number.isFinite(defaultDays) && Number.isFinite(maxDays) && defaultDays > maxDays) {
+      throw new BadRequestException(
+        key === 'warranty.default_days'
+          ? `Thời hạn bảo hành mặc định không được vượt thời hạn tối đa (${maxDays} ngày).`
+          : `Thời hạn bảo hành tối đa không được nhỏ hơn thời hạn mặc định (${defaultDays} ngày).`,
+      );
+    }
   }
 
   private validateByType(
@@ -417,6 +524,14 @@ export class AdminConfigService {
           throw new BadRequestException(
             `Config "${key}": value must be one of [${rule?.enumValues?.join(', ') ?? ''}], got "${value}"`,
           );
+        }
+        break;
+      }
+      case 'phone': {
+        // Để trống = không hiện số; có giá trị thì phải là số điện thoại hoặc tổng đài (VD 0901234567, +84901234567, 19001234).
+        const compact = value.trim().replace(/[\s.]/g, '');
+        if (compact !== '' && !/^(\+84|0)\d{9,10}$|^1[89]00\d{4,6}$/.test(compact)) {
+          throw new BadRequestException('Số điện thoại không hợp lệ. Ví dụ: 0901234567, +84901234567 hoặc 19001234.');
         }
         break;
       }

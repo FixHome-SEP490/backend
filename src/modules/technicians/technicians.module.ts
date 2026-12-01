@@ -16,6 +16,7 @@ import {
   TechnicianTimeOff,
 } from './entities';
 import { ServicesModule } from '../services/services.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { User } from '../users/entities/user.entity';
 import { Service } from '../services/entities/service.entity';
 import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
@@ -23,10 +24,12 @@ import { TechnicianVerification } from '../technician-verifications/entities/tec
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { CommissionDue } from '../service-orders/entities/commission-due.entity';
+import { OfficeVisit } from '../technician-office-visits/entities/office-visit.entity';
 
 @Module({
   imports: [
     ServicesModule,
+    NotificationsModule,
     TypeOrmModule.forFeature([
       TechnicianProfile,
       TechnicianSkill,
@@ -40,6 +43,7 @@ import { CommissionDue } from '../service-orders/entities/commission-due.entity'
       User,
       Service,
       TechnicianVerification,
+      OfficeVisit,
     ]),
   ],
   controllers: [TechniciansController, TechnicianOnboardingController, AdminTechniciansController],

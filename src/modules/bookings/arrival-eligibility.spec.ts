@@ -39,6 +39,7 @@ function fixture() {
       if (entity.name === 'TechnicianServiceArea') return areas;
       return [];
     }),
+    query: vi.fn().mockResolvedValue([]),
     createQueryBuilder: vi.fn((entity: { name?: string } | string) => {
       const isBusy = typeof entity === 'string';
       const qb = {

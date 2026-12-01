@@ -61,6 +61,10 @@ export class WarrantyClaim extends BaseEntity {
   @Column({ name: 'customer_responded_at', type: 'timestamptz', nullable: true })
   customerRespondedAt: Date | null;
 
+  /** What the customer wrote when disputing the result. */
+  @Column({ name: 'customer_response_note', type: 'text', nullable: true })
+  customerResponseNote: string | null;
+
   @Column({ name: 'escalated_support_case_id', type: 'uuid', nullable: true })
   escalatedSupportCaseId: string | null;
 
@@ -93,6 +97,36 @@ export class WarrantyClaim extends BaseEntity {
 
   @Column({ name: 'reviewed_at', type: 'timestamptz', nullable: true })
   reviewedAt: Date | null;
+
+  /** When the claim started waiting for the customer; the auto-close deadline counts from here. */
+  @Column({ name: 'awaiting_since', type: 'timestamptz', nullable: true })
+  awaitingSince: Date | null;
+
+  @Column({ name: 'last_reminder_at', type: 'timestamptz', nullable: true })
+  lastReminderAt: Date | null;
+
+  @Column({ name: 'no_show_flagged_at', type: 'timestamptz', nullable: true })
+  noShowFlaggedAt: Date | null;
+
+  /** A decline the manager still has to judge (pending), or has judged valid or invalid. */
+  @Column({ name: 'decline_review', type: 'varchar', length: 12, nullable: true })
+  declineReview: 'pending' | 'valid' | 'invalid' | null;
+
+  @Column({ name: 'outcome_code', type: 'varchar', length: 12, nullable: true })
+  outcomeCode: 'fixed' | 'unfixed' | 'rejected' | null;
+
+  @Column({ name: 'refund_amount', type: 'bigint', nullable: true, transformer: { to: (v: number | null) => v, from: (v: string | null) => (v == null ? null : Number(v)) } })
+  refundAmount: number | null;
+
+  /** The session the customer chose from the technician's free calendar; null on claims made before sessions existed. */
+  @Column({ name: 'preferred_date', type: 'date', nullable: true })
+  preferredDate: string | null;
+
+  @Column({ name: 'preferred_slot', type: 'varchar', length: 10, nullable: true })
+  preferredSlot: 'morning' | 'afternoon' | 'evening' | null;
+
+  @Column({ name: 'customer_reschedule_count', type: 'int', default: 0 })
+  customerRescheduleCount: number;
 
   @Column({ name: 'submitted_at', type: 'timestamptz', default: () => 'now()' })
   submittedAt: Date;

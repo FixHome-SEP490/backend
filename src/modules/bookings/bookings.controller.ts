@@ -1,5 +1,5 @@
 // src/modules/bookings/bookings.controller.ts
-import { BookingListQueryDto, MyBookingListQueryDto } from './dto/booking-list-query.dto';
+import { ActivityCountsQueryDto, BookingListQueryDto, MyBookingListQueryDto } from './dto/booking-list-query.dto';
 import {
   Controller,
   ParseUUIDPipe,
@@ -36,6 +36,7 @@ import { ReasonDto } from '../service-orders/order-command.dto';
 import { toBookingInvitationResponse, toBookingMediaResponse, toBookingResponse } from './booking-privacy.dto';
 import { BookingPrivateMediaContentService } from './booking-private-media-content.service';
 import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
+import { BookingStatus } from '../../shared/enums';
 
 @ApiTags('Bookings')
 @Controller('bookings')
@@ -75,6 +76,7 @@ export class BookingsController {
       search: query.search,
       stage: query.stage,
       excludeVisitGroups: query.excludeVisitGroups,
+      withoutOrder: query.withoutOrder,
     });
     return { data: result.data.map(toBookingResponse), meta: { total: result.total } };
   }
@@ -84,8 +86,8 @@ export class BookingsController {
   @RequirePermission('booking:read_own')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'My Activity counts: repair orders (in_progress, completed, cancelled) and booking requests (no_technician, sent, cancelled)' })
-  async activityCounts(@Req() req: { user: { id: string } }) {
-    return { data: await this.bookingsService.activityCounts(req.user.id) };
+  async activityCounts(@Req() req: { user: { id: string } }, @Query() query: ActivityCountsQueryDto) {
+    return { data: await this.bookingsService.activityCounts(req.user.id, { excludeVisitGroups: query.excludeVisitGroups }) };
   }
 
   @Get()
@@ -111,7 +113,12 @@ export class BookingsController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get booking by ID' })
   async findById(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
-    await this.bookingsService.findById(id, req.user);
+    // The first read is also the access check: nobody else's booking can trigger matching.
+    const first = await this.bookingsService.findById(id, req.user);
+    // Only a booking still matching can move on (refreshMatching returns at once otherwise), so any
+    // other booking is answered from this read. A technician's invitation preview carries no status
+    // and keeps the full path.
+    if ('status' in first && first.status !== BookingStatus.MATCHING) return { data: toBookingResponse(first) };
     await this.invitationsService.refreshMatching(id);
     const booking = await this.bookingsService.findById(id, req.user);
     return { data: toBookingResponse(booking) };

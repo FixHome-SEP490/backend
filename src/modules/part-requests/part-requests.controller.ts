@@ -28,11 +28,17 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../shared/enums';
 import { PartRequestsService } from './part-requests.service';
+import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
+import { WarehouseCommandDto, WarehouseHandoverDto } from './dto/warehouse-fulfillment.dto';
 import {
   CreatePartRequestDto,
   ReceivePartRequestDto,
   UpdateItemUsageDto,
   MarkReadyDto,
+  FaultyItemIdsDto,
+  FaultyReceiptDto,
+  FaultyResultDto,
+  FaultyReturnDto,
   MarkDeliveringDto,
   QueryPartRequestsDto,
   CancelPartRequestDto,
@@ -45,7 +51,38 @@ import {
 export class PartRequestsController {
   constructor(private readonly partRequestsService: PartRequestsService) {}
 
+  @Get('part-requests/:id/warehouse-allocation')
+  @Roles(Role.TECHNICIAN, Role.SERVICE_MANAGER, Role.ADMIN)
+  async warehouseAllocation(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.partRequestsService.warehouseAllocation(id, req.user) };
+  }
+
+  @Post('part-requests/:id/warehouse-reserve')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER, Role.ADMIN)
+  @RiskLimit('warehouse-stock')
+  async warehouseReserve(@Param('id', ParseUUIDPipe) id: string, @Body() body: WarehouseCommandDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.partRequestsService.warehouseCommand(id, 'reserve', body, req.user) };
+  }
+
+  @Post('part-requests/:id/warehouse-qr')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER)
+  @RiskLimit('warehouse-stock')
+  async warehouseQr(@Param('id', ParseUUIDPipe) id: string, @Body() body: WarehouseCommandDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.partRequestsService.warehouseCommand(id, 'qr', body, req.user) };
+  }
+
+  @Post('part-requests/:id/warehouse-handover')
+  @HttpCode(200)
+  @Roles(Role.SERVICE_MANAGER)
+  @RiskLimit('warehouse-stock')
+  async warehouseHandover(@Param('id', ParseUUIDPipe) id: string, @Body() body: WarehouseHandoverDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.partRequestsService.warehouseCommand(id, 'handover', body, req.user) };
+  }
+
   @Patch('part-requests/:id/qr')
+  @RiskLimit('warehouse-stock')
   @Roles(Role.SERVICE_MANAGER)
   @ApiOperation({ summary: 'Rotate unreceived handover QR, invalidating the previous token' })
   async regenerateQr(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
@@ -55,6 +92,7 @@ export class PartRequestsController {
   // ── 1. Technician: Pre-Repair Parts Request ──
 
   @Post('service-orders/:orderId/part-requests')
+  @RiskLimit('warehouse-stock')
   @Roles(Role.TECHNICIAN)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
@@ -102,6 +140,7 @@ export class PartRequestsController {
   // ── 3. Technician: Receive via QR Scan ──
 
   @Post('part-requests/:id/receive')
+  @RiskLimit('warehouse-stock')
   @Roles(Role.TECHNICIAN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -152,6 +191,7 @@ export class PartRequestsController {
   // ── 5. Cancel Part Request ──
 
   @Patch('part-requests/:id/cancel')
+  @RiskLimit('warehouse-stock')
   @Roles(Role.TECHNICIAN, Role.SERVICE_MANAGER)
   @ApiOperation({
     summary: 'Cancel a parts request',
@@ -186,11 +226,23 @@ export class PartRequestsController {
     @Query() query: QueryPartRequestsDto,
     @Req() req: { user: { id: string; role: string } },
   ) {
-    const result = await this.partRequestsService.findAll(query, req.user);
-    return { data: result.data, meta: { total: result.total } };
+    const result = await this.partRequestsService.findForList(query, req.user);
+    return { data: result.data, meta: { total: result.total, statusCounts: result.statusCounts } };
   }
 
   // ── 7. Get Part Request Detail ──
+
+  @Get('part-requests/warehouse-tasks')
+  @Roles(Role.SERVICE_MANAGER)
+  @ApiOperation({ summary: 'W2 PICKUP requests at warehouses assigned to the current Service Manager' })
+  @ApiOkResponse({ description: 'Paginated W2 warehouse task queue' })
+  async findWarehouseTasks(
+    @Query() query: QueryPartRequestsDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    const result = await this.partRequestsService.findWarehouseTasks(query, req.user);
+    return { data: result.data, meta: { total: result.total, statusCounts: result.statusCounts } };
+  }
 
   @Get('part-requests/:id')
   @Roles(Role.SERVICE_MANAGER, Role.ADMIN, Role.TECHNICIAN, Role.CUSTOMER)
@@ -226,6 +278,63 @@ export class PartRequestsController {
       dto,
     );
     return { data };
+  }
+
+  @Post('part-requests/:id/faulty-receipt')
+  @Roles(Role.SERVICE_MANAGER)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Service Manager: confirm how many units of each faulty part line arrived at the warehouse',
+    description: 'Per line and quantity; may be called again for the rest. Counting a unit in stops its overdue charge and gives back a charge already taken.',
+  })
+  async faultyReceipt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FaultyReceiptDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.receiveFaultyParts(id, dto, req.user) };
+  }
+
+  @Post('part-requests/:id/faulty-shipment')
+  @Roles(Role.SERVICE_MANAGER)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Service Manager: send the counted-in faulty part lines to the manufacturer' })
+  async faultyShipment(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FaultyItemIdsDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.sendFaultyToManufacturer(id, dto, req.user) };
+  }
+
+  @Post('part-requests/:id/faulty-result')
+  @Roles(Role.SERVICE_MANAGER)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Service Manager: record the manufacturer's verdict on faulty part lines",
+    description: 'Rejected means the fault came from the installation: the technician pays the received units. Recorded once per line.',
+  })
+  async faultyResult(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FaultyResultDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.recordManufacturerResult(id, dto, req.user) };
+  }
+
+  @Post('part-requests/:id/faulty-return')
+  @Roles(Role.TECHNICIAN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Technician: report that the faulty part of a warranty request was brought back to the warehouse',
+    description: 'After receiving the replacement, before the deadline. Idempotent.',
+  })
+  async faultyReturn(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FaultyReturnDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.partRequestsService.returnFaultyPart(id, dto, req.user) };
   }
 
   // ── 9. Service Manager: Mark DELIVERING ──

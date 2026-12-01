@@ -9,6 +9,12 @@ import { AccountStatus, Role } from '../../shared/enums';
 import { startBackgroundJob } from '../../common/background-job';
 import { ReputationEvent } from './entities/reputation-event.entity';
 import { clampPoints, penaltyFor, REPUTATION_START, suspensionEnd } from './reputation-rules';
+import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { REPUTATION_STATES, REPUTATION_STATE_WHERE, toReputationStats, type ReputationState, type ReputationStats } from './reputation-stats';
+
+function isReputationState(value: unknown): value is ReputationState {
+  return typeof value === 'string' && (REPUTATION_STATES as readonly string[]).includes(value);
+}
 
 export interface ReputationViolation {
   userId: string;
@@ -102,6 +108,37 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     return event;
   }
 
+  /**
+   * Warranty penalty (PO 04/11/2026): only after a manager confirmed the decline was not
+   * justified, the technician did not show, or the item could not be fixed in time.
+   * One event per claim and cause; the caller locks the claim and owns the transaction.
+   */
+  async penalizeWarranty(manager: EntityManager, input: {
+    claimId: string; cause: 'decline' | 'no_show' | 'unfixed'; technicianId: string;
+    serviceOrderId: string | null; actorId: string; reason: string;
+  }): Promise<ReputationEvent | null> {
+    const prior = await manager.findOne(ReputationEvent, { where: { warrantyClaimId: input.claimId, warrantyCause: input.cause } });
+    if (prior) return null;
+    const user = await manager.findOne(User, { where: { id: input.technicianId }, lock: { mode: 'pessimistic_write' } });
+    if (!user || user.role !== Role.TECHNICIAN) return null;
+    const cost = await this.configService.getInt('reputation.warranty_violation_points', 5);
+    if (!Number.isSafeInteger(cost) || cost <= 0 || cost > 100) throw new ConflictException('Cấu hình điểm uy tín bảo hành không hợp lệ.');
+    const before = user.reputationPoints ?? REPUTATION_START;
+    const after = clampPoints(before - cost);
+    await manager.update(User, user.id, { reputationPoints: after });
+    const penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
+      userId: user.id, kind: 'violation', delta: after - before, pointsAfter: after,
+      reason: input.reason, penalty, serviceOrderId: input.serviceOrderId,
+      cancellationId: null, warrantyClaimId: input.claimId, warrantyCause: input.cause, actorUserId: input.actorId,
+    }));
+    await manager.insert(Notification, { userId: user.id,
+      title: 'Điểm uy tín sau xem xét bảo hành',
+      message: `Quản lý đã xác nhận bạn chưa hoàn thành nghĩa vụ bảo hành (${input.reason}): trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
+      type: 'REPUTATION_CHANGED', referenceType: 'WARRANTY_CLAIM', referenceId: input.claimId, isRead: false });
+    return event;
+  }
+
   /** Suspends or locks by the new score; returns a short Vietnamese description, or null. */
   private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number): Promise<string | null> {
     const penalty = penaltyFor(points);
@@ -182,7 +219,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     return changed.length;
   }
 
-  async list(query: { role?: string; search?: string; page?: number; pageSize?: number }) {
+  async list(query: { role?: string; search?: string; state?: string; page?: number; pageSize?: number }) {
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
     const qb = this.userRepo.createQueryBuilder('u')
@@ -190,15 +227,35 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       .select(['u.id AS id', 'u.fullName AS "fullName"', 'u.email AS email', 'u.phoneNumber AS "phoneNumber"', 'u.role AS role', 'u.status AS status',
         'u.reputationPoints AS "reputationPoints"', 'u.bookingSuspendedUntil AS "bookingSuspendedUntil"', 'tp.workSuspendedUntil AS "workSuspendedUntil"'])
       .where('u.role IN (:...roles)', { roles: query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'] });
-    if (query.search?.trim()) {
-      qb.andWhere('(u.fullName ILIKE :s OR u.email ILIKE :s OR u.phoneNumber ILIKE :s)', { s: `%${query.search.trim()}%` });
-    }
+    andWhereTextMatches(qb, ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
+    if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`);
     const total = await qb.getCount();
     const data = await qb.orderBy('u.reputationPoints', 'ASC').addOrderBy('u.fullName', 'ASC').offset((page - 1) * pageSize).limit(pageSize).getRawMany();
     return {
       data: data.map((r) => ({ ...r, reputationPoints: Number(r.reputationPoints) })),
       meta: { page, limit: pageSize, total, totalPages: Math.ceil(total / pageSize) },
     };
+  }
+
+  /**
+   * Stat cards and role filter counts of the Service Manager page (BUG 318), over
+   * every customer and technician account, not the page on screen, in one
+   * aggregate query. The cards follow the role filter; the role counts never do.
+   */
+  async stats(query: { role?: string }): Promise<ReputationStats> {
+    const scope = query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'];
+    const qb = this.userRepo.createQueryBuilder('u')
+      .leftJoin(TechnicianProfile, 'tp', 'tp.userId = u.id')
+      .select('COUNT(*)', 'all')
+      .addSelect(`COUNT(*) FILTER (WHERE u.role = 'customer')`, 'customer')
+      .addSelect(`COUNT(*) FILTER (WHERE u.role = 'technician')`, 'technician')
+      .addSelect('COUNT(*) FILTER (WHERE u.role IN (:...scope))', 'total')
+      .where('u.role IN (:...roles)', { roles: ['customer', 'technician'] })
+      .setParameter('scope', scope);
+    for (const state of REPUTATION_STATES) {
+      qb.addSelect(`COUNT(*) FILTER (WHERE u.role IN (:...scope) AND (${REPUTATION_STATE_WHERE[state]}))`, state);
+    }
+    return toReputationStats(await qb.getRawOne());
   }
 
   /** The customer's or technician's own score for the profile page: points, when they reset, any running ban and why the score moved. */

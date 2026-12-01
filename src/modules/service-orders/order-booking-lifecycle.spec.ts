@@ -69,7 +69,7 @@ describe('Cancelling an order closes its booking', () => {
 describe('Part requests when the technician changes', () => {
   it('releases only what the outgoing technician has not picked up', async () => {
     const update = vi.fn(async () => ({ affected: 1 }));
-    await releaseOutgoingTechnicianPartRequests({ update } as unknown as EntityManager, 'order-1', 'tech-old');
+    await releaseOutgoingTechnicianPartRequests({ update, find: vi.fn(async () => []) } as unknown as EntityManager, 'order-1', 'tech-old');
     const [, where, values] = update.mock.calls[0] as unknown as [unknown, { technicianId: string; status: { value: string[] } }, { status: string }];
     expect(where.technicianId).toBe('tech-old');
     expect(where.status.value).toEqual([PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING]);
@@ -101,6 +101,7 @@ describe('Rescheduling keeps a technician who is free at the new time', () => {
       }),
       count: vi.fn(async () => (state.unpaidDue ? 1 : 0)),
       find: vi.fn(async (entity: { name?: string }) => entity.name === 'TechnicianSchedule' ? [{ dayOfWeek: 2, startTime: '08:00', endTime: '18:00' }] : []),
+      query: vi.fn().mockResolvedValue([]),
       createQueryBuilder: vi.fn((entity: unknown) => {
         const qb = {
           select: vi.fn(() => qb), addSelect: vi.fn(() => qb), innerJoin: vi.fn(() => qb), where: vi.fn(() => qb), andWhere: vi.fn(() => qb),

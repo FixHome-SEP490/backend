@@ -457,6 +457,17 @@ export class MessagingService {
     return this.toMessageView(saved);
   }
 
+  /** One automated line in the thread recording how a call ended; the caller is its sender. */
+  async recordCallLog(conversationId: string, callerId: string, content: string): Promise<MessageView | null> {
+    const conversation = await this.conversationRepo.findOneBy({ id: conversationId });
+    if (!conversation) return null;
+    const saved = await this.messageRepo.save(
+      this.messageRepo.create({ conversationId, senderId: callerId, content, isAutomated: true }),
+    );
+    await this.touchConversation(conversation, saved.createdAt, content);
+    return this.toMessageView(saved);
+  }
+
   async sendMessage(
     conversationId: string,
     actor: ChatActor,
@@ -810,6 +821,29 @@ export class MessagingService {
     });
     if (!conversation) return [];
     return [conversation.customerId, conversation.technicianId];
+  }
+
+  /**
+   * Both participants with their names, in the one query participantIds makes: a sent message
+   * fans out the thread-list update and names its sender on the other person's phone.
+   */
+  async participants(conversationId: string): Promise<Array<{ id: string; fullName: string | null }>> {
+    const conversation = await this.conversationRepo.findOne({
+      where: { id: conversationId },
+      relations: { customer: true, technician: true },
+      select: {
+        id: true,
+        customerId: true,
+        technicianId: true,
+        customer: { id: true, fullName: true },
+        technician: { id: true, fullName: true },
+      },
+    });
+    if (!conversation) return [];
+    return [
+      { id: conversation.customerId, fullName: conversation.customer?.fullName ?? null },
+      { id: conversation.technicianId, fullName: conversation.technician?.fullName ?? null },
+    ];
   }
 
   async conversationsByIds(ids: string[]): Promise<Conversation[]> {

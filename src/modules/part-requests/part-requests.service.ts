@@ -1,20 +1,25 @@
 // src/modules/part-requests/part-requests.service.ts
 import { Injectable, Logger, ForbiddenException, Optional, BadRequestException } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { PartCustodyService } from './part-custody.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository, Not } from 'typeorm';
+import { DataSource, EntityManager, In, Repository, Not } from 'typeorm';
+import { WarehouseAllocation } from './entities/warehouse-allocation.entity';
 import * as crypto from 'crypto';
 import {
   PartRequestStatus,
   PartRequestType,
   FulfillmentMethod,
   PartUsageStatus,
+  FaultyPartStatus,
   PartSource,
   Role,
   ServiceOrderStatus,
   QuotationStatus,
   AdditionalCostStatus,
   CostItemType,
+  AccountStatus,
+  WarrantyClaimStatus,
 } from '../../shared/enums';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -31,14 +36,28 @@ import { PartRequestStateMachine } from './part-request-state-machine';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { QuotationItem } from '../quotations/entities/quotation-item.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
-import { custodyActivation, custodyUsageForInvoice } from './part-custody.policy';
+import { custodyActivation, custodyUsageForInvoice, lockCustodyTechnician, partReturnsTrackingEnabled } from './part-custody.policy';
+import { releaseWarehouseReservations, WarehouseFulfillmentService } from './warehouse-fulfillment.service';
+import { WarehouseHandoverDto } from './dto/warehouse-fulfillment.dto';
+import { ServiceOrder } from '../service-orders/entities/service-order.entity';
+import { WarrantyClaim } from '../service-orders/entities/warranty-claim.entity';
+import { WarrantyCostService } from '../service-orders/warranty-cost.service';
+import { WarrantyNotifier } from '../service-orders/warranty-notifier.service';
 import { partRequestCostSource } from './part-request-lifecycle';
 import { MAX_PART_QUANTITY } from './part-custody.rules';
+import { WarehouseDeliveryStore } from './warehouse-delivery-store.service';
+import { canonicalWarehouseQuantities, hasWholeRequestStock } from './warehouse-fulfillment.rules';
+import { partsSourceUnavailable, PartsSourcing, SourcingLine } from './parts-sourcing';
+import { isDeepStrictEqual } from 'node:util';
 import {
   CreatePartRequestDto,
   ReceivePartRequestDto,
   UpdateItemUsageDto,
   MarkReadyDto,
+  FaultyItemIdsDto,
+  FaultyReceiptDto,
+  FaultyResultDto,
+  FaultyReturnDto,
   MarkDeliveringDto,
   QueryPartRequestsDto,
 } from './dto';
@@ -58,21 +77,336 @@ export class PartRequestsService {
     private readonly auditLogService: AuditLogService,
     private readonly notificationsService: NotificationsService,
     @Optional() private readonly custodyService?: PartCustodyService,
+    @Optional() private readonly moduleRef?: ModuleRef,
+    @Optional() private readonly warehouseFulfillment?: WarehouseFulfillmentService,
   ) {}
+
+  // Resolved lazily: the cost service lives in service-orders and needs wallets, which this module must not import.
+  private warrantyCost(): WarrantyCostService | null {
+    try { return this.moduleRef?.get(WarrantyCostService, { strict: false }) ?? null; } catch { return null; }
+  }
+
+  private async notifyManagersOfReturn(request: PartRequest): Promise<void> {
+    try {
+      const notifier = this.moduleRef?.get(WarrantyNotifier, { strict: false });
+      await notifier?.toManagers(
+        'Kỹ thuật viên đã nộp linh kiện hỏng', 'Một yêu cầu bảo hành có linh kiện hỏng đã nộp về kho, cần xác nhận đã nhận.',
+        'WARRANTY_FAULTY_PART_RETURNED', request.serviceOrderId,
+      );
+    } catch { /* the notice is a convenience; the return is already recorded */ }
+  }
+
+  async warehouseAllocation(requestId: string, actor: { id: string; role: string }) {
+    if (![Role.TECHNICIAN, Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) throw new ForbiddenException();
+    await this.getById(requestId, actor);
+    return this.warehouseFulfillment!.view(this.dataSource.manager, requestId);
+  }
+
+  async warehouseCommand(requestId: string, kind: 'reserve' | 'qr' | 'handover', body: { idempotencyKey: string; qrToken?: string }, actor: { id: string; role: string }) {
+    if (![Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role) || (kind !== 'reserve' && actor.role !== Role.SERVICE_MANAGER)) throw new ForbiddenException();
+    return this.dataSource.transaction(async manager => {
+      const { request, order } = await this.lockRequest(manager, requestId, actor);
+      if (request.requestType === PartRequestType.WARRANTY ||
+          [ServiceOrderStatus.COMPLETED, ServiceOrderStatus.CANCELLED].includes(order.status) || order.completionRequestedAt) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Yêu cầu bảo hành hoặc đơn đã đóng không thuộc luồng xuất kho W2.');
+      }
+      if (!await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId: request.technicianId, isActive: true })) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Kỹ thuật viên không còn phụ trách đơn sửa chữa.');
+      }
+      if (!await manager.findOne(User, { where: { id: request.technicianId, role: Role.TECHNICIAN, isActive: true, status: AccountStatus.ACTIVE } })) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Kỹ thuật viên không hoạt động; chưa thể cấp linh kiện.');
+      }
+      if (kind === 'reserve') return this.warehouseFulfillment!.reserve(manager, request, actor, body.idempotencyKey);
+      if (kind === 'qr') return this.warehouseFulfillment!.qr(manager, request, actor, body.idempotencyKey);
+      return this.warehouseFulfillment!.issue(manager, request, actor, body as WarehouseHandoverDto, async at => {
+        const activation = await custodyActivation(manager);
+        if (!this.custodyService || !partReturnsTrackingEnabled() || !activation || !activation.activatedAt ||
+            !(order.createdAt instanceof Date) || order.createdAt <= activation.activatedAt) {
+          throw new BusinessException(ErrorCodes.CONFLICT, 'Chưa đủ điều kiện theo dõi trả linh kiện vật lý; chưa xuất kho.');
+        }
+        await this.custodyService.enrollHandover(manager, { ...request, receivedAt: at }, order);
+        const rows = await manager.find(PartCustody, { where: { partRequestId: request.id } });
+        if (rows.length !== request.items.length || rows.some(row => !row.trackingOnly || row.technicianId !== request.technicianId)) {
+          throw new BusinessException(ErrorCodes.CONFLICT, 'Chưa ghi đủ nghĩa vụ giữ linh kiện; chưa xuất kho.');
+        }
+      });
+    });
+  }
+
+  private async notifyAfterCommit(notice: Parameters<NotificationsService['createNotification']>[0] | null): Promise<void> {
+    if (!notice) return;
+    try {
+      await this.notificationsService.createNotification(notice);
+    } catch (err) {
+      this.logger.warn(`Failed to notify technician: ${(err as Error).message}`);
+    }
+  }
 
   // Always lock the order before its request, matching cancellation and invoicing.
   // Do not lock a LEFT JOIN of items: PostgreSQL forbids locking its nullable side.
   private async lockRequest(manager: EntityManager, id: string, actor: { id: string; role: string }) {
     const reference = await manager.findOne(PartRequest, { where: { id } });
     if (!reference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Part request not found');
+    if (reference.requestType === PartRequestType.WARRANTY) return this.lockWarrantyRequest(manager, reference, actor);
     const order = await authorizeOrder(manager, reference.serviceOrderId, actor, 'read', true);
     if ([ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(order.status) || order.completionRequestedAt) {
       throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Parts are immutable after order closure or completion request');
     }
+    // Custody commands take Order -> Technician. Take the same order before Request/allocation.
+    await lockCustodyTechnician(manager, reference.technicianId);
     const request = await manager.findOneOrFail(PartRequest, { where: { id }, lock: { mode: 'pessimistic_write' } });
     if (actor.role === Role.TECHNICIAN && request.technicianId !== actor.id) throw new ForbiddenException('This part request belongs to another technician');
     request.items = await manager.find(PartRequestItem, { where: { partRequestId: id } });
     return { request, order };
+  }
+
+  /**
+   * A warranty request outlives its completed order, so access follows the claim, not the order:
+   * staff, or the technician the claim is assigned to, while the claim is still open.
+   */
+  private async lockWarrantyRequest(manager: EntityManager, reference: PartRequest, actor: { id: string; role: string }) {
+    const claim = reference.warrantyClaimId ? await manager.findOneBy(WarrantyClaim, { id: reference.warrantyClaimId }) : null;
+    if (!claim) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Warranty claim not found');
+    const staff = [Role.ADMIN, Role.SERVICE_MANAGER].includes(actor.role as Role);
+    if (!staff && !(actor.role === Role.TECHNICIAN && claim.technicianId === actor.id)) throw new ForbiddenException('Order not found or access denied');
+    if ([WarrantyClaimStatus.RESOLVED, WarrantyClaimStatus.REJECTED].includes(claim.status)) {
+      throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Warranty claim is closed');
+    }
+    const order = await manager.findOneOrFail(ServiceOrder, { where: { id: reference.serviceOrderId } });
+    const request = await manager.findOneOrFail(PartRequest, { where: { id: reference.id }, lock: { mode: 'pessimistic_write' } });
+    request.items = await manager.find(PartRequestItem, { where: { partRequestId: reference.id } });
+    return { request, order };
+  }
+
+  /**
+   * Free FixHome parts for a warranty re-service (PO 04/11/2026). Created in the approval
+   * transaction; the claim's technician collects them with the usual READY and QR handover.
+   * Who pays the part is decided later by the manufacturer's verdict on the faulty part. Staff approve;
+   * there is no price on the customer's side.
+   */
+  async createWarrantyRequest(
+    manager: EntityManager,
+    input: { claim: WarrantyClaim; items: Array<{ partCatalogId: string; quantity: number }>; actor: { id: string; role: string } },
+  ): Promise<PartRequest> {
+    const { claim, items, actor } = input;
+    if (!claim.technicianId) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Warranty claim has no technician');
+    if (!items.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chọn ít nhất một linh kiện');
+    if (await manager.findOneBy(PartRequest, { warrantyClaimId: claim.id })) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Yêu cầu bảo hành này đã có yêu cầu linh kiện.');
+    }
+    const merged = new Map<string, number>();
+    for (const item of items) {
+      if (!Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > MAX_PART_QUANTITY) {
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Số lượng linh kiện không hợp lệ');
+      }
+      merged.set(item.partCatalogId, (merged.get(item.partCatalogId) ?? 0) + item.quantity);
+    }
+    const rows: Partial<PartRequestItem>[] = [];
+    for (const [partCatalogId, quantity] of merged) {
+      const part = await manager.findOne(FixHomePart, { where: { id: partCatalogId, isActive: true } });
+      if (!part) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Approved part is no longer active in FixHome catalog');
+      rows.push({
+        partCatalogId, partSource: PartSource.FIXHOME, partNameSnapshot: part.name, quantity,
+        unitPriceSnapshot: Number(part.sellingPrice), usageStatus: PartUsageStatus.PENDING, faultyStatus: FaultyPartStatus.AWAITING,
+      });
+    }
+    const request = await manager.save(PartRequest, manager.create(PartRequest, {
+      serviceOrderId: claim.serviceOrderId, technicianId: claim.technicianId, requestType: PartRequestType.WARRANTY,
+      fulfillmentMethod: FulfillmentMethod.PICKUP, shippingFee: 0, status: PartRequestStatus.REQUESTED,
+      warrantyClaimId: claim.id, chargeTechnician: false,
+      reason: 'Warranty part: the faulty part is returned and sent to the manufacturer',
+    }));
+    request.items = await manager.save(PartRequestItem, rows.map((row) => ({ ...row, partRequestId: request.id })) as PartRequestItem[]);
+    await this.auditLogService.logWithManager(manager, {
+      actorUserId: actor.id, actorRole: actor.role, action: 'WARRANTY_PART_REQUEST_CREATED',
+      resourceType: 'part_request', resourceId: request.id,
+      after: { warrantyClaimId: claim.id, itemCount: rows.length },
+    });
+    return request;
+  }
+
+  /**
+   * The faulty part outlives the claim: the technician may bring it back, and the manager inspect it,
+   * after the claim closed. Access follows the request's own technician, or staff.
+   */
+  private async lockWarrantyForFaultyPart(manager: EntityManager, id: string, actor: { id: string; role: string }): Promise<PartRequest> {
+    const reference = await manager.findOne(PartRequest, { where: { id } });
+    if (!reference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Part request not found');
+    if (reference.requestType !== PartRequestType.WARRANTY) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chỉ yêu cầu linh kiện bảo hành mới có bước linh kiện hỏng.');
+    }
+    const staff = [Role.ADMIN, Role.SERVICE_MANAGER].includes(actor.role as Role);
+    if (!staff && !(actor.role === Role.TECHNICIAN && reference.technicianId === actor.id)) throw new ForbiddenException('Order not found or access denied');
+    const request = await manager.findOneOrFail(PartRequest, { where: { id }, lock: { mode: 'pessimistic_write' } });
+    request.items = await manager.find(PartRequestItem, { where: { partRequestId: id } });
+    return request;
+  }
+
+  /** The technician brought the faulty part back (PO 05/11/2026). Idempotent: a second call keeps the first record. */
+  async returnFaultyPart(requestId: string, dto: FaultyReturnDto, actor: { id: string; role: string }): Promise<PartRequest> {
+    if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Technician role required');
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
+      const request = await this.lockWarrantyForFaultyPart(manager, requestId, actor);
+      if (![PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED].includes(request.status)) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Cần nhận linh kiện thay thế trước khi nộp linh kiện hỏng.');
+      }
+      if (request.faultyReturnedAt) return { request, fresh: false };
+      request.faultyReturnedAt = new Date();
+      request.faultyReturnNote = dto.note?.trim() || null;
+      const evidence = dto.evidenceRefs?.map((ref) => ref.trim()).filter(Boolean) ?? [];
+      request.faultyReturnEvidence = evidence.length ? evidence : null;
+      const saved = await manager.save(PartRequest, request);
+      await this.auditLogService.logWithManager(manager, {
+        actorUserId: actor.id, actorRole: actor.role, action: 'WARRANTY_FAULTY_PART_RETURNED',
+        resourceType: 'part_request', resourceId: requestId, after: { returnedAt: saved.faultyReturnedAt },
+      });
+      return { request: saved, fresh: true };
+    });
+    if (result.fresh) await this.notifyManagersOfReturn(result.request);
+    return this.visible(result.request, actor);
+  }
+
+  /** The line's status once its units are counted in. */
+  private static countedIn(item: PartRequestItem): FaultyPartStatus {
+    return item.faultyReceivedQty >= item.quantity ? FaultyPartStatus.RECEIVED : FaultyPartStatus.PARTIAL;
+  }
+
+  private pickFaultyLines(request: PartRequest, ids: string[]): PartRequestItem[] {
+    const lines = [...new Set(ids)].map((id) => request.items.find((item) => item.id === id));
+    if (lines.some((line) => !line)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Dòng linh kiện không thuộc yêu cầu này.');
+    return lines as PartRequestItem[];
+  }
+
+  /**
+   * The manager counts faulty units in at the warehouse (PO 28/11/2026), line by line and as often as
+   * needed. This, not the technician's hand-in, stops the overdue charge: units counted in after a charge
+   * give their price back.
+   */
+  async receiveFaultyParts(requestId: string, dto: FaultyReceiptDto, actor: { id: string; role: string }): Promise<PartRequest> {
+    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
+      const request = await this.lockWarrantyForFaultyPart(manager, requestId, actor);
+      if (![PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED].includes(request.status)) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Kỹ thuật viên chưa nhận linh kiện thay thế nên chưa có linh kiện hỏng để nhận.');
+      }
+      const lines = this.pickFaultyLines(request, dto.items.map((entry) => entry.itemId));
+      const summary: Array<{ itemId: string; quantity: number }> = [];
+      for (const entry of dto.items) {
+        const item = lines.find((line) => line.id === entry.itemId)!;
+        if (item.faultyStatus !== FaultyPartStatus.AWAITING && item.faultyStatus !== FaultyPartStatus.PARTIAL) {
+          throw new BusinessException(ErrorCodes.CONFLICT, `${item.partNameSnapshot}: đã nhận đủ hoặc đã gửi hãng.`);
+        }
+        if (item.faultyReceivedQty + entry.quantity > item.quantity) {
+          throw new BusinessException(ErrorCodes.VALIDATION_FAILED, `${item.partNameSnapshot}: chỉ còn thiếu ${item.quantity - item.faultyReceivedQty}.`);
+        }
+        item.faultyReceivedQty += entry.quantity;
+        item.faultyStatus = PartRequestsService.countedIn(item);
+        item.faultyReceivedAt = new Date();
+        await manager.save(PartRequestItem, item);
+        await this.warrantyCost()?.refundReceived(manager, request, item, entry.quantity);
+        summary.push({ itemId: item.id, quantity: entry.quantity });
+      }
+      await this.auditLogService.logWithManager(manager, {
+        actorUserId: actor.id, actorRole: actor.role, action: 'WARRANTY_FAULTY_PART_RECEIVED',
+        resourceType: 'part_request', resourceId: requestId, after: { items: summary, note: dto.note?.trim() || null },
+      });
+      return request;
+    });
+    await this.notifyTechnician(result, 'Kho đã nhận linh kiện hỏng', 'Quản lý dịch vụ đã xác nhận nhận linh kiện hỏng của bạn.');
+    return this.visible(result, actor);
+  }
+
+  /** Counted-in lines go to the manufacturer, which judges them. A line sent on is closed to further count-ins. */
+  async sendFaultyToManufacturer(requestId: string, dto: FaultyItemIdsDto, actor: { id: string; role: string }): Promise<PartRequest> {
+    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
+      const request = await this.lockWarrantyForFaultyPart(manager, requestId, actor);
+      const lines = this.pickFaultyLines(request, dto.itemIds);
+      for (const item of lines) {
+        if (item.faultyReceivedQty < 1 || ![FaultyPartStatus.PARTIAL, FaultyPartStatus.RECEIVED].includes(item.faultyStatus as FaultyPartStatus)) {
+          throw new BusinessException(ErrorCodes.CONFLICT, `${item.partNameSnapshot}: cần nhận linh kiện hỏng về kho trước khi gửi hãng.`);
+        }
+        item.faultyStatus = FaultyPartStatus.SENT_TO_MANUFACTURER;
+        item.faultySentAt = new Date();
+        await manager.save(PartRequestItem, item);
+      }
+      await this.auditLogService.logWithManager(manager, {
+        actorUserId: actor.id, actorRole: actor.role, action: 'WARRANTY_FAULTY_PART_SENT',
+        resourceType: 'part_request', resourceId: requestId, after: { itemIds: lines.map((line) => line.id) },
+      });
+      return request;
+    });
+    return this.visible(result, actor);
+  }
+
+  /**
+   * The manufacturer's verdict (PO 28/11/2026); the manager records it and never judges the part.
+   * Accepted: a manufacturer fault, the manufacturer covers it under warranty. Rejected: the fault came from the installation and the
+   * technician pays the received units. Recorded once per line: it moves money, so a change goes through
+   * a support case.
+   */
+  async recordManufacturerResult(requestId: string, dto: FaultyResultDto, actor: { id: string; role: string }): Promise<PartRequest> {
+    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
+    const note = dto.note?.trim() ?? '';
+    const evidence = dto.evidenceRefs?.map((ref) => ref.trim()).filter(Boolean) ?? [];
+    if (dto.result === 'rejected' && (note.length < 10 || !evidence.length)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hãng từ chối cần ghi chú và ít nhất một ảnh phản hồi của hãng.');
+    }
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
+      const request = await this.lockWarrantyForFaultyPart(manager, requestId, actor);
+      const lines = this.pickFaultyLines(request, dto.itemIds);
+      for (const item of lines) {
+        if (item.faultyStatus !== FaultyPartStatus.SENT_TO_MANUFACTURER) {
+          throw new BusinessException(ErrorCodes.CONFLICT, `${item.partNameSnapshot}: chưa gửi hãng hoặc đã có kết quả. Muốn đổi, hãy xử lý qua hồ sơ hỗ trợ.`);
+        }
+        item.faultyStatus = dto.result === 'rejected' ? FaultyPartStatus.MANUFACTURER_REJECTED : FaultyPartStatus.MANUFACTURER_ACCEPTED;
+        item.faultyResultNote = note || null;
+        item.faultyResultEvidence = evidence.length ? evidence : null;
+        item.faultyResolvedAt = new Date();
+        item.faultyResolvedBy = actor.id;
+        await manager.save(PartRequestItem, item);
+        if (dto.result === 'rejected') await this.warrantyCost()?.chargeRejected(manager, request, item);
+      }
+      if (dto.result === 'rejected') {
+        request.chargeTechnician = true;
+        await manager.save(PartRequest, request);
+      }
+      await this.auditLogService.logWithManager(manager, {
+        actorUserId: actor.id, actorRole: actor.role, action: 'WARRANTY_FAULTY_PART_RESOLVED',
+        resourceType: 'part_request', resourceId: requestId, after: { result: dto.result, itemIds: lines.map((line) => line.id) },
+      });
+      return request;
+    });
+    await this.notifyTechnician(
+      result,
+      dto.result === 'rejected' ? 'Hãng từ chối linh kiện hỏng' : 'Hãng chấp nhận linh kiện hỏng',
+      dto.result === 'rejected'
+        ? 'Hãng kết luận lỗi do lắp đặt, giá linh kiện đã nhận được trừ vào ví.'
+        : 'Hãng xác nhận lỗi nhà sản xuất, bạn không bị trừ ví.',
+    );
+    return this.visible(result, actor);
+  }
+
+  private async notifyTechnician(request: PartRequest, title: string, message: string): Promise<void> {
+    try {
+      const notifier = this.moduleRef?.get(WarrantyNotifier, { strict: false });
+      await notifier?.toUser(request.technicianId, title, message, 'WARRANTY_FAULTY_PART_UPDATED', request.serviceOrderId);
+    } catch { /* the notice is a convenience; the change is already recorded */ }
+  }
+
+  /** The claim closed: a received request is settled, anything not yet handed over is cancelled. */
+  async settleWarrantyRequest(manager: EntityManager, claimId: string): Promise<void> {
+    const request = await manager.findOne(PartRequest, { where: { warrantyClaimId: claimId }, lock: { mode: 'pessimistic_write' } });
+    if (!request || [PartRequestStatus.COMPLETED, PartRequestStatus.CANCELLED].includes(request.status)) return;
+    if (request.status === PartRequestStatus.RECEIVED) {
+      request.status = PartRequestStatus.COMPLETED;
+      request.completedAt = new Date();
+    } else {
+      request.status = PartRequestStatus.CANCELLED;
+      request.cancelledAt = new Date();
+    }
+    request.qrToken = null;
+    await manager.save(PartRequest, request);
   }
 
   private visible(request: PartRequest, actor: { role: string }): PartRequest {
@@ -193,6 +527,10 @@ export class PartRequestsService {
         },
       });
 
+      await this.warehouseFulfillment?.enroll(manager, savedRequest, actor);
+
+      // W2 notifications are transactional and target the assigned warehouse SM / manual fallback.
+      if (this.warehouseFulfillment && fulfillment === FulfillmentMethod.PICKUP) return savedRequest;
       // 8. Notify Service Managers
       try {
         const smUsers = await manager.find(User, {
@@ -233,7 +571,7 @@ export class PartRequestsService {
     // A quote only tells the customer what they pay for. With return tracking on, the technician settles the real use and the
     // leftover afterwards (usedQty never exceeds the approved quote), so a quote may take fewer pieces than were issued.
     const partialQuoteAllowed = !!await custodyActivation(manager);
-    const requests = await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId }, relations: ['items'] });
+    const requests = await this.withoutUnsourced(manager, await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId }, relations: ['items'] }));
     const lines = requests.filter(request => request.technicianId === technicianId && request.requestType === PartRequestType.PRE_REPAIR &&
       [PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING, PartRequestStatus.RECEIVED].includes(request.status))
       .flatMap(request => request.items).filter(item => item.partSource === PartSource.FIXHOME && item.usageStatus !== PartUsageStatus.RETURNED);
@@ -266,28 +604,7 @@ export class PartRequestsService {
     }
     const existing = await manager.findOne(PartRequest, { where: { quotationId: quote.id }, relations: ['items'] });
     if (existing) return existing;
-    const required = new Map<string, { quantity: number; name: string; unitPrice: number }>();
-    for (const item of quote.items) {
-      if (item.type !== CostItemType.PARTS_EQUIPMENT || item.partSource !== PartSource.FIXHOME) continue;
-      if (!item.partCatalogId || !Number.isSafeInteger(item.quantity) || item.quantity < 1 ||
-          !Number.isSafeInteger(Number(item.unitPrice)) || Number(item.unitPrice) < 0) {
-        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Linh kiện trong báo giá không hợp lệ.');
-      }
-      const prior = required.get(item.partCatalogId);
-      required.set(item.partCatalogId, { quantity: (prior?.quantity ?? 0) + item.quantity,
-        name: prior?.name ?? item.partNameSnapshot ?? item.description, unitPrice: prior?.unitPrice ?? Number(item.unitPrice) });
-    }
-    if (!required.size) return null;
-    const requests = await manager.find(PartRequest, { where: { serviceOrderId: quote.serviceOrderId, technicianId: quote.technicianId }, relations: ['items'] });
-    for (const request of requests) {
-      if (request.technicianId !== quote.technicianId || request.requestType !== PartRequestType.PRE_REPAIR ||
-          ![PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING, PartRequestStatus.RECEIVED].includes(request.status)) continue;
-      for (const item of request.items) {
-        const need = item.partCatalogId && required.get(item.partCatalogId);
-        if (need && item.partSource === PartSource.FIXHOME && item.usageStatus !== PartUsageStatus.RETURNED) need.quantity = Math.max(0, need.quantity - item.quantity);
-      }
-    }
-    const deficit = [...required].filter(([, item]) => item.quantity > 0);
+    const deficit = await this.quotationDeficit(manager, quote.serviceOrderId, quote.technicianId, quote.items);
     if (!deficit.length) return null;
     for (const [partCatalogId] of deficit) {
       if (!await manager.findOne(FixHomePart, { where: { id: partCatalogId, isActive: true } })) {
@@ -308,7 +625,79 @@ export class PartRequestsService {
     await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role,
       action: 'QUOTATION_PART_REQUEST_CREATED', resourceType: 'part_request', resourceId: request.id,
       after: { serviceOrderId: quote.serviceOrderId, quotationId: quote.id, itemCount: request.items.length } });
+    // F3 (TECH 66, CUSTOMER 72): no warehouse holds the whole shortfall, so the parts cannot be supplied.
+    // Throwing rolls back the caller's approval: the quote stays SENT, totals and the request are undone.
+    const placed = await this.warehouseFulfillment?.enroll(manager, request, actor);
+    if (placed?.status === 'stock_unavailable') {
+      throw partsSourceUnavailable(deficit.map(([partCatalogId, item]) => ({ partCatalogId, name: item.name, quantity: item.quantity })));
+    }
     return request;
+  }
+
+  /**
+   * FixHome parts an approval of these lines still needs from a warehouse: the quoted quantity
+   * per SKU less the live pre-repair lines that have a real source (BUG DETECTOR 77).
+   */
+  private async quotationDeficit(manager: EntityManager, orderId: string, technicianId: string, items: SourcingLine[]) {
+    const required = new Map<string, { quantity: number; name: string; unitPrice: number }>();
+    for (const item of items) {
+      if (item.type !== CostItemType.PARTS_EQUIPMENT || item.partSource !== PartSource.FIXHOME) continue;
+      if (!item.partCatalogId || !Number.isSafeInteger(item.quantity) || item.quantity < 1 ||
+          !Number.isSafeInteger(Number(item.unitPrice)) || Number(item.unitPrice) < 0) {
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Linh kiện trong báo giá không hợp lệ.');
+      }
+      const prior = required.get(item.partCatalogId);
+      required.set(item.partCatalogId, { quantity: (prior?.quantity ?? 0) + item.quantity,
+        name: prior?.name ?? item.partNameSnapshot ?? item.description, unitPrice: prior?.unitPrice ?? Number(item.unitPrice) });
+    }
+    if (!required.size) return [];
+    const requests = await this.withoutUnsourced(manager, await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId }, relations: ['items'] }));
+    for (const request of requests) {
+      if (request.technicianId !== technicianId || request.requestType !== PartRequestType.PRE_REPAIR ||
+          ![PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING, PartRequestStatus.RECEIVED].includes(request.status)) continue;
+      for (const item of request.items) {
+        const need = item.partCatalogId && required.get(item.partCatalogId);
+        if (need && item.partSource === PartSource.FIXHOME && item.usageStatus !== PartUsageStatus.RETURNED) need.quantity = Math.max(0, need.quantity - item.quantity);
+      }
+    }
+    return [...required].filter(([, item]) => item.quantity > 0);
+  }
+
+  /**
+   * F3 (TECH 66, CUSTOMER 72): read-only answer to "can these lines be approved now?".
+   * none: no FixHome part; covered: parts already held cover it; available: one active
+   * warehouse holds every missing SKU; unavailable: no warehouse does, with the missing lines.
+   * Advisory only, two queries at most: the approval re-checks under stock locks.
+   */
+  async quotationSourcing(manager: EntityManager, orderId: string, technicianId: string, items: SourcingLine[]): Promise<PartsSourcing> {
+    if (!items.some(item => item.type === CostItemType.PARTS_EQUIPMENT && item.partSource === PartSource.FIXHOME)) return { status: 'none', missing: [] };
+    const deficit = await this.quotationDeficit(manager, orderId, technicianId, items);
+    if (!deficit.length) return { status: 'covered', missing: [] };
+    if (!this.warehouseFulfillment) return { status: 'available', missing: [] };
+    const missing = deficit.map(([partCatalogId, item]) => ({ partCatalogId, name: item.name, quantity: item.quantity }));
+    const required = missing.map(item => ({ partId: item.partCatalogId, quantity: item.quantity }));
+    const stock: Array<{ warehouseId: string; partId: string; onHand: number; reserved: number }> = await manager.query(`
+      SELECT s.warehouse_id AS "warehouseId", s.part_id AS "partId", s.on_hand AS "onHand", s.reserved
+        FROM warehouse_stock s JOIN warehouses w ON w.id = s.warehouse_id JOIN users u ON u.id = w.responsible_user_id
+       WHERE w.status = 'active' AND u.role = 'service_manager' AND u.is_active AND u.status = 'active'
+         AND s.part_id = ANY($1::uuid[])`, [required.map(item => item.partId)]);
+    const available = [...new Set(stock.map(row => row.warehouseId))]
+      .some(id => hasWholeRequestStock(required, stock.filter(row => row.warehouseId === id)));
+    return available ? { status: 'available', missing: [] } : { status: 'unavailable', missing };
+  }
+
+  /**
+   * BUG DETECTOR 77: a request no FixHome warehouse could stock (W2 stock_unavailable, kept in the
+   * database as manual_assistance) is not a source of parts. Counting it as one let an approved quote
+   * skip the request it needed, so the parts were billed as supplied but never came.
+   */
+  private async withoutUnsourced(manager: EntityManager, requests: PartRequest[]): Promise<PartRequest[]> {
+    const waiting = requests.filter(request => request.status === PartRequestStatus.REQUESTED).map(request => request.id);
+    if (!waiting.length) return requests;
+    const rows = await manager.find(WarehouseAllocation, {
+      where: { partRequestId: In(waiting), status: 'manual_assistance' }, select: ['partRequestId'] });
+    const unsourced = new Set(rows.map(row => row.partRequestId));
+    return unsourced.size ? requests.filter(request => !unsourced.has(request.id)) : requests;
   }
 
   /**
@@ -323,7 +712,7 @@ export class PartRequestsService {
     const add = (id: string, quantity: number) => stock.set(id, (stock.get(id) ?? 0) + quantity);
     const custody = await manager.find(PartCustody, { where: { serviceOrderId: orderId, technicianId } });
     const goingBack = new Map(custody.map(row => [row.partRequestItemId, (row.state?.declarations ?? []).reduce((sum, d) => sum + d.quantity, 0)]));
-    const requests = await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId }, relations: ['items'] });
+    const requests = await this.withoutUnsourced(manager, await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId }, relations: ['items'] }));
     for (const request of requests) {
       if (!live.includes(request.status)) continue;
       for (const item of request.items) {
@@ -411,6 +800,21 @@ export class PartRequestsService {
       itemsToSave as PartRequestItem[],
     );
 
+    // Only newly inserted, full-source ADDITIONAL DELIVERY requests enter W3.
+    // A deficit supplied partly from historical stock stays entirely in its legacy flow.
+    if (fulfillmentMethod === FulfillmentMethod.DELIVERY && isDeepStrictEqual(
+      canonicalWarehouseQuantities(savedRequest.items),
+      canonicalWarehouseQuantities(wanted.map(i => ({ partCatalogId: i.partCatalogId, partSource: i.partSource, quantity: i.quantity }))),
+    )) {
+      try {
+        await new WarehouseDeliveryStore().enrollNew(manager, savedRequest.id, { id: technicianId, role: Role.TECHNICIAN });
+      } catch (error) {
+        // The store throws plain Errors; the customer gets a reason instead of a 500.
+        if (error instanceof Error && error.message.startsWith('WAREHOUSE_DELIVERY_')) throw new BusinessException(ErrorCodes.CONFLICT, 'Chưa ghi nhận được phiếu giao linh kiện cho đơn này. Vui lòng thử lại hoặc liên hệ quản lý dịch vụ.');
+        throw error;
+      }
+    }
+
     // Audit log
     await this.auditLogService.logWithManager(manager, {
       actorUserId: technicianId,
@@ -426,6 +830,11 @@ export class PartRequestsService {
       },
     });
 
+    // F3: same gate as a quotation. No warehouse holds the shortfall: the approval rolls back, the cost stays pending.
+    const placed = await this.warehouseFulfillment?.enroll(manager, savedRequest, { id: technicianId, role: Role.TECHNICIAN });
+    if (placed?.status === 'stock_unavailable') {
+      throw partsSourceUnavailable(fixHomeItems.map(item => ({ partCatalogId: item.partCatalogId!, name: item.partName, quantity: item.quantity })));
+    }
     return savedRequest;
   }
 
@@ -439,8 +848,11 @@ export class PartRequestsService {
     dto?: MarkReadyDto,
   ): Promise<PartRequest> {
     if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
-    return this.dataSource.transaction(async (manager: EntityManager) => {
+    let notice: Parameters<NotificationsService['createNotification']>[0] | null = null;
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
       const { request } = await this.lockRequest(manager, requestId, actor);
+
+      if (request.requestType !== PartRequestType.WARRANTY && await this.warehouseFulfillment?.allocation(manager, requestId)) throw new BusinessException(ErrorCodes.CONFLICT, 'Vui lòng chuẩn bị mã nhận tại luồng kho được phân công.');
 
       if (!request) {
         throw new BusinessException(
@@ -448,6 +860,10 @@ export class PartRequestsService {
           'Part request not found',
         );
       }
+
+      // W3 delivery requests move through warehouse delivery events; the old QR path is closed by a DB trigger.
+      const [w3] = await manager.query('SELECT 1 FROM warehouse_delivery_cohorts WHERE part_request_id = $1 LIMIT 1', [requestId]);
+      if (w3) throw new BusinessException(ErrorCodes.CONFLICT, 'Phiếu này giao linh kiện theo luồng giao hàng có phí. Vui lòng xử lý ở khối Giao linh kiện, không dùng Chuẩn bị xong.');
 
       // Check state machine
       if (
@@ -488,9 +904,11 @@ export class PartRequestsService {
         },
       });
 
-      // Notify technician
-      try {
-        await this.notificationsService.createNotification({
+      // BUG DETECTOR 243-245: the notice is written after commit. lockRequest holds the technician's
+      // users row FOR UPDATE; inserting a notification for that user on another connection inside this
+      // transaction waits on our own lock until statement_timeout (2 minutes on DEV), so READY and
+      // DELIVERING for a delivery request hung and the manager could not hand the parts over.
+      notice = {
           userId: request.technicianId,
           title: 'Linh kiện đã sẵn sàng!',
           message:
@@ -500,13 +918,12 @@ export class PartRequestsService {
           type: 'PART_REQUEST_READY',
           referenceId: requestId,
           referenceType: 'part_request',
-        });
-      } catch (err) {
-        this.logger.warn(`Failed to notify technician: ${err.message}`);
-      }
+        };
 
       return saved;
     });
+    await this.notifyAfterCommit(notice);
+    return result;
   }
 
   /**
@@ -518,7 +935,8 @@ export class PartRequestsService {
     dto?: MarkDeliveringDto,
   ): Promise<PartRequest> {
     if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
-    return this.dataSource.transaction(async (manager: EntityManager) => {
+    let notice: Parameters<NotificationsService['createNotification']>[0] | null = null;
+    const result = await this.dataSource.transaction(async (manager: EntityManager) => {
       const { request } = await this.lockRequest(manager, requestId, actor);
 
       if (!request) {
@@ -570,9 +988,11 @@ export class PartRequestsService {
         },
       });
 
-      // Notify technician
-      try {
-        await this.notificationsService.createNotification({
+      // BUG DETECTOR 243-245: the notice is written after commit. lockRequest holds the technician's
+      // users row FOR UPDATE; inserting a notification for that user on another connection inside this
+      // transaction waits on our own lock until statement_timeout (2 minutes on DEV), so READY and
+      // DELIVERING for a delivery request hung and the manager could not hand the parts over.
+      notice = {
           userId: request.technicianId,
           title: 'Linh kiện đang được giao',
           message:
@@ -580,13 +1000,12 @@ export class PartRequestsService {
           type: 'PART_REQUEST_DELIVERING',
           referenceId: requestId,
           referenceType: 'part_request',
-        });
-      } catch (err) {
-        this.logger.warn(`Failed to notify technician: ${err.message}`);
-      }
+        };
 
       return saved;
     });
+    await this.notifyAfterCommit(notice);
+    return result;
   }
 
   async regenerateQr(requestId: string, actor: { id: string; role: string }): Promise<PartRequest> {
@@ -596,6 +1015,7 @@ export class PartRequestsService {
       if (![PartRequestStatus.READY, PartRequestStatus.DELIVERING].includes(request.status) || request.receivedAt) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'QR can only be rotated before handover');
       }
+      if (request.requestType !== PartRequestType.WARRANTY && await this.warehouseFulfillment?.allocation(manager, requestId)) throw new BusinessException(ErrorCodes.CONFLICT, 'Vui lòng đổi mã tại luồng kho được phân công.');
       request.qrToken = `FH-PR-${request.id.slice(0, 8)}-${crypto.randomBytes(16).toString('hex')}`;
       request.qrGeneratedAt = new Date();
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'PART_REQUEST_QR_ROTATED', resourceType: 'part_request', resourceId: requestId });
@@ -663,8 +1083,9 @@ export class PartRequestsService {
         );
       }
 
-      // Validate QR Token
-      if (!request.qrToken || request.qrToken !== dto.qrToken.trim()) {
+      const warehouseAcknowledged = request.requestType !== PartRequestType.WARRANTY && await this.warehouseFulfillment?.acknowledge(manager, request, dto.qrToken.trim());
+      // Legacy retains its existing QR contract; W2 uses the separate physical-handover receipt.
+      if (!warehouseAcknowledged && (!request.qrToken || request.qrToken !== dto.qrToken.trim())) {
         throw new BusinessException(
           ErrorCodes.VALIDATION_FAILED,
           'Invalid QR token for this part request',
@@ -672,8 +1093,8 @@ export class PartRequestsService {
       }
 
       // Token expiry check: 48 hours
-      if (!request.qrGeneratedAt) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'QR token has no issue date');
-      if (request.qrGeneratedAt) {
+      if (!warehouseAcknowledged && !request.qrGeneratedAt) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'QR token has no issue date');
+      if (!warehouseAcknowledged && request.qrGeneratedAt) {
         const expiryMs = 48 * 60 * 60 * 1000;
         if (Date.now() - new Date(request.qrGeneratedAt).getTime() > expiryMs) {
           throw new BusinessException(
@@ -689,7 +1110,9 @@ export class PartRequestsService {
       request.qrToken = null;
 
       const saved = await manager.save(PartRequest, request);
-      await this.custodyService?.enrollHandover(manager, request, order);
+      if (!warehouseAcknowledged) await this.custodyService?.enrollHandover(manager, request, order);
+      // The faulty part is due back within a few days; nothing is charged until it is inspected or overdue.
+      if (request.requestType === PartRequestType.WARRANTY) await this.warrantyCost()?.startReturnClock(manager, saved);
 
       // Audit log
       await this.auditLogService.logWithManager(manager, {
@@ -740,7 +1163,9 @@ export class PartRequestsService {
     if (![PartUsageStatus.USED, PartUsageStatus.RETURNED].includes(dto.usageStatus)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Usage must be USED or RETURNED');
     return this.dataSource.transaction(async (manager: EntityManager) => {
       const { request, order } = await this.lockRequest(manager, requestId, actor);
-      if (order.status !== ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Item usage requires UNDER_REPAIR');
+      const warranty = request.requestType === PartRequestType.WARRANTY;
+      // A warranty request is used after the order completed, so the repair state and the quotation do not apply.
+      if (!warranty && order.status !== ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Item usage requires UNDER_REPAIR');
 
       if (!request) {
         throw new BusinessException(
@@ -756,7 +1181,12 @@ export class PartRequestsService {
         );
       }
 
-      if (request.status !== PartRequestStatus.RECEIVED) {
+      const w3Received = request.status === PartRequestStatus.REQUESTED && request.fulfillmentMethod === 'delivery'
+        && (await manager.query('SELECT w3_received_request($1) AS received', [request.id]))[0]?.received === true;
+      if (w3Received && (dto.usageStatus !== PartUsageStatus.USED || dto.usedQty !== undefined)) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Luồng giao linh kiện này chỉ hỗ trợ ghi nhận dùng toàn bộ sau khi nhận. Vui lòng liên hệ FixHome để trả linh kiện.');
+      }
+      if (request.status !== PartRequestStatus.RECEIVED && !w3Received) {
         throw new BusinessException(
           ErrorCodes.ORDER_INVALID_TRANSITION,
           'Can only update item usage after parts have been RECEIVED',
@@ -775,7 +1205,10 @@ export class PartRequestsService {
       }
 
       const previous = item.usageStatus;
-      if (item.partSource === PartSource.FIXHOME && dto.usageStatus === PartUsageStatus.USED) {
+      if (warranty && previous !== PartUsageStatus.PENDING) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Linh kiện bảo hành đã được ghi nhận sử dụng.');
+      }
+      if (!warranty && item.partSource === PartSource.FIXHOME && dto.usageStatus === PartUsageStatus.USED) {
         await this.assertUsageApproved(manager, request, item, dto.usedQty ?? item.quantity);
       }
       const custodyRecorded = await this.custodyService?.recordUsage(manager, request, item, order, dto, actor);
@@ -786,6 +1219,7 @@ export class PartRequestsService {
       if (custodyRecorded === 'replayed') return item;
       item.usageStatus = dto.usageStatus;
       const saved = await manager.save(PartRequestItem, item);
+      if (warranty) await this.warrantyCost()?.creditReturned(manager, request, saved);
 
       // Audit log
       await this.auditLogService.logWithManager(manager, {
@@ -860,6 +1294,21 @@ export class PartRequestsService {
     return this.dataSource.transaction(async (manager: EntityManager) => {
       const { request } = await this.lockRequest(manager, requestId, actor);
 
+      const allocation = request.requestType !== PartRequestType.WARRANTY ? await this.warehouseFulfillment?.allocation(manager, requestId) : null;
+      if (allocation) {
+        if (actor.role === Role.SERVICE_MANAGER && allocation.warehouseId) await this.warehouseFulfillment!.requireManager(manager, allocation, actor, false);
+        if (['handed_over','received'].includes(allocation.status)) throw new BusinessException(ErrorCodes.CONFLICT, 'Linh kiện đã xuất vật lý; không thể tự đảo tồn kho bằng hủy yêu cầu.');
+      }
+
+      // BUG DETECTOR 156: W3 delivery keeps the request REQUESTED while the parcel moves, so check its events.
+      // Once the warehouse hands the parts to the courier the DB trigger rejects the cancel; answer 409 instead of 500.
+      const [w3] = request ? await manager.query(
+        `SELECT EXISTS(SELECT 1 FROM warehouse_delivery_events e WHERE e.part_request_id = c.part_request_id
+           AND e.kind IN ('ISSUE_TO_COURIER','COURIER_DISPATCH','TECHNICIAN_RECEIPT')) AS moved
+         FROM warehouse_delivery_cohorts c WHERE c.part_request_id = $1`, [requestId]) : [];
+      if (w3 && (w3.moved || request.receivedAt)) throw new BusinessException(ErrorCodes.CONFLICT,
+        'Linh kiện đã được giao cho đơn vị vận chuyển hoặc kỹ thuật viên đã nhận; không thể hủy yêu cầu này.');
+
       if (!request) {
         throw new BusinessException(
           ErrorCodes.NOT_FOUND,
@@ -889,11 +1338,13 @@ export class PartRequestsService {
       ) {
         throw new BusinessException(
           ErrorCodes.ORDER_INVALID_TRANSITION,
-          `Cannot cancel request in ${request.status} status`,
+          'Không thể hủy yêu cầu linh kiện ở trạng thái hiện tại.',
         );
       }
 
-      if ([PartRequestType.QUOTATION, PartRequestType.PRE_REPAIR].includes(request.requestType)) {
+      // F3: a request no warehouse could stock supplies nothing; the technician may always drop it.
+      if ([PartRequestType.QUOTATION, PartRequestType.PRE_REPAIR].includes(request.requestType) &&
+        !(request.requestType === PartRequestType.PRE_REPAIR && allocation?.status === 'manual_assistance')) {
         const quote = await manager.findOne(Quotation, {
           where: { serviceOrderId: request.serviceOrderId, technicianId: request.technicianId, status: QuotationStatus.APPROVED,
             ...(request.requestType === PartRequestType.QUOTATION ? { id: request.quotationId! } : {}) },
@@ -907,7 +1358,16 @@ export class PartRequestsService {
         }
       }
 
+      // BUG DETECTOR 154: an approved additional cost already charges the customer for these parts.
+      // Cancelling the request would leave the charge in the order total, so block it like an approved quotation.
+      if (request.requestType === PartRequestType.ADDITIONAL && request.additionalCostId) {
+        const approvedCost = await manager.findOne(AdditionalCostRequest, { where: { id: request.additionalCostId, status: AdditionalCostStatus.APPROVED } });
+        if (approvedCost) throw new BusinessException(ErrorCodes.CONFLICT,
+          'Không thể hủy yêu cầu linh kiện của chi phí phát sinh khách đã duyệt. Vui lòng tiếp tục nhận linh kiện; nếu cần điều chỉnh, hãy liên hệ quản lý dịch vụ.');
+      }
+
       const previous = request.status;
+      await this.warehouseFulfillment?.release(manager, request, actor);
       request.status = PartRequestStatus.CANCELLED;
       request.cancelledAt = new Date();
       request.qrToken = null;
@@ -944,6 +1404,9 @@ export class PartRequestsService {
         relations: ['items'],
         order: { createdAt: 'DESC' },
       });
+      // The order pages (technician, customer) need the W3 stage too: a delivered W3 request stays
+      // 'requested' in storage, and completion reads it as received from its events (13/11).
+      await this.attachW3Delivery(requests);
       return requests.map(request => this.visible(request, actor));
     });
   }
@@ -980,12 +1443,36 @@ export class PartRequestsService {
   }
 
   /**
-   * Service Manager / Admin: Query all part requests with pagination and filters
+   * W2: list work assigned to a Service Manager's current warehouses
    */
+  /** Read-only W2 queue for a manager's currently assigned warehouses. */
+  async findWarehouseTasks(query: QueryPartRequestsDto, actor: { id: string; role: string }) {
+    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service Manager role required');
+    return this.withWarehouseAllocations(await this.findAll(query, actor, true));
+  }
+
+  /**
+   * The staff list (GET /part-requests): an Admin's rows carry their W2 allocation like the manager's
+   * queue does, read for the whole page at once instead of one request per row from the page.
+   */
+  async findForList(query: QueryPartRequestsDto, actor: { id: string; role: string }) {
+    const result = await this.findAll(query, actor);
+    return actor.role === Role.ADMIN ? this.withWarehouseAllocations(result) : result;
+  }
+
+  // BUG DETECTOR 90: each row carries its W2 allocation, read for the whole page at once.
+  private async withWarehouseAllocations<T extends { data: PartRequest[] }>(result: T): Promise<T> {
+    if (!this.warehouseFulfillment || !result.data.length) return result;
+    const allocations = await this.warehouseFulfillment.views(this.dataSource.manager, result.data.map(row => row.id));
+    return { ...result, data: result.data.map(row => Object.assign(row, { warehouseAllocation: allocations.get(row.id) ?? null })) };
+  }
+
+  /** Shared paginated query; existing global staff listing remains unchanged unless explicitly scoped. */
   async findAll(
     query: QueryPartRequestsDto,
     actor: { id: string; role: string },
-  ): Promise<{ data: PartRequest[]; total: number }> {
+    warehouseTasksOnly = false,
+  ): Promise<{ data: PartRequest[]; total: number; statusCounts: Record<string, number> }> {
     if (![Role.SERVICE_MANAGER, Role.ADMIN, Role.TECHNICIAN].includes(actor.role as Role)) throw new ForbiddenException('Operation not permitted');
     if (query.createdFrom && query.createdTo && new Date(query.createdFrom) > new Date(query.createdTo)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid date range');
     const page = query.page || 1;
@@ -998,14 +1485,28 @@ export class PartRequestsService {
       .skip((page - 1) * pageSize)
       .take(pageSize);
 
-    if (query.status) {
-      qb.andWhere('pr.status = :status', { status: query.status });
+    if (warehouseTasksOnly) {
+      // Scope counts and rows in SQL, never in the browser; use CURRENT warehouse owner
+      // so legitimately reassigned warehouses can reissue a new QR binding.
+      // BUG DETECTOR 75: the queue was W2 pickups only, so delivery, warranty and older
+      // requests (no W2 allocation, still every manager's work as in the global list)
+      // vanished. A stock-unavailable W2 request stays out: the technician sources it.
+      qb.andWhere(`(
+          (pr.fulfillmentMethod = :warehousePickup AND EXISTS (
+            SELECT 1 FROM part_request_warehouse_allocations w2a
+            JOIN warehouses w2w ON w2w.id = w2a.warehouse_id
+            WHERE w2a.part_request_id = pr.id AND w2w.responsible_user_id = :warehouseSmId))
+          OR NOT EXISTS (SELECT 1 FROM part_request_warehouse_allocations w2x WHERE w2x.part_request_id = pr.id)
+        )`, { warehouseSmId: actor.id, warehousePickup: FulfillmentMethod.PICKUP });
     }
+
     if (query.requestType) qb.andWhere('pr.requestType = :requestType', { requestType: query.requestType });
     if (query.fulfillmentMethod) qb.andWhere('pr.fulfillmentMethod = :fulfillmentMethod', { fulfillmentMethod: query.fulfillmentMethod });
     if (query.createdFrom) qb.andWhere('pr.createdAt >= :createdFrom', { createdFrom: query.createdFrom });
     if (query.createdTo) qb.andWhere('pr.createdAt <= :createdTo', { createdTo: query.createdTo });
-    if (query.search) qb.andWhere('(CAST(pr.id AS text) ILIKE :search OR CAST(pr.serviceOrderId AS text) ILIKE :search OR CAST(pr.technicianId AS text) ILIKE :search OR EXISTS (SELECT 1 FROM part_request_items item WHERE item.part_request_id = pr.id AND item.part_name_snapshot ILIKE :search))', { search: `%${query.search}%` });
+    // BUG DETECTOR 82: the screen shows "PR-6C523040" (start of the id); a pasted code must match.
+    const search = query.search?.trim().replace(/^PR-/i, '');
+    if (search) qb.andWhere('(CAST(pr.id AS text) ILIKE :search OR CAST(pr.serviceOrderId AS text) ILIKE :search OR CAST(pr.technicianId AS text) ILIKE :search OR EXISTS (SELECT 1 FROM part_request_items item WHERE item.part_request_id = pr.id AND item.part_name_snapshot ILIKE :search))', { search: `%${search}%` });
 
     if (query.serviceOrderId) {
       qb.andWhere('pr.serviceOrderId = :orderId', {
@@ -1025,8 +1526,39 @@ export class PartRequestsService {
       qb.andWhere('EXISTS (SELECT 1 FROM technician_assignments a WHERE a.service_order_id = pr.service_order_id AND a.technician_id = :selfId AND a.is_active = true)');
     }
 
-    const [data, total] = await qb.getManyAndCount();
-    return { data: data.map(request => this.visible(request, actor)), total };
+    // BUG DETECTOR 89: the status tiles counted only the 20 rows on screen. Count every
+    // status over the same filters (all but the status itself), in SQL. One extra query, only
+    // for the staff list that shows the tiles; the technician's lists have none (free tier, PO 11/11).
+    const counting = actor.role === Role.TECHNICIAN ? null : qb.clone().orderBy().skip(undefined).take(undefined)
+      .select('pr.status', 'status').addSelect('COUNT(DISTINCT pr.id)', 'n').groupBy('pr.status');
+    if (query.status) qb.andWhere('pr.status = :status', { status: query.status });
+
+    const [[data, total], counted] = await Promise.all([qb.getManyAndCount(), counting ? counting.getRawMany() : Promise.resolve([])]);
+    const statusCounts: Record<string, number> = {};
+    for (const row of counted as Array<{ status: string; n: string | number }>) statusCounts[row.status] = Number(row.n);
+    await this.attachW3Delivery(data);
+    return { data: data.map(request => this.visible(request, actor)), total, statusCounts };
+  }
+
+  /**
+   * W-16: a request enrolled in W3 keeps part_requests.status = 'requested' (the legacy guard
+   * forbids the old QR path), so the list carries the W3 stage: ENROLLED before any physical
+   * step, else the latest event status (RESERVED, ISSUED_TO_COURIER, DISPATCH_RECORDED,
+   * TECHNICIAN_RECEIVED...). One query for the whole page, only when it has delivery rows.
+   */
+  private async attachW3Delivery(requests: PartRequest[]): Promise<void> {
+    const ids = requests.filter(r => r.fulfillmentMethod === FulfillmentMethod.DELIVERY).map(r => r.id);
+    if (!ids.length) return;
+    const rows: Array<{ id: string; status: string | null }> = await this.dataSource.query(
+      `SELECT c.part_request_id AS id, e.snapshot->>'status' AS status
+       FROM warehouse_delivery_cohorts c
+       LEFT JOIN LATERAL (SELECT snapshot FROM warehouse_delivery_events we
+         WHERE we.part_request_id = c.part_request_id ORDER BY we.result_version DESC LIMIT 1) e ON true
+       WHERE c.part_request_id = ANY($1::uuid[])`,
+      [ids],
+    );
+    const stage = new Map(rows.map(row => [row.id, row.status ?? 'ENROLLED']));
+    for (const request of requests) (request as PartRequest & { w3DeliveryStage?: string | null }).w3DeliveryStage = stage.get(request.id) ?? null;
   }
 
   /**
@@ -1038,6 +1570,7 @@ export class PartRequestsService {
     reason: string,
     actor: { id: string; role: string },
   ): Promise<void> {
+    await releaseWarehouseReservations(manager, { serviceOrderId: orderId });
     const activeRequests = await manager.find(PartRequest, {
       where: {
         serviceOrderId: orderId,
@@ -1045,6 +1578,7 @@ export class PartRequestsService {
     });
 
     for (const pr of activeRequests) {
+      if (pr.requestType === PartRequestType.WARRANTY) continue;
       if (
         pr.status !== PartRequestStatus.COMPLETED &&
         pr.status !== PartRequestStatus.CANCELLED
@@ -1081,6 +1615,7 @@ export class PartRequestsService {
     });
 
     for (const pr of receivedRequests) {
+      if (pr.requestType === PartRequestType.WARRANTY) continue;
       pr.status = PartRequestStatus.COMPLETED;
       pr.completedAt = new Date();
       await manager.save(PartRequest, pr);

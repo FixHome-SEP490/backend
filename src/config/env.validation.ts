@@ -30,6 +30,35 @@ export class EnvironmentVariables {
   @IsIn(['true', 'false'])
   PART_RETURNS_TRACKING_ENABLED: string = 'false';
 
+  // Face match (Amazon Rekognition CompareFaces). Off by default: no AWS call, KYC stays manual review.
+  @IsIn(['true', 'false'])
+  FACE_MATCH_ENABLED: string = 'false';
+
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  @IsOptional()
+  FACE_MATCH_THRESHOLD: number = 80;
+
+  // Check-in face liveness: `true` refuses the old single-photo check-in upload (turn on only once the app that sends challenges is out).
+  @IsIn(['true', 'false'])
+  FACE_CHECKIN_ENFORCE: string = 'false';
+
+  // `true`: a check-in face below FACE_MATCH_THRESHOLD must be retaken once, then waits for a service manager; implies the enforce rule above.
+  @IsIn(['true', 'false'])
+  FACE_CHECKIN_REVIEW_ENABLED: string = 'false';
+
+  // Under this score the managers are told at once (the technician may still retake).
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  @IsOptional()
+  FACE_CHECKIN_ALERT_BELOW: number = 60;
+
+  @IsString()
+  @IsOptional()
+  AWS_REGION?: string;
+
   @IsEnum(Environment)
   @IsOptional()
   NODE_ENV: Environment = Environment.Development;
@@ -207,6 +236,19 @@ export class EnvironmentVariables {
   @IsString()
   @IsOptional()
   MAIL_FROM?: string;
+
+  // SMS OTP (Twilio Verify)
+  @IsString()
+  @IsOptional()
+  TWILIO_ACCOUNT_SID?: string;
+
+  @IsString()
+  @IsOptional()
+  TWILIO_AUTH_TOKEN?: string;
+
+  @IsString()
+  @IsOptional()
+  TWILIO_VERIFY_SID?: string;
 
   // VNPay (Optional — required only when payment.mode business config is LIVE)
   @IsString()

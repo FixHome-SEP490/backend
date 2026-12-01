@@ -11,6 +11,7 @@ import { VOUCHER_ENTITIES, VoucherCampaign, VoucherClaim } from './entities/vouc
 import { VouchersService } from './vouchers.service';
 import { VoucherEvidence } from './voucher.ports';
 import { CheckoutFacts, SettlementFacts, VoucherDiscount, VoucherKind } from './voucher.types';
+import { VoucherPerCustomerLimit1794566400000 } from '../../database/migrations/1794566400000-VoucherPerCustomerLimit';
 
 // Explicit opt-in. Creates its OWN disposable container/database, never uses dotenv or DB env.
 // Minimal legacy tables support the real Core + F4 + lifecycle DDL; this is not a full-app E2E.
@@ -143,8 +144,8 @@ describe.skipIf(process.env.VOUCHER_CAMPAIGN_ISOLATED_PG !== '1')('campaign life
     [historicSnapshot] = await db.query('SELECT * FROM public.voucher_claims WHERE id=$1', [historicClaim]);
     [historicReservation] = await db.query('SELECT * FROM public.voucher_reservations WHERE id=$1', [reserved.id]);
     [genericGuard] = (await db.query("SELECT pg_get_functiondef('public.voucher_guard_write()'::regprocedure) AS body")).map(row => row.body);
-    db.migrations.push(new VoucherCampaignLifecycle1793116800000());
-    expect((await db.runMigrations()).map(m => m.name)).toEqual(['VoucherCampaignLifecycle1793116800000']);
+    db.migrations.push(new VoucherCampaignLifecycle1793116800000(), new VoucherPerCustomerLimit1794566400000());
+    expect((await db.runMigrations()).map(m => m.name)).toEqual(['VoucherCampaignLifecycle1793116800000', 'VoucherPerCustomerLimit1794566400000']);
     const evidence: VoucherEvidence = {
       checkout: async (_m, customerId, scopeId) => {
         const facts = checkouts.get(scopeId);
@@ -200,6 +201,17 @@ describe.skipIf(process.env.VOUCHER_CAMPAIGN_ISOLATED_PG !== '1')('campaign life
     expect(race.filter(r => r.status === 'fulfilled')).toHaveLength(1);
     expect((race.find(r => r.status === 'rejected') as PromiseRejectedResult).reason).toMatchObject({ status: 409 });
     expect((await db.query("SELECT count(*)::int AS n FROM public.voucher_audit WHERE resource_id=$1 AND action IN ('EDIT_CAMPAIGN','CAMPAIGN_LIFECYCLE')", [draft.id]))[0].n).toBe(1);
+  });
+
+  it('says the code is taken when a new or edited campaign reuses another campaign code, and refuses emoji names', async () => {
+    const first = await service.createCampaign(admin, terms());
+    const taken = 'Mã ưu đãi này đã được chiến dịch khác sử dụng';
+    await expect(service.createCampaign(admin, { ...terms(), code: first.code })).rejects.toThrow(taken);
+    const second = await service.createCampaign(admin, terms());
+    await expect(service.updateCampaign(admin, second.id, { ...terms(), code: first.code, ...command(1) })).rejects.toThrow(taken);
+    // Đổi các điều khoản khác mà giữ mã của chính nó thì vẫn được.
+    await expect(service.updateCampaign(admin, second.id, { ...terms(), code: second.code, name: 'Giảm 10% cho khách mới', ...command(1) })).resolves.toMatchObject({ version: 2 });
+    for (const name of ['😀😀', '<b>QA</b>']) await expect(service.createCampaign(admin, { ...terms(), name })).rejects.toMatchObject({ status: 400 });
   });
 
   it('replays a published command after JSONB round-trip without another audit, rejecting payload reuse', async () => {

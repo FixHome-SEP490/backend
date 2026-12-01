@@ -29,6 +29,7 @@ function scenario() {
       if (entity.name === 'TechnicianSchedule') return [{ dayOfWeek: 2, startTime: '08:00', endTime: '18:00' }];
       return [];
     }),
+    query: vi.fn().mockResolvedValue([]),
     createQueryBuilder: vi.fn((entity: { name?: string } | string) => {
       const qb = {
         select: vi.fn(() => qb), addSelect: vi.fn(() => qb),

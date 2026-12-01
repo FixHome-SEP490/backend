@@ -52,7 +52,8 @@ describe('MessagingGateway connect:ready', () => {
   function connect(env: Record<string, string | undefined>) {
     const gateway = new MessagingGateway(
       { listConversationIdsForUser: async () => [] } as never,
-      {} as never,
+      // A connecting socket is checked for a call still ringing for it (push, PO 28/11/2026).
+      { findByUser: () => undefined } as never,
       {} as never,
       { get: (key: string) => env[key] } as never,
       {} as never,

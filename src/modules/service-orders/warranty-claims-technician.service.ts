@@ -1,19 +1,29 @@
+import { slotWindow } from '../bookings/booking-slots';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
+  CostItemType,
+  PartRequestStatus,
+  PartUsageStatus,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
   WarrantyInspectionResult,
+  WarrantyStatus,
   WarrantyVisitStatus,
 } from '../../shared/enums';
+import { PartRequest } from '../part-requests/entities/part-request.entity';
+import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
+import { Invoice } from './entities/invoice.entity';
+import { InvoiceItem } from './entities/invoice-item.entity';
+import { ServiceOrder } from './entities/service-order.entity';
+import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import {
   AcceptWarrantyClaimDto,
   CheckInWarrantyVisitDto,
   CompleteWarrantyReServiceDto,
-  DeclineWarrantyClaimDto,
   ProposeWarrantyInspectionDto,
   StaffWarrantyClaimDto,
 } from './dto/warranty-claim.dto';
@@ -21,6 +31,7 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import type { OrderActor } from './order-access';
 
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
@@ -37,6 +48,7 @@ export class WarrantyClaimsTechnicianService {
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
     private readonly reader: WarrantyClaimReadService,
     private readonly notifier: WarrantyNotifier,
+    private readonly proof: WarrantyVisitProofService,
   ) {}
 
   /** Newest first; without paging the first 100 as before (the app reads it that way). */
@@ -51,8 +63,23 @@ export class WarrantyClaimsTechnicianService {
     return { items: await this.reader.toStaffViews(claims), total };
   }
 
+  /** One claim of mine; a claim handed back or assigned to someone else is simply not found. */
+  async getMine(claimId: string, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId, technicianId: technician.id }, relations: ['technician'] });
+    if (!claim) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    const [view] = await this.reader.toStaffViews([claim]);
+    return view;
+  }
+
   async accept(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
+    // The customer chose the session from the technician's free calendar; the technician only confirms it.
+    const scheduledAt = claim.preferredSlot ? chosenSession(claim) : futureTime(dto.scheduledAt ?? '');
+    const proofRequired = this.proof.enforced;
+    if (proofRequired) {
+      const site = await this.proof.siteOf(claim.serviceOrderId);
+      if (!site) throw conflict('Địa chỉ sửa chữa chưa có tọa độ xác thực.');
+    }
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager
         .getRepository(WarrantyClaim)
@@ -67,37 +94,34 @@ export class WarrantyClaimsTechnicianService {
           warrantyClaimId: claim.id,
           technicianId: technician.id,
           status: WarrantyVisitStatus.SCHEDULED,
-          scheduledAt: dto.scheduledAt ? new Date(dto.scheduledAt) : null,
+          scheduledAt,
+          proofRequired,
         }),
       );
     });
     await this.notifier.toUser(
       claim.customerId,
       'Kỹ thuật viên đã nhận yêu cầu bảo hành',
-      'Kỹ thuật viên phụ trách sẽ liên hệ để hẹn lịch kiểm tra.',
+      `Kỹ thuật viên hẹn kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
       'WARRANTY_CLAIM_ACCEPTED',
       claim.serviceOrderId,
     );
     return this.viewOf(claim.id);
   }
 
-  async decline(claimId: string, dto: DeclineWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
-    const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
-    const updated = await this.claimRepo.update(
-      { id: claim.id, status: WarrantyClaimStatus.SUBMITTED, technicianId: technician.id },
-      {
-        technicianId: null,
-        declinedByTechnicianId: technician.id,
-        declineReasonCode: dto.reasonCode,
-        declineNote: dto.note ?? null,
-        declinedAt: new Date(),
-      },
-    );
-    if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
-    await this.notifier.toManagers(
-      'Cần phân công lại yêu cầu bảo hành',
-      `Kỹ thuật viên không nhận yêu cầu bảo hành (lý do: ${dto.reasonCode}). Vui lòng phân công kỹ thuật viên khác.`,
-      'WARRANTY_REASSIGN_NEEDED',
+  /** The customer cannot make the agreed time: move it, as long as the technician has not checked in yet. */
+  async reschedule(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
+    const scheduledAt = futureTime(dto.scheduledAt ?? '');
+    const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
+    if (claim.preferredSlot) throw conflict('Khách hàng chọn buổi hẹn, kỹ thuật viên không đổi lịch. Hãy từ chối nếu không đến được.');
+    const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
+    const updated = await this.visitRepo.update({ id: visit.id, status: WarrantyVisitStatus.SCHEDULED }, { scheduledAt });
+    if (updated.affected !== 1) throw conflict('Lượt kiểm tra đã bắt đầu, không thể đổi lịch.');
+    await this.notifier.toUser(
+      claim.customerId,
+      'Lịch kiểm tra bảo hành đã đổi',
+      `Kỹ thuật viên hẹn lại kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
+      'WARRANTY_VISIT_RESCHEDULED',
       claim.serviceOrderId,
     );
     return this.viewOf(claim.id);
@@ -109,8 +133,21 @@ export class WarrantyClaimsTechnicianService {
       WarrantyVisitStatus.SCHEDULED,
       WarrantyVisitStatus.CHECKED_IN,
     ]);
+    if (visit.proofRequired) {
+      if (visit.status === WarrantyVisitStatus.SCHEDULED) {
+        if (dto.lat === undefined || dto.lng === undefined || dto.accuracyMeters === undefined) {
+          throw invalid('Cần vị trí GPS để xác nhận đã đến.');
+        }
+        await this.proof.recordArrival(visit, claim, {
+          lat: dto.lat,
+          lng: dto.lng,
+          accuracyMeters: dto.accuracyMeters,
+          deviceInfo: dto.deviceInfo ? { device: dto.deviceInfo } : undefined,
+        });
+      }
+      return this.viewOf(claim.id);
+    }
     if (visit.status === WarrantyVisitStatus.SCHEDULED) {
-      // ponytail: location is recorded, not geofenced; reuse the order geofence check when SM asks for it
       await this.visitRepo.update(
         { id: visit.id, status: WarrantyVisitStatus.SCHEDULED },
         {
@@ -126,18 +163,45 @@ export class WarrantyClaimsTechnicianService {
 
   async propose(claimId: string, dto: ProposeWarrantyInspectionDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
-    const notCovered = dto.result === WarrantyInspectionResult.NOT_COVERED;
-    if (notCovered && !dto.evidenceRefs?.length) {
-      throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
-    }
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.CHECKED_IN]);
+    await this.proof.assertReadyForProposal(visit, dto.result);
+    const notCovered = dto.result === WarrantyInspectionResult.NOT_COVERED;
+    if (!visit.proofRequired) {
+      if (notCovered && !dto.evidenceRefs?.length) {
+        throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
+      }
+      if (dto.result === WarrantyInspectionResult.COVERED_PART && !dto.evidenceRefs?.length) {
+        throw invalid('Cần ít nhất một ảnh hoặc video của linh kiện hỏng khi kết luận lỗi linh kiện.');
+      }
+    }
+    const faulty = dto.result === WarrantyInspectionResult.COVERED_PART ? await this.faultyPartLines(claim.serviceOrderId, dto.faultyInvoiceItemIds ?? [], dto.faultyQuantities) : null;
+
+    // A workmanship fault with no part costs FixHome nothing and runs against the technician's own interest:
+    // the service manager has nothing to approve, so the claim goes straight to the re-service. Late or voided claims still need a manager.
+    const coverage = dto.result === WarrantyInspectionResult.COVERED_WORKMANSHIP
+      ? await this.claimRepo.manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId })
+      : null;
+    const auto = !!coverage && coverage.status !== WarrantyStatus.VOIDED && !claim.submittedAfterExpiry;
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager
         .getRepository(WarrantyClaim)
         .update(
           { id: claim.id, status: WarrantyClaimStatus.ACCEPTED, technicianId: technician.id },
-          { status: WarrantyClaimStatus.INSPECTED },
+          auto
+            ? {
+                status: WarrantyClaimStatus.IN_PROGRESS,
+                awaitingPrompt: null,
+                awaitingSince: null,
+                customerResponse: null,
+                customerRespondedAt: null,
+                finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP,
+                finalReasonCode: null,
+                smOverrodeProposal: false,
+                reviewedByManagerId: null,
+                reviewedAt: new Date(),
+              }
+            : { status: WarrantyClaimStatus.INSPECTED },
         );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       await manager.getRepository(WarrantyVisit).update(
@@ -148,27 +212,76 @@ export class WarrantyClaimsTechnicianService {
           notCoveredReasonCode: notCovered ? (dto.notCoveredReasonCode ?? null) : null,
           findings: dto.findings,
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
+          faultyInvoiceItemIds: faulty?.ids ?? null,
+          faultyQuantities: faulty?.quantities ?? null,
         },
       );
     });
-    await this.notifier.toManagers(
-      'Có đề xuất kết luận bảo hành cần duyệt',
-      'Kỹ thuật viên đã kiểm tra và gửi đề xuất kết luận. Vui lòng xem xét.',
-      'WARRANTY_PROPOSAL_READY',
-      claim.serviceOrderId,
-    );
+    if (auto) {
+      await this.notifier.toManagers(
+        'Yêu cầu bảo hành được tự động duyệt',
+        'Lỗi do công lắp đặt, không cần linh kiện: kỹ thuật viên sửa lại miễn phí, không cần duyệt. Xem lại khi cần.',
+        'WARRANTY_AUTO_APPROVED',
+        claim.serviceOrderId,
+      );
+      await this.notifier.toUser(
+        claim.customerId,
+        'Yêu cầu bảo hành được chấp nhận',
+        'Kỹ thuật viên sẽ thực hiện bảo hành miễn phí cho bạn.',
+        'WARRANTY_DECISION_MADE',
+        claim.serviceOrderId,
+      );
+    } else {
+      await this.notifier.toManagers(
+        'Có đề xuất kết luận bảo hành cần duyệt',
+        'Kỹ thuật viên đã kiểm tra và gửi đề xuất kết luận. Vui lòng xem xét.',
+        'WARRANTY_PROPOSAL_READY',
+        claim.serviceOrderId,
+      );
+    }
     return this.viewOf(claim.id);
+  }
+
+  /** The faulty lines must be part lines of the original job's own invoice, so a technician cannot name a stranger's part. */
+  private async faultyPartLines(serviceOrderId: string, ids: string[], quantities?: Record<string, number>): Promise<{ ids: string[]; quantities: Record<string, number> | null }> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) throw invalid('Chọn ít nhất một linh kiện bị hỏng.');
+    const manager = this.claimRepo.manager;
+    const invoice = await manager.findOneBy(Invoice, { serviceOrderId });
+    const lines = invoice ? await manager.find(InvoiceItem, { where: { invoiceId: invoice.id, type: CostItemType.PARTS_EQUIPMENT } }) : [];
+    const bought = new Map(lines.map((line) => [line.id, line.quantity]));
+    if (unique.some((id) => !bought.has(id))) throw invalid('Linh kiện được chọn không thuộc đơn sửa chữa gốc.');
+    if (!quantities) return { ids: unique, quantities: null };
+    const counted: Record<string, number> = {};
+    for (const id of unique) {
+      const n = quantities[id] ?? bought.get(id)!;
+      if (!Number.isInteger(n) || n < 1 || n > bought.get(id)!) throw invalid('Số lượng linh kiện hỏng không hợp lệ.');
+      counted[id] = n;
+    }
+    if (Object.keys(quantities).some((id) => !unique.includes(id))) throw invalid('Số lượng linh kiện hỏng không hợp lệ.');
+    return { ids: unique, quantities: counted };
   }
 
   async complete(claimId: string, dto: CompleteWarrantyReServiceDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.IN_PROGRESS);
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
+    await this.proof.assertReadyForCompletion(visit);
+
+    // The replacement part has to be received and declared fitted (or returned) first; the faulty part can be handed in afterwards.
+    const request = await this.claimRepo.manager.findOneBy(PartRequest, { warrantyClaimId: claim.id });
+    if (request && request.status !== PartRequestStatus.CANCELLED) {
+      const items = await this.claimRepo.manager.find(PartRequestItem, { where: { partRequestId: request.id } });
+      if (![PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED].includes(request.status) || items.some((i) => i.usageStatus === PartUsageStatus.PENDING)) {
+        throw conflict('Cần nhận linh kiện thay thế và khai đã lắp hoặc trả lại trước khi báo hoàn tất.');
+      }
+    }
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager.getRepository(WarrantyClaim).update(
         { id: claim.id, status: WarrantyClaimStatus.IN_PROGRESS, technicianId: technician.id },
         {
           status: WarrantyClaimStatus.AWAITING_CUSTOMER,
+          awaitingSince: new Date(),
           awaitingPrompt: WarrantyCustomerPrompt.COMPLETION,
           customerResponse: null,
           customerRespondedAt: null,
@@ -185,6 +298,7 @@ export class WarrantyClaimsTechnicianService {
         },
       );
     });
+    await this.proof.recordCompletionPosition(visit, claim, dto);
     await this.notifier.toUser(
       claim.customerId,
       'Vui lòng xác nhận bảo hành đã hoàn tất',
@@ -222,4 +336,19 @@ export class WarrantyClaimsTechnicianService {
     const [view] = await this.reader.toStaffViews([claim]);
     return view;
   }
+}
+
+/** Start of the session the customer chose, or ten minutes from now when it has already begun. */
+function chosenSession(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): Date {
+  const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
+  if (!window || window.end.getTime() <= Date.now()) throw conflict('Khung giờ khách chọn đã qua, khách cần chọn lại.');
+  return new Date(Math.max(window.start.getTime(), Date.now() + 10 * 60_000));
+}
+
+function futureTime(value: string): Date {
+  const at = new Date(value);
+  if (!Number.isFinite(at.getTime()) || at.getTime() <= Date.now()) {
+    throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lịch kiểm tra phải ở thời điểm sau hiện tại.');
+  }
+  return at;
 }

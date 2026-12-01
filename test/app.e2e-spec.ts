@@ -17,6 +17,7 @@ import { installKycBucket, kycBucket, uploadedKyc } from './kyc-bucket';
 
 // Always use a new schema; never synchronize/drop the configured database.
 const schema = `member1_e2e_${randomUUID().replace(/-/g, '')}`;
+const replayDatabase = `member1_replay_${randomUUID().replace(/-/g, '')}`;
 const password = 'SecurePassword123!';
 const accessSecret = 'e2e-only-access-secret-with-at-least-32-characters';
 const refreshSecret = 'e2e-only-refresh-secret-with-at-least-32-characters';
@@ -30,10 +31,13 @@ type Session = {
 describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   let app: INestApplication;
   let db: DataSource;
+  let replayDb: DataSource;
   let adminClient: Client;
   let customer: Session;
   let technician: Session;
   let admin: Session;
+  // Service manager: decides the technician onboarding review; the admin only reads it.
+  let reviewer: Session;
   let jwt: JwtService;
   const documentFor = (technicianId: string) => uploadedKyc({
     documentType: 'citizen_id_front',
@@ -95,7 +99,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       await http()
         .post('/api/v1/admin/service-categories')
         .set('Authorization', bearer(admin))
-        .send({ name: 'Audit Category', code: randomUUID() })
+        .send({ name: 'Audit Category', code: randomUUID().toUpperCase() })
         .expect(201)
     ).body.data;
   const createService = async (
@@ -108,7 +112,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         .set('Authorization', bearer(admin))
         .send({
           name: 'Audit Service',
-          code: randomUUID(),
+          code: randomUUID().toUpperCase(),
           categoryId,
           minPrice: 100,
           maxPrice: 200,
@@ -126,7 +130,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
           facePhotoFor(session.user.id),
         ],
       });
-  const review = (id: string, action: string, session = admin) =>
+  const review = (id: string, action: string, session = reviewer) =>
     http()
       .patch(`/api/v1/admin/technician-verifications/${id}/${action}`)
       .set('Authorization', bearer(session))
@@ -159,8 +163,8 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     await adminClient.connect();
     await adminClient.query(`CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public;`);
     await adminClient.query(`CREATE SCHEMA "${schema}"`);
-    db = new DataSource({
-      type: 'postgres',
+    const databaseOptions = {
+      type: 'postgres' as const,
       host: connection.host,
       port: connection.port,
       username: connection.user,
@@ -172,7 +176,8 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       migrations: [resolve('dist/database/migrations/*.js')],
       synchronize: false,
       logging: false,
-    });
+    };
+    db = new DataSource(databaseOptions);
     await db.initialize();
     // This legacy E2E fixture uses a private schema; funding F4 targets public and requires
     // the already-deployed voucher baseline. Exclude F4 from this unrelated fixture only.
@@ -183,10 +188,24 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     expect(await db.runMigrations()).toHaveLength(db.migrations.length);
-    // Prove revert/reapply before exercising the migrated schema.
-    await db.undoLastMigration();
-    await db.undoLastMigration();
-    expect(await db.runMigrations()).toHaveLength(2);
+    // HTTP uses current entities, including 0015's invoice provenance column.
+    // Only historical rollback/adoption tests use a separate pre-cutover DB.
+    // A separate database also isolates old migrations' global enum-name checks.
+    if (!/^member1_replay_[a-f0-9]{32}$/.test(replayDatabase)) throw new Error('Unsafe replay fixture');
+    await adminClient.query(`CREATE DATABASE "${replayDatabase}"`);
+    replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
+      extra: { options: '-c search_path=public' } }).initialize();
+    await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
+    replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(m =>
+      db.migrations.some(current => current.name === m.name) &&
+      !['W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
+        'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000'].includes(m.name)));
+    expect(await replayDb.runMigrations()).toHaveLength(replayDb.migrations.length);
+    expect(await replayDb.query("SELECT convalidated FROM pg_constraint WHERE conrelid='invoices'::regclass AND conname='ck_invoice_shipping_cutover_closed'"))
+      .toEqual([{ convalidated: true }]);
+    await replayDb.undoLastMigration();
+    await replayDb.undoLastMigration();
+    expect(await replayDb.runMigrations()).toHaveLength(2);
     // The old private-schema suite omits F4; include its nullable SupportCase field
     // only as a fixture compatibility column, never as a substitute for funding DDL.
     await db.query('ALTER TABLE support_cases ADD COLUMN IF NOT EXISTS voucher_gross_refund_vnd bigint NULL');
@@ -250,6 +269,12 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       admin.user.id,
     ]);
     admin = await freshLogin(admin);
+    reviewer = await register();
+    await db.query('UPDATE users SET role = $1 WHERE id = $2', [
+      'service_manager',
+      reviewer.user.id,
+    ]);
+    reviewer = await freshLogin(reviewer);
   }, 60000);
 
   beforeEach(() => {
@@ -263,7 +288,10 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   afterAll(async () => {
     if (app) await app.close();
     if (db?.isInitialized) await db.destroy();
+    if (replayDb?.isInitialized) await replayDb.destroy();
     if (adminClient) {
+      if (!/^member1_replay_[a-f0-9]{32}$/.test(replayDatabase)) throw new Error('Unsafe replay cleanup');
+      await adminClient.query(`DROP DATABASE IF EXISTS "${replayDatabase}"`);
       await adminClient.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await adminClient.end();
     }
@@ -519,7 +547,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       .set('Authorization', bearer(customer))
       .expect(200);
   });
-  it('RBAC blocks Customer/Technician/Manager at admin user and verification APIs', async () => {
+  it('RBAC blocks Customer/Technician/Manager at the admin user API and everyone but the service manager at verification decisions', async () => {
     const manager = await register();
     await db.query('UPDATE users SET role = $1 WHERE id = $2', [
       'service_manager',
@@ -530,12 +558,155 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         .get('/api/v1/admin/users')
         .set('Authorization', bearer(actor))
         .expect(403);
-      await review(randomUUID(), 'approve', actor).expect(403);
     }
+    for (const actor of [customer, technician, admin])
+      await review(randomUUID(), 'approve', actor).expect(403);
     await http()
       .get('/api/v1/admin/users')
       .set('Authorization', bearer(admin))
       .expect(200);
+  });
+  it('lets the admin turn a permission off for one service manager account only (BUG 261)', async () => {
+    const sm = async (): Promise<Session> => {
+      const user = await db.getRepository('User').save({
+        email: `${randomUUID()}@example.test`,
+        passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL',
+        fullName: 'BUG 261 manager',
+        role: 'service_manager',
+        status: 'active',
+        isActive: true,
+      });
+      return {
+        user: { id: user.id, email: user.email },
+        accessToken: jwt.sign({ sub: user.id, role: 'service_manager' }, { secret: accessSecret, expiresIn: '15m' }),
+        refreshToken: '',
+      };
+    };
+    const [narrowed, other] = [await sm(), await sm()];
+    const as = (s: Session) => ({
+      get: (p: string) => http().get(`/api/v1${p}`).set('Authorization', bearer(s)),
+      put: (p: string, body: object) => http().put(`/api/v1${p}`).set('Authorization', bearer(s)).send(body),
+      del: (p: string) => http().delete(`/api/v1${p}`).set('Authorization', bearer(s)),
+    });
+    const base = `/admin/rbac/service-manager/accounts/${narrowed.user.id}/permissions`;
+    for (const s of [narrowed, other]) await as(s).get('/dashboard/operations').expect(200);
+    // Only the admin configures, only toggleable codes, only service manager accounts.
+    await as(other).put(`${base}/dashboard:read_operational`, { granted: false }).expect(403);
+    await as(admin).put(`${base}/config:update`, { granted: true }).expect(422);
+    await as(admin).put(`/admin/rbac/service-manager/accounts/${customer.user.id}/permissions/dashboard:read_operational`, { granted: false }).expect(404);
+    await as(admin).put(`${base}/dashboard:read_operational`, { granted: 'no' }).expect(400);
+
+    const off = (await as(admin).put(`${base}/dashboard:read_operational`, { granted: false }).expect(200)).body.data;
+    expect(off.user.customized).toBe(true);
+    expect(off.permissions.find((p: any) => p.code === 'dashboard:read_operational')).toMatchObject({ granted: false, roleGranted: true, overridden: true });
+    // The guard applies it at once: this account gets 403, the other service manager keeps 200.
+    await as(narrowed).get('/dashboard/operations').expect(403);
+    await as(other).get('/dashboard/operations').expect(200);
+    const me = (await as(narrowed).get('/me').expect(200)).body.data;
+    expect(me.permissions).not.toContain('dashboard:read_operational');
+    expect(me.permissions).toContain('support:read_all');
+    const accounts = (await as(admin).get('/admin/rbac/service-manager/accounts').expect(200)).body.data;
+    expect(accounts.find((a: any) => a.id === narrowed.user.id)?.customized).toBe(true);
+    expect(accounts.find((a: any) => a.id === other.user.id)?.customized).toBe(false);
+    const [audit] = await db.query(
+      `SELECT action FROM audit_logs WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1`, [narrowed.user.id]);
+    expect(audit.action).toBe('RBAC_ACCOUNT_PERMISSION_REVOKED');
+
+    // Back to the role default.
+    const reset = (await as(admin).del(base).expect(200)).body.data;
+    expect(reset.user.customized).toBe(false);
+    await as(narrowed).get('/dashboard/operations').expect(200);
+  });
+  it('counts the reputation stat cards over every account in one call, filters the list by card and obeys the per-account permission (BUG 318)', async () => {
+    const manager = async (): Promise<Session> => {
+      const user = await db.getRepository('User').save({
+        email: `${randomUUID()}@example.test`, passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL',
+        fullName: 'BUG 318 manager', role: 'service_manager', status: 'active', isActive: true,
+      });
+      return {
+        user: { id: user.id, email: user.email },
+        accessToken: jwt.sign({ sub: user.id, role: 'service_manager' }, { secret: accessSecret, expiresIn: '15m' }),
+        refreshToken: '',
+      };
+    };
+    const [narrowed, other] = [await manager(), await manager()];
+    const get = (s: Session, p: string, query: Record<string, string> = {}) =>
+      http().get(`/api/v1${p}`).query(query).set('Authorization', bearer(s));
+    const stats = async (role?: string) => (await get(other, '/reputation/stats', role ? { role } : {}).expect(200)).body.data;
+    const account = async (role: 'customer' | 'technician', points: number, opts: { status?: string; banHours?: number } = {}) => {
+      const id = randomUUID();
+      const ban = opts.banHours === undefined ? null : new Date(Date.now() + opts.banHours * 3600_000);
+      await db.query(
+        `INSERT INTO users (id, email, password_hash, full_name, role, status, reputation_points, booking_suspended_until)
+         VALUES ($1, $2, 'unused-hash', 'BUG 318 account', $3, $4, $5, $6)`,
+        [id, `${id}@example.test`, role, opts.status ?? 'active', points, role === 'customer' ? ban : null],
+      );
+      if (role === 'technician') await db.query('INSERT INTO technician_profiles (user_id, work_suspended_until) VALUES ($1, $2)', [id, ban]);
+      return id;
+    };
+
+    const before = await stats();
+    const beforeTech = await stats('technician');
+    const suspendedCustomer = await account('customer', 60, { banHours: 72 }); // deducted, low, suspended
+    await account('customer', 90); // deducted
+    const lockedCustomer = await account('customer', 0, { status: 'locked', banHours: 720 }); // deducted, low, locked, never suspended
+    const expiredBan = await account('customer', 50, { banHours: -1 }); // deducted, low: the ban has run out
+    const suspendedTech = await account('technician', 30, { banHours: 168 }); // deducted, low, suspended
+    await account('technician', 100); // none
+    await account('technician', 100, { banHours: -5 }); // a job ban that has passed counts as nothing
+
+    const after = await stats();
+    const delta = (a: any, b: any) => ({
+      roles: { all: a.roles.all - b.roles.all, customer: a.roles.customer - b.roles.customer, technician: a.roles.technician - b.roles.technician },
+      total: a.total - b.total, deducted: a.deducted - b.deducted, low: a.low - b.low, suspended: a.suspended - b.suspended, locked: a.locked - b.locked,
+    });
+    expect(delta(after, before)).toEqual({ roles: { all: 7, customer: 4, technician: 3 }, total: 7, deducted: 5, low: 4, suspended: 2, locked: 1 });
+    const afterTech = await stats('technician');
+    expect(delta(afterTech, beforeTech)).toEqual({ roles: { all: 7, customer: 4, technician: 3 }, total: 3, deducted: 1, low: 1, suspended: 1, locked: 0 });
+
+    // The whole table, not one page: the same numbers counted straight from the database.
+    const [direct] = await db.query(`
+      SELECT COUNT(*)::int AS "all",
+             COUNT(*) FILTER (WHERE u.reputation_points < 100)::int AS deducted,
+             COUNT(*) FILTER (WHERE u.reputation_points < 70)::int AS low,
+             COUNT(*) FILTER (WHERE u.status <> 'locked' AND CASE WHEN u.role = 'customer' THEN u.booking_suspended_until ELSE tp.work_suspended_until END > now())::int AS suspended,
+             COUNT(*) FILTER (WHERE u.status = 'locked')::int AS locked
+        FROM users u LEFT JOIN technician_profiles tp ON tp.user_id = u.id
+       WHERE u.role IN ('customer', 'technician')`);
+    expect({ all: after.roles.all, deducted: after.deducted, low: after.low, suspended: after.suspended, locked: after.locked }).toEqual(direct);
+    expect(after.total).toBe(after.roles.all);
+    expect(after.roles.customer + after.roles.technician).toBe(after.roles.all);
+    expect((await get(other, '/reputation', { pageSize: '1' }).expect(200)).body.meta.total).toBe(after.roles.all);
+
+    // A card filters the list with the same rule, so its number is the list total.
+    const ids = async (query: Record<string, string>) => {
+      const body = (await get(other, '/reputation', { pageSize: '100', ...query }).expect(200)).body;
+      return { total: body.meta.total as number, ids: (body.data as Array<{ id: string }>).map((r) => r.id) };
+    };
+    const suspended = await ids({ state: 'suspended' });
+    expect(suspended.total).toBe(after.suspended);
+    expect(suspended.ids).toEqual(expect.arrayContaining([suspendedCustomer, suspendedTech]));
+    expect(suspended.ids).not.toContain(lockedCustomer);
+    expect(suspended.ids).not.toContain(expiredBan);
+    expect((await ids({ state: 'locked' })).total).toBe(after.locked);
+    expect((await ids({ state: 'low' })).total).toBe(after.low);
+    expect((await ids({ state: 'deducted', role: 'technician' })).total).toBe(afterTech.deducted);
+    expect((await ids({ state: 'locked', role: 'customer' })).ids).toContain(lockedCustomer);
+    await get(other, '/reputation', { state: 'all' }).expect(400);
+    await get(other, '/reputation/stats', { role: 'admin' }).expect(400);
+
+    // Only staff with strike:read_all; the admin can take it from one service manager account (BUG 261).
+    await get(customer, '/reputation/stats').expect(403);
+    await get(technician, '/reputation/stats').expect(403);
+    await get(admin, '/reputation/stats').expect(200);
+    const base = `/api/v1/admin/rbac/service-manager/accounts/${narrowed.user.id}/permissions`;
+    await get(narrowed, '/reputation/stats').expect(200);
+    await http().put(`${base}/strike:read_all`).set('Authorization', bearer(admin)).send({ granted: false }).expect(200);
+    await get(narrowed, '/reputation/stats').expect(403);
+    await get(narrowed, '/reputation').expect(403);
+    await get(other, '/reputation/stats').expect(200);
+    await http().delete(base).set('Authorization', bearer(admin)).expect(200);
+    await get(narrowed, '/reputation/stats').expect(200);
   });
   it('filters the audit log and strikes by a seeded account id whose version nibble is 0', async () => {
     // Shared database seed accounts look like a0000000-0000-0000-0000-000000000001 (bug 31).
@@ -631,6 +802,64 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         .set('Authorization', bearer(admin))
         .expect(400);
   });
+  it('admin user search ignores Vietnamese marks and treats % literally', async () => {
+    const before = await http().get('/api/v1/users/me').set('Authorization', bearer(technician)).expect(200);
+    await http()
+      .patch('/api/v1/users/me')
+      .set('Authorization', bearer(technician))
+      .send({ fullName: 'Nguyễn Thị Kiểm Thử Dấu' })
+      .expect(200);
+    try {
+      for (const term of ['nguyen thi kiem thu dau', 'NGUYỄN THỊ KIỂM', 'kiểm thử dấu']) {
+        const found = await http()
+          .get(`/api/v1/admin/users?search=${encodeURIComponent(term)}&limit=10`)
+          .set('Authorization', bearer(admin))
+          .expect(200);
+        expect(found.body.data.map((u: { id: string }) => u.id)).toContain(technician.user.id);
+      }
+      const literal = await http()
+        .get(`/api/v1/admin/users?search=${encodeURIComponent('%')}&limit=10`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(literal.body.meta.total).toBe(0);
+      // BUG DETECTOR 153: a NUL byte used to reach Postgres and fail with 500.
+      const nul = await http()
+        .get(`/api/v1/admin/users?search=${encodeURIComponent('\u0000kiểm thử dấu')}&limit=10`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(nul.body.data.map((u: { id: string }) => u.id)).toContain(technician.user.id);
+    } finally {
+      await http()
+        .patch('/api/v1/users/me')
+        .set('Authorization', bearer(technician))
+        .send({ fullName: before.body.data.fullName })
+        .expect(200);
+    }
+  });
+  it('activity counts take the same multi-device opt-in as the booking list (M-4)', async () => {
+    for (const flag of ['', '?excludeVisitGroups=true', '?excludeVisitGroups=false']) {
+      const res = await http().get(`/api/v1/bookings/my/activity-counts${flag}`).set('Authorization', bearer(customer)).expect(200);
+      expect(res.body.data.repair).toMatchObject({ all: expect.any(Number) });
+      expect(res.body.data.request).toMatchObject({ all: expect.any(Number) });
+    }
+    await http().get('/api/v1/bookings/my/activity-counts?excludeVisitGroups=yes').set('Authorization', bearer(customer)).expect(400);
+  });
+  it('private note: only a technician of the order, 2.000 characters at most (TECH 42)', async () => {
+    const order = '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b';
+    await http().get(`/api/v1/service-orders/${order}/my-note`).set('Authorization', bearer(technician)).expect(404);
+    await http().put(`/api/v1/service-orders/${order}/my-note`).set('Authorization', bearer(technician)).send({ note: 'ghi chú' }).expect(404);
+    await http().get(`/api/v1/service-orders/${order}/my-note`).set('Authorization', bearer(customer)).expect(403);
+    await http().put(`/api/v1/service-orders/${order}/my-note`).set('Authorization', bearer(technician)).send({ note: 'x'.repeat(2001) }).expect(400);
+  });
+  it('admin lists and edits service price tiers; others are refused (ADMIN 47)', async () => {
+    const category = await createCategory();
+    const service = await createService(category.id);
+    const listed = await http().get(`/api/v1/admin/services/${service.id}/price-variants`).set('Authorization', bearer(admin)).expect(200);
+    expect(Array.isArray(listed.body.data)).toBe(true);
+    await http().get(`/api/v1/admin/services/${service.id}/price-variants`).set('Authorization', bearer(technician)).expect(403);
+    await http().patch(`/api/v1/admin/services/${service.id}/price-variants/6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b`).set('Authorization', bearer(admin)).send({ isActive: false }).expect(404);
+    await http().patch(`/api/v1/admin/services/${service.id}/price-variants/6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b`).set('Authorization', bearer(admin)).send({ fixedLaborPriceVnd: -1 }).expect(400);
+  });
   it('catalog uses active category AND service, including direct IDs and bypass query flags', async () => {
     const category = await createCategory();
     const service = await createService(category.id);
@@ -685,6 +914,18 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       .set('Authorization', bearer(admin))
       .send({ name: 'Duplicate', code: service.code, categoryId: category.id })
       .expect(409);
+    // QA 22/11/2026: a category named "😀😀" went straight onto the customer catalog.
+    for (const body of [{ name: '😀😀' }, { name: '<b>QA</b>' }, { code: 'qa thường' }, { slug: 'có dấu cách' }])
+      await http()
+        .post('/api/v1/admin/categories')
+        .set('Authorization', bearer(admin))
+        .send({ name: 'Danh mục thử', code: randomUUID().toUpperCase(), ...body })
+        .expect(400);
+    await http()
+      .post('/api/v1/admin/services')
+      .set('Authorization', bearer(admin))
+      .send({ name: '😀 Sửa', code: randomUUID().toUpperCase(), categoryId: category.id })
+      .expect(400);
     for (const body of [
       { minPrice: 300 },
       { basePrice: -1 },
@@ -830,11 +1071,11 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     // The certificate FixHome issues on approval follows the same rule.
     const certificate = (
       await http().post(`/api/v1/admin/technician-skill-verifications/${pending.id}/certificate-upload-url`)
-        .set('Authorization', bearer(admin)).send({ mimeType: 'image/png' }).expect(201)
+        .set('Authorization', bearer(reviewer)).send({ mimeType: 'image/png' }).expect(201)
     ).body.data.storageObjectPath as string;
     const approve = () =>
       http().patch(`/api/v1/admin/technician-skill-verifications/${pending.id}/approve`)
-        .set('Authorization', bearer(admin)).send(evidence(certificate));
+        .set('Authorization', bearer(reviewer)).send(evidence(certificate));
     await approve().expect(400);
     const [stillPending] = await db.query('SELECT status FROM technician_skill_verifications WHERE id = $1', [pending.id]);
     expect(stillPending.status).toBe('pending');
@@ -855,7 +1096,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'SELECT * FROM technician_verifications WHERE id = $1',
       [id],
     );
-    expect(stored.reviewed_by).toBe(admin.user.id);
+    expect(stored.reviewed_by).toBe(reviewer.user.id);
     expect(stored.reviewed_at).toBeTruthy();
     await review(id, 'approve').expect(409);
     await review(id, 'reject').expect(409);
@@ -876,7 +1117,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     for (const body of [{}, { rejectionReason: '     ' }])
       await http()
         .patch(`/api/v1/admin/technician-verifications/${id}/reject`)
-        .set('Authorization', bearer(admin))
+        .set('Authorization', bearer(reviewer))
         .send(body)
         .expect(400);
     await review(id, 'reject').expect(200);
@@ -974,8 +1215,8 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   it('allows Admin catalog operations with soft deletion only and denies Service Manager mutation', async () => {
     const manager = await register();
     await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
-    await http().post('/api/v1/admin/categories').set('Authorization', bearer(manager)).send({ name: 'Manager Category', code: randomUUID() }).expect(403);
-    const category = (await http().post('/api/v1/admin/categories').set('Authorization', bearer(admin)).send({ name: 'Admin Category', code: randomUUID() }).expect(201)).body.data;
+    await http().post('/api/v1/admin/categories').set('Authorization', bearer(manager)).send({ name: 'Manager Category', code: randomUUID().toUpperCase() }).expect(403);
+    const category = (await http().post('/api/v1/admin/categories').set('Authorization', bearer(admin)).send({ name: 'Admin Category', code: randomUUID().toUpperCase() }).expect(201)).body.data;
     const service = await createService(category.id);
     await http().delete(`/api/v1/admin/services/${service.id}`).set('Authorization', bearer(manager)).expect(403);
     await http().delete(`/api/v1/admin/services/${service.id}`).set('Authorization', bearer(admin)).expect(200);
@@ -1006,7 +1247,307 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     ).toHaveLength(0);
   });
 
+  describe('W3 B2b authenticated owner preview (isolated HTTP/JWT/PostgreSQL)', () => {
+    let owner: Session;
+    let technicianOwner: Session;
+    let outsider: Session;
+    let technicianOutsider: Session;
+    let manager: Session;
+    let requestId: string;
+    let assignmentId: string;
+    let serviceOrderId: string;
+
+    const previewPath = (id = requestId) =>
+      `/api/v1/part-requests/${id}/delivery-consent/preview`;
+
+    beforeAll(async () => {
+      // Disposable CI schema only. No real customer, warehouse, courier, or approved W3 fee.
+      // Seed ONLY the disposable CI schema, avoiding unrelated public
+      // registration/login throttling. Each HTTP call still authenticates via
+      // real Passport JWT signature, strategy DB reload and role/owner guards.
+      const syntheticSession = async (
+        role: 'customer' | 'technician' | 'service_manager',
+      ): Promise<Session> => {
+        const user = await db.getRepository('User').save({
+          email: `${randomUUID()}@example.test`,
+          passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL',
+          fullName: 'W3 B2b isolated HTTP actor',
+          role,
+          status: 'active',
+          isActive: true,
+        });
+        return {
+          user: { id: user.id, email: user.email },
+          accessToken: jwt.sign(
+            { sub: user.id, role },
+            { secret: accessSecret, expiresIn: '15m' },
+          ),
+          refreshToken: '',
+        };
+      };
+      owner = await syntheticSession('customer');
+      outsider = await syntheticSession('customer');
+      technicianOwner = await syntheticSession('technician');
+      technicianOutsider = await syntheticSession('technician');
+      manager = await syntheticSession('service_manager');
+
+      const category = await createCategory();
+      const service = await createService(category.id);
+      const booking = await db.getRepository('Booking').save({
+        customerId: owner.user.id,
+        serviceId: service.id,
+        description: 'W3 read-only synthetic preview fixture',
+        status: 'matched',
+      });
+      const order = await db.getRepository('ServiceOrder').save({
+        bookingId: booking.id,
+        code: `W3-B2B-${randomUUID()}`,
+        status: 'under_repair',
+      });
+      serviceOrderId = order.id;
+      const assignment = await db.getRepository('TechnicianAssignment').save({
+        serviceOrderId,
+        technicianId: technicianOwner.user.id,
+        isActive: true,
+      });
+      assignmentId = assignment.id;
+      const source = await db.getRepository('AdditionalCostRequest').save({
+        serviceOrderId,
+        technicianId: technicianOwner.user.id,
+        status: 'approved',
+        reason: 'Synthetic approved parts/labor, NOT approved courier fee',
+        decidedAt: new Date(),
+        decidedByCustomerId: owner.user.id,
+        expiresAt: new Date(Date.now() + 86_400_000),
+        fulfillmentMethod: 'delivery',
+        shippingFee: 20_000,
+      });
+      const partRequest = await db.getRepository('PartRequest').save({
+        serviceOrderId,
+        technicianId: technicianOwner.user.id,
+        requestType: 'additional',
+        fulfillmentMethod: 'delivery',
+        additionalCostId: source.id,
+      });
+      requestId = partRequest.id;
+    });
+
+    it('allows only the matching owner and active technician, but never financial actions', async () => {
+      for (const session of [owner, technicianOwner]) {
+        const result = await http()
+          .get(previewPath())
+          .set('Authorization', bearer(session))
+          .expect(200);
+        expect(result.headers['cache-control']).toContain('no-store');
+        expect(result.body).toMatchObject({
+          success: true,
+          data: {
+            mode: 'NON_EXECUTABLE_PREVIEW',
+            consistency: 'NON_ATOMIC',
+            actor: { id: session.user.id },
+            requestId,
+            serviceOrderId,
+            observed: {
+              requestType: 'additional',
+              fulfillmentMethod: 'delivery',
+              requestStatus: 'requested',
+              orderStatus: 'under_repair',
+            },
+            source: {
+              kind: 'ADDITIONAL_COST',
+              partsLaborApproval: 'VERIFIED_APPROVED',
+              shippingApproval: 'UNVERIFIED',
+              version: null,
+            },
+            actions: {
+              newConsent: 'BLOCKED',
+              proposal: 'BLOCKED',
+              dispatch: 'BLOCKED',
+              payout: 'BLOCKED',
+            },
+          },
+        });
+        expect(result.body.data.blockers).toEqual(
+          expect.arrayContaining([
+            'SHIPPING_APPROVAL_SOURCE_UNVERIFIED',
+            'WAREHOUSE_DELIVERY_ALLOCATION_MISSING',
+            'COURIER_PROOF_UNVERIFIED',
+            'FINANCE_CUTOVER_CLOSED',
+            'TOTAL_ORDER_LABOR_BUDGET_UNVERIFIED',
+          ]),
+        );
+        // No private courier URL, raw source record, or financial authorization.
+        expect(JSON.stringify(result.body)).not.toContain('cloudinary://');
+        expect(result.body.data).not.toHaveProperty('shippingFee');
+        expect(result.body.data).not.toHaveProperty('approvedShippingFee');
+      }
+    });
+
+    it('keeps W3 physical HTTP preview owner-only and every physical mutation unavailable', async () => {
+      const physical = (id = requestId) => `/api/v1/part-requests/${id}/delivery-physical/preview`;
+      const before = await db.getRepository('WarehouseDeliveryEvent').count();
+      for (const session of [owner, technicianOwner]) {
+        const result = await http().get(physical()).set('Authorization', bearer(session)).expect(200);
+        expect(result.headers['cache-control']).toContain('no-store');
+        expect(result.body.data).toMatchObject({
+          mode: 'NON_EXECUTABLE_PREVIEW', consistency: 'NON_ATOMIC', eligibility: 'INELIGIBLE',
+          reason: 'LEGACY_OR_NOT_ENROLLED', physicalExecution: 'BLOCKED', financialExecution: 'BLOCKED',
+          evidence: 'NOT_RECORDED', actualCourierCost: null, courierPayment: 'NOT_RECORDED',
+          actions: { reserve: 'BLOCKED', issueToCourier: 'BLOCKED', dispatch: 'BLOCKED', technicianReceipt: 'BLOCKED' },
+        });
+        expect(result.body.data.blockers).toContain('PHYSICAL_ACTIVATION_CLOSED');
+      }
+      await http().get(physical()).expect(401);
+      for (const session of [admin, manager]) await http().get(physical()).set('Authorization', bearer(session)).expect(403);
+      await http().get(physical('not-a-uuid')).set('Authorization', bearer(owner)).expect(400);
+      const denied = await http().get(physical()).set('Authorization', bearer(outsider)).expect(404);
+      const missing = await http().get(physical(randomUUID())).set('Authorization', bearer(owner)).expect(404);
+      expect(denied.body.error).toEqual(missing.body.error);
+      for (const action of ['reserve','issue','dispatch','receipt']) {
+        await http().post(`/api/v1/part-requests/${requestId}/delivery-physical/${action}`).set('Authorization', bearer(technicianOwner)).send({ shippingApproved: true }).expect(404);
+      }
+      expect(await db.getRepository('WarehouseDeliveryEvent').count()).toBe(before);
+      expect(await db.query('SELECT * FROM warehouse_delivery_cohorts WHERE part_request_id=$1', [requestId])).toHaveLength(0);
+    });
+
+    it('enforces JWT, role, malformed ID and indistinguishable non-owner/not-found denial', async () => {
+      await http().get(previewPath()).expect(401);
+      await http()
+        .get(previewPath())
+        .set('Authorization', bearer(admin))
+        .expect(403);
+      await http()
+        .get(previewPath())
+        .set('Authorization', bearer(manager))
+        .expect(403);
+      await http()
+        .get(previewPath('not-a-uuid'))
+        .set('Authorization', bearer(owner))
+        .expect(400);
+      const deniedCustomer = await http()
+        .get(previewPath())
+        .query({ actorId: owner.user.id, role: 'customer', approved: 'true' })
+        .set('Authorization', bearer(outsider))
+        .expect(404);
+      const deniedTechnician = await http()
+        .get(previewPath())
+        .set('Authorization', bearer(technicianOutsider))
+        .expect(404);
+      const missing = await http()
+        .get(previewPath(randomUUID()))
+        .set('Authorization', bearer(owner))
+        .expect(404);
+      expect(deniedCustomer.body.error).toEqual(missing.body.error);
+      expect(deniedTechnician.body.error).toEqual(missing.body.error);
+    });
+
+    it('rechecks live assignment and DB actor status rather than trusting a stale JWT', async () => {
+      await db.getRepository('TechnicianAssignment').update(assignmentId, {
+        isActive: false,
+      });
+      try {
+        for (const session of [owner, technicianOwner]) {
+          await http()
+            .get(previewPath())
+            .set('Authorization', bearer(session))
+            .expect(404);
+        }
+      } finally {
+        await db.getRepository('TechnicianAssignment').update(assignmentId, {
+          isActive: true,
+        });
+      }
+
+      await db.query('UPDATE users SET status = $1 WHERE id = $2', [
+        'locked',
+        owner.user.id,
+      ]);
+      try {
+        await http()
+          .get(previewPath())
+          .set('Authorization', bearer(owner))
+          .expect(401);
+      } finally {
+        await db.query('UPDATE users SET status = $1 WHERE id = $2', [
+          'active',
+          owner.user.id,
+        ]);
+      }
+
+      await http()
+        .get(previewPath())
+        .set('Authorization', bearer(owner))
+        .expect(200);
+    });
+
+    it('does not create any consent journal, invoice, evidence, courier, or ledger record', async () => {
+      const count = async (table: string, field: string, id: string) => {
+        const names = new Set([
+          'delivery_consent_sessions',
+          'delivery_consent_commands',
+          'delivery_evidence_records',
+          'invoices',
+        ]);
+        if (!names.has(table) || !['part_request_id', 'service_order_id'].includes(field))
+          throw new Error('Unsafe table query in CI fixture');
+        const rows = await db.query(`SELECT count(*)::integer AS total FROM ${table} WHERE ${field} = $1`, [id]);
+        return rows[0].total as number;
+      };
+      const before = await Promise.all([
+        count('delivery_consent_sessions', 'part_request_id', requestId),
+        count('delivery_consent_commands', 'part_request_id', requestId),
+        count('delivery_evidence_records', 'part_request_id', requestId),
+        count('invoices', 'service_order_id', serviceOrderId),
+      ]);
+      expect(before).toEqual([0, 0, 0, 0]);
+      await http()
+        .get(previewPath())
+        .set('Authorization', bearer(owner))
+        .expect(200);
+      const after = await Promise.all([
+        count('delivery_consent_sessions', 'part_request_id', requestId),
+        count('delivery_consent_commands', 'part_request_id', requestId),
+        count('delivery_evidence_records', 'part_request_id', requestId),
+        count('invoices', 'service_order_id', serviceOrderId),
+      ]);
+      expect(after).toEqual(before);
+      await http()
+        .post(`/api/v1/part-requests/${requestId}/delivery-consent/consents`)
+        .set('Authorization', bearer(owner))
+        .send({ accepted: true, sourceApproved: true })
+        .expect(404);
+    });
+  });
+
   it('reverts all migrations, adopts legacy users and preserves account state and timestamps', async () => {
+    const db = replayDb;
+    // Empty W3 append-only tables still prohibit TRUNCATE CASCADE. Revert
+    // these protected EMPTY schemas first, before resetting the legacy fixture.
+    // No production immutability trigger is disabled by this disposable-schema replay.
+    // Unwind newer migrations (e.g. warranty 0020) before W3 0013.
+    const laterAppliedMigrations: Array<{ name: string }> = await db.query(
+      'SELECT name FROM migrations WHERE timestamp > $1 ORDER BY timestamp DESC',
+      [1793466000013],
+    );
+    const protectedMigrations = [
+      ...laterAppliedMigrations.map((row) => row.name),
+      'W3ShippingSafetyCap1793466000013',
+      'W3DeductionPreparation1793466000012',
+      'W3PrequoteCommission1793466000011',
+      'DeliveryConditionalFeeTerms1793466000010',
+      'W3DeliveryPolicyLifecycle1793466000009',
+      'DeliveryZeroFeeOperations1793466000008',
+      'WarehouseDeliveryPhysical1793466000007',
+      'W3DeliveryOperatingPolicy1793466000006',
+      'DeliveryConsentState1793466000005',
+    ];
+    for (const expected of protectedMigrations) {
+      const latest = await db.query(
+        'SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1',
+      );
+      expect(latest[0]?.name).toBe(expected);
+      await db.undoLastMigration();
+    }
     await db.query(`
       TRUNCATE TABLE
         booking_drafts,
@@ -1018,7 +1559,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         bookings
       CASCADE;
     `);
-    for (let i = 0; i < db.migrations.length; i++) await db.undoLastMigration();
+    for (let i = protectedMigrations.length; i < db.migrations.length; i++) await db.undoLastMigration();
     await db.query(
       `CREATE TYPE users_role_enum AS ENUM ('customer','technician','service_manager','admin')`,
     );
@@ -1052,4 +1593,385 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     expect(await db.query('SELECT id FROM users WHERE id = $1', [legacyId])).toHaveLength(1);
     expect(await db.runMigrations()).toHaveLength(db.migrations.length - 1);
   }, 30_000);
+
+  describe('W3 B3a Admin draft API (real JWT, PostgreSQL; no execution)', () => {
+    const base = '/api/v1/admin/w3-delivery-policy';
+    const params = {
+      feeCeilingVnd: 50000,
+      proposalReviewAfterMinutes: 30,
+      courierEvidenceReviewAfterMinutes: 60,
+    };
+    let initial: { id: string; state: { revision: number } };
+    let head: { id: string; state: { revision: number } };
+    const count = (table: 'w3_delivery_policy_versions' | 'audit_logs') =>
+      db.query(
+        table === 'w3_delivery_policy_versions'
+          ? 'SELECT count(*)::integer AS n FROM w3_delivery_policy_versions'
+          : `SELECT count(*)::integer AS n FROM audit_logs WHERE resource_type = 'w3_delivery_policy'`,
+      ).then((rows) => Number(rows[0].n));
+
+    beforeAll(async () => {
+      // Migration replay has its own DB; HTTP history stays intact.
+      // Re-seed RBAC idempotently and issue a new signed test JWT.
+      const { seedRbac } = runtimeRequire('./dist/database/seeds/seed-rbac.js');
+      await seedRbac(db);
+      const synthetic = async (role: 'admin' | 'customer' | 'technician'): Promise<Session> => {
+        const user = await db.getRepository('User').save({
+          email: `${randomUUID()}@example.test`,
+          passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL',
+          fullName: 'W3 Admin CI HTTP actor after migration replay',
+          role,
+          status: 'active',
+          isActive: true,
+        });
+        return {
+          user: { id: user.id, email: user.email },
+          accessToken: jwt.sign(
+            { sub: user.id, role },
+            { secret: accessSecret, expiresIn: '15m' },
+          ),
+          refreshToken: '',
+        };
+      };
+      admin = await synthetic('admin');
+      customer = await synthetic('customer');
+      technician = await synthetic('technician');
+    }, 60_000);
+
+    it('rejects missing, non-Admin, role-spoofed and locked JWT identities', async () => {
+      await http().get(`${base}/current`).expect(401);
+      for (const actor of [customer, technician]) {
+        await http()
+          .get(`${base}/current`)
+          .set('Authorization', bearer(actor))
+          .expect(403);
+        await http()
+          .post(`${base}/drafts`)
+          .set('Authorization', bearer(actor))
+          .send({ expectedRevision: 0, parameters: params })
+          .expect(403);
+      }
+      const spoofed = jwt.sign(
+        { sub: customer.user.id, role: 'admin' },
+        { secret: accessSecret, expiresIn: '15m' },
+      );
+      await http()
+        .get(`${base}/history`)
+        .set('Authorization', `Bearer ${spoofed}`)
+        .expect(403);
+      const locked = await db.getRepository('User').save({
+        email: `${randomUUID()}@example.test`,
+        passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL',
+        fullName: 'W3 locked CI Admin',
+        role: 'admin',
+        status: 'locked',
+        isActive: true,
+      });
+      const lockedJwt = jwt.sign(
+        { sub: locked.id, role: 'admin' },
+        { secret: accessSecret, expiresIn: '15m' },
+      );
+      await http()
+        .get(`${base}/current`)
+        .set('Authorization', `Bearer ${lockedJwt}`)
+        .expect(401);
+    });
+
+    it('starts without an effective policy and forbids activation endpoints', async () => {
+      const current = await http()
+        .get(`${base}/current`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(current.headers['cache-control']).toContain('no-store');
+      expect(current.body.data).toMatchObject({
+        mode: 'NON_EXECUTABLE_PREVIEW',
+        financialExecution: 'BLOCKED',
+        effectivePolicy: null,
+        draft: null,
+      });
+      expect(current.body.data.blockers).toEqual(expect.arrayContaining([
+        'LEGAL_UNVERIFIED',
+        'ACCOUNTING_UNVERIFIED',
+        'WAREHOUSE_UNVERIFIED',
+        'COURIER_UNVERIFIED',
+        'SHIPPING_APPROVAL_SOURCE_UNVERIFIED',
+        'FINANCE_CUTOVER_CLOSED',
+      ]));
+      const history = await http()
+        .get(`${base}/history`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(history.body.data.drafts).toEqual([]);
+      await http()
+        .post(`${base}/activate`)
+        .set('Authorization', bearer(admin))
+        .send({ force: true })
+        .expect(404);
+      await http()
+        .post(`${base}/retire`)
+        .set('Authorization', bearer(admin))
+        .send({ force: true })
+        .expect(404);
+    });
+
+    it('rejects unknown, dangerous and invalid Draft input before any write', async () => {
+      const before = await count('w3_delivery_policy_versions');
+      const valid = { expectedRevision: 0, parameters: params };
+      const invalid = [
+        { ...valid, status: 'ACTIVE' },
+        { ...valid, parameters: { ...params, feeCeilingVnd: -1 } },
+        { ...valid, parameters: { ...params, feeCeilingVnd: 0.5 } },
+        { ...valid, parameters: { ...params, feeCeilingVnd: 9007199254740992 } },
+        { ...valid, parameters: { ...params, sellerOfRecord: 'APPROVED' } },
+      ];
+      for (const body of invalid) {
+        await http()
+          .post(`${base}/drafts`)
+          .set('Authorization', bearer(admin))
+          .send(body)
+          .expect(400);
+      }
+      // Raw preflight rejects prototype-key pollution before global DTO stripping.
+      await http()
+        .post(`${base}/drafts`)
+        .set('Authorization', bearer(admin))
+        .set('Content-Type', 'application/json')
+        .send('{"expectedRevision":0,"parameters":{"feeCeilingVnd":50000,"proposalReviewAfterMinutes":30,"courierEvidenceReviewAfterMinutes":60},"__proto__":{"status":"ACTIVE"}}')
+        .expect(400);
+      expect(await count('w3_delivery_policy_versions')).toBe(before);
+    });
+
+    it('creates only one versioned DRAFT with mandatory transactional audit', async () => {
+      const result = await http()
+        .post(`${base}/drafts`)
+        .set('Authorization', bearer(admin))
+        .send({ expectedRevision: 0, parameters: params })
+        .expect(201);
+      expect(result.headers['cache-control']).toContain('no-store');
+      expect(result.body.data).toMatchObject({
+        financialExecution: 'BLOCKED',
+        effectivePolicy: null,
+        draft: { state: {
+          status: 'DRAFT',
+          revision: 1,
+          mode: 'NON_EXECUTABLE_PREVIEW',
+          policy: {
+            kind: 'W3_DELIVERY_OPERATING_POLICY_V1',
+            parameters: params,
+          },
+        } },
+      });
+      initial = result.body.data.draft;
+      head = initial;
+      expect(await count('w3_delivery_policy_versions')).toBe(1);
+      expect(await count('audit_logs')).toBe(1);
+      await http()
+        .post(`${base}/drafts`)
+        .set('Authorization', bearer(admin))
+        .send({ expectedRevision: 0, parameters: params })
+        .expect(409);
+      expect(await count('w3_delivery_policy_versions')).toBe(1);
+    });
+
+    it('serializes concurrent PATCH CAS; returns history and never overwrites a version', async () => {
+      const updates = await Promise.all([
+        http()
+          .patch(`${base}/drafts/${initial.id}`)
+          .set('Authorization', bearer(admin))
+          .send({ expectedRevision: 1, parameters: { ...params, feeCeilingVnd: 60000 } }),
+        http()
+          .patch(`${base}/drafts/${initial.id}`)
+          .set('Authorization', bearer(admin))
+          .send({ expectedRevision: 1, parameters: { ...params, feeCeilingVnd: 70000 } }),
+      ]);
+      expect(updates.map((x) => x.status).sort()).toEqual([200, 409]);
+      head = updates.find((x) => x.status === 200)!.body.data.draft;
+      expect(head.state.revision).toBe(2);
+      await http()
+        .patch(`${base}/drafts/${initial.id}`)
+        .set('Authorization', bearer(admin))
+        .send({ expectedRevision: 1, parameters: params })
+        .expect(409);
+      const history = await http()
+        .get(`${base}/history?limit=2`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(history.body.data.drafts.map((d: { state: { revision: number } }) => d.state.revision))
+        .toEqual([2, 1]);
+      expect(history.body.data.drafts[1].id).toBe(initial.id);
+      expect(await count('w3_delivery_policy_versions')).toBe(2);
+      expect(await count('audit_logs')).toBe(2);
+    });
+
+    it('produces only hypothetical impact for a historical Draft and keeps finances blocked', async () => {
+      const before = [await count('w3_delivery_policy_versions'), await count('audit_logs')];
+      const result = await http()
+        .post(`${base}/preview`)
+        .set('Authorization', bearer(admin))
+        .send({
+          draftId: initial.id,
+          expectedRevision: 1,
+          samples: [{
+            proposalId: 'ci-proposal-1',
+            proposalVersion: 1,
+            shippingFeeVnd: 20000,
+            proposalAgeMinutes: 35,
+            courierEvidenceAgeMinutes: null,
+          }],
+        })
+        .expect(200);
+      expect(result.body.data).toMatchObject({
+        mode: 'NON_EXECUTABLE_PREVIEW',
+        hypotheticalOnly: true,
+        financialExecution: 'BLOCKED',
+        effectivePolicy: null,
+        draftId: initial.id,
+        proposals: [{
+          proposalId: 'ci-proposal-1',
+          customerShippingShare: 14000,
+          technicianShippingShare: 6000,
+        }],
+      });
+      expect(result.body.data.blockers).toContain('FINANCE_CUTOVER_CLOSED');
+      expect([await count('w3_delivery_policy_versions'), await count('audit_logs')])
+        .toEqual(before);
+      await http()
+        .post(`${base}/preview`)
+        .set('Authorization', bearer(admin))
+        .send({ draftId: initial.id, expectedRevision: 2, samples: [] })
+        .expect(409);
+    });
+
+    it('checks the underlying Admin config:update grant inside a real transaction', async () => {
+      const [removed]: [{ role_id: string; permission_id: string }[], number] = await db.query(
+        `DELETE FROM role_permissions rp USING roles r, permissions p
+        WHERE rp.role_id = r.id AND rp.permission_id = p.id
+        AND r.code = 'admin' AND p.code = 'config:update'
+        RETURNING rp.role_id, rp.permission_id`,
+      );
+      expect(removed).toHaveLength(1);
+      const before = await count('w3_delivery_policy_versions');
+      try {
+        await http()
+          .patch(`${base}/drafts/${head.id}`)
+          .set('Authorization', bearer(admin))
+          .send({ expectedRevision: 2, parameters: params })
+          .expect(403);
+        expect(await count('w3_delivery_policy_versions')).toBe(before);
+      } finally {
+        for (const row of removed)
+          await db.query(
+            'INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)',
+            [row.role_id, row.permission_id],
+          );
+      }
+      const current = await http()
+        .get(`${base}/current`)
+        .set('Authorization', bearer(admin))
+        .expect(200);
+      expect(current.body.data.draft.id).toBe(head.id);
+      expect(current.body.data.financialExecution).toBe('BLOCKED');
+    });
+
+    it('requires JWT, current config:update and exact own server preview for operating activation', async () => {
+      const path = `${base}/versions/${head.id}`;
+      const body = { expectedRevision: 2, previewId: randomUUID(), acknowledged: true };
+      for (const action of ['preview', 'activate', 'retire']) {
+        await http().post(`${path}/${action}`).send(body).expect(401);
+        await http().post(`${path}/${action}`).set('Authorization', bearer(customer)).send(body).expect(403);
+      }
+      await http().post(`${path}/activate`).set('Authorization', bearer(admin)).send(body).expect(409);
+      await http().post(`${path}/activate`).set('Authorization', bearer(admin))
+        .send({ ...body, legal: { status: 'VERIFIED', evidenceRef: 'fake' } }).expect(400);
+      const preview = await http().post(`${path}/preview`).set('Authorization', bearer(admin))
+        .send({ expectedRevision: 2, samples: [] }).expect(200);
+      const receipt = preview.body.data.preview;
+      expect(receipt.draftId).toBe(head.id);
+      expect(receipt.impact).toMatchObject({ policyRevision: 2, policyStatus: 'DRAFT', financialExecution: 'BLOCKED' });
+      const other = await db.getRepository('User').save({ email: `${randomUUID()}@example.test`, passwordHash: 'CI_ONLY_NON_LOGIN_CREDENTIAL', fullName: 'Other policy Admin', role: 'admin', status: 'active', isActive: true });
+      const token = jwt.sign({ sub: other.id, role: 'admin' }, { secret: accessSecret, expiresIn: '15m' });
+      await http().post(`${path}/activate`).set('Authorization', `Bearer ${token}`)
+        .send({ ...body, previewId: receipt.id }).expect(409);
+      await http().post(`${path}/activate`).set('Authorization', bearer(admin))
+        .send({ ...body, expectedRevision: 1, previewId: receipt.id }).expect(409);
+      const [removed]: [{ role_id: string; permission_id: string }[], number] = await db.query(`DELETE FROM role_permissions rp USING roles r, permissions p
+        WHERE rp.role_id=r.id AND rp.permission_id=p.id AND r.code='admin' AND p.code='config:update' RETURNING rp.role_id,rp.permission_id`);
+      try {
+        await http().post(`${path}/activate`).set('Authorization', bearer(admin)).send({ ...body, previewId: receipt.id }).expect(403);
+      } finally {
+        for (const row of removed) await db.query('INSERT INTO role_permissions(role_id,permission_id) VALUES($1,$2)',[row.role_id,row.permission_id]);
+      }
+      const attempts = await Promise.all([1,2].map(() => http().post(`${path}/activate`).set('Authorization', bearer(admin)).send({ ...body, previewId: receipt.id })));
+      expect(attempts.map(r => r.status).sort()).toEqual([200,409]);
+      const active = attempts.find(r => r.status === 200)!.body.data.version;
+      const [old] = await db.query('SELECT snapshot FROM w3_delivery_policy_versions WHERE id=$1',[head.id]);
+      expect(active.state).toEqual({ ...old.snapshot, status: 'ACTIVE', revision: 3 });
+      expect(active.activationPreviewId).toBe(receipt.id);
+      expect(attempts.find(r => r.status === 200)!.body.data.blockers).toContain('FINANCE_CUTOVER_CLOSED');
+      const current = await http().get(`${base}/current`).set('Authorization', bearer(admin)).expect(200);
+      expect(current.body.data.draft).toBeNull();
+      const history = await http().get(`${base}/history`).set('Authorization', bearer(admin)).expect(200);
+      expect(history.body.data.drafts.map((d: any) => d.state.revision)).toEqual([2,1]);
+      head = active;
+    });
+
+    it('keeps policy, preview and audit append-only without preventing unrelated audit writes', async () => {
+      const before = await count('w3_delivery_policy_versions');
+      for (const sql of [
+        'UPDATE w3_delivery_policy_versions SET revision=revision',
+        'DELETE FROM w3_delivery_policy_versions',
+        'TRUNCATE w3_delivery_policy_versions',
+        'UPDATE w3_delivery_policy_previews SET impact=impact',
+        'DELETE FROM w3_delivery_policy_previews',
+        'TRUNCATE w3_delivery_policy_previews',
+        "UPDATE audit_logs SET action=action WHERE resource_type='w3_delivery_policy'",
+        "DELETE FROM audit_logs WHERE resource_type='w3_delivery_policy_preview'",
+        'TRUNCATE audit_logs',
+      ]) await expect(db.query(sql)).rejects.toThrow();
+      await expect(db.query(`INSERT INTO audit_logs(actor_role,action,resource_type,resource_id) VALUES('admin','FAKE','w3_delivery_policy',$1)`,[randomUUID()])).rejects.toThrow();
+      const unrelated = await db.getRepository('AuditLog').save({ actorRole: 'admin', action: 'CI_UNRELATED', resourceType: 'ci_unrelated' });
+      await db.query('UPDATE audit_logs SET action=$1 WHERE id=$2',['CI_UNRELATED_UPDATED',unrelated.id]);
+      await db.query('DELETE FROM audit_logs WHERE id=$1',[unrelated.id]);
+      expect(await count('w3_delivery_policy_versions')).toBe(before);
+      const rows = await db.query(`SELECT relname,relrowsecurity FROM pg_class WHERE oid IN ('w3_delivery_policy_versions'::regclass,'w3_delivery_policy_previews'::regclass)`);
+      expect(rows).toHaveLength(2);
+      expect(rows.every((r: any) => r.relrowsecurity)).toBe(true);
+    });
+
+    it('retires ACTIVE without a content bump, then permits only the additive API to write the next draft', async () => {
+      const previous = head;
+      const retired = await http().post(`${base}/versions/${head.id}/retire`).set('Authorization', bearer(admin)).send({ expectedRevision: 3 }).expect(200);
+      expect(retired.body.data.version.state).toMatchObject({ status: 'RETIRED', revision: 4 });
+      const [old] = await db.query('SELECT snapshot FROM w3_delivery_policy_versions WHERE id=$1',[previous.id]);
+      expect(retired.body.data.version.state.policy).toEqual(old.snapshot.policy);
+      const next = await http().post(`${base}/versions/drafts`).set('Authorization', bearer(admin)).send({ expectedRevision: 4, parameters: params }).expect(201);
+      head = next.body.data.version;
+      expect(head.state).toMatchObject({ status: 'DRAFT', revision: 5, policy: { version: 3 } });
+      const current = await http().get(`${base}/current`).set('Authorization', bearer(admin)).expect(200);
+      expect(current.body.data.draft).toBeNull();
+      await http().patch(`${base}/drafts/${head.id}`).set('Authorization', bearer(admin)).send({ expectedRevision: 5, parameters: params }).expect(409);
+      const live = await http().get(`${base}/versions/current`).set('Authorization', bearer(admin)).expect(200);
+      expect(live.body.data.version.id).toBe(head.id);
+      const history = await http().get(`${base}/versions/history`).set('Authorization', bearer(admin)).expect(200);
+      expect(history.body.data.versions.map((v: any) => v.state.status)).toEqual(['DRAFT','RETIRED','ACTIVE','DRAFT','DRAFT']);
+      const [gate] = await db.query('SELECT enabled FROM warehouse_delivery_gate');
+      expect(gate.enabled).toBe(false);
+      const [shares] = await db.query(`SELECT convalidated,pg_get_constraintdef(oid) AS definition FROM pg_constraint
+        WHERE conrelid='invoices'::regclass AND conname='ck_invoice_shipping_shares'`);
+      expect(shares.convalidated).toBe(true);
+      expect(shares.definition).toContain('w3_invoice_shipping_totals');
+      const category = await createCategory();
+      const service = await createService(category.id);
+      const booking = await db.getRepository('Booking').save({ customerId: customer.user.id, serviceId: service.id,
+        description: 'Policy lifecycle is not delivery provenance', status: 'matched' });
+      const order = await db.getRepository('ServiceOrder').save({ bookingId: booking.id, code: `W3-GUARD-${randomUUID()}`, status: 'under_repair' });
+      await expect(db.query(`INSERT INTO invoices(service_order_id,labor_total,commission_amount,shipping_fee,grand_total,
+        shipping_policy_version,customer_shipping_share,technician_shipping_share)
+        VALUES($1,100000,10000,20000,114000,'W3_70_30_V1',14000,6000)`, [order.id]))
+        .rejects.toMatchObject({ message: 'W3_SOURCE_REQUIRED', driverError: { code: 'P0001' } });
+      expect(await db.getRepository('Invoice').countBy({ serviceOrderId: order.id })).toBe(0);
+    });
+  });
+
+
 });

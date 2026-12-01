@@ -54,6 +54,50 @@ export class PartRequest extends BaseEntity {
   @Column({ name: 'quotation_id', type: 'uuid', nullable: true })
   quotationId?: string | null;
 
+  // Set only on a warranty request; the claim it serves.
+  @Column({ name: 'warranty_claim_id', type: 'uuid', nullable: true })
+  warrantyClaimId?: string | null;
+
+  // Warranty request caused by the technician's own workmanship: the technician pays the part.
+  @Column({ name: 'charge_technician', type: 'boolean', default: false })
+  chargeTechnician: boolean;
+
+  // Warranty only: what the manager found on the faulty part brought back to the warehouse.
+  @Column({ name: 'faulty_inspection_result', type: 'varchar', length: 16, nullable: true })
+  faultyInspectionResult?: 'manufacturer' | 'installation' | 'undetermined' | null;
+
+  @Column({ name: 'faulty_inspection_note', type: 'text', nullable: true })
+  faultyInspectionNote?: string | null;
+
+  @Column({ name: 'faulty_inspection_evidence', type: 'jsonb', nullable: true })
+  faultyInspectionEvidence?: string[] | null;
+
+  @Column({ name: 'faulty_inspected_at', type: 'timestamptz', nullable: true })
+  faultyInspectedAt?: Date | null;
+
+  @Column({ name: 'faulty_inspected_by', type: 'uuid', nullable: true })
+  faultyInspectedBy?: string | null;
+
+  // Warranty only: the faulty part is brought back after the replacement was received (PO 05/11/2026).
+  @Column({ name: 'faulty_return_due_at', type: 'timestamptz', nullable: true })
+  faultyReturnDueAt?: Date | null;
+
+  @Column({ name: 'faulty_returned_at', type: 'timestamptz', nullable: true })
+  faultyReturnedAt?: Date | null;
+
+  @Column({ name: 'faulty_return_note', type: 'text', nullable: true })
+  faultyReturnNote?: string | null;
+
+  @Column({ name: 'faulty_return_evidence', type: 'jsonb', nullable: true })
+  faultyReturnEvidence?: string[] | null;
+
+  @Column({ name: 'faulty_return_reminded_at', type: 'timestamptz', nullable: true })
+  faultyReturnRemindedAt?: Date | null;
+
+  /** Set once the technician's wallet was debited for this part (overdue return or installation fault). */
+  @Column({ name: 'faulty_return_charged_at', type: 'timestamptz', nullable: true })
+  faultyReturnChargedAt?: Date | null;
+
   // QR handover token — generated when SM marks READY
   @Column({ name: 'qr_token', type: 'varchar', length: 128, nullable: true })
   qrToken?: string | null;

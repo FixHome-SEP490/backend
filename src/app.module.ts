@@ -30,12 +30,14 @@ import { MediaModule } from './modules/media/media.module';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { HealthModule } from './modules/health/health.module';
 import { TechnicianVerificationsModule } from './modules/technician-verifications/technician-verifications.module';
+import { TechnicianOfficeVisitsModule } from './modules/technician-office-visits/technician-office-visits.module';
 import { CustomerVerificationsModule } from './modules/customer-verifications/customer-verifications.module';
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
 import { PartsCatalogModule } from './modules/parts-catalog/parts-catalog.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { MailModule } from './modules/mail/mail.module';
+import { SmsModule } from './modules/sms/sms.module';
 import { GeoModule } from './modules/geo/geo.module';
 import { PartRequestsModule } from './modules/part-requests/part-requests.module';
 import { WalletModule } from './modules/wallet/wallet.module';
@@ -89,6 +91,7 @@ import { WarehousesModule } from './modules/warehouses/warehouses.module';
     DashboardModule,
     HealthModule,
     TechnicianVerificationsModule,
+    TechnicianOfficeVisitsModule,
     CustomerVerificationsModule,
     TechnicianSkillVerificationsModule,
     PartsCatalogModule,
@@ -97,6 +100,7 @@ import { WarehousesModule } from './modules/warehouses/warehouses.module';
     WalletModule,
     VouchersModule,
     MailModule,
+    SmsModule,
     GeoModule,
     WarehousesModule,
   ],

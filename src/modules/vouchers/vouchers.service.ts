@@ -83,6 +83,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
           return this.lockCampaign(manager, receipt.resourceId);
         }
       }
+      await this.assertCodeFree(manager, input.code);
       const campaign = await manager.save(
         VoucherCampaign,
         manager.create(VoucherCampaign, {
@@ -131,6 +132,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       endsAt: new Date(input.endsAt),
       autoCompensation: input.autoCompensation === true,
       quota: input.quota,
+      perCustomerLimit: input.perCustomerLimit ?? 1,
       policy: {
         discount: input.discount,
         value: input.value,
@@ -160,6 +162,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       if (await this.campaignReplay(manager, campaign.id, commandId, fingerprint, actor.id)) return campaign;
       if (campaign.version !== version) this.campaignConflict();
       await this.assertDraft(manager, campaign);
+      await this.assertCodeFree(manager, input.code, campaign.id);
       const before = { ...this.campaignTermsFromEntity(campaign), version: campaign.version };
       Object.assign(campaign, this.campaignTerms(input));
       campaign.version++;
@@ -199,7 +202,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
 
   private campaignTermsFromEntity(campaign: VoucherCampaign) {
     return { code: campaign.code, name: campaign.name, kind: campaign.kind, policy: campaign.policy,
-      startsAt: campaign.startsAt, endsAt: campaign.endsAt, quota: campaign.quota, autoCompensation: campaign.autoCompensation };
+      startsAt: campaign.startsAt, endsAt: campaign.endsAt, quota: campaign.quota, perCustomerLimit: campaign.perCustomerLimit, autoCompensation: campaign.autoCompensation };
   }
 
   private async campaignReplay(manager: EntityManager, id: string, commandId: string, fingerprint: string, actorId: string): Promise<boolean> {
@@ -361,12 +364,17 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       });
       if (!campaign) this.unavailable();
       this.available(campaign, await this.now(manager));
-      const existing = await manager.findOne(VoucherClaim, {
+      // BUG 62: one unused claim at a time; a new one only after the previous was used, up to the
+      // campaign's per-customer limit. The campaign row lock above serialises concurrent claims.
+      const mine = await manager.find(VoucherClaim, {
         where: { campaignId: campaign.id, customerId: actor.id },
+        order: { createdAt: 'DESC' },
       });
-      const claim =
-        existing ??
-        (await this.newClaim(manager, campaign, actor.id, null, actor.id));
+      const unused = mine.find((c) => !c.redeemedAt);
+      if (unused) return customerClaim(unused, campaign);
+      if (mine.length >= (campaign.perCustomerLimit ?? 1))
+        throw new ConflictException(mine.length === 1 ? 'Bạn đã dùng ưu đãi này. Mỗi khách chỉ được dùng một lần.' : `Bạn đã dùng hết ${mine.length} lần của ưu đãi này.`);
+      const claim = await this.newClaim(manager, campaign, actor.id, null, actor.id);
       return customerClaim(claim, campaign);
     });
   }
@@ -863,6 +871,11 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
   private uuid(id: string): void {
     if (!isUUID(id, '4'))
       throw new BadRequestException('Mã tham chiếu không hợp lệ.');
+  }
+  /** Mã trùng trước đây rơi vào lỗi chung "kiểm tra trạng thái thanh toán", admin không biết sửa gì. */
+  private async assertCodeFree(manager: EntityManager, code: string, exceptId?: string): Promise<void> {
+    const other = await manager.findOne(VoucherCampaign, { where: { code }, select: { id: true } });
+    if (other && other.id !== exceptId) throw new ConflictException('Mã ưu đãi này đã được chiến dịch khác sử dụng. Vui lòng chọn mã khác.');
   }
   private unavailable(): never {
     throw new NotFoundException('Không tìm thấy ưu đãi phù hợp.');

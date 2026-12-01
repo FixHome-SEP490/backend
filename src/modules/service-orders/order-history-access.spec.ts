@@ -18,11 +18,16 @@ function harness(active: boolean) {
       if (entity.name === 'Booking') return { customerId: 'customer' };
       return null;
     }),
+    // The list reads the technician's assignments of the whole page at once.
+    find: vi.fn(async (entity: { name: string }, options: { where: { technicianId: string } }) =>
+      entity.name === 'TechnicianAssignment' && options.where.technicianId === 'tech-old'
+        ? [{ serviceOrderId: order.id, technicianId: 'tech-old', isActive: active, assignedAt: new Date('2030-01-01T01:00:00Z') }]
+        : []),
   };
   const repo = { find: vi.fn(async () => []), findOneBy: vi.fn(async () => order),
     createQueryBuilder: vi.fn(() => ({
       innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), andWhere: vi.fn().mockReturnThis(),
-      orderBy: vi.fn().mockReturnThis(), skip: vi.fn().mockReturnThis(), take: vi.fn().mockReturnThis(),
+      orderBy: vi.fn().mockReturnThis(), addOrderBy: vi.fn().mockReturnThis(), skip: vi.fn().mockReturnThis(), take: vi.fn().mockReturnThis(),
       getManyAndCount: vi.fn(async () => [[order], 1]),
       select: vi.fn().mockReturnThis(), getRawMany: vi.fn(async () => []),
     })),

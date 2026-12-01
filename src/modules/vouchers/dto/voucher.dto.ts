@@ -7,6 +7,7 @@ import {
   IsDateString,
   IsEnum,
   IsInt,
+  IsOptional,
   IsIn,
   IsString,
   IsUUID,
@@ -21,7 +22,10 @@ import { VoucherDiscount, VoucherKind } from '../voucher.types';
 
 export class VoucherCampaignTermsDto {
   @ApiProperty() @Matches(/^[A-Z0-9_-]{3,40}$/) code: string;
-  @ApiProperty() @IsString() @MinLength(1) @MaxLength(120) name: string;
+  /** Tên hiện cho khách: chữ, số và dấu thường gặp; không emoji hay thẻ HTML (QA 22/11/2026). */
+  @ApiProperty() @IsString() @MinLength(1) @MaxLength(120)
+  @Matches(/^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} ,./'’()#&:;%!+_-]*$/u, { message: 'Tên chiến dịch chỉ gồm chữ, số và dấu thường gặp, không emoji hay thẻ HTML.' })
+  name: string;
   @ApiProperty({ enum: VoucherKind }) @IsEnum(VoucherKind) kind: VoucherKind;
   @ApiPropertyOptional({ default: false, description: 'Tự cấp bù cho sự cố sửa chữa đã xác minh; chỉ PERSONAL' })
   @ValidateIf((_, value) => value !== undefined)
@@ -57,6 +61,12 @@ export class VoucherCampaignTermsDto {
   @Min(1)
   @Max(2147483647)
   quota: number;
+  @ApiPropertyOptional({ minimum: 1, maximum: 100, default: 1, description: 'Số lần mỗi khách được dùng mã chung này (1 = một lần)' })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  perCustomerLimit?: number;
 }
 export class VoucherCampaignStatusDto {
   @ApiProperty() @IsBoolean() active: boolean;

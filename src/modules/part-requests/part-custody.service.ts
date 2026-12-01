@@ -1,4 +1,6 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { WarehouseFulfillmentService } from './warehouse-fulfillment.service';
+import { Warehouse } from '../warehouses/entities';
 import { createHash, randomUUID } from 'crypto';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
@@ -21,6 +23,7 @@ import { LegacyManualReviewEvent, LegacyManualReviewRecord, PartCustodyActor, Pa
 import { LegacyManualReviewDto } from './dto/legacy-manual-review.dto';
 import { custodyActivation, custodyTrackingEnabled, lockCustodyTechnician, partReturnsTrackingEnabled } from './part-custody.policy';
 import { PartReturnDiscrepancyDto, PartReturnDto } from './dto/part-return.dto';
+import { MY_RETURN_GROUPS, MyReturnGroupFilter, RETURN_GROUP_SQL } from './part-return-groups';
 
 type Usage = { usedQty?: number; expectedVersion?: number; idempotencyKey?: string; usageStatus?: PartUsageStatus };
 
@@ -39,9 +42,9 @@ type LegacyManualReviewQueryRow = {
 
 @Injectable()
 export class PartCustodyService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(private readonly dataSource: DataSource, @Optional() private readonly warehouseFulfillment?: WarehouseFulfillmentService) {}
 
-  /** Called ONLY by successful QR receive, in the same transaction as receivedAt. */
+  /** Legacy QR receive or W2 physical SM issue; caller supplies its physical timestamp in the same transaction. */
   async enrollHandover(manager: EntityManager, request: PartRequest, order: ServiceOrder): Promise<void> {
     const activation = await custodyActivation(manager);
     if (!activation || !request.receivedAt || request.receivedAt <= activation.activatedAt! ||
@@ -116,18 +119,105 @@ export class PartCustodyService {
     return owned.map(row => this.view(row));
   }
 
+  /** Service Manager: byOrder for several orders in one read; every asked order is a key, empty when it has none. */
+  async byOrders(orderIds: string[], actor: PartCustodyActor): Promise<Record<string, Record<string, unknown>[]>> {
+    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException();
+    const manager = this.dataSource.manager;
+    await this.requireActive(manager);
+    const rows = orderIds.length
+      ? await manager.find(PartCustody, { where: { serviceOrderId: In(orderIds) }, order: { handedOverAt: 'ASC', id: 'ASC' } })
+      : [];
+    const out: Record<string, Record<string, unknown>[]> = Object.fromEntries(orderIds.map(id => [id, []]));
+    for (const row of rows) out[row.serviceOrderId]?.push(this.view(row));
+    return out;
+  }
+
   async pending(actor: PartCustodyActor): Promise<Record<string, unknown>[]> {
     if (![Role.SERVICE_MANAGER, Role.TECHNICIAN].includes(actor.role as Role)) throw new ForbiddenException();
     await this.requireActive(this.dataSource.manager);
     const query = this.dataSource.manager.createQueryBuilder(PartCustody, 'c')
       .where("(c.state->>'outstandingQty')::int > 0");
     if (actor.role === Role.TECHNICIAN) query.andWhere('c.technicianId = :technicianId', { technicianId: actor.id });
+    // BUG DETECTOR 81: a W2 return goes back to the warehouse it came from; only that
+    // warehouse's manager sees it (receiving it is already refused to anyone else).
+    // Returns with no W2 allocation stay every manager's work.
+    if (actor.role === Role.SERVICE_MANAGER) query.andWhere(`NOT EXISTS (
+      SELECT 1 FROM part_request_items ri
+      JOIN part_request_warehouse_allocations wa ON wa.part_request_id = ri.part_request_id
+      JOIN warehouses w ON w.id = wa.warehouse_id
+      WHERE ri.id = c.part_request_item_id AND w.responsible_user_id <> :managerId)`, { managerId: actor.id });
     // Returns declared and not yet received come first (BUG DETECTOR 10), so the cap never hides
     // what the manager has to receive behind parts still held and not declared.
     const rows = await query
       .orderBy("(SELECT COALESCE(SUM((d->>'quantity')::int), 0) FROM jsonb_array_elements(COALESCE(c.state->'declarations', '[]'::jsonb)) d) > (c.state->>'managerAcceptedQty')::int", 'DESC')
       .addOrderBy('c.handedOverAt', 'ASC').addOrderBy('c.id', 'ASC').take(100).getMany();
-    return rows.map(row => this.view(row));
+    // Whether a return goes back into a warehouse's stock (W2) is read for the whole page in one
+    // query, so the manager's queue does not ask the allocation endpoint once per request.
+    const requestIds = [...new Set(rows.map(row => row.partRequestId))];
+    const allocated = new Set<string>(requestIds.length
+      ? (await this.dataSource.manager.query(
+        'SELECT part_request_id AS "partRequestId" FROM part_request_warehouse_allocations WHERE part_request_id = ANY($1::uuid[])',
+        [requestIds],
+      ) as Array<{ partRequestId: string }>).map(row => row.partRequestId)
+      : []);
+    return rows.map(row => ({ ...this.view(row), warehouseAllocated: allocated.has(row.partRequestId) }));
+  }
+
+  /**
+   * Parts the technician has fully settled (nothing left to return), for the "Đã hoàn tất"
+   * counter. One aggregate query; the pending list only carries open custody rows.
+   */
+  async completedQty(actor: PartCustodyActor): Promise<number> {
+    if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException();
+    const rows = await this.dataSource.manager.query(
+      `SELECT COALESCE(SUM((state->>'issuedQty')::int), 0)::int AS total FROM part_custodies
+        WHERE technician_id = $1 AND (state->>'outstandingQty')::int = 0`,
+      [actor.id],
+    ) as Array<{ total: number | string }>;
+    const total = Number(rows?.[0]?.total ?? 0);
+    return Number.isSafeInteger(total) && total > 0 ? total : 0;
+  }
+
+  /**
+   * Technician's "Linh kiện cần trả" page, one group at a time (BUG DETECTOR 302): the rows of
+   * `status`, paged, plus the counters of every group from ONE aggregate query. Quantities are part
+   * units: completed counts the units issued (as completedQty always did), the open groups the
+   * units still held (outstandingQty); `rows` is custody lines, `orders` the jobs touched.
+   */
+  async mineByGroup(actor: PartCustodyActor, status: MyReturnGroupFilter, page: number, pageSize: number) {
+    if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException();
+    const manager = this.dataSource.manager;
+    await this.requireActive(manager);
+    const counted = await manager.query(
+      `SELECT COALESCE(x.g, 'all') AS g, COALESCE(SUM(x.qty), 0)::int AS qty, COUNT(*)::int AS rows,
+          COUNT(DISTINCT x.order_id)::int AS orders
+        FROM (SELECT ${RETURN_GROUP_SQL} AS g, (CASE WHEN ${RETURN_GROUP_SQL} = 'completed' THEN (c.state->>'issuedQty')::int ELSE (c.state->>'outstandingQty')::int END) AS qty, c.service_order_id AS order_id
+          FROM part_custodies c WHERE c.technician_id = $1) x
+        GROUP BY GROUPING SETS ((x.g), ())`,
+      [actor.id],
+    ) as Array<{ g: string; qty: number | string; rows: number | string; orders: number | string }>;
+    const groups = Object.fromEntries([...MY_RETURN_GROUPS, 'exception', 'all'].map(g => {
+      const row = counted.find(r => r.g === g);
+      return [g, { qty: Number(row?.qty ?? 0), rows: Number(row?.rows ?? 0), orders: Number(row?.orders ?? 0) }];
+    })) as Record<MyReturnGroupFilter | 'exception', { qty: number; rows: number; orders: number }>;
+    const total = groups[status].rows;
+    const query = manager.createQueryBuilder(PartCustody, 'c').where('c.technicianId = :technicianId', { technicianId: actor.id });
+    if (status !== 'all') query.andWhere(`${RETURN_GROUP_SQL} = :group`, { group: status });
+    const rows = total > (page - 1) * pageSize
+      ? await query
+        .orderBy(`CASE ${RETURN_GROUP_SQL} WHEN 'exception' THEN 0 WHEN 'need_declare' THEN 1 WHEN 'awaiting_manager' THEN 2 ELSE 3 END`, 'ASC')
+        .addOrderBy('c.handedOverAt', 'DESC').addOrderBy('c.id', 'ASC')
+        .skip((page - 1) * pageSize).take(pageSize).getMany()
+      : [];
+    return {
+      data: rows.map(row => this.view(row)),
+      meta: {
+        status, page, pageSize, total,
+        needDeclareQty: groups.need_declare.qty, awaitingManagerQty: groups.awaiting_manager.qty,
+        completedQty: groups.completed.qty, exceptionQty: groups.exception.qty,
+        groups,
+      },
+    };
   }
 
   /**
@@ -322,15 +412,27 @@ export class PartCustodyService {
       const order = await manager.findOne(ServiceOrder, { where: { id: reference.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
       if (!order) throw new NotFoundException();
       await lockCustodyTechnician(manager, reference.technicianId);
+      // Same Order -> Technician -> Request -> Allocation order as W2 issue/receive/cancel.
+      if (this.warehouseFulfillment) await manager.findOne(PartRequest, { where: { id: requestId }, lock: { mode: 'pessimistic_write' } });
+      const allocation = await this.warehouseFulfillment?.allocation(manager, requestId);
+      if (allocation && kind !== 'declare_return') await this.warehouseFulfillment!.requireManager(manager, allocation, actor, false);
       const ids = { partRequestId: requestId, partRequestItemId: itemId };
       const command: PartCustodyCommand = kind === 'report_discrepancy'
         ? { ...body as PartReturnDiscrepancyDto, ...ids, kind }
         : { ...body as PartReturnDto, ...ids, kind };
       const result = await this.execute(manager, itemId, command, actor, order);
+      if (command.kind === 'accept_return' && !result.replayed && allocation) {
+        const item = await manager.findOne(PartRequestItem, { where: { id: itemId, partRequestId: requestId } });
+        if (!item) throw new NotFoundException();
+        await this.warehouseFulfillment!.restockReturn(manager, requestId, item, command, actor);
+      }
       if (command.kind === 'declare_return' && !result.replayed) {
-        // Return routes authorize Service Managers globally, without an assigned manager/area.
+        const assignedWarehouse = allocation?.warehouseId ? await manager.findOne(Warehouse, { where: { id: allocation.warehouseId } }) : null;
+        if (allocation?.warehouseId && !assignedWarehouse) throw new NotFoundException('Không tìm thấy kho đã cấp linh kiện.');
+        // Legacy recipients remain global; W2 declarations target only the current warehouse SM.
         const recipients = await manager.find(User, {
-          where: { role: Role.SERVICE_MANAGER, isActive: true, status: AccountStatus.ACTIVE },
+          where: { role: Role.SERVICE_MANAGER, isActive: true, status: AccountStatus.ACTIVE,
+            ...(assignedWarehouse ? { id: assignedWarehouse.responsibleUserId } : {}) },
           select: { id: true },
         });
         // Commit notices with the ledger/idempotency entry. The existing DB trigger publishes

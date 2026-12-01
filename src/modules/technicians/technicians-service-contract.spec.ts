@@ -85,8 +85,8 @@ describe('Technician service DTO validation boundaries', () => {
     expect(await validate(assign({}))).toEqual([]);
   });
 
-  it('rejects negative, too-large, and too-many-decimals prices', async () => {
-    for (const listedLaborPrice of [-1, 10000000000, 10.123, '100' as unknown as number, NaN, Infinity]) {
+  it('rejects negative, too-large and fractional prices (VND is whole đồng)', async () => {
+    for (const listedLaborPrice of [-1, 10000000000, 10.123, 1.5, 150000.5, '100' as unknown as number, NaN, Infinity]) {
       const errors = await validate(assign({ listedLaborPrice }));
       expect(errors.map((error) => error.property)).toContain('listedLaborPrice');
     }
@@ -219,6 +219,16 @@ describe('Technician service pricing-mode and existence rules', () => {
     );
   });
 
+  it('leaves the level to FixHome once the profile is approved or the skill confirmed', async () => {
+    const approved = makeService(inspectionService, { id: 'skill-1', technicianId: 'profile-1', level: 'INTERMEDIATE', isActive: true });
+    approved.profileRepo.findOne.mockResolvedValue({ id: 'profile-1', onboardingStatus: 'approved' });
+    await expect(approved.service.setSkillPricing('user-1', inspectionService.id, assign({ level: 'SENIOR' }))).rejects.toThrow('Cấp độ do FixHome xác định');
+    await expect(approved.service.setSkillPricing('user-1', inspectionService.id, assign({ level: 'INTERMEDIATE' }))).resolves.toBeDefined();
+    const confirmed = makeService(inspectionService, { id: 'skill-1', technicianId: 'profile-1', level: 'INTERMEDIATE', isActive: true, verificationStatus: 'verified' });
+    await expect(confirmed.service.setSkillPricing('user-1', inspectionService.id, assign({ level: 'SENIOR' }))).rejects.toThrow('Cấp độ do FixHome xác định');
+    expect(approved.skillRepo.save).toHaveBeenCalledTimes(1);
+  });
+
   it('suppresses stale FIXED_PRICE listedLaborPrice on untouched projection', async () => {
     const { service } = makeService(fixedPriceService);
     const projected = (
@@ -251,9 +261,9 @@ describe('Technician service pricing-mode and existence rules', () => {
     const result = await service.setSkillPricing(
       'user-1',
       inspectionService.id,
-      assign({ listedLaborPrice: 150000.5, typicalWarrantyDays: 90 }),
+      assign({ listedLaborPrice: 150000, typicalWarrantyDays: 90 }),
     );
-    expect(result.listedLaborPrice).toBe(150000.5);
+    expect(result.listedLaborPrice).toBe(150000);
     expect(result.typicalWarrantyDays).toBe(90);
   });
 

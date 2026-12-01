@@ -21,6 +21,8 @@ import { Address } from '../users/entities/address.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
+  ACTIVE_RANK_ALIAS,
+  bookingActiveRankSql,
   bookingStageSql,
   orderStageSql,
   type CustomerActivityCounts,
@@ -111,6 +113,7 @@ type BookingListOptions = {
   sort?: 'created' | 'appointment';
   stage?: RequestStage;
   excludeVisitGroups?: boolean;
+  withoutOrder?: boolean;
 };
 
 /**
@@ -125,7 +128,8 @@ function filterBookingList(qb: SelectQueryBuilder<Booking>, options: BookingList
   if (options.overdue === true) qb.andWhere('b.preferred_start_at < now()');
   if (options.overdue === false) qb.andWhere('(b.preferred_start_at IS NULL OR b.preferred_start_at >= now())');
   if (options.sort === 'appointment') qb.orderBy('b.preferredStartAt', 'ASC', 'NULLS LAST').addOrderBy('b.createdAt', 'DESC');
-  else qb.orderBy('b.createdAt', 'DESC');
+  // The id breaks ties (rows made in one request share created_at) so no row repeats or drops between pages.
+  else qb.orderBy('b.createdAt', 'DESC').addOrderBy('b.id', 'DESC');
 }
 
 @Injectable()
@@ -460,6 +464,16 @@ export class BookingsService {
     if (options.excludeVisitGroups) {
       qb.andWhere('NOT EXISTS (SELECT 1 FROM visit_group_items vgi WHERE vgi.booking_id = b.id)');
     }
+    // A cancelled order turns its booking cancelled (or closed) too; that booking is the
+    // cancelled repair order, so the request list leaves it out instead of showing it twice.
+    if (options.withoutOrder) {
+      qb.andWhere('NOT EXISTS (SELECT 1 FROM service_orders wo WHERE wo.booking_id = b.id)');
+    }
+    if (options.sort !== 'appointment') {
+      // Waiting requests first, then the rest; newest first inside each group.
+      qb.addSelect(bookingActiveRankSql('b'), ACTIVE_RANK_ALIAS)
+        .orderBy(ACTIVE_RANK_ALIAS, 'ASC').addOrderBy('b.createdAt', 'DESC').addOrderBy('b.id', 'DESC');
+    }
     qb.skip((page - 1) * limit).take(limit);
 
     const [data, total] = await qb.getManyAndCount();
@@ -467,8 +481,9 @@ export class BookingsService {
   }
 
   /** Exact counts of the customer's Activity tabs and their filters, so a client shows numbers without loading every page. */
-  async activityCounts(customerId: string): Promise<CustomerActivityCounts> {
+  async activityCounts(customerId: string, options: { excludeVisitGroups?: boolean } = {}): Promise<CustomerActivityCounts> {
     await this.closeOverdueBookings();
+    const solo = options.excludeVisitGroups ? ' AND NOT EXISTS (SELECT 1 FROM visit_group_items vgi WHERE vgi.booking_id = b.id)' : '';
     const [orders, bookings] = await Promise.all([
       this.dataSource.query(
         `SELECT
@@ -476,7 +491,7 @@ export class BookingsService {
            count(*) FILTER (WHERE ${orderStageSql('completed')})::int AS completed,
            count(*) FILTER (WHERE ${orderStageSql('cancelled')})::int AS cancelled
          FROM service_orders o JOIN bookings b ON b.id = o.booking_id
-         WHERE b.customer_id = $1`,
+         WHERE b.customer_id = $1${solo}`,
         [customerId],
       ),
       this.dataSource.query(
@@ -485,7 +500,7 @@ export class BookingsService {
            count(*) FILTER (WHERE ${bookingStageSql('sent')})::int AS sent,
            count(*) FILTER (WHERE ${bookingStageSql('cancelled')})::int AS cancelled
          FROM bookings b
-         WHERE b.customer_id = $1`,
+         WHERE b.customer_id = $1${solo}`,
         [customerId],
       ),
     ]);
@@ -530,10 +545,8 @@ export class BookingsService {
     actor: { id: string; role: string },
   ): Promise<Booking | TechnicianBookingPreviewDto> {
     await this.closeOverdueBookings();
-    const booking = await this.bookingRepo.findOne({
-      where: { id },
-      relations: ['invitations'],
-    });
+    // Only the owner is needed to decide who may read; the full rows are read once below.
+    const booking = await this.bookingRepo.findOne({ where: { id }, select: { id: true, customerId: true } });
     if (!booking) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
     }
@@ -598,16 +611,24 @@ export class BookingsService {
     });
   }
   private async findFullBooking(id: string): Promise<Booking> {
-    const booking = await this.bookingRepo.findOne({
-      where: { id },
-      relations: ['service', 'address', 'media', 'invitations'],
-      relationLoadStrategy: 'query',
-    });
+    // The booking, its order and its latest diagnosis only need the id, so they are read side by side.
+    const [booking, order, diagnosis] = await Promise.all([
+      this.bookingRepo.findOne({
+        where: { id },
+        relations: ['service', 'address', 'media', 'invitations'],
+        relationLoadStrategy: 'query',
+      }),
+      this.dataSource.manager.findOneBy(ServiceOrder, { bookingId: id }),
+      this.latestDiagnosis(id),
+    ]);
     if (!booking) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
     }
-    const order = await this.dataSource.manager.findOneBy(ServiceOrder, { bookingId: id });
-    return this.addBookingReadDetails(booking, order);
+    return Object.assign(booking, { serviceOrderId: order?.id, diagnosis });
+  }
+
+  private latestDiagnosis(bookingId: string, manager: EntityManager = this.dataSource.manager) {
+    return manager.findOne(AiDiagnosis, { where: { bookingId }, order: { createdAt: 'DESC' } });
   }
 
   private async addBookingReadDetails(
@@ -615,10 +636,7 @@ export class BookingsService {
     order: ServiceOrder | null,
     manager: EntityManager = this.dataSource.manager,
   ): Promise<Booking> {
-    const diagnosis = await manager.findOne(AiDiagnosis, {
-      where: { bookingId: booking.id },
-      order: { createdAt: 'DESC' },
-    });
+    const diagnosis = await this.latestDiagnosis(booking.id, manager);
     return Object.assign(booking, { serviceOrderId: order?.id, diagnosis });
   }
 
@@ -712,18 +730,19 @@ export class BookingsService {
     // booking's district if they chose service areas. Missing coordinates never match.
     // ponytail: in-memory scan of every skilled technician; move to SQL/PostGIS if it grows.
     const userIds = withSkill.map((tp) => tp.userId);
-    const workAddresses = userIds.length
-      ? await this.addressRepo.find({ where: { userId: In(userIds), isDefault: true } })
-      : [];
-    const addressByUserId = new Map(workAddresses.map((a) => [a.userId, a]));
     const profileIds = withSkill.map((tp) => tp.id);
-    const allAreas = profileIds.length
-      ? await this.dataSource.manager.find(TechnicianServiceArea, { where: { technicianId: In(profileIds) } })
-      : [];
+    // Read side by side, and handed to the eligibility bulk read below instead of being read again.
+    const [workAddresses, allAreas, gpsFreshMinutes] = await Promise.all([
+      userIds.length ? this.addressRepo.find({ where: { userId: In(userIds), isDefault: true } }) : Promise.resolve([] as Address[]),
+      profileIds.length
+        ? this.dataSource.manager.find(TechnicianServiceArea, { where: { technicianId: In(profileIds) } })
+        : Promise.resolve([] as TechnicianServiceArea[]),
+      this.configService.getInt('matching.gps_fresh_minutes', 15),
+    ]);
+    const addressByUserId = new Map(workAddresses.map((a) => [a.userId, a]));
     const areasByProfile = new Map<string, TechnicianServiceArea[]>();
     for (const area of allAreas) areasByProfile.set(area.technicianId, [...(areasByProfile.get(area.technicianId) ?? []), area]);
     const mode = booking.bookingMode === 'urgent' ? 'urgent' : 'scheduled';
-    const gpsFreshMinutes = await this.configService.getInt('matching.gps_fresh_minutes', 15);
     const distanceByProfileId = new Map<string, number | null>();
     let originUnknown = 0;
     let coverageRejected = 0;
@@ -762,7 +781,14 @@ export class BookingsService {
     // The full check costs about a dozen queries per technician; run a batch of them at once and keep
     // the ranking order, stopping as soon as 20 are eligible (was one technician at a time: 8-11 s).
     // ponytail: one bulk read for the whole ranked list; per-technician queries were ~16 round trips each.
-    const bulk = ranked.length ? await loadEligibilityBulk(this.dataSource.manager, booking, ranked) : undefined;
+    const rankedUsers = new Set(ranked.map((p) => p.userId));
+    const rankedProfiles = new Set(ranked.map((p) => p.id));
+    const bulk = ranked.length
+      ? await loadEligibilityBulk(this.dataSource.manager, booking, ranked, {
+        addresses: workAddresses.filter((a) => rankedUsers.has(a.userId)),
+        areas: allAreas.filter((a) => rankedProfiles.has(a.technicianId)),
+      })
+      : undefined;
     const eligibilityReasons: string[] = [];
     const profiles = await firstEligible(
       ranked,
@@ -995,7 +1021,9 @@ export class BookingsService {
   }
 
   async cancelBooking(bookingId: string, reason: string, customer: { id: string }): Promise<Booking> {
-    return this.dataSource.transaction(async (manager) => {
+    // Technicians holding an open invitation: told after the commit, the invitation just disappears from their list otherwise.
+    let invitedTechnicianIds: string[] = [];
+    const cancelled = await this.dataSource.transaction(async (manager) => {
       const booking = await manager.findOne(Booking, {
         where: { id: bookingId, customerId: customer.id },
         lock: { mode: 'pessimistic_write' },
@@ -1009,6 +1037,7 @@ export class BookingsService {
       ) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Cancel the assigned ServiceOrder instead');
       }
+      invitedTechnicianIds = (await manager.find(BookingInvitation, { where: { bookingId, status: InvitationStatus.PENDING }, select: { technicianId: true } })).map(i => i.technicianId);
       await manager
         .createQueryBuilder()
         .update(BookingInvitation)
@@ -1029,6 +1058,19 @@ export class BookingsService {
       });
       return manager.save(booking);
     });
+    if (this.notificationsService) {
+      for (const userId of invitedTechnicianIds) {
+        void this.notificationsService.createNotification({
+          userId,
+          title: 'Khách đã hủy yêu cầu',
+          message: 'Khách đã hủy yêu cầu đặt lịch mà bạn được mời nhận. Lời mời không còn hiệu lực.',
+          type: 'BOOKING_CANCELLED',
+          referenceId: bookingId,
+          referenceType: 'BOOKING',
+        }).catch(() => undefined);
+      }
+    }
+    return cancelled;
   }
 
   /** An owned failed repair is the only source accepted by the final confirmation. */

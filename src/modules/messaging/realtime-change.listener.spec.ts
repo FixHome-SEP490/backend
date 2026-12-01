@@ -36,7 +36,8 @@ function setup(rows: Record<string, unknown[]> = {}) {
   const emitToUsers = vi.fn();
   const emitToEveryone = vi.fn();
   const emitConversationTouched = vi.fn();
-  const gateway = { server: {}, emitToUsers, emitToEveryone, emitConversationTouched } as any;
+  const emitToStaff = vi.fn();
+  const gateway = { server: {}, emitToUsers, emitToEveryone, emitConversationTouched, emitToStaff } as any;
   const query = vi.fn(async (sql: string, _params?: unknown[]) => {
     const key = Object.keys(rows).find((fragment) => sql.includes(fragment));
     return key ? rows[key] : [];
@@ -51,7 +52,7 @@ function setup(rows: Record<string, unknown[]> = {}) {
     clients.push(client);
     return client;
   });
-  return { listener, gateway, query, clients, configs, emitToUsers, emitToEveryone, emitConversationTouched };
+  return { listener, gateway, query, clients, configs, emitToUsers, emitToEveryone, emitConversationTouched, emitToStaff };
 }
 
 const ORDER_ROW = { id: ORDER, status: 'en_route', booking_id: BOOKING, customer_id: CUSTOMER, technician_ids: [TECH] };
@@ -78,6 +79,18 @@ describe('groupChanges', () => {
     expect([...batch.orders.get(ORDER)!].sort()).toEqual(['assignment', 'quotation', 'status']);
     expect([...batch.locations]).toEqual([ORDER]);
     expect([...batch.orderTechnicians.get(ORDER)!]).toEqual([OLD_TECH]);
+  });
+
+  it('follows a warranty visit like an order: its changes refresh the claim page, its position move only the map', () => {
+    const batch = groupChanges([
+      { t: 'warranty_visits', op: 'update', id: 'visit', so: ORDER, wc: 'claim', tech: TECH },
+      { t: 'warranty_visit_evidences', op: 'insert', id: 'photo', so: ORDER, wc: 'claim' },
+      { t: 'warranty_visits', op: 'update', id: 'visit2', so: ORDER, wc: 'claim', loc: true },
+    ]);
+    expect([...batch.orders.get(ORDER)!]).toEqual(['warranty']);
+    expect([...batch.orderWarrantyClaims.get(ORDER)!]).toEqual(['claim']);
+    expect([...batch.orderTechnicians.get(ORDER)!]).toEqual([TECH]);
+    expect([...batch.warrantyLocations]).toEqual(['visit2']);
   });
 
   it('routes bookings, invitations, notifications and both kinds of wallet', () => {
@@ -146,6 +159,14 @@ describe('RealtimeChangeListener', () => {
     expect(query.mock.calls.some(([sql]) => String(sql).includes('FROM conversations'))).toBe(false);
   });
 
+  it('tells console staff about a part change with the same payload (SM part counters follow without reload)', async () => {
+    const { listener, emitToUsers, emitToStaff } = setup({ 'FROM service_orders so': [ORDER_ROW] });
+    await listener.publish(groupChanges([{ t: 'part_requests', op: 'update', id: 'p1', so: ORDER }]));
+    expect(emitToStaff).toHaveBeenCalledTimes(1);
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.ORDER_UPDATED, emitToUsers.mock.calls[0][2]);
+    expect(emitToStaff.mock.calls[0][1]).toMatchObject({ serviceOrderId: ORDER, kinds: ['part'] });
+  });
+
   it('also tells a technician taken off the order', async () => {
     const { listener, emitToUsers } = setup({ 'FROM service_orders so': [ORDER_ROW] });
     await listener.publish(groupChanges([{ t: 'technician_assignments', op: 'update', id: 'a1', so: ORDER, tech: OLD_TECH }]));
@@ -163,6 +184,20 @@ describe('RealtimeChangeListener', () => {
     expect(emitToUsers).toHaveBeenCalledTimes(1);
     expect(emitToUsers).toHaveBeenCalledWith([CUSTOMER], CHAT_EVENTS.ORDER_LOCATION, {
       serviceOrderId: ORDER, lat: 10.7712, lng: 106.7001, updatedAt: '2026-10-18T01:00:00.000Z',
+    });
+  });
+
+  it('sends the warranty visit position only to the customer, on its own event', async () => {
+    const { listener, emitToUsers } = setup({
+      'FROM warranty_visits v': [
+        { claim_id: 'claim', service_order_id: ORDER, customer_id: CUSTOMER, lat: '10.5', lng: '106.5', updated_at: new Date('2026-11-29T01:00:00Z') },
+        { claim_id: 'other', service_order_id: ORDER, customer_id: CUSTOMER, lat: null, lng: null, updated_at: null },
+      ],
+    });
+    await listener.publish(groupChanges([{ t: 'warranty_visits', op: 'update', id: 'visit', so: ORDER, wc: 'claim', loc: true }]));
+    expect(emitToUsers).toHaveBeenCalledTimes(1);
+    expect(emitToUsers).toHaveBeenCalledWith([CUSTOMER], CHAT_EVENTS.WARRANTY_LOCATION, {
+      warrantyClaimId: 'claim', serviceOrderId: ORDER, lat: 10.5, lng: 106.5, updatedAt: '2026-11-29T01:00:00.000Z',
     });
   });
 
@@ -318,5 +353,44 @@ describe('RealtimeChangeListener', () => {
     await listener.connect();
     expect(clients).toHaveLength(0);
     expect(gateway.emitToEveryone).not.toHaveBeenCalled();
+  });
+});
+
+describe('RealtimeChangeListener phone push (PO 28/11/2026)', () => {
+  const NOTICE = { id: 'n1', user_id: TECH, title: 'Lời mời mới', message: 'Bạn có lời mời nhận việc', type: 'BOOKING_INVITATION', reference_id: BOOKING, reference_type: 'BOOKING', is_read: false, created_at: new Date('2026-11-28T10:00:00Z') };
+
+  function withPush(rows: unknown[], dispatchNotifications = vi.fn()) {
+    const query = vi.fn(async () => rows);
+    const gateway = { server: {}, emitToUsers: vi.fn(), emitToEveryone: vi.fn(), emitConversationTouched: vi.fn(), emitToStaff: vi.fn() } as any;
+    const listener = new RealtimeChangeListener({ options: {}, query } as any, gateway, { dispatchNotifications } as any);
+    return { listener, query, gateway, dispatchNotifications };
+  }
+
+  it('hands the committed notices it already read to the push, with no extra query', async () => {
+    const { listener, query, gateway, dispatchNotifications } = withPush([NOTICE]);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]));
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(gateway.emitToUsers).toHaveBeenCalledWith([TECH], CHAT_EVENTS.NOTIFICATION_NEW, expect.objectContaining({ id: 'n1' }));
+    expect(dispatchNotifications).toHaveBeenCalledWith([NOTICE]);
+  });
+
+  it('pushes nothing for a notice marked read', async () => {
+    const { listener, query, dispatchNotifications } = withPush([NOTICE]);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'update', id: 'n1', u: TECH }]));
+    expect(query).not.toHaveBeenCalled();
+    expect(dispatchNotifications).not.toHaveBeenCalled();
+  });
+
+  it('a push that throws never stops the other live updates', async () => {
+    const { listener } = withPush([NOTICE], vi.fn(() => { throw new Error('push down'); }));
+    await expect(listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]))).resolves.toBeUndefined();
+  });
+
+  it('still works without a push service', async () => {
+    const query = vi.fn(async () => [NOTICE]);
+    const gateway = { server: {}, emitToUsers: vi.fn() } as any;
+    const listener = new RealtimeChangeListener({ options: {}, query } as any, gateway);
+    await listener.publish(groupChanges([{ t: 'notifications', op: 'insert', id: 'n1', u: TECH }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(1);
   });
 });

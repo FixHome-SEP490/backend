@@ -1,6 +1,12 @@
 // src/modules/service-orders/service-orders.module.ts
 import { Module } from '@nestjs/common';
 import { MediaModule } from '../media/media.module';
+import { FaceMatchModule } from '../face-match/face-match.module';
+import { TechnicianVerificationsModule } from '../technician-verifications/technician-verifications.module';
+import { CheckinFaceService } from './checkin-face.service';
+import { CheckinFaceReviewService } from './checkin-face-review.service';
+import { CheckinFaceReviewsController } from './checkin-face-reviews.controller';
+import { CheckinFaceReview } from './entities/checkin-face-review.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ServiceOrdersController } from './service-orders.controller';
@@ -10,10 +16,19 @@ import { WarrantyClaimsService } from './warranty-claims.service';
 import { WarrantyClaimsTechnicianController } from './warranty-claims-technician.controller';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
+import { WarrantyClaimDetailService } from './warranty-claim-detail.service';
 import { WarrantyClaimsManagerController } from './warranty-claims-manager.controller';
 import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { WarrantyCostService } from './warranty-cost.service';
+import { WarrantySweepService } from './warranty-sweep.service';
+import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { WarrantySlotsService } from './warranty-slots.service';
+import { PartRequestsModule } from '../part-requests/part-requests.module';
+import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
+import { WarrantyVisitCheckIn } from './entities/warranty-visit-check-in.entity';
+import { WarrantyVisitEvidence } from './entities/warranty-visit-evidence.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { SupportCasesModule } from '../support-cases/support-cases.module';
 import { ServiceOrder } from './entities/service-order.entity';
@@ -39,21 +54,28 @@ import { WalletModule } from '../wallet/wallet.module';
 import { ReputationModule } from '../reputation/reputation.module';
 import { VouchersModule } from '../vouchers/vouchers.module';
 
+import { TechnicianPrivateNoteService } from './technician-private-note.service';
+
 @Module({
   imports: [
     MediaModule,
+    FaceMatchModule,
+    TechnicianVerificationsModule,
     FinanceModule,
     WalletModule,
     NotificationsModule,
     SupportCasesModule,
     ReputationModule,
     VouchersModule,
+    PartRequestsModule,
+    CustomerWalletModule,
     TypeOrmModule.forFeature([
       ServiceOrder,
       TechnicianAssignment,
       OrderStatusHistory,
       ArrivalCheckIn,
       RepairEvidence,
+      CheckinFaceReview,
       Cancellation,
       CancellationStrike,
       Invoice,
@@ -63,6 +85,8 @@ import { VouchersModule } from '../vouchers/vouchers.module';
       AdditionalCostItem,
       WarrantyClaim,
       WarrantyVisit,
+      WarrantyVisitCheckIn,
+      WarrantyVisitEvidence,
       Booking,
       Quotation,
       QuotationItem,
@@ -76,15 +100,24 @@ import { VouchersModule } from '../vouchers/vouchers.module';
     WarrantyClaimsController,
     WarrantyClaimsTechnicianController,
     WarrantyClaimsManagerController,
+    CheckinFaceReviewsController,
   ],
   providers: [
+    TechnicianPrivateNoteService,
+    CheckinFaceService,
+    CheckinFaceReviewService,
     ServiceOrdersService,
     WarrantyClaimsService,
     WarrantyClaimsTechnicianService,
     WarrantyClaimsManagerService,
     WarrantyClaimReadService,
+    WarrantyClaimDetailService,
     WarrantyNotifier,
+    WarrantyCostService,
+    WarrantySweepService,
+    WarrantyVisitProofService,
+    WarrantySlotsService,
   ],
-  exports: [ServiceOrdersService],
+  exports: [ServiceOrdersService, WarrantyVisitProofService],
 })
 export class ServiceOrdersModule {}
