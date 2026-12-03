@@ -133,9 +133,15 @@ describe.skipIf(process.env.CI !== 'true')('W2 real PostgreSQL / JWT / custody a
     const foreign = await call('get', '/part-requests/warehouse-tasks', f.wrong).expect(200);
     expect(foreign.body.data.map((row: { id: string }) => row.id)).not.toContain(f.req.id);
 
-    // BUG DETECTOR 75: delivery requests have no W2 allocation and stay every manager's work.
-    // One active PRE_REPAIR per order is a real invariant: the delivery request gets its own order.
+    // BUG DETECTOR 75: unallocated pickup requests (warranty/legacy) stay every manager's work,
+    // while unsupported delivery requests are excluded from the warehouse pickup queue.
     const firstBooking = await repo('Booking').findOneByOrFail({ id: f.order.bookingId });
+    const legacyBooking = await save('Booking', { customerId: firstBooking.customerId, serviceId: firstBooking.serviceId,
+      description: 'W2 synthetic unallocated pickup request', status: 'matched' });
+    const legacyOrder = await save('ServiceOrder', { bookingId: legacyBooking.id, code: `W2-${randomUUID()}`, status: 'accepted' });
+    await save('TechnicianAssignment', { serviceOrderId: legacyOrder.id, technicianId: f.tech.id, isActive: true });
+    const unallocatedPickup = await save('PartRequest', { serviceOrderId: legacyOrder.id, technicianId: f.tech.id, status: 'requested',
+      requestType: 'pre_repair', fulfillmentMethod: 'pickup' });
     const deliveryBooking = await save('Booking', { customerId: firstBooking.customerId, serviceId: firstBooking.serviceId,
       description: 'W2 synthetic delivery request', status: 'matched' });
     const deliveryOrder = await save('ServiceOrder', { bookingId: deliveryBooking.id, code: `W2-${randomUUID()}`, status: 'accepted' });
@@ -144,7 +150,9 @@ describe.skipIf(process.env.CI !== 'true')('W2 real PostgreSQL / JWT / custody a
       requestType: 'pre_repair', fulfillmentMethod: 'delivery' });
     for (const manager of [f.sm, f.wrong]) {
       const queue = await call('get', '/part-requests/warehouse-tasks', manager).expect(200);
-      expect(queue.body.data.map((row: { id: string }) => row.id)).toContain(delivery.id);
+      const ids = queue.body.data.map((row: { id: string }) => row.id);
+      expect(ids).toContain(unallocatedPickup.id);
+      expect(ids).not.toContain(delivery.id);
     }
     // BUG DETECTOR 82: the code as shown on screen ("PR-" + start of the id) finds the request.
     const code = `PR-${String(f.req.id).slice(0, 8).toUpperCase()}`;

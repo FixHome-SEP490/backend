@@ -64,24 +64,69 @@ export class LightweightPartReturnAndViolations1795500000000 implements Migratio
       CREATE OR REPLACE FUNCTION protect_part_custody() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF TG_OP = 'DELETE' THEN
-          RAISE EXCEPTION 'part_custodies rows are immutable';
+          RAISE EXCEPTION 'Custody records are permanent';
         END IF;
 
-        IF NEW.id <> OLD.id
-          OR NEW.tracking_only <> OLD.tracking_only
-          OR NEW.service_order_id <> OLD.service_order_id
-          OR NEW.part_request_id <> OLD.part_request_id
-          OR NEW.part_request_item_id <> OLD.part_request_item_id
-          OR NEW.technician_id <> OLD.technician_id
-          OR NEW.cohort_activated_at <> OLD.cohort_activated_at
-          OR NEW.handed_over_at <> OLD.handed_over_at
-          OR NEW.created_at <> OLD.created_at THEN
-          RAISE EXCEPTION 'part_custodies identity fields are immutable';
-        END IF;
+        IF TG_OP = 'INSERT' THEN
+          IF NOT EXISTS (
+            SELECT 1 FROM part_custody_activation a, part_requests r, part_request_items i
+            WHERE a.id = 1 AND a.enabled AND a.activated_at = NEW.cohort_activated_at
+              AND r.id = NEW.part_request_id AND r.service_order_id = NEW.service_order_id
+              AND r.technician_id = NEW.technician_id
+              AND i.id = NEW.part_request_item_id AND i.part_request_id = r.id
+              AND i.part_source::text = 'fixhome' AND i.quantity = (NEW.state->>'issuedQty')::int
+              AND (
+                (r.received_at = NEW.handed_over_at AND r.received_at > a.activated_at)
+                OR (
+                  NEW.tracking_only
+                  AND r.request_type::text IN ('pre_repair', 'quotation', 'additional')
+                  AND EXISTS (
+                    SELECT 1 FROM part_request_warehouse_allocations wa
+                    JOIN warehouse_fulfillment_commands c
+                      ON c.part_request_id = wa.part_request_id
+                      AND c.kind = 'issue'
+                      AND c.actor_user_id = wa.handed_over_by
+                    JOIN warehouse_fulfillment_movements m
+                      ON m.command_id = c.id
+                      AND m.warehouse_id = wa.warehouse_id
+                      AND m.kind = 'ISSUE'
+                      AND m.part_id = i.part_catalog_id
+                    WHERE wa.part_request_id = r.id
+                      AND wa.technician_id = r.technician_id
+                      AND wa.status = 'handed_over'
+                      AND wa.handed_over_at = NEW.handed_over_at
+                      AND wa.handed_over_at > a.activated_at
+                      AND wa.handed_over_by = wa.responsible_user_id
+                      AND m.delta = -(
+                        SELECT sum(ri.quantity)
+                        FROM part_request_items ri
+                        WHERE ri.part_request_id = r.id
+                          AND ri.part_source::text = 'fixhome'
+                          AND ri.part_catalog_id = i.part_catalog_id
+                      )
+                  )
+                )
+              )
+          ) THEN
+            RAISE EXCEPTION 'Custody requires an eligible post-activation handover';
+          END IF;
+        ELSE
+          IF ROW(
+              NEW.tracking_only, NEW.service_order_id, NEW.part_request_id, NEW.part_request_item_id,
+              NEW.technician_id, NEW.part_name_snapshot, NEW.cohort_activated_at, NEW.handed_over_at,
+              NEW.state->>'issuedQty', NEW.created_at
+            ) IS DISTINCT FROM ROW(
+              OLD.tracking_only, OLD.service_order_id, OLD.part_request_id, OLD.part_request_item_id,
+              OLD.technician_id, OLD.part_name_snapshot, OLD.cohort_activated_at, OLD.handed_over_at,
+              OLD.state->>'issuedQty', OLD.created_at
+            ) THEN
+            RAISE EXCEPTION 'Custody cohort and original custodian are immutable';
+          END IF;
 
-        IF NEW.state IS DISTINCT FROM OLD.state THEN
-          IF (NEW.state->>'version')::bigint <> (OLD.state->>'version')::bigint + 1 THEN
-            RAISE EXCEPTION 'part_custodies state version must increment sequentially';
+          IF NEW.state IS DISTINCT FROM OLD.state THEN
+            IF (NEW.state->>'version')::bigint <> (OLD.state->>'version')::bigint + 1 THEN
+              RAISE EXCEPTION 'Custody version must advance once';
+            END IF;
           END IF;
         END IF;
 
