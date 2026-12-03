@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-03 23:05 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-04 00:32 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
 - 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)
 - 2026-11-29 15:29 (UTC+7) | ToanAltF4 | fix/push-updates-channel | Push call_end tắt chuông trên điện thoại khi cuộc gọi hết đổ chuông; người gọi rớt kết nối lúc đổ chuông để lại cuộc gọi nhỡ; push đơn/báo giá gửi kênh fh_updates mức cao
 - 2026-11-29 13:10 (UTC+7) | Hgnv11 | dev | Bỏ cờ WARRANTY_PROOF_ENFORCE: mọi lượt bảo hành mới luôn bắt buộc GPS, khuôn mặt (cùng FACE_CHECKIN_ENFORCE như booking) và ảnh trước/sau; lượt cũ proof_required=false vẫn chạy luồng cũ
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-22 01:46 (UTC+7) | ToanAltF4 | fix/console-forms-2211 | QA 22/11 console + form ngoài luồng đơn: sửa lỗi kiểm thật trên fixhome.sbs
 - 2026-11-22 01:21 (UTC+7) | Hgnv11 | dev | View bảo hành của khách thêm inspection, outcomeCode, refundAmount sau khi SM duyệt
 - 2026-11-22 00:47 (UTC+7) | Hgnv11 | dev | Thợ báo hoàn tất bảo hành (`complete`) bị `CONFLICT` khi linh kiện thay thế chưa nhận hoặc còn dòng chưa khai dùng; trả lại cả dòng vẫn được, nộp linh kiện hỏng không chặn
-- 2026-11-21 23:36 (UTC+7) | ToanAltF4 | fix/part-delivery-notify-lock-2111 | Sửa BUG 243-245: SM chuẩn bị xong / đang giao phiếu linh kiện giao tận nơi bị treo 2 phút do thông báo cho thợ chờ khóa users của chính giao dịch; thông báo ghi sau commit, thêm e2e

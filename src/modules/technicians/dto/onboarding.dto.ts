@@ -212,6 +212,9 @@ export class OnboardingStatusResponseDto {
   @ApiPropertyOptional({ example: '0987654321' })
   phoneNumber?: string;
 
+  @ApiPropertyOptional({ description: 'Phone number was confirmed by OTP: it cannot be changed in step 1' })
+  phoneVerified?: boolean;
+
   @ApiPropertyOptional({ example: 3 })
   yearsExperience?: number;
 

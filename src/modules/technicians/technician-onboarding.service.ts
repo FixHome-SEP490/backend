@@ -35,6 +35,7 @@ import {
   OnboardingStatusResponseDto,
 } from './dto';
 import { ageInYearsOnVnToday } from '../../shared/utils/vn-time';
+import { normalizePhone } from '../../shared/validation/input.transforms';
 
 @Injectable()
 export class TechnicianOnboardingService {
@@ -203,6 +204,7 @@ export class TechnicianOnboardingService {
       gender: (user.gender as Gender) || undefined,
       citizenIdNumber: user.citizenIdNumber || undefined,
       phoneNumber: user.phoneNumber || undefined,
+      phoneVerified: user.isPhoneVerified === true,
       yearsExperience: profile.yearsExperience,
       bio: profile.bio || undefined,
       selectedServiceIds: skills.map((s) => s.serviceId),
@@ -271,11 +273,18 @@ export class TechnicianOnboardingService {
     this.assertOnboardingAllowed(profile);
 
     // Once identity papers are submitted (pending or confirmed) the personal info must keep matching them.
-    const [latestKyc, existingCccd, existingPhone] = await Promise.all([
+    const phone = dto.phoneNumber ? normalizePhone(dto.phoneNumber) : undefined;
+    const [latestKyc, existingCccd, existingPhone, self] = await Promise.all([
       this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
       this.userRepo.findOne({ where: { citizenIdNumber: dto.citizenIdNumber } }),
-      dto.phoneNumber ? this.userRepo.findOne({ where: { phoneNumber: dto.phoneNumber } }) : null,
+      phone ? this.userRepo.findOne({ where: { phoneNumber: phone } }) : null,
+      this.userRepo.findOne({ where: { id: userId }, select: { id: true, phoneNumber: true, isPhoneVerified: true } }),
     ]);
+    // A phone confirmed by OTP stays as it is; a different number must be confirmed again.
+    const phoneChanged = !!phone && phone !== (self?.phoneNumber ? normalizePhone(self.phoneNumber) : null);
+    if (phoneChanged && self?.isPhoneVerified) {
+      throw new BadRequestException('Số điện thoại đã xác thực bằng OTP nên không thể đổi ở bước này.');
+    }
     if (latestKyc && latestKyc.status !== VerificationStatus.REJECTED) {
       throw new BadRequestException(
         'Giấy tờ xác minh đã được nộp, thông tin cá nhân không thể thay đổi.',
@@ -306,7 +315,8 @@ export class TechnicianOnboardingService {
         dateOfBirth: dob,
         gender: dto.gender,
         citizenIdNumber: dto.citizenIdNumber,
-        ...(dto.phoneNumber ? { phoneNumber: dto.phoneNumber } : {}),
+        ...(phone ? { phoneNumber: phone } : {}),
+        ...(phoneChanged ? { isPhoneVerified: false } : {}),
       });
     } catch (err) {
       // Two requests racing past the checks above hit the unique index.
