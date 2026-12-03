@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-11-29 15:29 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/push-updates-channel
+> Cập nhật lần cuối: 2026-12-03 23:05 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)
 - 2026-11-29 15:29 (UTC+7) | ToanAltF4 | fix/push-updates-channel | Push call_end tắt chuông trên điện thoại khi cuộc gọi hết đổ chuông; người gọi rớt kết nối lúc đổ chuông để lại cuộc gọi nhỡ; push đơn/báo giá gửi kênh fh_updates mức cao
 - 2026-11-29 13:10 (UTC+7) | Hgnv11 | dev | Bỏ cờ WARRANTY_PROOF_ENFORCE: mọi lượt bảo hành mới luôn bắt buộc GPS, khuôn mặt (cùng FACE_CHECKIN_ENFORCE như booking) và ảnh trước/sau; lượt cũ proof_required=false vẫn chạy luồng cũ
 - 2026-11-29 11:20 (UTC+7) | Hgnv11 | dev | PO 29/11: bảo hành do khách chọn buổi hẹn từ lịch rảnh của thợ gốc (migration 1795300000000: preferred_date/slot, GET service-orders/:id/warranty-claims/available-slots, GET warranty-claims/:id, POST warranty-claims/:id/reschedule); buổi được giữ ngay khi gửi và tính vào lịch bận của booking (heldOrders); thợ chỉ xác nhận, không đổi lịch claim mới; realtime bảo hành như booking (migration 1795400000000: trigger cho warranty_visits/evidences/check_ins, event warranty:location, order:updated kèm warrantyClaimIds); migration chưa chạy trên DB thật

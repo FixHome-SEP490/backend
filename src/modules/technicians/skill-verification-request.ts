@@ -106,9 +106,11 @@ export async function ensurePendingSkillVerifications(
         missing.map((s) => verifications.create({ technicianSkillId: s.id, status: VerificationStatus.PENDING })),
       );
       for (const request of created) result.set(request.technicianSkillId, request);
-      for (const s of missing) {
-        if (s.verificationStatus === VerificationStatus.REJECTED) await carryOverPapers(verifications, s.id, result.get(s.id)!.id);
-      }
+      await Promise.all(
+        missing
+          .filter((s) => s.verificationStatus === VerificationStatus.REJECTED)
+          .map((s) => carryOverPapers(verifications, s.id, result.get(s.id)!.id)),
+      );
     } catch (error) {
       if (!(error instanceof QueryFailedError && (error.driverError as { code?: string } | undefined)?.code === UNIQUE_VIOLATION)) throw error;
       // A concurrent caller opened one of them and the whole insert rolled back: settle each skill on its own.
