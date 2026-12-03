@@ -277,8 +277,11 @@ export class QuotationsService {
     const ttl = await this.configService.getInt('additional_cost.approval_ttl_minutes',60);
     const shippingFee = Number(dto.shippingFee ?? 0);
     const fulfillmentMethod = dto.fulfillmentMethod ?? FulfillmentMethod.PICKUP;
-    if (shippingFee > 0 && (fulfillmentMethod !== FulfillmentMethod.DELIVERY || !items.some(i => i.partSource === PartSource.FIXHOME))) {
-      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Shipping fee requires delivery of FixHome parts');
+    if (fulfillmentMethod === FulfillmentMethod.DELIVERY || shippingFee > 0) {
+      throw new BusinessException(
+        ErrorCodes.VALIDATION_FAILED,
+        'Hình thức giao linh kiện tận nơi đã ngừng hỗ trợ; vui lòng chọn tự lấy tại kho.',
+      );
     }
     const cost = await manager.save(AdditionalCostRequest, manager.create(AdditionalCostRequest, {
       serviceOrderId: order.id,

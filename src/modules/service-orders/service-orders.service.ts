@@ -2,7 +2,7 @@ import { readInvoiceFinancialSnapshot } from '../finance/invoice-financial-snaps
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
-import { closeOrderPartRequests, assertPartsResolved, assertApprovedPartsResolved, usedPartQuantities, holderPartRequests, releaseOutgoingTechnicianPartRequests } from '../part-requests/part-request-lifecycle';
+import { closeOrderPartRequests, assertPartsResolved, assertApprovedPartsResolved, usedPartQuantities, holderPartRequests, releaseOutgoingTechnicianPartRequests, stampCustodyReturnDueAt } from '../part-requests/part-request-lifecycle';
 import { releaseWarehouseReservations } from '../part-requests/warehouse-fulfillment.service';
 import { custodyUsageForInvoice, p1CustodyEnabled } from '../part-requests/part-custody.policy';
 import { Payment } from '../finance/entities/payment.entity';
@@ -2011,6 +2011,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // unreceived outgoing requests separately; every received request stays open
     // for the warehouse, including stock held by a previous technician.
     if (!precloseW3 && cause !== 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await closeOrderPartRequests(manager, order.id, next === ServiceOrderStatus.CANCELLED);
+    if (cause === 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await stampCustodyReturnDueAt(manager, order.id, now);
     if (next === ServiceOrderStatus.CANCELLED && cause !== 'repair_failure') {
       // #27: nothing is paid on a cancelled order; open attempts on its invoice are closed.
       await manager.createQueryBuilder().update(Payment)

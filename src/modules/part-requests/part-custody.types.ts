@@ -17,7 +17,11 @@ export type PartCustodyCommandKind =
   | 'record_usage'
   | 'declare_return'
   | 'accept_return'
-  | 'report_discrepancy';
+  | 'report_discrepancy'
+  | 'compensate_external';
+
+export type PartReturnCondition = 'GOOD' | 'DAMAGED';
+export type PartCompensationResolutionType = 'COMPENSATED_EXTERNAL' | 'WRITTEN_OFF';
 
 interface PartCustodyCommandBase {
   readonly partRequestId: string;
@@ -31,11 +35,22 @@ interface PartCustodyCommandBase {
 export type PartCustodyCommand =
   | (PartCustodyCommandBase & { readonly kind: 'record_usage'; readonly usedQty: number })
   | (PartCustodyCommandBase & { readonly kind: 'declare_return'; readonly quantity: number })
-  | (PartCustodyCommandBase & { readonly kind: 'accept_return'; readonly quantity: number })
+  | (PartCustodyCommandBase & {
+      readonly kind: 'accept_return';
+      readonly quantity: number;
+      readonly condition?: PartReturnCondition;
+      readonly evidenceUrls?: readonly string[];
+    })
   | (PartCustodyCommandBase & {
       readonly kind: 'report_discrepancy';
       readonly declaredQty: number;
       readonly observedQty: number;
+    })
+  | (PartCustodyCommandBase & {
+      readonly kind: 'compensate_external';
+      readonly quantity: number;
+      readonly resolutionType: PartCompensationResolutionType;
+      readonly evidenceUrls?: readonly string[];
     });
 
 export interface PartCustodyActor {
@@ -77,6 +92,8 @@ export interface PartCustodyDeclaration {
 
 export interface PartCustodyReceipt {
   readonly quantity: number;
+  readonly condition?: PartReturnCondition;
+  readonly evidenceUrls?: readonly string[];
   readonly actorUserId: string;
   readonly actorRole: string;
   readonly acceptedAt: string;
@@ -84,11 +101,23 @@ export interface PartCustodyReceipt {
   readonly evidenceReferenceId?: string;
 }
 
+export interface PartCustodyCompensation {
+  readonly quantity: number;
+  readonly resolutionType: PartCompensationResolutionType;
+  readonly actorUserId: string;
+  readonly actorRole: string;
+  readonly compensatedAt: string;
+  readonly idempotencyKey: string;
+  readonly reason?: string;
+  readonly evidenceUrls?: readonly string[];
+}
+
 export type PartCustodyAuditEventType =
   | 'USAGE_RECORDED'
   | 'RETURN_DECLARED'
   | 'RETURN_ACCEPTED'
-  | 'DISCREPANCY';
+  | 'DISCREPANCY'
+  | 'COMPENSATED_EXTERNAL';
 
 export interface PartCustodyAuditEvent {
   readonly id: string;
@@ -101,6 +130,9 @@ export interface PartCustodyAuditEvent {
   readonly version: number;
   readonly idempotencyKey: string;
   readonly quantity?: number;
+  readonly condition?: PartReturnCondition;
+  readonly resolutionType?: PartCompensationResolutionType;
+  readonly evidenceUrls?: readonly string[];
   readonly usedQty?: number;
   readonly declaredQty?: number;
   readonly observedQty?: number;
@@ -114,6 +146,9 @@ export interface PartCustodyOutcome {
   readonly usedQty: number;
   readonly returnDueQty: number;
   readonly managerAcceptedQty: number;
+  readonly returnedGoodQty?: number;
+  readonly returnedDamagedQty?: number;
+  readonly compensatedQty?: number;
   readonly unresolvedQty: number;
   readonly outstandingQty: number;
 }
@@ -146,12 +181,16 @@ export interface PartCustodySnapshotInput {
 export interface PartCustodySnapshot extends PartCustodySnapshotInput {
   readonly returnDueQty: number;
   readonly managerAcceptedQty: number;
+  readonly returnedGoodQty?: number;
+  readonly returnedDamagedQty?: number;
+  readonly compensatedQty?: number;
   readonly unresolvedQty: number;
   readonly outstandingQty: number;
   readonly explicitlyApprovedDispositionQty: 0;
   readonly version: number;
   readonly declarations: readonly PartCustodyDeclaration[];
   readonly receipts: readonly PartCustodyReceipt[];
+  readonly compensations?: readonly PartCustodyCompensation[];
   readonly events: readonly PartCustodyAuditEvent[];
   readonly idempotencyKeys: readonly PartCustodyIdempotencyRecord[];
 }

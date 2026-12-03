@@ -490,6 +490,12 @@ export class PartRequestsService {
       }
 
       // 5. Create PartRequest record
+      if (dto.fulfillmentMethod === FulfillmentMethod.DELIVERY) {
+        throw new BusinessException(
+          ErrorCodes.VALIDATION_FAILED,
+          'Hình thức giao linh kiện tận nơi đã ngừng hỗ trợ; vui lòng chọn tự lấy tại kho.',
+        );
+      }
       const fulfillment = dto.fulfillmentMethod || FulfillmentMethod.PICKUP;
       const partRequest = manager.create(PartRequest, {
         serviceOrderId: orderId,
@@ -1488,14 +1494,12 @@ export class PartRequestsService {
     if (warehouseTasksOnly) {
       // Scope counts and rows in SQL, never in the browser; use CURRENT warehouse owner
       // so legitimately reassigned warehouses can reissue a new QR binding.
-      // BUG DETECTOR 75: the queue was W2 pickups only, so delivery, warranty and older
-      // requests (no W2 allocation, still every manager's work as in the global list)
-      // vanished. A stock-unavailable W2 request stays out: the technician sources it.
-      qb.andWhere(`(
-          (pr.fulfillmentMethod = :warehousePickup AND EXISTS (
+      // Only PICKUP requests belong in the SM warehouse queue (W2 allocated or warranty/legacy pickup).
+      qb.andWhere(`pr.fulfillmentMethod = :warehousePickup AND (
+          EXISTS (
             SELECT 1 FROM part_request_warehouse_allocations w2a
             JOIN warehouses w2w ON w2w.id = w2a.warehouse_id
-            WHERE w2a.part_request_id = pr.id AND w2w.responsible_user_id = :warehouseSmId))
+            WHERE w2a.part_request_id = pr.id AND w2w.responsible_user_id = :warehouseSmId)
           OR NOT EXISTS (SELECT 1 FROM part_request_warehouse_allocations w2x WHERE w2x.part_request_id = pr.id)
         )`, { warehouseSmId: actor.id, warehousePickup: FulfillmentMethod.PICKUP });
     }
