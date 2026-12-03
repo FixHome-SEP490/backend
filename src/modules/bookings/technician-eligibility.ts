@@ -129,7 +129,11 @@ export async function loadEligibilityBulk(
     manager.query(`SELECT DISTINCT technician_id AS id FROM booking_invitations WHERE booking_id = $1 AND status = 'declined'`, [booking.id]),
     manager.find(InterruptionRebookSource, { where: { targetBookingId: booking.id } }),
     partReturnsTrackingEnabled()
-      ? manager.query(`SELECT DISTINCT c.technician_id AS id FROM part_custodies c WHERE c.technician_id = ANY($1::uuid[]) AND ${PART_RETURN_OVERDUE_SQL}`, [userIds])
+      ? manager.query(`SELECT DISTINCT technician_id AS id FROM (
+          SELECT v.technician_id FROM part_return_violations v WHERE v.technician_id = ANY($1::uuid[]) AND v.status = 'OPEN'
+          UNION
+          SELECT c.technician_id FROM part_custodies c WHERE c.technician_id = ANY($1::uuid[]) AND ${PART_RETURN_OVERDUE_SQL}
+        ) blocked`, [userIds])
       : Promise.resolve(null),
     manager.find(TechnicianSkill, { where: { technicianId: In(profileIds), serviceId: In(serviceIds), isActive: true, verificationStatus: VerificationStatus.VERIFIED } }),
     manager.find(CommissionDue, { where: { technicianId: In(userIds), status: CommissionDueStatus.PENDING } }),

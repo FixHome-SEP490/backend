@@ -32,6 +32,7 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { hasPartReturnRestriction, lockCustodyTechnician, p1CustodyEnabled, partReturnsTrackingEnabled } from '../part-requests/part-custody.policy';
 import type { OrderActor } from './order-access';
 
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
@@ -81,6 +82,12 @@ export class WarrantyClaimsTechnicianService {
       if (!site) throw conflict('Địa chỉ sửa chữa chưa có tọa độ xác thực.');
     }
     await this.claimRepo.manager.transaction(async (manager) => {
+      if (partReturnsTrackingEnabled() || p1CustodyEnabled()) {
+        await lockCustodyTechnician(manager, technician.id);
+        if (await hasPartReturnRestriction(manager, technician.id)) {
+          throw conflict('Bạn đang có vi phạm hoặc linh kiện FixHome quá hạn chưa hoàn trả. Vui lòng hoàn tất với quản lý trước khi nhận yêu cầu bảo hành mới.');
+        }
+      }
       const updated = await manager
         .getRepository(WarrantyClaim)
         .update(

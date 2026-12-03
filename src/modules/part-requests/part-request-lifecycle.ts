@@ -13,6 +13,7 @@ export async function closeOrderPartRequests(manager: EntityManager, orderId: st
   // Parts a replaced technician picked up stay RECEIVED, so the warehouse still
   // sees them as not returned.
   const holder = cancelled ? null : await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
+  const closedAt = new Date();
   await manager.update(PartRequest, {
     serviceOrderId: orderId,
     ...(holder ? { technicianId: holder.technicianId } : {}),
@@ -20,8 +21,30 @@ export async function closeOrderPartRequests(manager: EntityManager, orderId: st
       ? [PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING, PartRequestStatus.RECEIVED]
       : [PartRequestStatus.RECEIVED]),
   }, cancelled
-    ? { status: PartRequestStatus.CANCELLED, cancelledAt: new Date(), qrToken: null }
-    : { status: PartRequestStatus.COMPLETED, completedAt: new Date(), qrToken: null });
+    ? { status: PartRequestStatus.CANCELLED, cancelledAt: closedAt, qrToken: null }
+    : { status: PartRequestStatus.COMPLETED, completedAt: closedAt, qrToken: null });
+
+  await stampCustodyReturnDueAt(manager, orderId, closedAt);
+}
+
+export async function stampCustodyReturnDueAt(
+  manager: EntityManager,
+  orderId: string,
+  closedAt: Date = new Date(),
+): Promise<void> {
+  if (process.env.PART_RETURNS_TRACKING_ENABLED !== 'true' || typeof manager.query !== 'function') return;
+  const cfgRows = await manager.query(
+    `SELECT value FROM system_configs WHERE key = 'part_return.deadline_hours' LIMIT 1`,
+  ) as Array<{ value?: string }>;
+  const parsed = Number(cfgRows?.[0]?.value ?? 48);
+  const deadlineHours = Number.isInteger(parsed) && parsed >= 1 && parsed <= 720 ? parsed : 48;
+  const dueAt = new Date(closedAt.getTime() + deadlineHours * 3600_000);
+  await manager.query(
+    `UPDATE part_custodies SET return_due_at = $2, updated_at = now()
+     WHERE service_order_id = $1 AND tracking_only = true AND return_due_at IS NULL
+       AND (state->>'outstandingQty')::int > 0`,
+    [orderId, dueAt],
+  );
 }
 
 /**

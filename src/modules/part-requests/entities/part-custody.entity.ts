@@ -23,6 +23,8 @@ export class PartCustody extends BaseEntity {
   @Column({ name: 'part_name_snapshot', type: 'varchar', length: 255 }) partNameSnapshot: string;
   @Column({ name: 'cohort_activated_at', type: 'timestamptz' }) cohortActivatedAt: Date;
   @Column({ name: 'handed_over_at', type: 'timestamptz' }) handedOverAt: Date;
+  @Column({ name: 'return_due_at', type: 'timestamptz', nullable: true }) returnDueAt: Date | null;
+  @Column({ name: 'reminder_sent_at', type: 'timestamptz', nullable: true }) reminderSentAt: Date | null;
   @Column({ type: 'jsonb' }) state: PartCustodySnapshot;
 }
 
@@ -32,7 +34,7 @@ export class PartCustody extends BaseEntity {
 @Index('uq_part_custody_entry_version', ['custodyId', 'version'], { unique: true })
 export class PartCustodyEntry extends BaseEntity {
   @Column({ name: 'custody_id', type: 'uuid' }) custodyId: string;
-  @Column({ type: 'varchar', length: 24 }) kind: 'record_usage' | 'declare_return' | 'accept_return' | 'report_discrepancy';
+  @Column({ type: 'varchar', length: 24 }) kind: 'record_usage' | 'declare_return' | 'accept_return' | 'report_discrepancy' | 'compensate_external';
   @Column({ name: 'idempotency_key', type: 'varchar', length: 128 }) idempotencyKey: string;
   @Column({ name: 'request_fingerprint', type: 'varchar', length: 64 }) requestFingerprint: string;
   @Column({ name: 'actor_user_id', type: 'uuid' }) actorUserId: string;
@@ -40,5 +42,8 @@ export class PartCustodyEntry extends BaseEntity {
   @Column({ name: 'occurred_at', type: 'timestamptz' }) occurredAt: Date;
   @Column({ type: 'int' }) quantity: number;
   @Column({ type: 'int' }) version: number;
+  @Column({ name: 'evidence_urls', type: 'jsonb', nullable: true }) evidenceUrls: string[] | null;
+  @Column({ type: 'varchar', length: 24, nullable: true }) condition: string | null;
+  @Column({ type: 'jsonb', nullable: true }) metadata: Record<string, unknown> | null;
   @Column({ type: 'jsonb' }) response: Record<string, unknown>;
 }
