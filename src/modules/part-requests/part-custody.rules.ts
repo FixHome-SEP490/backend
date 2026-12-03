@@ -6,6 +6,7 @@ import {
   PartCustodyCommand,
   PartCustodyCommandKind,
   PartCustodyCommandResult,
+  PartCustodyCompensation,
   PartCustodyIdempotencyRecord,
   PartCustodyOutcome,
   PartCustodyReceipt,
@@ -69,8 +70,8 @@ function returnDueQty(source: PartSource, issuedQty: number, usedQty: number): n
   return source === PartSource.FIXHOME ? issuedQty - usedQty : 0;
 }
 
-function unresolvedQty(issuedQty: number, usedQty: number, acceptedQty: number): number {
-  return issuedQty - usedQty - acceptedQty;
+function unresolvedQty(issuedQty: number, usedQty: number, acceptedQty: number, compensatedQty = 0): number {
+  return issuedQty - usedQty - acceptedQty - compensatedQty;
 }
 
 function outstandingQty(source: PartSource, unresolved: number): number {
@@ -84,6 +85,9 @@ function createOutcome(snapshot: PartCustodySnapshot, kind: PartCustodyCommandKi
     usedQty: snapshot.usedQty,
     returnDueQty: snapshot.returnDueQty,
     managerAcceptedQty: snapshot.managerAcceptedQty,
+    returnedGoodQty: snapshot.returnedGoodQty ?? snapshot.managerAcceptedQty,
+    returnedDamagedQty: snapshot.returnedDamagedQty ?? 0,
+    compensatedQty: snapshot.compensatedQty ?? 0,
     unresolvedQty: snapshot.unresolvedQty,
     outstandingQty: snapshot.outstandingQty,
   });
@@ -129,6 +133,24 @@ function validateSnapshot(snapshot: PartCustodySnapshot): void {
     fail('INVALID_SNAPSHOT', 'Unapproved disposition quantity must remain zero');
   }
 
+  const returnedGoodQty = snapshot.returnedGoodQty ?? snapshot.managerAcceptedQty;
+  const returnedDamagedQty = snapshot.returnedDamagedQty ?? 0;
+  const compensatedQty = snapshot.compensatedQty ?? 0;
+  if (!isIntegerBetween(returnedGoodQty, 0, MAX_PART_QUANTITY) || !isIntegerBetween(returnedDamagedQty, 0, MAX_PART_QUANTITY) || !isIntegerBetween(compensatedQty, 0, MAX_PART_QUANTITY)) {
+    fail('INVALID_SNAPSHOT', 'Returned or compensated quantities are invalid');
+  }
+  if (returnedGoodQty + returnedDamagedQty !== snapshot.managerAcceptedQty) {
+    fail('INVALID_SNAPSHOT', 'Returned condition quantities do not match accepted quantity');
+  }
+  if (snapshot.compensations !== undefined) {
+    if (!Array.isArray(snapshot.compensations)) fail('INVALID_SNAPSHOT', 'Compensation history is invalid');
+    const compensatedTotal = snapshot.compensations.reduce((sum, entry) => {
+      if (!isIntegerBetween(entry.quantity, 1, MAX_PART_QUANTITY)) fail('INVALID_SNAPSHOT', 'Compensation quantity is invalid');
+      return sum + entry.quantity;
+    }, 0);
+    if (compensatedTotal !== compensatedQty) fail('INVALID_SNAPSHOT', 'Compensated quantity does not match compensation records');
+  }
+
   const acceptedFromReceipts = snapshot.receipts.reduce((sum, receipt) => {
     if (!isIntegerBetween(receipt.quantity, 1, MAX_PART_QUANTITY)) fail('INVALID_SNAPSHOT', 'Receipt quantity is invalid');
     return sum + receipt.quantity;
@@ -144,7 +166,7 @@ function validateSnapshot(snapshot: PartCustodySnapshot): void {
     fail('INVALID_SNAPSHOT', 'Accepted quantity exceeds declared quantity');
   }
 
-  const unresolved = unresolvedQty(snapshot.issuedQty, snapshot.usedQty, snapshot.managerAcceptedQty);
+  const unresolved = unresolvedQty(snapshot.issuedQty, snapshot.usedQty, snapshot.managerAcceptedQty, compensatedQty);
   if (unresolved < 0) fail('INVALID_SNAPSHOT', 'Custody quantities do not conserve issued parts');
   const due = returnDueQty(snapshot.source, snapshot.issuedQty, snapshot.usedQty);
   if (
@@ -152,10 +174,10 @@ function validateSnapshot(snapshot: PartCustodySnapshot): void {
     snapshot.unresolvedQty !== unresolved ||
     snapshot.outstandingQty !== outstandingQty(snapshot.source, unresolved)
   ) fail('INVALID_SNAPSHOT', 'Custody balances do not match the quantity ledger');
-  if (snapshot.source === PartSource.FIXHOME && (snapshot.managerAcceptedQty > due || declaredTotal > due)) {
+  if (snapshot.source === PartSource.FIXHOME && (snapshot.managerAcceptedQty + compensatedQty > due || declaredTotal > due)) {
     fail('INVALID_SNAPSHOT', 'FixHome return history exceeds the outstanding quantity');
   }
-  if (snapshot.source !== PartSource.FIXHOME && (snapshot.managerAcceptedQty !== 0 || declaredTotal !== 0)) {
+  if (snapshot.source !== PartSource.FIXHOME && (snapshot.managerAcceptedQty !== 0 || declaredTotal !== 0 || compensatedQty !== 0)) {
     fail('INVALID_SNAPSHOT', 'Non-FixHome items cannot carry FixHome return records');
   }
 
@@ -180,17 +202,21 @@ export function createPartCustodySnapshot(input: PartCustodySnapshotInput): Part
   }
 
   const acceptedQty = 0;
-  const unresolved = unresolvedQty(input.issuedQty, input.usedQty, acceptedQty);
+  const unresolved = unresolvedQty(input.issuedQty, input.usedQty, acceptedQty, 0);
   const snapshot: PartCustodySnapshot = {
     ...input,
     returnDueQty: returnDueQty(input.source, input.issuedQty, input.usedQty),
     managerAcceptedQty: acceptedQty,
+    returnedGoodQty: 0,
+    returnedDamagedQty: 0,
+    compensatedQty: 0,
     unresolvedQty: unresolved,
     outstandingQty: outstandingQty(input.source, unresolved),
     explicitlyApprovedDispositionQty: 0,
     version: 0,
     declarations: [],
     receipts: [],
+    compensations: [],
     events: [],
     idempotencyKeys: [],
   };
@@ -214,13 +240,23 @@ function requestFingerprint(command: PartCustodyCommand): string {
   return createHash('sha256').update(JSON.stringify(canonicalValue(command))).digest('hex');
 }
 
+function validateEvidenceUrls(urls: readonly string[] | undefined): void {
+  if (urls === undefined) return;
+  if (!Array.isArray(urls) || urls.length > 10 || urls.some(url => !isNonEmptyString(url, 1000))) {
+    fail('INVALID_COMMAND', 'Custody evidence URLs are invalid');
+  }
+}
+
 function validateCommand(command: PartCustodyCommand): void {
   if (!command || typeof command !== 'object') fail('INVALID_COMMAND', 'A custody command is required');
-  if (!['record_usage', 'declare_return', 'accept_return', 'report_discrepancy'].includes(command.kind)) {
+  if (!['record_usage', 'declare_return', 'accept_return', 'report_discrepancy', 'compensate_external'].includes(command.kind)) {
     fail('INVALID_COMMAND', 'Custody command type is invalid');
   }
   const specific = command.kind === 'record_usage' ? ['usedQty']
-    : command.kind === 'report_discrepancy' ? ['declaredQty', 'observedQty'] : ['quantity'];
+    : command.kind === 'report_discrepancy' ? ['declaredQty', 'observedQty']
+      : command.kind === 'accept_return' ? ['quantity', 'condition', 'evidenceUrls']
+        : command.kind === 'compensate_external' ? ['quantity', 'resolutionType', 'evidenceUrls']
+          : ['quantity'];
   const allowed = ['partRequestId', 'partRequestItemId', 'kind', 'expectedVersion', 'idempotencyKey', 'reason', 'evidenceReferenceId', ...specific];
   if (Object.entries(command).some(([key, value]) => value !== undefined && !allowed.includes(key))) {
     fail('INVALID_COMMAND', 'Unexpected fields for custody command');
@@ -246,8 +282,24 @@ function validateCommand(command: PartCustodyCommand): void {
       if (!isIntegerBetween(command.usedQty, 0, MAX_PART_QUANTITY)) fail('INVALID_QUANTITY', 'Used quantity is invalid');
       return;
     case 'declare_return':
+      if (!isIntegerBetween(command.quantity, 1, MAX_PART_QUANTITY)) fail('INVALID_QUANTITY', 'Return quantity is invalid');
+      return;
     case 'accept_return':
       if (!isIntegerBetween(command.quantity, 1, MAX_PART_QUANTITY)) fail('INVALID_QUANTITY', 'Return quantity is invalid');
+      if (command.condition !== undefined && !['GOOD', 'DAMAGED'].includes(command.condition)) {
+        fail('INVALID_COMMAND', 'Return condition is invalid');
+      }
+      validateEvidenceUrls(command.evidenceUrls);
+      return;
+    case 'compensate_external':
+      if (!isIntegerBetween(command.quantity, 1, MAX_PART_QUANTITY)) fail('INVALID_QUANTITY', 'Compensation quantity is invalid');
+      if (!['COMPENSATED_EXTERNAL', 'WRITTEN_OFF'].includes(command.resolutionType)) {
+        fail('INVALID_COMMAND', 'Compensation resolution type is invalid');
+      }
+      if (!isNonEmptyString(command.reason, 500)) {
+        fail('INVALID_COMMAND', 'Compensation reason is required');
+      }
+      validateEvidenceUrls(command.evidenceUrls);
       return;
     case 'report_discrepancy':
       if (!isIntegerBetween(command.declaredQty, 1, MAX_PART_QUANTITY) || !isIntegerBetween(command.observedQty, 0, MAX_PART_QUANTITY)) {
@@ -266,6 +318,12 @@ function assertAuthorized(snapshot: PartCustodySnapshot, command: PartCustodyCom
   if (command.kind === 'record_usage' || command.kind === 'declare_return') {
     if (actor.role !== Role.TECHNICIAN || actor.id !== snapshot.originalCustodianTechnicianId) {
       fail('FORBIDDEN', 'Only the original technician custodian can declare or update part usage');
+    }
+    return;
+  }
+  if (command.kind === 'compensate_external') {
+    if (actor.role !== Role.SERVICE_MANAGER && actor.role !== Role.ADMIN) {
+      fail('FORBIDDEN', 'Service Manager or Admin role required for external compensation settlement');
     }
     return;
   }
@@ -334,7 +392,18 @@ function makeEvent(
         ...shared,
         type: 'RETURN_ACCEPTED',
         quantity: command.quantity,
+        ...(command.condition ? { condition: command.condition } : {}),
+        ...(command.evidenceUrls?.length ? { evidenceUrls: command.evidenceUrls } : {}),
         ...(command.evidenceReferenceId ? { evidenceReferenceId: command.evidenceReferenceId } : {}),
+      });
+    case 'compensate_external':
+      return immutableCopy({
+        ...shared,
+        type: 'COMPENSATED_EXTERNAL',
+        quantity: command.quantity,
+        resolutionType: command.resolutionType,
+        reasonProvided: Boolean(command.reason?.trim()),
+        ...(command.evidenceUrls?.length ? { evidenceUrls: command.evidenceUrls } : {}),
       });
     case 'report_discrepancy':
       return immutableCopy({
@@ -369,15 +438,19 @@ export function applyCustodyCommand(
 
   let usedQty = snapshot.usedQty;
   let managerAcceptedQty = snapshot.managerAcceptedQty;
+  let returnedGoodQty = snapshot.returnedGoodQty ?? snapshot.managerAcceptedQty;
+  let returnedDamagedQty = snapshot.returnedDamagedQty ?? 0;
+  let compensatedQty = snapshot.compensatedQty ?? 0;
   let declarations = [...snapshot.declarations];
   let receipts: PartCustodyReceipt[] = [...snapshot.receipts];
+  let compensations: PartCustodyCompensation[] = [...(snapshot.compensations ?? [])];
   if (command.kind === 'record_usage') {
     if ([ServiceOrderStatus.COMPLETED, ServiceOrderStatus.CANCELLED].includes(snapshot.serviceOrderStatus)) {
       fail('ORDER_CLOSED', 'Used quantity cannot change after order closure');
     }
     if (snapshot.invoiceFrozen) fail('INVOICE_FROZEN', 'Used quantity is frozen with the invoice');
     // Until the invoice is frozen (checked above) a wrong count may be corrected down as well as up.
-    if (command.usedQty > snapshot.issuedQty - managerAcceptedQty) {
+    if (command.usedQty > snapshot.issuedQty - managerAcceptedQty - compensatedQty) {
       fail('INVALID_QUANTITY', 'Used quantity cannot exceed unresolved custody');
     }
     const initialZeroDecision = command.usedQty === 0 && snapshot.usedQty === 0 && !snapshot.events.some(e => e.type === 'USAGE_RECORDED');
@@ -395,16 +468,39 @@ export function applyCustodyCommand(
     if (command.quantity > snapshot.outstandingQty || command.quantity > pendingDeclarationQty) {
       fail('OVER_ACCEPT', 'Accepted quantity exceeds declared outstanding quantity');
     }
+    const condition = command.condition ?? 'GOOD';
     managerAcceptedQty += command.quantity;
+    if (condition === 'DAMAGED') returnedDamagedQty += command.quantity;
+    else returnedGoodQty += command.quantity;
     receipts = [
       ...receipts,
       immutableCopy({
         quantity: command.quantity,
+        condition,
+        ...(command.evidenceUrls?.length ? { evidenceUrls: command.evidenceUrls } : {}),
         actorUserId: actor.id,
         actorRole: actor.role,
         acceptedAt: toTimestamp(now),
         idempotencyKey: command.idempotencyKey,
         ...(command.evidenceReferenceId ? { evidenceReferenceId: command.evidenceReferenceId } : {}),
+      }),
+    ];
+  } else if (command.kind === 'compensate_external') {
+    if (command.quantity > snapshot.outstandingQty) {
+      fail('OVER_ACCEPT', 'Compensated quantity exceeds outstanding custody quantity');
+    }
+    compensatedQty += command.quantity;
+    compensations = [
+      ...compensations,
+      immutableCopy({
+        quantity: command.quantity,
+        resolutionType: command.resolutionType,
+        actorUserId: actor.id,
+        actorRole: actor.role,
+        compensatedAt: toTimestamp(now),
+        idempotencyKey: command.idempotencyKey,
+        ...(command.reason?.trim() ? { reason: command.reason.trim() } : {}),
+        ...(command.evidenceUrls?.length ? { evidenceUrls: command.evidenceUrls } : {}),
       }),
     ];
   } else {
@@ -431,17 +527,21 @@ export function applyCustodyCommand(
     ];
   }
 
-  const unresolved = unresolvedQty(snapshot.issuedQty, usedQty, managerAcceptedQty);
+  const unresolved = unresolvedQty(snapshot.issuedQty, usedQty, managerAcceptedQty, compensatedQty);
   const nextDraft: PartCustodySnapshot = {
     ...snapshot,
     usedQty,
     returnDueQty: returnDueQty(snapshot.source, snapshot.issuedQty, usedQty),
     managerAcceptedQty,
+    returnedGoodQty,
+    returnedDamagedQty,
+    compensatedQty,
     unresolvedQty: unresolved,
     outstandingQty: outstandingQty(snapshot.source, unresolved),
     version: nextVersion,
     declarations,
     receipts,
+    compensations,
     events: [...snapshot.events, event],
     idempotencyKeys: snapshot.idempotencyKeys,
   };

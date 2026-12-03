@@ -190,7 +190,7 @@ describe('PartRequestsService', () => {
       expect(qb.clone.mock.invocationCallOrder[0]).toBeLessThan(qb.andWhere.mock.invocationCallOrder[qb.andWhere.mock.calls.findIndex(([sql]: [string]) => sql === 'pr.status = :status')]);
       // W2 pickups at this manager's warehouses, plus every request outside W2 (BUG DETECTOR 75).
       const scope = qb.andWhere.mock.calls.find(([sql]: [string]) => sql.includes('w2w.responsible_user_id = :warehouseSmId'));
-      expect(scope?.[0]).toContain('pr.fulfillmentMethod = :warehousePickup');
+      expect(scope?.[0]).toMatch(/^pr\.fulfillmentMethod = :warehousePickup AND \(/);
       expect(scope?.[0]).toContain('OR NOT EXISTS (SELECT 1 FROM part_request_warehouse_allocations');
       expect(scope?.[1]).toEqual({ warehouseSmId: 'sm-owner', warehousePickup: FulfillmentMethod.PICKUP });
       qb.andWhere.mockClear();
@@ -316,6 +316,29 @@ describe('PartRequestsService', () => {
 
       expect(result).toBeDefined();
       expect(mockAuditLogService.logWithManager).toHaveBeenCalled();
+    });
+
+    it('rejects creating a new pre-repair request with DELIVERY fulfillment method', async () => {
+      mockEntityManager.findOne
+        .mockResolvedValueOnce({ id: 'order-1', status: ServiceOrderStatus.ACCEPTED })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'part-1', name: 'Main Motherboard V2', sellingPrice: 500000, isActive: true });
+      mockEntityManager.findOneBy.mockResolvedValueOnce({
+        serviceOrderId: 'order-1',
+        technicianId: 'tech-1',
+        isActive: true,
+      });
+
+      await expect(
+        service.createPreRepairRequest(
+          'order-1',
+          {
+            items: [{ partCatalogId: 'part-1', quantity: 1 }],
+            fulfillmentMethod: FulfillmentMethod.DELIVERY,
+          },
+          { id: 'tech-1', role: Role.TECHNICIAN },
+        ),
+      ).rejects.toMatchObject({ status: 422 });
     });
   });
 

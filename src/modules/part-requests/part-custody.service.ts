@@ -16,6 +16,8 @@ import { verifiedOnsiteInterruption } from '../service-orders/onsite-interruptio
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { User } from '../users/entities/user.entity';
 import { PartCustody, PartCustodyEntry } from './entities/part-custody.entity';
+import { PartReturnViolation } from './entities/part-return-violation.entity';
+import { BusinessConfigService } from '../system-config/business-config.service';
 import { PartRequest } from './entities/part-request.entity';
 import { PartRequestItem } from './entities/part-request-item.entity';
 import { applyCustodyCommand, createPartCustodySnapshot, PartCustodyRuleError } from './part-custody.rules';
@@ -42,7 +44,11 @@ type LegacyManualReviewQueryRow = {
 
 @Injectable()
 export class PartCustodyService {
-  constructor(private readonly dataSource: DataSource, @Optional() private readonly warehouseFulfillment?: WarehouseFulfillmentService) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @Optional() private readonly warehouseFulfillment?: WarehouseFulfillmentService,
+    @Optional() private readonly configService?: BusinessConfigService,
+  ) {}
 
   /** Legacy QR receive or W2 physical SM issue; caller supplies its physical timestamp in the same transaction. */
   async enrollHandover(manager: EntityManager, request: PartRequest, order: ServiceOrder): Promise<void> {
@@ -80,31 +86,60 @@ export class PartCustodyService {
     if (!await custodyActivation(manager)) throw new ServiceUnavailableException('Chức năng trả linh kiện chưa được mở.');
   }
 
-  private view(row: PartCustody): Record<string, unknown> {
+  public view(row: PartCustody): Record<string, unknown> {
     const s = row.state;
     const declaredQty = s.declarations.reduce((sum, d) => sum + d.quantity, 0);
     const discrepancies = s.events.filter(event => event.type === 'DISCREPANCY');
+    const returnedGoodQty = s.returnedGoodQty ?? s.managerAcceptedQty;
+    const returnedDamagedQty = s.returnedDamagedQty ?? 0;
+    const compensatedQty = s.compensatedQty ?? 0;
+    const returnDueAt = row.returnDueAt ? new Date(row.returnDueAt).toISOString() : null;
+    const isOverdue = Boolean(
+      row.trackingOnly &&
+      s.outstandingQty > 0 &&
+      row.returnDueAt &&
+      new Date(row.returnDueAt).getTime() <= Date.now(),
+    );
     return {
       id: row.id, orderId: row.serviceOrderId, partRequestId: row.partRequestId,
       partRequestItemId: row.partRequestItemId, technicianId: row.technicianId, partNameSnapshot: row.partNameSnapshot,
-      issuedQty: s.issuedQty, usedQty: s.usedQty, declaredQty, managerAcceptedQty: s.managerAcceptedQty,
+      issuedQty: s.issuedQty, usedQty: s.usedQty, returnDueQty: s.returnDueQty,
+      declaredQty, managerAcceptedQty: s.managerAcceptedQty,
+      returnedGoodQty, returnedDamagedQty, compensatedQty,
       outstandingQty: s.outstandingQty, version: s.version,
       trackingOnly: row.trackingOnly, blocksNewWork: row.trackingOnly && s.outstandingQty > 0,
+      returnDueAt,
+      reminderSentAt: row.reminderSentAt ? new Date(row.reminderSentAt).toISOString() : null,
+      isOverdue,
       usageRecorded: s.events.some(event => event.type === 'USAGE_RECORDED'),
       discrepancies: discrepancies.map(event => ({ declaredQty: event.declaredQty, observedQty: event.observedQty, occurredAt: event.occurredAt })),
-      returnStatus: s.returnDueQty === 0 ? 'not_required' : s.outstandingQty === 0 ? 'received' : discrepancies.length ? 'exception' : s.managerAcceptedQty > 0 ? 'partially_received'
+      returnStatus: s.returnDueQty === 0 ? 'not_required' : s.outstandingQty === 0 ? 'received' : discrepancies.length ? 'exception' : s.managerAcceptedQty > 0 || compensatedQty > 0 ? 'partially_received'
         : declaredQty > 0 ? 'declared' : 'outstanding',
       cohortActivatedAt: new Date(row.cohortActivatedAt).toISOString(), handedOverAt: new Date(row.handedOverAt).toISOString(),
-      receipts: s.receipts.map(r => ({ quantity: r.quantity, actorUserId: r.actorUserId, acceptedAt: r.acceptedAt })),
+      receipts: s.receipts.map(r => ({
+        quantity: r.quantity,
+        condition: r.condition ?? 'GOOD',
+        evidenceUrls: r.evidenceUrls ?? [],
+        actorUserId: r.actorUserId,
+        acceptedAt: r.acceptedAt,
+      })),
+      compensations: (s.compensations ?? []).map(c => ({
+        quantity: c.quantity,
+        resolutionType: c.resolutionType,
+        actorUserId: c.actorUserId,
+        compensatedAt: c.compensatedAt,
+        reason: c.reason ?? null,
+        evidenceUrls: c.evidenceUrls ?? [],
+      })),
     };
   }
 
   async byOrder(orderId: string, actor: PartCustodyActor): Promise<Record<string, unknown>[]> {
-    if (![Role.TECHNICIAN, Role.SERVICE_MANAGER].includes(actor.role as Role)) throw new ForbiddenException();
+    if (![Role.TECHNICIAN, Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) throw new ForbiddenException();
     const manager = this.dataSource.manager;
     await this.requireActive(manager);
     const rows = await manager.find(PartCustody, { where: { serviceOrderId: orderId }, order: { handedOverAt: 'ASC', id: 'ASC' } });
-    if (actor.role === Role.SERVICE_MANAGER) return rows.map(row => this.view(row));
+    if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) return rows.map(row => this.view(row));
     const owned = rows.filter(row => row.technicianId === actor.id);
     if (rows.length && !owned.length) throw new ForbiddenException('Bạn không có quyền xem nội dung này.');
     if (!rows.length && !await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: orderId, technicianId: actor.id, isActive: true } })) {
@@ -119,9 +154,9 @@ export class PartCustodyService {
     return owned.map(row => this.view(row));
   }
 
-  /** Service Manager: byOrder for several orders in one read; every asked order is a key, empty when it has none. */
+  /** Service Manager / Admin: byOrder for several orders in one read; every asked order is a key, empty when it has none. */
   async byOrders(orderIds: string[], actor: PartCustodyActor): Promise<Record<string, Record<string, unknown>[]>> {
-    if (actor.role !== Role.SERVICE_MANAGER) throw new ForbiddenException();
+    if (![Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) throw new ForbiddenException();
     const manager = this.dataSource.manager;
     await this.requireActive(manager);
     const rows = orderIds.length
@@ -133,7 +168,7 @@ export class PartCustodyService {
   }
 
   async pending(actor: PartCustodyActor): Promise<Record<string, unknown>[]> {
-    if (![Role.SERVICE_MANAGER, Role.TECHNICIAN].includes(actor.role as Role)) throw new ForbiddenException();
+    if (![Role.SERVICE_MANAGER, Role.TECHNICIAN, Role.ADMIN].includes(actor.role as Role)) throw new ForbiddenException();
     await this.requireActive(this.dataSource.manager);
     const query = this.dataSource.manager.createQueryBuilder(PartCustody, 'c')
       .where("(c.state->>'outstandingQty')::int > 0");
@@ -154,13 +189,25 @@ export class PartCustodyService {
     // Whether a return goes back into a warehouse's stock (W2) is read for the whole page in one
     // query, so the manager's queue does not ask the allocation endpoint once per request.
     const requestIds = [...new Set(rows.map(row => row.partRequestId))];
-    const allocated = new Set<string>(requestIds.length
-      ? (await this.dataSource.manager.query(
-        'SELECT part_request_id AS "partRequestId" FROM part_request_warehouse_allocations WHERE part_request_id = ANY($1::uuid[])',
+    const allocRows = requestIds.length
+      ? await this.dataSource.manager.query(
+        `SELECT wa.part_request_id AS "partRequestId", wa.warehouse_id AS "warehouseId", w.name AS "warehouseName"
+         FROM part_request_warehouse_allocations wa
+         LEFT JOIN warehouses w ON w.id = wa.warehouse_id
+         WHERE wa.part_request_id = ANY($1::uuid[])`,
         [requestIds],
-      ) as Array<{ partRequestId: string }>).map(row => row.partRequestId)
-      : []);
-    return rows.map(row => ({ ...this.view(row), warehouseAllocated: allocated.has(row.partRequestId) }));
+      ) as Array<{ partRequestId: string; warehouseId?: string | null; warehouseName?: string | null }>
+      : [];
+    const allocByReq = new Map(allocRows.map(row => [row.partRequestId, row]));
+    return rows.map(row => {
+      const alloc = allocByReq.get(row.partRequestId);
+      return {
+        ...this.view(row),
+        warehouseAllocated: Boolean(alloc),
+        ...(alloc?.warehouseId ? { warehouseId: alloc.warehouseId } : {}),
+        ...(alloc?.warehouseName ? { warehouseName: alloc.warehouseName } : {}),
+      };
+    });
   }
 
   /**
@@ -483,7 +530,41 @@ export class PartCustodyService {
     return true;
   }
 
-  private async execute(manager: EntityManager, itemId: string, command: PartCustodyCommand, actor: PartCustodyActor, order: ServiceOrder): Promise<{ response: Record<string, unknown>; replayed: boolean }> {
+  async executeWithManager(
+    manager: EntityManager,
+    itemId: string,
+    command: PartCustodyCommand,
+    actor: PartCustodyActor,
+    order: ServiceOrder,
+  ): Promise<{ row: PartCustody; response: Record<string, unknown>; replayed: boolean }> {
+    const result = await this.execute(manager, itemId, command, actor, order);
+    return result;
+  }
+
+  async resolveOpenViolationIfSettled(
+    manager: EntityManager,
+    custody: PartCustody,
+    actor: PartCustodyActor,
+    resolutionType: 'RETURNED' | 'COMPENSATED_EXTERNAL' | 'WRITTEN_OFF',
+    reason: string | null,
+    evidenceUrls: string[],
+  ): Promise<void> {
+    if (custody.state.outstandingQty !== 0) return;
+    const open = await manager.findOne(PartReturnViolation, {
+      where: { custodyId: custody.id, status: 'OPEN' },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!open) return;
+    open.status = 'RESOLVED';
+    open.resolutionType = resolutionType;
+    open.resolvedAt = new Date();
+    open.resolvedByUserId = actor.id;
+    open.resolutionReason = reason;
+    open.evidenceUrls = evidenceUrls;
+    await manager.save(PartReturnViolation, open);
+  }
+
+  private async execute(manager: EntityManager, itemId: string, command: PartCustodyCommand, actor: PartCustodyActor, order: ServiceOrder): Promise<{ row: PartCustody; response: Record<string, unknown>; replayed: boolean }> {
     const row = await manager.findOne(PartCustody, { where: { partRequestItemId: itemId }, lock: { mode: 'pessimistic_write' } });
     if (!row || row.partRequestId !== command.partRequestId) throw new NotFoundException();
     if ((command.kind === 'declare_return' || command.kind === 'record_usage') && row.technicianId !== actor.id) throw new ForbiddenException();
@@ -491,6 +572,9 @@ export class PartCustodyService {
       kind: command.kind, partRequestId: command.partRequestId, partRequestItemId: command.partRequestItemId,
       expectedVersion: command.expectedVersion, idempotencyKey: command.idempotencyKey,
       quantity: 'quantity' in command ? command.quantity : undefined,
+      condition: command.kind === 'accept_return' ? command.condition : undefined,
+      resolutionType: command.kind === 'compensate_external' ? command.resolutionType : undefined,
+      evidenceUrls: 'evidenceUrls' in command ? command.evidenceUrls : undefined,
       usedQty: command.kind === 'record_usage' ? command.usedQty : undefined,
       declaredQty: command.kind === 'report_discrepancy' ? command.declaredQty : undefined,
       observedQty: command.kind === 'report_discrepancy' ? command.observedQty : undefined,
@@ -500,7 +584,7 @@ export class PartCustodyService {
     const prior = await manager.findOne(PartCustodyEntry, { where: { custodyId: row.id, idempotencyKey: command.idempotencyKey } });
     if (prior) {
       if (prior.requestFingerprint !== fingerprint) throw new ConflictException('Mã chống gửi trùng đã được dùng cho nội dung khác.');
-      return { response: prior.response, replayed: true };
+      return { row, response: prior.response, replayed: true };
     }
     const frozen = Boolean(order.completionRequestedAt || await manager.findOne(Invoice, { where: { serviceOrderId: order.id } }));
     const now = new Date();
@@ -519,8 +603,19 @@ export class PartCustodyService {
       custodyId: row.id, kind: command.kind as PartCustodyEntry['kind'], idempotencyKey: command.idempotencyKey,
       requestFingerprint: fingerprint, actorUserId: actor.id, actorRole: actor.role, occurredAt: now,
       quantity: command.kind === 'record_usage' ? command.usedQty : 'quantity' in command ? command.quantity : command.declaredQty,
-      version: row.state.version, response,
+      version: row.state.version,
+      evidenceUrls: 'evidenceUrls' in command && command.evidenceUrls ? [...command.evidenceUrls] : null,
+      condition: command.kind === 'accept_return' ? (command.condition ?? 'GOOD') : null,
+      metadata: command.kind === 'compensate_external'
+        ? { resolutionType: command.resolutionType, reason: command.reason ?? null }
+        : null,
+      response,
     });
-    return { response, replayed: false };
+    if (command.kind === 'accept_return' && row.state.outstandingQty === 0) {
+      await this.resolveOpenViolationIfSettled(manager, row, actor, 'RETURNED', command.reason ?? 'Đã hoàn trả đủ linh kiện tại kho', command.evidenceUrls ? [...command.evidenceUrls] : []);
+    } else if (command.kind === 'compensate_external' && row.state.outstandingQty === 0) {
+      await this.resolveOpenViolationIfSettled(manager, row, actor, command.resolutionType, command.reason ?? null, command.evidenceUrls ? [...command.evidenceUrls] : []);
+    }
+    return { row, response, replayed: false };
   }
 }

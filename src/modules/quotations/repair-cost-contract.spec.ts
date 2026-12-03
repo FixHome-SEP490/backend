@@ -203,4 +203,13 @@ describe('E0 repair monetary contract', () => {
     expect(s.parts.createAdditionalRequestFromApprovedCost).toHaveBeenCalledOnce();
     expect(s.manager.save).not.toHaveBeenCalled(); expect(s.manager.update).not.toHaveBeenCalled();
   });
+
+  it('rejects creating an additional cost with DELIVERY fulfillment or positive shippingFee', async () => {
+    const s = setup();
+    await expect(s.service.createAdditionalCost('order', { ...supplement(), fulfillmentMethod: 'delivery' as any }, tech))
+      .rejects.toMatchObject({ status: 422 });
+    await expect(s.service.createAdditionalCost('order', { ...supplement(), shippingFee: 25000 } as any, tech))
+      .rejects.toMatchObject({ status: 422 });
+    expect(s.costs).toHaveLength(0);
+  });
 });

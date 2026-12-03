@@ -99,6 +99,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.faulty_return_days':        { type: 'int', min: 1, max: 60 },
   'warranty.faulty_return_reminder_hours': { type: 'int', min: 1, max: 240 },
   'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
+  'part_return.deadline_hours':         { type: 'int', min: 1, max: 720 },
+  'part_return.reminder_hours':         { type: 'int', min: 1, max: 168 },
   'office.support_phone':               { type: 'phone' },
   'support.hotline':                    { type: 'phone' },
   'office.max_missed_visits':           { type: 'int', min: 1, max: 5 },
@@ -300,6 +302,14 @@ const KEY_EFFECT: Record<
   'payment.mode': {
     status: 'ACTIVE',
     evidence: null,
+  },
+  'part_return.deadline_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/part-requests/part-return-violations.service.ts: deadlines and overdue violation sweep.',
+  },
+  'part_return.reminder_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/part-requests/part-return-violations.service.ts: pre-deadline technician reminder sweep.',
   },
 };
 

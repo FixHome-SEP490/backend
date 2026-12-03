@@ -77,16 +77,29 @@ export async function assertCashCustodyAllowsWithdrawal(manager: EntityManager, 
  */
 export const PART_RETURN_OVERDUE_SQL = `c.tracking_only AND (c.state->>'outstandingQty')::int IS DISTINCT FROM 0
   AND EXISTS (SELECT 1 FROM service_orders so WHERE so.id = c.service_order_id
-    AND COALESCE(so.completed_at, so.updated_at) <= now() - interval '1 day')`;
+    AND COALESCE(c.return_due_at, COALESCE(so.completed_at, so.cancelled_at, so.updated_at) + interval '48 hours') <= now())`;
 
 /** All payment methods; no invoice, payment or cash declaration is required. */
 export async function hasPartReturnRestriction(manager: EntityManager, technicianId: string): Promise<boolean> {
   if (!partReturnsTrackingEnabled()) return hasCashCustodyRestriction(manager, technicianId);
-  const rows: Array<{ blocked: boolean }> = await manager.query(`SELECT EXISTS (
-    SELECT 1 FROM part_custodies c WHERE c.technician_id = $1 AND ${PART_RETURN_OVERDUE_SQL}
-  ) AS blocked`, [technicianId]);
+  const rows: Array<{ blocked: boolean }> = await manager.query(
+    `SELECT (
+      EXISTS (SELECT 1 FROM part_return_violations v WHERE v.technician_id = $1 AND v.status = 'OPEN')
+      OR EXISTS (SELECT 1 FROM part_custodies c WHERE c.technician_id = $1 AND ${PART_RETURN_OVERDUE_SQL})
+    ) AS blocked`,
+    [technicianId],
+  );
   if (typeof rows[0]?.blocked !== 'boolean') throw new ServiceUnavailableException('Chưa xác định được nghĩa vụ trả linh kiện.');
   return rows[0].blocked;
+}
+
+export async function assertWithdrawalCustodyAllowed(manager: EntityManager, technicianId: string): Promise<void> {
+  await assertCashCustodyAllowsWithdrawal(manager, technicianId);
+  if (!partReturnsTrackingEnabled()) return;
+  await lockCustodyTechnician(manager, technicianId);
+  if (await hasPartReturnRestriction(manager, technicianId)) {
+    throw new ConflictException('Bạn đang có vi phạm hoặc linh kiện FixHome quá hạn chưa hoàn trả. Vui lòng hoàn tất với quản lý trước khi rút tiền.');
+  }
 }
 
 /** Only called for a NEW invoice, under the existing Order lock. Never modifies old invoices. */
