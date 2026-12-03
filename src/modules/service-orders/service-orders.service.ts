@@ -885,7 +885,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       void this.notifyCustomerForOrder(
         orderId,
         'Kỹ thuật viên đã hoàn thành',
-        `Kỹ thuật viên đã hoàn thành công việc cho đơn #${order.code} và gửi ảnh sau sửa. Vui lòng thanh toán hoá đơn để hoàn tất đơn.`,
+        `Kỹ thuật viên đã hoàn thành công việc cho đơn #${order.code} và gửi ảnh sau sửa. Vui lòng kiểm tra kết quả và xác nhận nghiệm thu để tiếp tục hoàn tất đơn.`,
         'COMPLETION_REQUESTED',
       );
       return manager.findOneByOrFail(ServiceOrder, { id: orderId });
