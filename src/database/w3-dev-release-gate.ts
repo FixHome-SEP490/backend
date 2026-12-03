@@ -1357,8 +1357,15 @@ async function verifyPrequoteCommissionSchema(db: DataSource): Promise<void> {
     EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.delivery_fee_terms') AND attname='commission_order_id' AND NOT attisdropped) AS terms_binding,
     EXISTS(SELECT 1 FROM pg_index WHERE indrelid=to_regclass('public.w3_order_commission_snapshots') AND indisprimary AND indisvalid) AS order_unique,
     (SELECT count(*)=2 FROM pg_constraint WHERE conrelid=to_regclass('public.w3_commission_config_versions') AND contype IN ('p','u') AND convalidated) AS config_version_unique`);
-  if (!proof || Object.values(proof).some((v) => v !== true))
-    throw new Error('W3 prequote commission schema proof incomplete');
+  if (!proof || Object.values(proof).some((v) => v !== true)) {
+    const failed = proof
+      ? Object.entries(proof)
+          .filter(([, v]) => v !== true)
+          .map(([k]) => k)
+          .join(', ')
+      : 'no row';
+    throw new Error(`W3 prequote commission schema proof incomplete: ${failed}`);
+  }
   const names = [
     'w3_commission_config_snapshot',
     'w3_commission_config_capture',
