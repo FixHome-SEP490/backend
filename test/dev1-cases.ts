@@ -716,6 +716,8 @@ export function registerDev1Cases(context: () => Context) {
         expect(supportCase).toEqual({ case_type: 'mid_job_interruption', status: 'open', technician_id: f.tech.user.id, customer_id: f.owner.user.id });
         expect((await db.query('SELECT COUNT(*)::int n FROM invoices WHERE service_order_id = $1', [one.id]))[0].n).toBe(0);
         expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.tech.user.id]))[0].n).toBe(techPoints);
+        // The other device is closed too, so the technician is free for the booking below.
+        await post(`/service-orders/${two.id}/repair-failed`, f.tech, { reason: 'beyond_repair' }).expect(200);
         // Not for a booking outside a visit.
         const { order: single } = await accept(f);
         expect((await post(`/service-orders/${single.id}/repair-failed`, f.tech, { reason: 'other' })).status).toBe(409);
