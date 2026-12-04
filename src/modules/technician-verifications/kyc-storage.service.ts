@@ -267,13 +267,24 @@ export class KycStorageService {
 
   /** Bytes of an object the technician uploaded, read through a short-lived signed URL. Not logged, not cached. */
   async download(storageObjectPath: string, ownerId: string): Promise<Buffer> {
-    const { signedUrl } = await this.createSignedAccess(storageObjectPath, ownerId);
+    this.validateObjectPath(storageObjectPath, ownerId);
+    const baseUrl = this.config.get<string>('SUPABASE_URL')?.trim();
+    const serviceRoleKey = this.config.get<string>('SUPABASE_SERVICE_ROLE_KEY')?.trim();
+    if (!baseUrl || !serviceRoleKey) {
+      throw new ServiceUnavailableException('Private KYC storage is not configured');
+    }
+    // One authenticated read instead of "sign a URL, then fetch it": saves a round trip per image.
+    const encodedPath = storageObjectPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
     try {
-      const response = await axios.get<ArrayBuffer>(signedUrl, {
-        responseType: 'arraybuffer',
-        timeout: 10000,
-        maxContentLength: 10 * 1024 * 1024,
-      });
+      const response = await axios.get<ArrayBuffer>(
+        `${new URL(baseUrl).origin}${SUPABASE_STORAGE_API_PREFIX}/object/${encodeURIComponent(this.getBucket())}/${encodedPath}`,
+        {
+          responseType: 'arraybuffer',
+          timeout: 10000,
+          maxContentLength: 10 * 1024 * 1024,
+          headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` },
+        },
+      );
       return Buffer.from(response.data);
     } catch {
       throw new ServiceUnavailableException('Private KYC storage could not be read');

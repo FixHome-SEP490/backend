@@ -12,7 +12,7 @@ const info = {
   phoneNumber: '0901000102',
 };
 
-function build(over: { onboardingStatus?: OnboardingStatus; kyc?: { status: VerificationStatus } | null; phoneOwner?: { id: string } | null; updateError?: unknown } = {}) {
+function build(over: { onboardingStatus?: OnboardingStatus; kyc?: { status: VerificationStatus } | null; phoneOwner?: { id: string } | null; self?: { phoneNumber: string; isPhoneVerified: boolean }; updateError?: unknown } = {}) {
   const profile = {
     id: 'profile-1',
     userId,
@@ -22,7 +22,7 @@ function build(over: { onboardingStatus?: OnboardingStatus; kyc?: { status: Veri
   };
   const userRepo = {
     // Citizen id lookup returns nothing; phone lookup returns the configured owner.
-    findOne: vi.fn(async ({ where }: { where: Record<string, string> }) => (where.phoneNumber ? (over.phoneOwner ?? null) : null)),
+    findOne: vi.fn(async ({ where }: { where: Record<string, string> }) => (where.phoneNumber ? (over.phoneOwner ?? null) : where.id ? (over.self ?? null) : null)),
     update: vi.fn(async () => {
       if (over.updateError) throw over.updateError;
     }),
@@ -62,6 +62,22 @@ describe('technician onboarding edit guards', () => {
     const { service, userRepo } = build({ phoneOwner: { id: 'someone-else' } });
     await expect(service.savePersonalInfo(userId, info as never)).rejects.toThrow(/Số điện thoại/);
     expect(userRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps a phone confirmed by OTP: another number is refused, the same one (+84 form) is accepted', async () => {
+    const self = { phoneNumber: '0901000102', isPhoneVerified: true };
+    const refused = build({ self });
+    await expect(refused.service.savePersonalInfo(userId, { ...info, phoneNumber: '0912345678' } as never)).rejects.toThrow(/OTP/);
+    expect(refused.userRepo.update).not.toHaveBeenCalled();
+    const same = build({ self });
+    await same.service.savePersonalInfo(userId, { ...info, phoneNumber: '+84901000102' } as never);
+    expect(same.userRepo.update).toHaveBeenCalledWith(userId, expect.not.objectContaining({ isPhoneVerified: false }));
+  });
+
+  it('lets an unconfirmed phone change and marks the new number as not verified', async () => {
+    const { service, userRepo } = build({ self: { phoneNumber: '0901000102', isPhoneVerified: false } });
+    await service.savePersonalInfo(userId, { ...info, phoneNumber: '0912345678' } as never);
+    expect(userRepo.update).toHaveBeenCalledWith(userId, expect.objectContaining({ phoneNumber: '0912345678', isPhoneVerified: false }));
   });
 
   it('turns a unique-index race into a 400 instead of a 500', async () => {

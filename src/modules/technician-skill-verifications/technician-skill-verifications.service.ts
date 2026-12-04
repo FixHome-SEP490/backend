@@ -239,7 +239,7 @@ export class TechnicianSkillVerificationsService {
   ): Promise<{ attachedSkills: number; serviceIds: string[] }> {
     const metadata = skillEvidenceMetadata(dto);
     assertNotExpired(dto.expiresAt);
-    this.storageService.validateObjectPath(dto.storageObjectPath, technicianUserId);
+    const settleUpload = this.startUploadCheck(dto.storageObjectPath, technicianUserId);
 
     const profile = await this.profileRepo.findOne({ where: { userId: technicianUserId } });
     if (!profile) throw new NotFoundException('Technician profile not found');
@@ -252,7 +252,7 @@ export class TechnicianSkillVerificationsService {
     if (waiting.length === 0) {
       throw new NotFoundException('Bạn chưa có kỹ năng nào chờ xác minh thuộc các nhóm đã chọn.');
     }
-    await this.assertUploaded(dto.storageObjectPath, technicianUserId);
+    await settleUpload();
 
     const paper = { storageObjectPath: dto.storageObjectPath, evidenceType: dto.evidenceType ?? null, referenceNumber: dto.referenceNumber ?? null };
     const targets: { serviceId: string; request: TechnicianSkillVerification }[] = [];
@@ -262,10 +262,12 @@ export class TechnicianSkillVerificationsService {
       this.verificationRepo,
       waiting.filter((skill) => skill.verificationStatus !== VerificationStatus.REJECTED),
     );
-    for (const skill of waiting.filter((s) => s.verificationStatus === VerificationStatus.REJECTED)) {
-      const request = await this.requestToAttachTo(skill);
+    const refused = waiting.filter((s) => s.verificationStatus === VerificationStatus.REJECTED);
+    const refusedRequests = await Promise.all(refused.map((skill) => this.requestToAttachTo(skill)));
+    refused.forEach((skill, i) => {
+      const request = refusedRequests[i];
       if (request) requests.set(skill.id, request);
-    }
+    });
     const requestIds = [...requests.values()].map((request) => request.id);
     const held = requestIds.length ? await this.documentRepo.find({ where: { skillVerificationId: In(requestIds) } }) : [];
     for (const skill of waiting) {
@@ -857,12 +859,24 @@ export class TechnicianSkillVerificationsService {
     storageObjectPath: string,
     technicianUserId: string,
   ): Promise<void> {
+    await this.startUploadCheck(storageObjectPath, technicianUserId)();
+  }
+
+  /**
+   * Starts the storage check now and returns the function that settles it. The check is a network call, so callers start
+   * it first, run their database reads meanwhile, and only then settle it (errors keep their original order).
+   */
+  private startUploadCheck(storageObjectPath: string, technicianUserId: string): () => Promise<void> {
     this.storageService.validateObjectPath(storageObjectPath, technicianUserId);
-    const exists = await this.storageService.objectExists(
-      storageObjectPath,
-      technicianUserId,
+    const check = this.storageService.objectExists(storageObjectPath, technicianUserId).then(
+      (exists) => ({ exists }),
+      (error: unknown) => ({ error }),
     );
-    if (!exists) throw new BadRequestException(SKILL_EVIDENCE_NOT_UPLOADED);
+    return async () => {
+      const result = await check;
+      if ('error' in result) throw result.error;
+      if (!result.exists) throw new BadRequestException(SKILL_EVIDENCE_NOT_UPLOADED);
+    };
   }
 
   async createCertificateUploadUrl(

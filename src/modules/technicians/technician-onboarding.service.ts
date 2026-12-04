@@ -35,6 +35,7 @@ import {
   OnboardingStatusResponseDto,
 } from './dto';
 import { ageInYearsOnVnToday } from '../../shared/utils/vn-time';
+import { normalizePhone } from '../../shared/validation/input.transforms';
 
 @Injectable()
 export class TechnicianOnboardingService {
@@ -90,12 +91,23 @@ export class TechnicianOnboardingService {
   // ── GET Status ─────────────────────────────────────────────────────────
 
   async getOnboardingStatus(userId: string): Promise<OnboardingStatusResponseDto> {
-    const user = await this.userRepo.findOne({ where: { id: userId } });
+    // Independent reads go out together: each one is a round trip to the remote database.
+    const [user, profile, latestKyc, visits, maxMissed] = await Promise.all([
+      this.userRepo.findOne({ where: { id: userId } }),
+      this.getProfileOrFail(userId).catch((error: unknown) => error as Error),
+      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
+      this.loadReviewVisits(userId),
+      this.configService?.getInt('office.max_missed_visits', 2) ?? 2,
+    ]);
     if (!user || user.role !== Role.TECHNICIAN) {
       throw new ForbiddenException('Technician account required');
     }
+    if (profile instanceof Error) throw profile;
 
-    const profile = await this.getProfileOrFail(userId);
+    const [skills, areas] = await Promise.all([
+      this.skillRepo.find({ where: { technicianId: profile.id } }),
+      this.areaRepo.find({ where: { technicianId: profile.id } }),
+    ]);
 
     // Check each section completion
     const personalInfoCompleted = !!(
@@ -103,23 +115,9 @@ export class TechnicianOnboardingService {
       user.gender &&
       user.citizenIdNumber
     );
-
-    const latestKyc = await this.verificationRepo.findOne({
-      where: { technicianId: userId },
-      order: { submittedAt: 'DESC' },
-    });
     const kycSubmitted = !!latestKyc;
-
-    const skillCount = await this.skillRepo.count({
-      where: { technicianId: profile.id },
-    });
-    const skillsSelected = skillCount > 0;
-
+    const skillsSelected = skills.length > 0;
     const addressSet = !!profile.fullAddress;
-
-    const areas = await this.areaRepo.find({
-      where: { technicianId: profile.id },
-    });
 
     let rejectionReason: string | null = null;
     let shouldSave = false;
@@ -174,11 +172,7 @@ export class TechnicianOnboardingService {
       await this.profileRepo.save(profile);
     }
 
-    const skills = await this.skillRepo.find({
-      where: { technicianId: profile.id },
-    });
-
-    const review = await this.reviewInfo(profile, userId, latestKyc);
+    const review = await this.reviewInfo(profile, latestKyc, visits, maxMissed);
 
     let formattedDob: string | undefined;
     if (user.dateOfBirth) {
@@ -210,6 +204,7 @@ export class TechnicianOnboardingService {
       gender: (user.gender as Gender) || undefined,
       citizenIdNumber: user.citizenIdNumber || undefined,
       phoneNumber: user.phoneNumber || undefined,
+      phoneVerified: user.isPhoneVerified === true,
       yearsExperience: profile.yearsExperience,
       bio: profile.bio || undefined,
       selectedServiceIds: skills.map((s) => s.serviceId),
@@ -224,20 +219,23 @@ export class TechnicianOnboardingService {
   }
 
   /** Giai đoạn xét duyệt và lịch hẹn lên trụ sở, tính từ dữ liệu hiện có (xem `deriveReviewStage`). */
-  private async reviewInfo(
-    profile: TechnicianProfile,
-    userId: string,
-    latestKyc: TechnicianVerification | null,
-  ): Promise<Partial<OnboardingStatusResponseDto>> {
-    const visits = this.visitRepo
-      ? await this.visitRepo.find({
+  private async loadReviewVisits(userId: string): Promise<OfficeVisit[]> {
+    return this.visitRepo
+      ? this.visitRepo.find({
           where: { technicianId: userId, status: In([OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, OfficeVisitStatus.MISSED]) },
           relations: ['office'],
           order: { scheduledAt: 'DESC' },
         })
       : [];
+  }
+
+  private async reviewInfo(
+    profile: TechnicianProfile,
+    latestKyc: TechnicianVerification | null,
+    visits: OfficeVisit[],
+    maxMissed: number,
+  ): Promise<Partial<OnboardingStatusResponseDto>> {
     const scheduled = visits.find((v) => v.status === OfficeVisitStatus.SCHEDULED) ?? null;
-    const maxMissed = (await this.configService?.getInt('office.max_missed_visits', 2)) ?? 2;
     const missedVisits = visits.filter((v) => v.status === OfficeVisitStatus.MISSED).length;
     const reviewStage = deriveReviewStage({
       onboardingStatus: profile.onboardingStatus,
@@ -275,10 +273,18 @@ export class TechnicianOnboardingService {
     this.assertOnboardingAllowed(profile);
 
     // Once identity papers are submitted (pending or confirmed) the personal info must keep matching them.
-    const latestKyc = await this.verificationRepo.findOne({
-      where: { technicianId: userId },
-      order: { submittedAt: 'DESC' },
-    });
+    const phone = dto.phoneNumber ? normalizePhone(dto.phoneNumber) : undefined;
+    const [latestKyc, existingCccd, existingPhone, self] = await Promise.all([
+      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
+      this.userRepo.findOne({ where: { citizenIdNumber: dto.citizenIdNumber } }),
+      phone ? this.userRepo.findOne({ where: { phoneNumber: phone } }) : null,
+      this.userRepo.findOne({ where: { id: userId }, select: { id: true, phoneNumber: true, isPhoneVerified: true } }),
+    ]);
+    // A phone confirmed by OTP stays as it is; a different number must be confirmed again.
+    const phoneChanged = !!phone && phone !== (self?.phoneNumber ? normalizePhone(self.phoneNumber) : null);
+    if (phoneChanged && self?.isPhoneVerified) {
+      throw new BadRequestException('Số điện thoại đã xác thực bằng OTP nên không thể đổi ở bước này.');
+    }
     if (latestKyc && latestKyc.status !== VerificationStatus.REJECTED) {
       throw new BadRequestException(
         'Giấy tờ xác minh đã được nộp, thông tin cá nhân không thể thay đổi.',
@@ -294,20 +300,12 @@ export class TechnicianOnboardingService {
     }
 
     // Check CCCD uniqueness
-    const existingCccd = await this.userRepo.findOne({
-      where: { citizenIdNumber: dto.citizenIdNumber },
-    });
     if (existingCccd && existingCccd.id !== userId) {
       throw new BadRequestException('Số CCCD này đã được sử dụng bởi tài khoản khác.');
     }
 
-    if (dto.phoneNumber) {
-      const existingPhone = await this.userRepo.findOne({
-        where: { phoneNumber: dto.phoneNumber },
-      });
-      if (existingPhone && existingPhone.id !== userId) {
-        throw new BadRequestException('Số điện thoại này đã được sử dụng bởi tài khoản khác.');
-      }
+    if (existingPhone && existingPhone.id !== userId) {
+      throw new BadRequestException('Số điện thoại này đã được sử dụng bởi tài khoản khác.');
     }
 
     // Update user fields
@@ -317,7 +315,8 @@ export class TechnicianOnboardingService {
         dateOfBirth: dob,
         gender: dto.gender,
         citizenIdNumber: dto.citizenIdNumber,
-        ...(dto.phoneNumber ? { phoneNumber: dto.phoneNumber } : {}),
+        ...(phone ? { phoneNumber: phone } : {}),
+        ...(phoneChanged ? { isPhoneVerified: false } : {}),
       });
     } catch (err) {
       // Two requests racing past the checks above hit the unique index.
@@ -345,12 +344,15 @@ export class TechnicianOnboardingService {
     const profile = await this.getProfileOrFail(userId);
     this.assertOnboardingAllowed(profile);
 
-    // Validate all service IDs exist and are active
-    const services = await this.serviceRepo
-      .createQueryBuilder('s')
-      .where('s.id IN (:...ids)', { ids: dto.serviceIds })
-      .andWhere('s.is_active = true')
-      .getMany();
+    // Validate all service IDs exist and are active (read together with the current skills)
+    const [services, existingSkills] = await Promise.all([
+      this.serviceRepo
+        .createQueryBuilder('s')
+        .where('s.id IN (:...ids)', { ids: dto.serviceIds })
+        .andWhere('s.is_active = true')
+        .getMany(),
+      this.skillRepo.find({ where: { technicianId: profile.id } }),
+    ]);
 
     if (services.length !== dto.serviceIds.length) {
       throw new BadRequestException(
@@ -363,20 +365,15 @@ export class TechnicianOnboardingService {
     }
 
     // Upsert skills (delete old ones not in new list, create new ones)
-    const existingSkills = await this.skillRepo.find({
-      where: { technicianId: profile.id },
-    });
     const existingServiceIds = new Set(existingSkills.map((s) => s.serviceId));
     const newServiceIds = new Set(dto.serviceIds);
 
     // Remove skills not in new list
     const toRemove = existingSkills.filter((s) => !newServiceIds.has(s.serviceId));
-    if (toRemove.length > 0) {
-      await this.skillRepo.remove(toRemove);
-    }
-
     // Add new skills
     const toAdd = dto.serviceIds.filter((id) => !existingServiceIds.has(id));
+    let added: TechnicianSkill[] = [];
+    const removing = toRemove.length > 0 ? this.skillRepo.remove(toRemove) : null;
     if (toAdd.length > 0) {
       const newSkills = toAdd.map((serviceId) =>
         this.skillRepo.create({
@@ -387,8 +384,9 @@ export class TechnicianOnboardingService {
           isActive: true,
         }),
       );
-      await this.skillRepo.save(newSkills);
+      added = await this.skillRepo.save(newSkills);
     }
+    await removing;
 
     // A skill still waiting for review follows the latest self-declared level; a confirmed one keeps the confirmed level.
     const toUpdate = existingSkills.filter(
@@ -402,7 +400,7 @@ export class TechnicianOnboardingService {
 
     // Every skill waiting for review gets a pending request so the technician can attach evidence right after saving.
     if (this.skillVerificationRepo) {
-      const current = await this.skillRepo.find({ where: { technicianId: profile.id } });
+      const current = [...existingSkills.filter((s) => newServiceIds.has(s.serviceId)), ...added];
       await ensurePendingSkillVerifications(
         this.skillVerificationRepo,
         current.filter((s) => s.verificationStatus === VerificationStatus.PENDING),
@@ -463,7 +461,10 @@ export class TechnicianOnboardingService {
     this.assertOnboardingAllowed(profile);
 
     // Validate all steps are completed
-    const status = await this.getOnboardingStatus(userId);
+    const [status, latestKyc] = await Promise.all([
+      this.getOnboardingStatus(userId),
+      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
+    ]);
 
     if (!status.personalInfoCompleted) {
       throw new BadRequestException('Vui lòng hoàn tất thông tin cá nhân (Bước 1).');
@@ -478,10 +479,6 @@ export class TechnicianOnboardingService {
       throw new BadRequestException('Vui lòng cập nhật địa chỉ và khu vực phục vụ (Bước 4).');
     }
 
-    const latestKyc = await this.verificationRepo.findOne({
-      where: { technicianId: userId },
-      order: { submittedAt: 'DESC' },
-    });
     // A rejected KYC stays on record with who rejected it and why. Resubmitting
     // needs new documents (step 2 creates a new PENDING verification); flipping
     // the rejected row back to PENDING sent the same papers to review again and

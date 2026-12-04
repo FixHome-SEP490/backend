@@ -85,16 +85,20 @@ export class TechnicianVerificationsService {
     // The path proves the owner, the bucket proves the upload: a path that was
     // never uploaded through the signed upload URL is refused before anything
     // is saved.
-    const present = await Promise.all(
-      dto.documents.map((doc) =>
-        this.storageService.objectExists(doc.storageObjectPath, technicianId),
+    // The existence checks and the face match are independent network calls: they run together.
+    const [present, face] = await Promise.all([
+      Promise.all(dto.documents.map((doc) => this.storageService.objectExists(doc.storageObjectPath, technicianId))),
+      this.matchFace(technicianId, dto).then(
+        (score) => ({ score }),
+        (error: unknown) => ({ error }),
       ),
-    );
+    ]);
     if (present.some((exists) => !exists))
       throw new BadRequestException(
         'Không tìm thấy giấy tờ đã tải lên. Vui lòng tải lại ảnh hoặc video rồi gửi hồ sơ.',
       );
-    const faceMatchScore = await this.matchFace(technicianId, dto);
+    if ('error' in face) throw face.error;
+    const faceMatchScore = face.score;
     const verification = await this.verificationRepository.manager.transaction(async (manager) => {
       const technician = await manager
         .getRepository(User)
@@ -171,7 +175,7 @@ export class TechnicianVerificationsService {
   ): Promise<KycSignedUpload> {
     const technician = await this.verificationRepository.manager
       .getRepository(User)
-      .findOne({ where: { id: technicianId } });
+      .findOne({ where: { id: technicianId }, select: { id: true, role: true, status: true, isActive: true } });
     if (
       !technician ||
       technician.role !== Role.TECHNICIAN ||
