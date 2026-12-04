@@ -30,7 +30,6 @@ import { FixHomePart } from '../parts-catalog/entities/fixhome-part.entity';
 import { PartRequestsService } from '../part-requests/part-requests.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Optional } from '@nestjs/common';
-import { assertFixedPriceQuote } from './visit-fixed-quote';
 import { isPartsSourceUnavailable, PartsSourcing } from '../part-requests/parts-sourcing';
 import { recordVisitOutcome } from '../bookings/visit-group-guard';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
@@ -110,13 +109,10 @@ export class QuotationsService {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
-      // A device of a visit is quoted on site even at a fixed price (PO 21/10/2026, G0-1 1B).
-      const fixedInVisit = !!booking.visitGroupId && booking.pricingModeSnapshot === ServicePricingMode.FIXED_PRICE;
-      if ((booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED && !fixedInVisit) || order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Official quotation requires inspection service in EN_ROUTE');
+      if (booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED || order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Official quotation requires inspection service in EN_ROUTE');
       if (!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: orderId, technicianId: actor.id, result: CheckInResult.VALID })) throw new BusinessException(ErrorCodes.CHECKIN_OUT_OF_GEOFENCE, 'Verified arrival required before quotation');
       if (await manager.findOneBy(Quotation, { serviceOrderId: orderId, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_IMMUTABLE, 'Approved base quotation is immutable; use additional costs');
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
-      if (fixedInVisit) assertFixedPriceQuote(items, booking);
       await this.partRequestsService.assertQuotationPartQuantities(manager, orderId, actor.id, items);
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
       const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0);

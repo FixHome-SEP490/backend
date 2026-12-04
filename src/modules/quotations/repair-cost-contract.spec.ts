@@ -111,14 +111,13 @@ describe('E0 repair monetary contract', () => {
     expect(s.quotes).toHaveLength(0);
   });
 
-  it('keeps fixed base labor-only with a machine-readable validation error and no writes', async () => {
+  it('has no official quotation for a fixed-price device, alone or in a visit: the listed price is the price', async () => {
     const s = setup(); s.order.status = ServiceOrderStatus.EN_ROUTE;
-    await expect(s.service.createQuotation('order', { items: [labor(), part()] }, tech)).rejects.toMatchObject({
-      response: { code: 'VALIDATION_FAILED', message: expect.stringContaining('449.000') }, status: 422,
+    await expect(s.service.createQuotation('order', { items: [labor()] }, tech)).rejects.toMatchObject({
+      response: { code: 'ORDER_INVALID_TRANSITION' }, status: 409,
     });
     expect(s.manager.save).not.toHaveBeenCalled();
-    const base = await s.service.createQuotation('order', { items: [labor()] }, tech);
-    expect(base).toMatchObject({ laborTotal: 449000, partsTotal: 0, status: 'sent' });
+    expect(s.quotes).toHaveLength(0);
   });
 
   it('allows valid parts in an inspection base and snapshots catalog price', async () => {
@@ -132,6 +131,7 @@ describe('E0 repair monetary contract', () => {
 
   it('approves extras 1/2/3 independently, revises pending/rejected versions and preserves the approved base', async () => {
     const s = setup(); s.order.status = ServiceOrderStatus.EN_ROUTE;
+    s.booking.pricingModeSnapshot = ServicePricingMode.INSPECTION_REQUIRED;
     const base = await s.service.createQuotation('order', { items: [labor()] }, tech);
     await s.service.decideQuotation(base.id, 'APPROVE', customer);
     const snapshot = JSON.stringify(base);
