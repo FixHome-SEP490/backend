@@ -660,7 +660,7 @@ export function registerDev1Cases(context: () => Context) {
       }
     });
 
-    it('arrives once for a visit, quotes every device on site even at a fixed price, and a refused quote costs nothing (PO 21/10/2026)', async () => {
+    it('arrives once for a visit and starts every fixed-price device on its BEFORE photo, with no quotation (PO 04/12/2026)', async () => {
       const f = await fixture(), db = context().db;
       const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
       const setGroups = async (on: boolean) => {
@@ -698,23 +698,11 @@ export function registerDev1Cases(context: () => Context) {
         await evidence(one.id, f.tech, 'checkin_face').expect(201);
         await evidence(two.id, f.tech, 'before').expect(201);
         await evidence(one.id, f.tech, 'before').expect(201);
-        // A fixed price is still approved on site before the repair starts.
-        expect((await orderOf(lead)).status).toBe('en_route');
-
+        // A fixed price is the price: no quotation, the repair starts on the BEFORE photo.
+        expect((await orderOf(lead)).status).toBe('under_repair');
+        expect((await orderOf(second)).status).toBe('under_repair');
         const labor = (unitPrice: number) => [{ type: 'labor', description: 'Sửa theo giá niêm yết', quantity: 1, unitPrice }];
-        const wrong = await post(`/service-orders/${one.id}/quotations`, f.tech, { items: labor(250000) });
-        expect(wrong.status, JSON.stringify(wrong.body)).toBe(422);
-        const quote = unwrap((await post(`/service-orders/${one.id}/quotations`, f.tech, { items: labor(200000) }).expect(201)).body);
-        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
-        expect((await orderOf(lead)).status).toBe('under_repair');
-
-        // Refused on site: that device is not repaired and costs nothing; the other carries on.
-        const refused = unwrap((await post(`/service-orders/${two.id}/quotations`, f.tech, { items: labor(200000) }).expect(201)).body);
-        await post(`/quotations/${refused.id}/decision`, f.owner, { action: 'REJECT' }).expect(200);
-        expect((await orderOf(second)).status).toBe('cancelled');
-        const outcomes = await db.query('SELECT booking_id, outcome FROM visit_group_items WHERE group_id = $1 ORDER BY sequence', [group.id]);
-        expect(outcomes.map((row: any) => row.outcome)).toEqual([null, 'quote_declined']);
-        expect((await orderOf(lead)).status).toBe('under_repair');
+        expect((await post(`/service-orders/${one.id}/quotations`, f.tech, { items: labor(200000) })).status).toBe(409);
 
         // "Không sửa được": one step for the technician, 0 đồng, a case for the managers, no points.
         const techPoints = (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.tech.user.id]))[0].n;
@@ -736,7 +724,7 @@ export function registerDev1Cases(context: () => Context) {
       }
     });
 
-    /** A visit of two fixed-price devices, accepted, arrived and both quotes approved: both orders under repair. */
+    /** A visit of two fixed-price devices, accepted, arrived and photographed: both orders under repair (no quotation). */
     async function visitUnderRepair(f: Awaited<ReturnType<typeof fixture>>, dayOffset: number) {
       const db = context().db;
       const day = new Date(Date.now() + 7 * 3600000 + dayOffset * 86400000).toISOString().slice(0, 10);
@@ -749,11 +737,8 @@ export function registerDev1Cases(context: () => Context) {
       await post(`/service-orders/${orders[0].id}/en-route`, f.tech).expect(200);
       await post(`/service-orders/${orders[0].id}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200);
       await evidence(orders[0].id, f.tech, 'checkin_face').expect(201);
-      for (const order of orders) {
-        await evidence(order.id, f.tech, 'before').expect(201);
-        const quote = unwrap((await post(`/service-orders/${order.id}/quotations`, f.tech, { items: [{ type: 'labor', description: 'Sửa theo giá niêm yết', quantity: 1, unitPrice: 200000 }] }).expect(201)).body);
-        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
-      }
+      // A fixed price has no quotation: each device starts on its BEFORE photo.
+      for (const order of orders) await evidence(order.id, f.tech, 'before').expect(201);
       return { group, orders };
     }
     const setVisitGroups = async (on: boolean) => {
