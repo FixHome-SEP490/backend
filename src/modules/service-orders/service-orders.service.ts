@@ -1182,7 +1182,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ báo không sửa được khi đang sửa thiết bị đã duyệt.');
       if (await manager.findOneBy(Invoice, { serviceOrderId: orderId }) ||
           await manager.findOneBy(Quotation, { serviceOrderId: orderId, status: QuotationStatus.SENT }) ||
-          ((booking.visitGroupId || booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE) &&
+          (booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE &&
             !await manager.findOneBy(Quotation, { serviceOrderId: orderId, technicianId: actor.id, status: QuotationStatus.APPROVED }))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn cần có báo giá đã duyệt và chưa chốt hóa đơn.');
       }
@@ -1982,8 +1982,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         if (!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: orderId, technicianId: actor.id, result: CheckInResult.VALID })) throw new BusinessException(ErrorCodes.CHECKIN_OUT_OF_GEOFENCE, 'Valid arrival required');
         const required = await this.configService.getInt('evidence.before.min_count', 1);
         if (await manager.count(RepairEvidence, { where: { serviceOrderId: orderId, type: EvidenceType.BEFORE, uploaderId: actor.id } }) < required) throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_BEFORE, 'BEFORE evidence required');
-        // A device of a visit is quoted on site even at a fixed price (PO 21/10/2026, G0-1 1B).
-        if ((booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE || booking.visitGroupId) && !await manager.findOneBy(Quotation, { serviceOrderId: orderId, technicianId: actor.id, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Approved official quotation required');
+        if (booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE && !await manager.findOneBy(Quotation, { serviceOrderId: orderId, technicianId: actor.id, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Approved official quotation required');
         if (booking.pricingModeSnapshot === ServicePricingMode.FIXED_PRICE && booking.fixedUnitPriceSnapshot == null) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Fixed price snapshot missing');
         if (await manager.count(AdditionalCostRequest, { where: { serviceOrderId: orderId, status: AdditionalCostStatus.PENDING_APPROVAL } })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Additional approval required');
       }

@@ -1,3 +1,4 @@
+import { RateClassOf, SkipGlobalLimit } from '../../common/rate-limit/rate-class.decorator';
 // src/modules/bookings/bookings.controller.ts
 import { ActivityCountsQueryDto, BookingListQueryDto, MyBookingListQueryDto } from './dto/booking-list-query.dto';
 import {
@@ -124,6 +125,7 @@ export class BookingsController {
     return { data: toBookingResponse(booking) };
   }
 
+  @SkipGlobalLimit()
   @Get('media/stream/:token')
   @ApiOperation({
     summary: 'Stream a booking video through its viewing link (byte ranges supported; the link is the authorization)',
@@ -134,6 +136,7 @@ export class BookingsController {
     sendVideoStream(request, response, stream);
   }
 
+  @SkipGlobalLimit()
   @Get('media/stream/:token/poster')
   @ApiOperation({ summary: 'The poster still of a booking video, once ready (404 until then)' })
   async streamVideoPoster(@Param('token') token: string, @Req() request: Request, @Res() response: Response): Promise<void> {
@@ -142,6 +145,7 @@ export class BookingsController {
     sendVideoStream(request, response, stream);
   }
 
+  @SkipGlobalLimit()
   @Get(':bookingId/media/:mediaId/stream')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
@@ -202,6 +206,7 @@ export class BookingsController {
     return { data: toBookingMediaResponse(media) };
   }
 
+  @RateClassOf('heavy')
   @Get(':id/technician-candidates')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('invitation:shortlist')
@@ -243,6 +248,7 @@ export class BookingsController {
     return { data: invitations.map(toBookingInvitationResponse) };
   }
 
+  @RateClassOf('heavy')
   @Post(':id/matching/extend')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('booking:create')
@@ -363,6 +369,7 @@ export class BookingsController {
     return { data: { ...toBookingResponse(booking), previousTechnicianId, previousTechnicianInvited } };
   }
 
+  @RateClassOf('heavy')
   @Get(':id/available-slots')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('booking:create')

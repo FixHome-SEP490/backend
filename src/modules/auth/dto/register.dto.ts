@@ -92,4 +92,10 @@ export class RegisterDto {
   @IsEnum(Role, { message: 'role must be a valid role' })
   @IsIn([Role.CUSTOMER, Role.TECHNICIAN])
   role?: Role = Role.CUSTOMER;
+
+  @ApiPropertyOptional({ description: 'Mã Cloudflare Turnstile, chỉ web gửi (header X-Client: web)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(4096)
+  captchaToken?: string;
 }
