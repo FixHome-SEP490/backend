@@ -125,6 +125,11 @@ export class EnvironmentVariables {
   @IsOptional()
   AI_SERVICE_URL: string = 'http://localhost:8000';
 
+  /** Shared key the AI Service asks for in X-API-Key. Empty: no header is sent. */
+  @IsString()
+  @IsOptional()
+  AI_SERVICE_API_KEY?: string;
+
   // Private Supabase Storage for KYC (credentials are server-only)
   @IsString()
   @IsOptional()

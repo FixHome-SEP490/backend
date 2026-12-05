@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-04 17:33 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-05 11:35 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: sec/proxy-ai-key
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-05 11:35 (UTC+7) | ToanAltF4 | sec/proxy-ai-key | Bảo mật P1: bật trust proxy (loopback, uniquelocal) để giới hạn theo IP lấy đúng IP người gọi sau Caddy; gửi X-API-Key sang AI Service qua AI_SERVICE_API_KEY
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
 - 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
 - 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-22 12:40 (UTC+7) | ToanAltF4 | feat/sm-per-account-permissions | BUG 261: admin phân quyền theo từng tài khoản SM (user_scopes.permission_overrides, cache RbacService, API admin/rbac/service-manager/accounts, bước release DEV)
 - 2026-11-22 11:39 (UTC+7) | ToanAltF4 | fix/final-2211 | GET invoice trả voucherDiscount (tổng SUBSIDY_COMMITTED của hoá đơn, chỉ đọc) và amountDue; mô tả bảo hành HasLetterOrDigit + NoUnsafeText; part-returns/mine trả meta.completedQty (1 query đếm); SM/admin vào phòng staff, order:updated gửi thêm cho staff
 - 2026-11-22 01:46 (UTC+7) | ToanAltF4 | fix/console-forms-2211 | QA 22/11 console + form ngoài luồng đơn: sửa lỗi kiểm thật trên fixhome.sbs
-- 2026-11-22 01:21 (UTC+7) | Hgnv11 | dev | View bảo hành của khách thêm inspection, outcomeCode, refundAmount sau khi SM duyệt

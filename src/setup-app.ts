@@ -144,10 +144,28 @@ export function normalizeOpenApiResponses(document: OpenAPIObject): void {
   }
 }
 
+/**
+ * Which proxies may tell us the caller's address (05/12/2026).
+ *
+ * On AWS every request reaches Nest through Caddy, on the private Docker
+ * network. Without this, `req.ip` was Caddy's address for everybody, so every
+ * per-IP limit (login, anonymous AI, RiskLimit before sign-in) was one counter
+ * shared by the whole country: ten logins anywhere in a minute and the next
+ * person was refused.
+ *
+ * Only loopback and private ranges are trusted. A caller on the internet who
+ * sends their own X-Forwarded-For is not one of them, so the header is ignored
+ * and their real address is used. Caddy replaces X-Forwarded-For with the
+ * address it saw, so the value it passes on is the caller's own.
+ */
+export const TRUSTED_PROXIES = 'loopback, uniquelocal';
+
 export function configureApplication(
   app: INestApplication & Partial<NestExpressApplication>,
 ): void {
   const configService = app.get(ConfigService);
+
+  app.set?.('trust proxy', TRUSTED_PROXIES);
 
   // MAX_BODY_SIZE đã được khai báo từ trước nhưng chưa bao giờ nối vào ứng dụng,
   // nên giới hạn thực tế vẫn là 100 KB mặc định của Express và đúng triệu chứng
