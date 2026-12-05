@@ -217,3 +217,45 @@ describe('socket refusals and temporary blocks (05/12/2026)', () => {
     securityMonitor.reset();
   });
 });
+
+describe('RiskRateLimitGuard refusals and temporary blocks (PO 05/12/2026)', () => {
+  const refuse = async (bucket: string, user: string) => {
+    const { RiskRateLimitGuard } = await import('./risk-rate-limit');
+    const handler = () => undefined;
+    Reflect.defineMetadata(RISK_LIMIT_METADATA, bucket, handler);
+    const request: Record<string, unknown> = { user: { id: user }, ip: '1.1.1.1' };
+    const ctx = { getHandler: () => handler, switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ setHeader: () => undefined }) }) };
+    const guard = new RiskRateLimitGuard();
+    for (let i = 0; i < 200; i++) {
+      try { guard.canActivate(ctx as never); } catch { return request; }
+    }
+    throw new Error('never refused');
+  };
+
+  it('an hourly allowance (videos) is refused without a strike', async () => {
+    expect((await refuse('media-video-upload', 'u-video-0512')).securityNoStrike).toBe(true);
+  });
+
+  it('a per-minute burst (messages) still counts', async () => {
+    expect((await refuse('message-write', 'u-msg-0512')).securityNoStrike).toBeUndefined();
+  });
+});
+
+describe('writes the apps send on their own count like reads (PO 05/12/2026)', () => {
+  it('location pings and read receipts are in the read class, so they never lead to a block', async () => {
+    const { RATE_CLASS_KEY } = await import('./rate-class.decorator');
+    const { ServiceOrdersController } = await import('../../modules/service-orders/service-orders.controller');
+    const { WarrantyClaimsTechnicianController } = await import('../../modules/service-orders/warranty-claims-technician.controller');
+    const { TechniciansController } = await import('../../modules/technicians/technicians.controller');
+    const { NotificationsController } = await import('../../modules/notifications/notifications.controller');
+    const handlers: Function[] = [
+      ServiceOrdersController.prototype.updateLocation,
+      WarrantyClaimsTechnicianController.prototype.updateLocation,
+      TechniciansController.prototype.reportLocation,
+      ConversationsController.prototype.markRead,
+      NotificationsController.prototype.markAsRead,
+      NotificationsController.prototype.markAllAsRead,
+    ];
+    for (const handler of handlers) expect(Reflect.getMetadata(RATE_CLASS_KEY, handler), handler.name).toBe('read');
+  });
+});

@@ -131,7 +131,7 @@ export const securityLimits = {
   strikes: () => num('ABUSE_STRIKES', 5),
   strikeWindowMs: () => num('ABUSE_STRIKE_WINDOW_MIN', 15) * MINUTE,
   blockMs: () => num('ABUSE_BLOCK_MINUTES', 15) * MINUTE,
-  repeatBlockMs: () => num('ABUSE_REPEAT_BLOCK_MINUTES', 60) * MINUTE,
+  repeatBlockMs: () => num('ABUSE_REPEAT_BLOCK_MINUTES', 30) * MINUTE,
   aiDaily(kind: 'ask' | 'analyze', anonymous: boolean): number {
     if (kind === 'ask') return anonymous ? num('AI_DAILY_ASK_ANON', 200) : num('AI_DAILY_ASK', 100);
     return anonymous ? num('AI_DAILY_ANALYZE_ANON', 60) : num('AI_DAILY_ANALYZE', 30);

@@ -38,6 +38,7 @@ import {
   SendAttachmentDto,
   SendMessageDto,
 } from './messaging.dto';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 type RequestUser = { user: { id: string; role: string } };
 
@@ -143,6 +144,8 @@ export class ConversationsController {
     return { data: message };
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Post(':id/read')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('message:read_thread')

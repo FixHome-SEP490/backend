@@ -64,6 +64,7 @@ import {
   InvoiceResponseDto,
   PaymentResponseDto,
 } from '../finance/dto';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 @ApiTags('Service Orders')
 @Controller()
@@ -195,6 +196,8 @@ export class ServiceOrdersController {
     return { data: checkIn };
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Patch('service-orders/:id/location')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('order:update_status')
