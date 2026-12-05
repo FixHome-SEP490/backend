@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-05 18:30 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: sec/ws-origin
+> Cập nhật lần cuối: 2026-12-05 19:52 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: sec/gentle-strikes
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-05 19:52 (UTC+7) | ToanAltF4 | sec/gentle-strikes | Bảo mật nhẹ tay (PO 05/12): chỉ thao tác lặp mới tính strike; đọc/polling, ping vị trí, đánh dấu đã đọc (RateClassOf read), route đăng nhập/refresh/OTP và hạn mức 10 phút/giờ không tính; khoá tái phạm 30 phút; login 20 lần/phút/IP; mọi 429 chung trả câu tiếng Việt
 - 2026-12-05 18:30 (UTC+7) | ToanAltF4 | sec/ws-origin | Sửa lỗi 500 danh sách trả linh kiện và vi phạm (tech.phone -> tech.phone_number, phát hiện qua trang Giám sát bảo mật), thêm e2e; 429 của throttler trả câu tiếng Việt, mã giữ TOO_MANY_REQUESTS
 - 2026-12-05 18:02 (UTC+7) | ToanAltF4 | sec/ws-origin | Bảo mật (SEP-184): sự kiện đang gõ vượt giới hạn socket không còn tính strike (web gửi mỗi phím một sự kiện, gõ nhanh hay giữ Xoá từng có thể bị khoá tạm); giữ CORS socket mở, ghi lý do (socket xác thực bằng JWT, React Native gửi Origin là địa chỉ API)
 - 2026-12-05 13:40 (UTC+7) | ToanAltF4 | sec/abuse-guard | Bảo mật P4 (SEP-184): GlobalAbuseGuard giới hạn mọi route theo tài khoản/IP (đọc 240, ghi 60, nặng 30 mỗi phút), khoá tạm sau 5 strike, khoá đăng nhập sai 5 lần, captcha Turnstile cho web, hạn mức AI theo ngày, API admin/security/* đọc bộ nhớ. Xem log: docker logs fixhome-backend | grep evt.:.security
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-25 16:55 (UTC+7) | Hgnv11 | dev | Duyệt hồ sơ trả kỹ năng theo nhóm kèm giấy tờ gom theo file; danh sách duyệt kỹ năng chỉ còn phiếu của thợ đã được duyệt hồ sơ; CHƯA KIỂM CHỨNG với web và DB thật
 - 2026-11-25 16:01 (UTC+7) | Hgnv11 | dev | Chuyển quyết định onboarding thợ và KYC khách sang quản lý dịch vụ: GET cho admin và SM, approve/reject/reopen/chứng chỉ kỹ năng/đánh dấu buổi hẹn chỉ SM; nhật ký audit ghi vai trò SERVICE_MANAGER; trụ sở nhận hồ sơ vẫn chỉ admin; CHƯA KIỂM CHỨNG với web và DB thật
 
-- 2026-11-23 22:25 (UTC+7) | Hgnv11 | feat/skill-evidence-metadata | Bằng chứng kỹ năng có metadata: `POST /technicians/me/services/:serviceId/verification/documents` nhận thêm `evidenceType, issuer, referenceNumber, issuedAt, expiresAt, claimedYears` (tuỳ chọn), response tài liệu trả thêm các trường này; migration 1794825600000 đã chạy trên Supabase dùng chung

@@ -130,6 +130,9 @@ export class RiskRateLimitGuard implements CanActivate {
 
     if (!decision.allowed) {
       response?.setHeader?.('Retry-After', String(decision.retryAfterSeconds));
+      // Allowances over ten minutes or an hour (videos, consultations, new bookings) are
+      // reached by steady work, not by a burst, so they never count towards a temporary block.
+      if (RISK_RATE_LIMITS[bucket].windowMs > MINUTE_MS) (request as { securityNoStrike?: boolean }).securityNoStrike = true;
       throw new HttpException(
         'Too many requests. Please try again later.',
         HttpStatus.TOO_MANY_REQUESTS,

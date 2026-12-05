@@ -8,6 +8,29 @@ const NOT_A_STRIKE = new Set(['TEMPORARILY_BLOCKED', 'AI_DAILY_QUOTA', 'AI_TEMPO
 
 const AI_ROUTE = /\/(ai|ai-diagnosis)\//;
 
+/**
+ * Sign-in, session refresh, sign-up and OTP routes keep their own limits, the
+ * per-account login lock and the web captcha. A refusal there is not a strike:
+ * the app refreshes sessions on its own, and a room on one wifi signing in
+ * together must not lock the whole address out (PO 05/12/2026).
+ */
+const AUTH_ROUTE =
+  /\/auth\/(login|refresh|register|verify-register-otp|resend-register-otp|forgot-password|reset-password|google|availability|verify-email|verify-phone)(\/|$)/;
+
+/**
+ * Only what a person does over and over counts towards a temporary block (PO
+ * 05/12/2026): sending, saving, picking technicians, asking the assistant.
+ * Reading is what screens do by themselves when they open or refresh, so a read
+ * over the limit is refused for that minute and nothing more.
+ */
+export function countsAsStrike(request: Request, route: string, code: string): boolean {
+  if (NOT_A_STRIKE.has(code) || AUTH_ROUTE.test(route)) return false;
+  if ((request as { securityNoStrike?: boolean }).securityNoStrike) return false;
+  const rateClass = (request as RequestWithSubject).securityRateClass;
+  if (rateClass) return rateClass !== 'read';
+  return !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
+}
+
 /** The route without ids, so one screen on two orders is one route. */
 export function routeShape(path: string): string {
   return path
@@ -27,7 +50,7 @@ export function routeShape(path: string): string {
 export function recordRefusal(request: Request, status: number, code: string, message: string, exception: unknown): void {
   try {
     const route = routeShape(logPath(request.path || request.url?.split('?')[0] || ''));
-    if (status === 429 && !NOT_A_STRIKE.has(code)) {
+    if (status === 429 && countsAsStrike(request, route, code)) {
       const who = subjectOf(request as RequestWithSubject);
       securityMonitor.strike(who.subject, `${request.method} ${route}`, { exempt: who.role === 'ADMIN' });
       if (AI_ROUTE.test(route)) securityMonitor.aiStrike(who.subject, route);

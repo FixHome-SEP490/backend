@@ -199,7 +199,9 @@ export class AuthController {
 
   @Post('login')
   @UseGuards(ThrottlerGuard)
-  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  // Per address, so a room on one wifi can sign in together (PO 05/12/2026). Guessing
+  // one account's password is stopped by the per-account lock (login-attempts.ts).
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with email/phone and password' })
   @ApiResponse({

@@ -58,6 +58,14 @@ describe('HttpExceptionFilter', () => {
     );
   });
 
+  it('says the per-route limit (RiskLimit) in Vietnamese too', () => {
+    const { host, jsonMock } = createMockArgumentsHost('/api/v1/media/upload');
+    filter.catch(new HttpException('Too many requests. Please try again later.', 429), host);
+    expect(jsonMock).toHaveBeenCalledWith(
+      expect.objectContaining({ error: { code: 'TOO_MANY_REQUESTS', message: THROTTLED_MESSAGE } }),
+    );
+  });
+
   it('keeps the Vietnamese message of the security limits as they are', () => {
     const { host, jsonMock } = createMockArgumentsHost('/api/v1/auth/me');
     filter.catch(new HttpException({ code: 'TEMPORARILY_BLOCKED', message: 'Tài khoản tạm khoá' }, 429), host);
