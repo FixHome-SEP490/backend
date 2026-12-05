@@ -130,6 +130,11 @@ export class EnvironmentVariables {
   @IsOptional()
   AI_SERVICE_API_KEY?: string;
 
+  /** Cloudflare Turnstile secret. Empty: the web is never asked for a captcha. */
+  @IsString()
+  @IsOptional()
+  TURNSTILE_SECRET?: string;
+
   // Private Supabase Storage for KYC (credentials are server-only)
   @IsString()
   @IsOptional()

@@ -1,3 +1,4 @@
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 import {
   Body,
   Controller,
@@ -68,6 +69,7 @@ export class WarrantyClaimsController {
     return { data: await this.claimsService.customerWarranties(parseIdList(orderIds), req.user) };
   }
 
+  @RateClassOf('heavy')
   @Get('service-orders/:id/warranty-claims/available-slots')
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
   @Roles(Role.CUSTOMER)

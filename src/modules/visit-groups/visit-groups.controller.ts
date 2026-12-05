@@ -1,3 +1,4 @@
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PermissionGuard } from '../../common/guards/permission.guard';
@@ -83,6 +84,7 @@ export class VisitGroupsController {
     return { data: await this.visitGroups.detail(id, req.user) };
   }
 
+  @RateClassOf('heavy')
   @Get(':id/technician-candidates')
   @RequirePermission('invitation:shortlist')
   @ApiOperation({ summary: 'Customer: technicians who offer every device of the visit and are free for its session', description: 'With diagnostics=1 the response also carries meta.emptyReason (OUTSIDE_COVERAGE, TIME_UNAVAILABLE, BOOKING_LOCATION_MISSING, UNAVAILABLE or null), the same reasons as GET /bookings/:id/technician-candidates?diagnostics=1. Without it data stays a plain list.' })
@@ -107,6 +109,7 @@ export class VisitGroupsController {
     return { data: invitations.map(toBookingInvitationResponse) };
   }
 
+  @RateClassOf('heavy')
   @Post(':id/matching/extend')
   @RequirePermission('booking:create')
   @ApiOperation({ summary: 'Customer: the one extension of the live invitation round, for the whole visit' })

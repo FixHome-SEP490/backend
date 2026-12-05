@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-05 11:35 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: sec/proxy-ai-key
+> Cập nhật lần cuối: 2026-12-05 13:40 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: sec/abuse-guard
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-05 13:40 (UTC+7) | ToanAltF4 | sec/abuse-guard | Bảo mật P4 (SEP-184): GlobalAbuseGuard giới hạn mọi route theo tài khoản/IP (đọc 240, ghi 60, nặng 30 mỗi phút), khoá tạm sau 5 strike, khoá đăng nhập sai 5 lần, captcha Turnstile cho web, hạn mức AI theo ngày, API admin/security/* đọc bộ nhớ. Xem log: docker logs fixhome-backend | grep evt.:.security
 - 2026-12-05 11:35 (UTC+7) | ToanAltF4 | sec/proxy-ai-key | Bảo mật P1: bật trust proxy (loopback, uniquelocal) để giới hạn theo IP lấy đúng IP người gọi sau Caddy; gửi X-API-Key sang AI Service qua AI_SERVICE_API_KEY
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
 - 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
@@ -592,4 +593,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-23 22:25 (UTC+7) | Hgnv11 | feat/skill-evidence-metadata | Bằng chứng kỹ năng có metadata: `POST /technicians/me/services/:serviceId/verification/documents` nhận thêm `evidenceType, issuer, referenceNumber, issuedAt, expiresAt, claimedYears` (tuỳ chọn), response tài liệu trả thêm các trường này; migration 1794825600000 đã chạy trên Supabase dùng chung
 - 2026-11-22 12:40 (UTC+7) | ToanAltF4 | feat/sm-per-account-permissions | BUG 261: admin phân quyền theo từng tài khoản SM (user_scopes.permission_overrides, cache RbacService, API admin/rbac/service-manager/accounts, bước release DEV)
 - 2026-11-22 11:39 (UTC+7) | ToanAltF4 | fix/final-2211 | GET invoice trả voucherDiscount (tổng SUBSIDY_COMMITTED của hoá đơn, chỉ đọc) và amountDue; mô tả bảo hành HasLetterOrDigit + NoUnsafeText; part-returns/mine trả meta.completedQty (1 query đếm); SM/admin vào phòng staff, order:updated gửi thêm cho staff
-- 2026-11-22 01:46 (UTC+7) | ToanAltF4 | fix/console-forms-2211 | QA 22/11 console + form ngoài luồng đơn: sửa lỗi kiểm thật trên fixhome.sbs

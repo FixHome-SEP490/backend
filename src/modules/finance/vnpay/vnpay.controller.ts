@@ -1,3 +1,4 @@
+import { SkipGlobalLimit } from '../../../common/rate-limit/rate-class.decorator';
 import { Controller, Get, Query, Res } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
@@ -12,6 +13,7 @@ import { pickWebOrigin } from './vnpay.util';
  * verification inside FinanceService.
  */
 @ApiExcludeController()
+@SkipGlobalLimit()
 @Controller('finance/vnpay')
 export class VnpayController {
   constructor(

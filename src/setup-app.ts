@@ -11,6 +11,7 @@ import {
 } from './common/interceptors';
 import { API_PREFIX, APP_NAME } from './shared/constants';
 import { ApiErrorResponseDto } from './shared/dto';
+import { securityMonitor } from './modules/security/security-monitor';
 
 /**
  * Room for the photographs the assistant looks at.
@@ -160,12 +161,26 @@ export function normalizeOpenApiResponses(document: OpenAPIObject): void {
  */
 export const TRUSTED_PROXIES = 'loopback, uniquelocal';
 
+/** Counts every response for the admin security page: status and time only, no content. */
+export function securityMetrics(_req: Request, res: Response, next: NextFunction): void {
+  const started = Date.now();
+  res.on('finish', () => {
+    try {
+      securityMonitor.recordRequest(res.statusCode, Date.now() - started);
+    } catch {
+      // never affects the response
+    }
+  });
+  next();
+}
+
 export function configureApplication(
   app: INestApplication & Partial<NestExpressApplication>,
 ): void {
   const configService = app.get(ConfigService);
 
   app.set?.('trust proxy', TRUSTED_PROXIES);
+  app.use(securityMetrics);
 
   // MAX_BODY_SIZE đã được khai báo từ trước nhưng chưa bao giờ nối vào ứng dụng,
   // nên giới hạn thực tế vẫn là 100 KB mặc định của Express và đúng triệu chứng
