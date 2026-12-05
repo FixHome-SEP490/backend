@@ -83,6 +83,15 @@ class InMemoryRiskRateLimiter {
 
 const sharedLimiter = new InMemoryRiskRateLimiter();
 
+/**
+ * Socket limits whose refusal counts as a strike towards a temporary block.
+ * Typing is left out: the web sends one event per keystroke, so a fast typist
+ * or a held Backspace reaches that limit, and the extra events are only dropped.
+ */
+export const SOCKET_STRIKE_BUCKETS: ReadonlySet<RiskRateLimitBucket> = new Set<RiskRateLimitBucket>([
+  'socket-call-invite',
+]);
+
 /** Shared by the HTTP guard and authenticated Socket.IO event handlers. */
 export function consumeRiskRateLimit(
   bucket: RiskRateLimitBucket,
@@ -91,7 +100,7 @@ export function consumeRiskRateLimit(
 ): Decision {
   const decision = sharedLimiter.consume(bucket, subject, now);
   // HTTP refusals are counted by the exception filter; socket events never reach it.
-  if (!decision.allowed && bucket.startsWith('socket-')) securityMonitor.strike(subject, `socket ${bucket}`, {}, now);
+  if (!decision.allowed && SOCKET_STRIKE_BUCKETS.has(bucket)) securityMonitor.strike(subject, `socket ${bucket}`, {}, now);
   return decision;
 }
 

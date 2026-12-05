@@ -2345,5 +2345,28 @@ export function registerDev1Cases(context: () => Context) {
       expect(blocked.body.error).toMatchObject({ code: 'ADDRESS_LOCATION_REQUIRED', message: 'Vui lòng chọn vị trí trên bản đồ. Địa chỉ cần có đủ vĩ độ và kinh độ.' });
       unwrap((await as(customer).patch(legacy.id, { line1: '1 Đường Cũ', lat: 10.776, lng: 106.7 }).expect(200)).body);
     });
+
+    it('reads the part return and violation lists for staff and technicians, with search (bug 05/12/2026: tech.phone)', async () => {
+      // The routes are mounted only when part-return tracking is on, which this app is not;
+      // the lists are plain SQL, so run them against this database directly.
+      const db = context().db;
+      const { PartReturnRequestsService } = runtimeRequire('./dist/modules/part-requests/part-return-requests.service.js');
+      const { PartReturnViolationsService } = runtimeRequire('./dist/modules/part-requests/part-return-violations.service.js');
+      const requests = new PartReturnRequestsService(db, {});
+      const violations = new PartReturnViolationsService(db, {});
+      const manager = await context().register();
+      const tech = await context().register();
+      const actors = [
+        { id: manager.user.id, role: 'service_manager' },
+        { id: manager.user.id, role: 'admin' },
+        { id: tech.user.id, role: 'technician' },
+      ];
+      for (const actor of actors) {
+        for (const query of [{}, { search: '0909' }]) {
+          await expect(requests.listReturnRequests(query, actor), `requests ${actor.role}`).resolves.toBeDefined();
+          await expect(violations.listViolations(query, actor), `violations ${actor.role}`).resolves.toBeDefined();
+        }
+      }
+    });
   });
 }
