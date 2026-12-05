@@ -151,15 +151,15 @@ export class PartReturnRequestsService {
         });
       }
 
-      const recipients = await manager.find(User, {
+      const recipients = warehouse ? await manager.find(User, {
         where: {
           role: Role.SERVICE_MANAGER,
           isActive: true,
           status: AccountStatus.ACTIVE,
-          ...(warehouse ? { id: warehouse.responsibleUserId } : {}),
+          id: warehouse.responsibleUserId,
         },
         select: { id: true },
-      });
+      }) : [];
       if (recipients.length) {
         await manager.insert(
           Notification,
@@ -225,11 +225,9 @@ export class PartReturnRequestsService {
         lock: { mode: 'pessimistic_write' },
       });
       const assignedWarehouseId = returnReq.warehouseId ?? allocation?.warehouseId ?? null;
-      if (assignedWarehouseId) {
-        const warehouse = await manager.findOne(Warehouse, { where: { id: assignedWarehouseId } });
-        if (!warehouse || warehouse.responsibleUserId !== actor.id) {
-          throw new ForbiddenException('Bạn không quản lý kho của yêu cầu hoàn trả này.');
-        }
+      const warehouse = assignedWarehouseId ? await manager.findOne(Warehouse, { where: { id: assignedWarehouseId }, lock: { mode: 'pessimistic_read' } }) : null;
+      if (!warehouse || warehouse.responsibleUserId !== actor.id) {
+        throw new ForbiddenException('Bạn không quản lý kho của yêu cầu hoàn trả này.');
       }
 
       const custody = await manager.findOne(PartCustody, {
@@ -370,7 +368,7 @@ export class PartReturnRequestsService {
       conditions.push(`r.technician_id = $${params.length}`);
     } else if (actor.role === Role.SERVICE_MANAGER) {
       params.push(actor.id);
-      conditions.push(`(w.responsible_user_id = $${params.length} OR r.warehouse_id IS NULL)`);
+      conditions.push(`w.responsible_user_id = $${params.length}`);
     }
 
     if (query.status && query.status !== 'ALL') {
@@ -392,21 +390,22 @@ export class PartReturnRequestsService {
     if (query.search?.trim()) {
       params.push(`%${query.search.trim().toLowerCase()}%`);
       conditions.push(
-        `(LOWER(r.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone, '')) LIKE $${params.length} OR LOWER(r.part_request_id::text) LIKE $${params.length})`,
+        `(LOWER(r.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone_number, '')) LIKE $${params.length} OR LOWER(r.part_request_id::text) LIKE $${params.length})`,
       );
     }
 
     const baseFrom = `
       FROM part_return_requests r
       JOIN part_custodies c ON c.id = r.custody_id
-      LEFT JOIN warehouses w ON w.id = r.warehouse_id
+      LEFT JOIN part_request_warehouse_allocations wa ON wa.part_request_id = r.part_request_id
+         LEFT JOIN warehouses w ON w.id = COALESCE(r.warehouse_id, wa.warehouse_id)
       LEFT JOIN users tech ON tech.id = r.technician_id
       LEFT JOIN users rev ON rev.id = r.reviewed_by_user_id`;
 
     const scopeWhere = actor.role === Role.TECHNICIAN
       ? 'r.technician_id = $1'
       : actor.role === Role.SERVICE_MANAGER
-        ? '(w.responsible_user_id = $1 OR r.warehouse_id IS NULL)'
+        ? 'w.responsible_user_id = $1'
         : '1=1';
     const scopeParams = actor.role === Role.ADMIN ? [] : [actor.id];
 
@@ -431,7 +430,7 @@ export class PartReturnRequestsService {
                 (c.state->>'version')::int AS "custodyVersion",
                 c.return_due_at AS "returnDueAt",
                 w.name AS "warehouseName",
-                tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+                tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
                 rev.full_name AS "reviewedByName"
          ${baseFrom}
          WHERE ${whereClause}
@@ -447,7 +446,8 @@ export class PartReturnRequestsService {
            COUNT(*) FILTER (WHERE r.status = 'PARTIALLY_ACCEPTED')::int AS "partiallyAcceptedCount",
            COUNT(*) FILTER (WHERE r.status = 'REJECTED')::int AS "rejectedCount"
          FROM part_return_requests r
-         LEFT JOIN warehouses w ON w.id = r.warehouse_id
+         LEFT JOIN part_request_warehouse_allocations wa ON wa.part_request_id = r.part_request_id
+      LEFT JOIN warehouses w ON w.id = COALESCE(r.warehouse_id, wa.warehouse_id)
          WHERE ${scopeWhere}`,
         scopeParams,
       ),
@@ -486,7 +486,7 @@ export class PartReturnRequestsService {
               (c.state->>'version')::int AS "custodyVersion",
               c.return_due_at AS "returnDueAt",
               w.name AS "warehouseName",
-              tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+              tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
               rev.full_name AS "reviewedByName"
        FROM part_return_requests r
        JOIN part_custodies c ON c.id = r.custody_id

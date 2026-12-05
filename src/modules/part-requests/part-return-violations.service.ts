@@ -22,6 +22,7 @@ import { PartReturnViolation } from './entities/part-return-violation.entity';
 import { hasPartReturnRestriction, lockCustodyTechnician, PART_RETURN_OVERDUE_SQL, partReturnsTrackingEnabled } from './part-custody.policy';
 import { PartCustodyService } from './part-custody.service';
 import { PartCustodyActor } from './part-custody.types';
+import { Warehouse } from '../warehouses/entities';
 import { WarehouseFulfillmentService } from './warehouse-fulfillment.service';
 
 @Injectable()
@@ -278,7 +279,7 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
       conditions.push(`v.technician_id = $${params.length}`);
     } else if (actor.role === Role.SERVICE_MANAGER) {
       params.push(actor.id);
-      conditions.push(`(w.responsible_user_id = $${params.length} OR v.warehouse_id IS NULL)`);
+      conditions.push(`w.responsible_user_id = $${params.length}`);
     }
 
     if (query.status && query.status !== 'ALL') {
@@ -292,7 +293,7 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
     if (query.search?.trim()) {
       params.push(`%${query.search.trim().toLowerCase()}%`);
       conditions.push(
-        `(LOWER(v.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone, '')) LIKE $${params.length} OR LOWER(v.part_request_id::text) LIKE $${params.length})`,
+        `(LOWER(v.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone_number, '')) LIKE $${params.length} OR LOWER(v.part_request_id::text) LIKE $${params.length})`,
       );
     }
 
@@ -302,13 +303,14 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
       JOIN part_custodies c ON c.id = v.custody_id
       LEFT JOIN users tech ON tech.id = v.technician_id
       LEFT JOIN users resolver ON resolver.id = v.resolved_by_user_id
-      LEFT JOIN warehouses w ON w.id = v.warehouse_id`;
+      LEFT JOIN part_request_warehouse_allocations wa ON wa.part_request_id = v.part_request_id
+      LEFT JOIN warehouses w ON w.id = COALESCE(v.warehouse_id, wa.warehouse_id)`;
 
     const summaryParams = params.slice(0, actor.role === Role.TECHNICIAN || actor.role === Role.SERVICE_MANAGER ? 1 : 0);
     const scopeClause = actor.role === Role.TECHNICIAN
       ? 'v.technician_id = $1'
       : actor.role === Role.SERVICE_MANAGER
-        ? '(w.responsible_user_id = $1 OR v.warehouse_id IS NULL)'
+        ? 'w.responsible_user_id = $1'
         : '1=1';
 
     const limitParamIndex = params.length + 1;
@@ -331,7 +333,7 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
                 v.resolved_at AS "resolvedAt", v.resolved_by_user_id AS "resolvedByUserId",
                 v.resolution_reason AS "resolutionReason", v.evidence_urls AS "evidenceUrls",
                 v.created_at AS "createdAt",
-                tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+                tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
                 resolver.full_name AS "resolvedByName", w.name AS "warehouseName"
          ${baseFrom}
          WHERE ${baseWhere}
@@ -346,7 +348,8 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
            COUNT(*) FILTER (WHERE v.status = 'RESOLVED')::int AS "resolvedCount",
            COUNT(*) FILTER (WHERE v.status = 'WAIVED')::int AS "waivedCount"
          FROM part_return_violations v
-         LEFT JOIN warehouses w ON w.id = v.warehouse_id
+         LEFT JOIN part_request_warehouse_allocations wa ON wa.part_request_id = v.part_request_id
+         LEFT JOIN warehouses w ON w.id = COALESCE(v.warehouse_id, wa.warehouse_id)
          WHERE ${scopeClause}`,
         summaryParams,
       ),
@@ -387,7 +390,8 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
       await manager.findOne(PartRequest, { where: { id: requestId }, lock: { mode: 'pessimistic_write' } });
 
       const allocation = await this.warehouseFulfillment?.allocation(manager, requestId);
-      if (allocation && actor.role === Role.SERVICE_MANAGER) {
+      if (actor.role === Role.SERVICE_MANAGER) {
+        if (!allocation) throw new ForbiddenException('Không xác định được kho phụ trách.');
         await this.warehouseFulfillment!.requireManager(manager, allocation, actor, false);
       }
 
@@ -471,8 +475,11 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
       await manager.findOne(PartRequest, { where: { id: violation.partRequestId }, lock: { mode: 'pessimistic_write' } });
 
       const allocation = await this.warehouseFulfillment?.allocation(manager, violation.partRequestId);
-      if (allocation && actor.role === Role.SERVICE_MANAGER) {
-        await this.warehouseFulfillment!.requireManager(manager, allocation, actor, false);
+      if (actor.role === Role.SERVICE_MANAGER) {
+        const warehouseId = violation.warehouseId ?? allocation?.warehouseId;
+        if (!warehouseId) throw new ForbiddenException('Không xác định được kho phụ trách.');
+        const warehouse = await manager.findOne(Warehouse, { where: { id: warehouseId }, lock: { mode: 'pessimistic_read' } });
+        if (!warehouse || warehouse.responsibleUserId !== actor.id) throw new ForbiddenException('Bạn không phụ trách kho này.');
       }
 
       const custody = await manager.findOne(PartCustody, {

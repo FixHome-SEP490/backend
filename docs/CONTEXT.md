@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-04 17:33 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-05 12:04 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_lc
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -472,6 +472,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 
+- Hoàn trả nhẹ: SM chỉ xem và xử lý theo kho trên bản ghi hoặc allocation gốc; dữ liệu thiếu cả hai không cấp quyền SM. Cần quyết định nghiệp vụ cho bản ghi lịch sử không xác định được kho. Kiểm thử PostgreSQL và release CHƯA KIỂM CHỨNG.
 - OTP qua SMS (25/11/2026, Twilio Verify): đăng ký chọn `verifyChannel` EMAIL hoặc SMS; `POST /auth/verify-register-otp` và `/auth/resend-register-otp` nhận `channel`; đường SMS không ghi `otp_verifications` (mã nằm ở Twilio), kích hoạt tài khoản và đặt `users.is_phone_verified`. Xác thực trong profile: `POST /auth/verify-email/send|confirm`, `POST /auth/verify-phone/send|confirm` (JWT). Migration `1794912000000-UserPhoneVerified` thêm cột `is_phone_verified`, CHƯA CHẠY. Tài khoản Twilio trial chỉ gửi được tới số đã verify tester; gửi SMS thật tới số bất kỳ CHƯA KIỂM CHỨNG. Đổi số điện thoại ở `PATCH /me` đặt lại `is_phone_verified=false`.
 - Bằng chứng kỹ năng có cấu trúc (PO 23/11/2026, giai đoạn 1 backend): migration `1794825600000-SkillEvidenceMetadata` thêm 9 cột nullable vào `verification_documents` (loại, nhóm, cơ quan cấp, số hiệu, ngày cấp/hết hạn, số năm khai, trạng thái và ghi chú duyệt) cùng CHECK nhất quán; Đã chạy trên Supabase dùng chung lúc 22:25 ngày 23/11/2026 (9 cột, 8 CHECK, 356 dòng cũ giữ NULL). Chưa có luồng duyệt từng bằng chứng, gợi ý cấp độ hay quyền SM duyệt hồ sơ cuối (giai đoạn 2). `level` vẫn chưa chi phối giá hay phân việc.
 - Duyệt khuôn mặt check-in: ngưỡng 80/60 chọn theo thảo luận, chưa đối chiếu điểm của người thật (cả 143 ảnh `checkin_face` hiện có đều chưa có điểm). Bật `FACE_CHECKIN_REVIEW_ENABLED` chỉ sau khi mobile có màn chờ duyệt. Thông báo chỉ trong ứng dụng, chưa có push ngoài app; quản lý không xử lý kịp thì thợ chờ tại nhà khách.
@@ -552,6 +553,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-05 12:04 (UTC+7) | hoangtruong01 | hoang_lc | Sửa truy vấn số điện thoại và giới hạn quyền hoàn trả theo kho; ghi nhận dữ liệu lịch sử không xác định được kho
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
 - 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
 - 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)
@@ -592,4 +594,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-22 12:40 (UTC+7) | ToanAltF4 | feat/sm-per-account-permissions | BUG 261: admin phân quyền theo từng tài khoản SM (user_scopes.permission_overrides, cache RbacService, API admin/rbac/service-manager/accounts, bước release DEV)
 - 2026-11-22 11:39 (UTC+7) | ToanAltF4 | fix/final-2211 | GET invoice trả voucherDiscount (tổng SUBSIDY_COMMITTED của hoá đơn, chỉ đọc) và amountDue; mô tả bảo hành HasLetterOrDigit + NoUnsafeText; part-returns/mine trả meta.completedQty (1 query đếm); SM/admin vào phòng staff, order:updated gửi thêm cho staff
 - 2026-11-22 01:46 (UTC+7) | ToanAltF4 | fix/console-forms-2211 | QA 22/11 console + form ngoài luồng đơn: sửa lỗi kiểm thật trên fixhome.sbs
-- 2026-11-22 01:21 (UTC+7) | Hgnv11 | dev | View bảo hành của khách thêm inspection, outcomeCode, refundAmount sau khi SM duyệt
