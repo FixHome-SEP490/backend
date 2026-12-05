@@ -8,6 +8,7 @@ import {
   SetMetadata,
   UseGuards,
 } from '@nestjs/common';
+import { securityMonitor } from '../../modules/security/security-monitor';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -88,7 +89,10 @@ export function consumeRiskRateLimit(
   subject: string,
   now = Date.now(),
 ): Decision {
-  return sharedLimiter.consume(bucket, subject, now);
+  const decision = sharedLimiter.consume(bucket, subject, now);
+  // HTTP refusals are counted by the exception filter; socket events never reach it.
+  if (!decision.allowed && bucket.startsWith('socket-')) securityMonitor.strike(subject, `socket ${bucket}`, {}, now);
+  return decision;
 }
 
 @Injectable()

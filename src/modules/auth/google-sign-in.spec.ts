@@ -356,7 +356,7 @@ describe('Controller — chuyển hướng phải đi thẳng, không qua phong 
       ...overrides.auth,
     } as unknown as AuthService;
 
-    return new AuthController(auth, identity, redirect);
+    return new AuthController(auth, identity, redirect, { applies: () => false, verify: async () => undefined } as never);
   };
 
   const makeRes = () => ({ redirect: vi.fn() }) as any;

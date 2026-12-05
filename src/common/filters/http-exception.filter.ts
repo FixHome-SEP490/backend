@@ -10,6 +10,7 @@ import {
 import { Request, Response } from 'express';
 import { QueryFailedError } from 'typeorm';
 import { logPath } from '../../shared/utils/log-path';
+import { recordRefusal } from '../../modules/security/refusals';
 
 /**
  * Lỗi do middleware của Express ném ra trước khi request chạm tới Nest.
@@ -134,6 +135,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
         `Request warning: ${request.method} ${logPath(request.path || request.url.split('?')[0])} (${status}) - ${message}`,
       );
     }
+
+    recordRefusal(request, status, code, message, exception);
 
     response.status(status).json({
       success: false,

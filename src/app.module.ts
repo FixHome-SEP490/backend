@@ -47,6 +47,7 @@ import { VouchersModule } from './modules/vouchers/vouchers.module';
 import { VisitGroupsModule } from './modules/visit-groups/visit-groups.module';
 import { BookingDraftsModule } from './modules/booking-drafts/booking-drafts.module';
 import { WarehousesModule } from './modules/warehouses/warehouses.module';
+import { SecurityModule } from './modules/security/security.module';
 
 @Module({
   imports: [
@@ -103,6 +104,7 @@ import { WarehousesModule } from './modules/warehouses/warehouses.module';
     SmsModule,
     GeoModule,
     WarehousesModule,
+    SecurityModule,
   ],
 })
 export class AppModule {}

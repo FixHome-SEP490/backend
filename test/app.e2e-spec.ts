@@ -12,6 +12,7 @@ import * as bcrypt from 'bcrypt';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { registerDev1Cases } from './dev1-cases';
+import { registerSecurityCases } from './security-cases';
 import { registerBookingDraftCases } from './booking-draft-cases';
 import { installKycBucket, kycBucket, uploadedKyc } from './kyc-bucket';
 
@@ -281,8 +282,12 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     const storage = app.get<ThrottlerStorageService>(getStorageToken());
     storage.onApplicationShutdown();
     storage.storage.clear();
+    // Same reason for the in-memory security counters (SEP-184).
+    runtimeRequire('./dist/modules/security/security-monitor.js').securityMonitor.reset();
+    runtimeRequire('./dist/modules/security/login-attempts.js').loginAttempts.reset();
   });
   registerDev1Cases(() => ({ app, db, register, provisionTechnician }));
+  registerSecurityCases(() => ({ app, db, register, admin, password }));
   registerBookingDraftCases(() => ({ app, db, register, technician, admin }));
 
   afterAll(async () => {
@@ -1170,14 +1175,16 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         .expect(400);
   });
   it('rate limits login while health remains available', async () => {
+    // One address, ten different accounts: the per-address limit of 10 a minute. The same account
+    // is locked after 5 wrong passwords (SEP-184), covered in security-cases.ts.
     for (let i = 0; i < 10; i++)
       await http()
         .post('/api/v1/auth/login')
-        .send({ identifier: 'unknown@example.test', password })
+        .send({ identifier: `unknown${i}@example.test`, password })
         .expect(401);
     const limited = await http()
       .post('/api/v1/auth/login')
-      .send({ identifier: 'unknown@example.test', password })
+      .send({ identifier: 'unknown10@example.test', password })
       .expect(429);
     expect(limited.body.error.code).toBe('TOO_MANY_REQUESTS');
     await http().get('/health').expect(200);

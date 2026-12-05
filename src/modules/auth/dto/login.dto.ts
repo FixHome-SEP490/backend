@@ -53,4 +53,10 @@ export class LoginDto {
   @IsString()
   @MaxLength(500)
   deviceInfo?: string;
+
+  @ApiPropertyOptional({ description: 'Mã Cloudflare Turnstile, chỉ web gửi (header X-Client: web)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(4096)
+  captchaToken?: string;
 }
