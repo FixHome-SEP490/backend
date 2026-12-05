@@ -215,6 +215,15 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
     };
   }
 
+  it('denies compensation when the original warehouse cannot be determined', async () => {
+    const h = setupHarness();
+    h.fulfillment.allocation.mockResolvedValueOnce(null as never);
+    await expect(h.violationsService.compensateCustody('req-1', 'item-1', {
+      quantity: 1, resolutionType: 'COMPENSATED_EXTERNAL', reason: 'Đã bồi hoàn', expectedVersion: 1, idempotencyKey: 'missing-warehouse-1',
+    } as never, h.smActor)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(h.fulfillment.requireManager).not.toHaveBeenCalled();
+  });
+
   it('supports submit -> partial accept -> reject -> re-declare without modifying warehouse stock', async () => {
     const h = setupHarness();
 
