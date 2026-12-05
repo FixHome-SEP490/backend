@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ArgumentsHost,
   BadRequestException,
+  HttpException,
   NotFoundException,
 } from '@nestjs/common';
-import { HttpExceptionFilter } from './http-exception.filter';
+import { ThrottlerException } from '@nestjs/throttler';
+import { HttpExceptionFilter, THROTTLED_MESSAGE } from './http-exception.filter';
 
 describe('HttpExceptionFilter', () => {
   const filter = new HttpExceptionFilter();
@@ -42,6 +44,25 @@ describe('HttpExceptionFilter', () => {
         },
         path: '/api/v1/users/999',
       }),
+    );
+  });
+
+  it('says a throttled request in Vietnamese and keeps the code TOO_MANY_REQUESTS', () => {
+    const { host, jsonMock } = createMockArgumentsHost('/api/v1/auth/login');
+    filter.catch(new ThrottlerException(), host);
+    expect(jsonMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 429,
+        error: { code: 'TOO_MANY_REQUESTS', message: THROTTLED_MESSAGE },
+      }),
+    );
+  });
+
+  it('keeps the Vietnamese message of the security limits as they are', () => {
+    const { host, jsonMock } = createMockArgumentsHost('/api/v1/auth/me');
+    filter.catch(new HttpException({ code: 'TEMPORARILY_BLOCKED', message: 'Tài khoản tạm khoá' }, 429), host);
+    expect(jsonMock).toHaveBeenCalledWith(
+      expect.objectContaining({ error: { code: 'TEMPORARILY_BLOCKED', message: 'Tài khoản tạm khoá' } }),
     );
   });
 

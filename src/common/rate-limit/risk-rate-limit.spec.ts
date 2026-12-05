@@ -188,3 +188,32 @@ describe('P0-1A risk rate limits', () => {
     }
   });
 });
+
+describe('socket refusals and temporary blocks (05/12/2026)', () => {
+  it('never blocks a fast typist: typing refusals are dropped without a strike', async () => {
+    const { consumeRiskRateLimit } = await import('./risk-rate-limit');
+    const { securityMonitor } = await import('../../modules/security/security-monitor');
+    securityMonitor.reset();
+    const subject = 'user:typist-0512';
+    const start = 1_800_000_000_000;
+    // One keystroke event every 50 ms (a held Backspace) for 15 minutes: every
+    // 10-second window overflows, which used to add a strike each time.
+    for (let t = 0; t < 15 * 60_000; t += 50) consumeRiskRateLimit('socket-typing', subject, start + t);
+    expect(consumeRiskRateLimit('socket-typing', subject, start + 15 * 60_000 + 10_001).allowed).toBe(true);
+    expect(securityMonitor.activeBlock(subject, 'account', start + 15 * 60_000)).toBeNull();
+    securityMonitor.reset();
+  });
+
+  it('still blocks a caller who keeps ringing past the limit', async () => {
+    const { consumeRiskRateLimit } = await import('./risk-rate-limit');
+    const { securityMonitor } = await import('../../modules/security/security-monitor');
+    securityMonitor.reset();
+    const subject = 'user:ringer-0512';
+    const start = 1_800_100_000_000;
+    for (let minute = 0; minute < 5; minute += 1) {
+      for (let i = 0; i < 11; i += 1) consumeRiskRateLimit('socket-call-invite', subject, start + minute * 61_000 + i);
+    }
+    expect(securityMonitor.activeBlock(subject, 'account', start + 5 * 61_000)).not.toBeNull();
+    securityMonitor.reset();
+  });
+});
