@@ -390,7 +390,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     });
     if (!warned || !this.notificationsService) return;
     const notify = (userId: string, title: string, message: string) => this.notificationsService!.createNotification({ userId, title, message, type: 'ORDER_DEPARTURE_WARNING', referenceId: warned.order.id, referenceType: 'SERVICE_ORDER' }).catch(() => undefined);
-    void notify(warned.technicianId, 'Đã đến giờ hẹn', `Đơn #${warned.order.code} đã đến giờ hẹn mà bạn chưa bấm "Đang đến". Nếu sau ${cancelMinutes} phút bạn vẫn chưa xuất phát, đơn sẽ tự huỷ.`);
+    void notify(warned.technicianId, 'Đã đến giờ hẹn', `Đơn #${warned.order.code} đã đến giờ hẹn mà bạn chưa bấm "Bắt đầu di chuyển". Nếu sau ${cancelMinutes} phút bạn vẫn chưa xuất phát, đơn sẽ tự huỷ.`);
     if (warned.customerId) void notify(warned.customerId, 'Kỹ thuật viên chưa xuất phát', `Kỹ thuật viên của đơn #${warned.order.code} chưa xuất phát. Nếu sau ${cancelMinutes} phút vẫn chưa xuất phát, hệ thống sẽ huỷ đơn để bạn đặt lịch mới.`);
   }
 
@@ -724,8 +724,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
   private async presentHistoricalOrder(order: ServiceOrder, assignment: TechnicianAssignment | null): Promise<HistoricalOrderSummary> {
     const summary = historicalOrderSummary(order);
-    if (assignment?.unassignReason !== ONSITE_STOP_ACTION) return summary;
     const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
+    summary.serviceName = booking?.serviceNameSnapshot ?? null;
+    if (order.status === ServiceOrderStatus.CANCELLED) {
+      const cancellation = await this.cancellationRepo.findOne({ where: { serviceOrderId: order.id }, order: { createdAt: 'DESC' } });
+      const own = !!cancellation && cancellation.actorUserId === assignment?.technicianId;
+      if (cancellation?.reason === NO_DEPARTURE_CANCEL_REASON) { summary.cancelledBy = 'system'; summary.cancelReason = cancellation.reason; }
+      else if (cancellation?.actor === CancelActor.TECHNICIAN) { summary.cancelledBy = own ? 'technician' : null; summary.cancelReason = own ? cancellation.reason : null; }
+      else if (cancellation) summary.cancelledBy = cancellation.actor;
+    }
+    if (assignment?.unassignReason !== ONSITE_STOP_ACTION) return summary;
     const proof = booking && await verifiedOnsiteInterruption(this.dataSource.manager, order, booking);
     const stopped = !!proof?.workStopped && proof.assignment.id === assignment.id;
     return Object.assign(summary, { workStopped: stopped,
