@@ -3,6 +3,7 @@ import { ForbiddenException } from '@nestjs/common';
 import { PartRequestType, PartSource, Role, ServiceOrderStatus } from '../../shared/enums';
 import { PartCustody, PartCustodyEntry } from './entities/part-custody.entity';
 import { PartRequest } from './entities/part-request.entity';
+import { PartRequestItem } from './entities/part-request-item.entity';
 import { PartReturnRequest } from './entities/part-return-request.entity';
 import { PartReturnViolation } from './entities/part-return-violation.entity';
 import { WarehouseAllocation } from './entities/warehouse-allocation.entity';
@@ -104,6 +105,7 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
         if (entity === PartRequest) return partRequest;
         if (entity === WarehouseAllocation) return allocation;
         if (entity === Warehouse) return warehouse;
+        if (entity === PartRequestItem) return { id: 'item-1', partRequestId: 'req-1', partCatalogId: 'part-cat-1' };
         if (entity === PartCustody) {
           if (w.id && w.id !== custody.id) return null;
           if (w.partRequestItemId && w.partRequestItemId !== custody.partRequestItemId) return null;
@@ -215,7 +217,7 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
     };
   }
 
-  it('supports submit -> partial accept -> reject -> re-declare without modifying warehouse stock', async () => {
+  it('supports submit -> partial accept -> reject -> re-declare, putting only undamaged accepted parts back in stock', async () => {
     const h = setupHarness();
 
     // Custody starts with issued=5, used=1 => returnDue=4, outstanding=4.
@@ -284,8 +286,9 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
       rejectionReason: '1 tụ bị móp nặng do không bảo quản',
       reviewedByUserId: h.smActor.id,
     });
-    // CRITICAL RULE: Lightweight return does NOT touch warehouse stock!
-    expect(h.fulfillment.restockReturn).not.toHaveBeenCalled();
+    // The accepted (undamaged) quantity goes back on the warehouse shelf.
+    expect(h.fulfillment.restockReturn).toHaveBeenCalledTimes(1);
+    expect(h.fulfillment.restockReturn.mock.calls[0][3]).toMatchObject({ quantity: 2 });
     // Rejected 1 + undeclared 1 => still owes 2!
     expect(h.custody.state.outstandingQty).toBe(2);
 
@@ -301,6 +304,7 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
     );
     expect(rejected2).toMatchObject({ status: 'REJECTED', acceptedQty: 0, rejectedQty: 2 });
     expect(h.custody.state.outstandingQty).toBe(2);
+    expect(h.fulfillment.restockReturn).toHaveBeenCalledTimes(1);
 
     // Tech re-declares 2 again (not locked out by earlier rejection) and SM accepts 2 -> settled!
     const sub3 = await h.returnRequestsService.submitReturnRequest(
@@ -314,7 +318,23 @@ describe('Lightweight Part Return, Violations & External Compensation', () => {
     );
     expect(accepted3).toMatchObject({ status: 'ACCEPTED', acceptedQty: 2, rejectedQty: 0 });
     expect(h.custody.state.outstandingQty).toBe(0);
+    expect(h.fulfillment.restockReturn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not restock a damaged part and counts a waiting request as declared and unavailable', async () => {
+    const h = setupHarness();
+    const sub = await h.returnRequestsService.submitReturnRequest(
+      { partRequestId: 'req-1', partRequestItemId: 'item-1', quantity: 4, idempotencyKey: 'submit-return-0010' },
+      h.techActor,
+    );
+    // 4 are waiting for the manager, nothing is left to declare.
+    await expect(h.returnRequestsService.submitReturnRequest(
+      { partRequestId: 'req-1', partRequestItemId: 'item-1', quantity: 1, idempotencyKey: 'submit-return-0011' },
+      h.techActor,
+    )).rejects.toMatchObject({ status: 409 });
+    await h.returnRequestsService.reviewReturnRequest(sub.id, { acceptedQty: 4, condition: 'DAMAGED' }, h.smActor);
     expect(h.fulfillment.restockReturn).not.toHaveBeenCalled();
+    expect(h.custody.state.outstandingQty).toBe(0);
   });
 
   it('records external compensation cleanly, resolves linked open violation without auto wallet debit, and enforces withdrawal lock while restricted', async () => {

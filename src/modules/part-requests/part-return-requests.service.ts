@@ -20,6 +20,7 @@ import {
 } from './dto/part-return.dto';
 import { PartCustody } from './entities/part-custody.entity';
 import { PartRequest } from './entities/part-request.entity';
+import { PartRequestItem } from './entities/part-request-item.entity';
 import { PartReturnRequest, PartReturnRequestStatus } from './entities/part-return-request.entity';
 import { WarehouseAllocation } from './entities/warehouse-allocation.entity';
 import { lockCustodyTechnician } from './part-custody.policy';
@@ -94,7 +95,9 @@ export class PartReturnRequestsService {
         [custody.id],
       ) as Array<{ qty: number | string }>;
       const pendingQty = Number(pendingRows[0]?.qty ?? 0);
-      const available = Math.max(0, custody.state.outstandingQty - pendingQty);
+      // Declarations written straight into the ledger (before every declaration became a request) still wait for the manager too.
+      const ledgerWaiting = Math.max(0, custody.state.declarations.reduce((sum, d) => sum + d.quantity, 0) - custody.state.managerAcceptedQty);
+      const available = Math.max(0, custody.state.outstandingQty - pendingQty - ledgerWaiting);
       if (dto.quantity > available) {
         throw new ConflictException(
           `Số lượng khai báo (${dto.quantity}) vượt quá số lượng khả dụng còn lại (${available}).`,
@@ -247,9 +250,9 @@ export class PartReturnRequestsService {
             ? 'ACCEPTED'
             : 'PARTIALLY_ACCEPTED';
 
-      // IMPORTANT (Lightweight Part Return rule):
-      // Update custody return history WITHOUT updating warehouse stock (no restockReturn call).
+      // The accepted quantity goes into the custody ledger and, for undamaged parts, back into the warehouse stock.
       // Any rejectedQty remains inside custody.state.outstandingQty as technician responsibility.
+      let stockUpdated = false;
       if (dto.acceptedQty > 0) {
         if (dto.acceptedQty > custody.state.outstandingQty) {
           throw new ConflictException(
@@ -281,7 +284,7 @@ export class PartReturnRequestsService {
         }
 
         const ledgerCondition = nextCondition === 'DAMAGED' ? 'DAMAGED' : 'GOOD';
-        await this.custody.executeWithManager(
+        const accepted = await this.custody.executeWithManager(
           manager,
           custody.partRequestItemId,
           {
@@ -298,6 +301,15 @@ export class PartReturnRequestsService {
           actor,
           order,
         );
+        // Received parts go back on the warehouse shelf (W2); a damaged unit is not sellable stock.
+        if (ledgerCondition !== 'DAMAGED' && !accepted.replayed) {
+          const item = await manager.findOne(PartRequestItem, { where: { id: custody.partRequestItemId, partRequestId: custody.partRequestId } });
+          if (!item) throw new NotFoundException('Không tìm thấy dòng linh kiện của yêu cầu.');
+          await this.warehouseFulfillment?.restockReturn(manager, custody.partRequestId, item, {
+            quantity: dto.acceptedQty, expectedVersion: accepted.row.state.version, idempotencyKey: `rr-rstk:${returnReq.id}`,
+          }, actor);
+          stockUpdated = true;
+        }
       }
 
       const now = new Date();
@@ -329,7 +341,7 @@ export class PartReturnRequestsService {
             rejectionReason: saved.rejectionReason,
             evidenceUrls: saved.evidenceUrls,
             warehouseId: saved.warehouseId,
-            stockUpdated: false,
+            stockUpdated,
           },
         });
       }
