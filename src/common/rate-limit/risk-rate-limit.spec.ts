@@ -188,3 +188,74 @@ describe('P0-1A risk rate limits', () => {
     }
   });
 });
+
+describe('socket refusals and temporary blocks (05/12/2026)', () => {
+  it('never blocks a fast typist: typing refusals are dropped without a strike', async () => {
+    const { consumeRiskRateLimit } = await import('./risk-rate-limit');
+    const { securityMonitor } = await import('../../modules/security/security-monitor');
+    securityMonitor.reset();
+    const subject = 'user:typist-0512';
+    const start = 1_800_000_000_000;
+    // One keystroke event every 50 ms (a held Backspace) for 15 minutes: every
+    // 10-second window overflows, which used to add a strike each time.
+    for (let t = 0; t < 15 * 60_000; t += 50) consumeRiskRateLimit('socket-typing', subject, start + t);
+    expect(consumeRiskRateLimit('socket-typing', subject, start + 15 * 60_000 + 10_001).allowed).toBe(true);
+    expect(securityMonitor.activeBlock(subject, 'account', start + 15 * 60_000)).toBeNull();
+    securityMonitor.reset();
+  });
+
+  it('still blocks a caller who keeps ringing past the limit', async () => {
+    const { consumeRiskRateLimit } = await import('./risk-rate-limit');
+    const { securityMonitor } = await import('../../modules/security/security-monitor');
+    securityMonitor.reset();
+    const subject = 'user:ringer-0512';
+    const start = 1_800_100_000_000;
+    for (let minute = 0; minute < 5; minute += 1) {
+      for (let i = 0; i < 11; i += 1) consumeRiskRateLimit('socket-call-invite', subject, start + minute * 61_000 + i);
+    }
+    expect(securityMonitor.activeBlock(subject, 'account', start + 5 * 61_000)).not.toBeNull();
+    securityMonitor.reset();
+  });
+});
+
+describe('RiskRateLimitGuard refusals and temporary blocks (PO 05/12/2026)', () => {
+  const refuse = async (bucket: string, user: string) => {
+    const { RiskRateLimitGuard } = await import('./risk-rate-limit');
+    const handler = () => undefined;
+    Reflect.defineMetadata(RISK_LIMIT_METADATA, bucket, handler);
+    const request: Record<string, unknown> = { user: { id: user }, ip: '1.1.1.1' };
+    const ctx = { getHandler: () => handler, switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ setHeader: () => undefined }) }) };
+    const guard = new RiskRateLimitGuard();
+    for (let i = 0; i < 200; i++) {
+      try { guard.canActivate(ctx as never); } catch { return request; }
+    }
+    throw new Error('never refused');
+  };
+
+  it('an hourly allowance (videos) is refused without a strike', async () => {
+    expect((await refuse('media-video-upload', 'u-video-0512')).securityNoStrike).toBe(true);
+  });
+
+  it('a per-minute burst (messages) still counts', async () => {
+    expect((await refuse('message-write', 'u-msg-0512')).securityNoStrike).toBeUndefined();
+  });
+});
+
+describe('writes the apps send on their own count like reads (PO 05/12/2026)', () => {
+  it('location pings and read receipts are in the read class, so they never lead to a block', async () => {
+    const { RATE_CLASS_KEY } = await import('./rate-class.decorator');
+    const { ServiceOrdersController } = await import('../../modules/service-orders/service-orders.controller');
+    const { WarrantyClaimsTechnicianController } = await import('../../modules/service-orders/warranty-claims-technician.controller');
+    const { TechniciansController } = await import('../../modules/technicians/technicians.controller');
+    const { NotificationsController } = await import('../../modules/notifications/notifications.controller');
+    const handlers: Function[] = [
+      ServiceOrdersController.prototype.updateLocation,
+      WarrantyClaimsTechnicianController.prototype.updateLocation,
+      TechniciansController.prototype.reportLocation,
+      ConversationsController.prototype.markRead,
+      NotificationsController.prototype.markAsRead,
+      NotificationsController.prototype.markAllAsRead,
+    ];
+    for (const handler of handlers) expect(Reflect.getMetadata(RATE_CLASS_KEY, handler), handler.name).toBe('read');
+  });
+});

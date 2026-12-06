@@ -47,6 +47,7 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 class QueryMyWarrantyClaimsDto {
   @IsOptional()
@@ -124,6 +125,8 @@ export class WarrantyClaimsTechnicianController {
     return { data: await this.proof.depart(claimId, req.user) };
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Patch(':claimId/location')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Technician: update live GPS coordinates while en route to warranty visit' })

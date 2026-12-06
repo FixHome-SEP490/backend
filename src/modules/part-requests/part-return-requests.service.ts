@@ -392,7 +392,7 @@ export class PartReturnRequestsService {
     if (query.search?.trim()) {
       params.push(`%${query.search.trim().toLowerCase()}%`);
       conditions.push(
-        `(LOWER(r.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone, '')) LIKE $${params.length} OR LOWER(r.part_request_id::text) LIKE $${params.length})`,
+        `(LOWER(r.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone_number, '')) LIKE $${params.length} OR LOWER(r.part_request_id::text) LIKE $${params.length})`,
       );
     }
 
@@ -431,7 +431,7 @@ export class PartReturnRequestsService {
                 (c.state->>'version')::int AS "custodyVersion",
                 c.return_due_at AS "returnDueAt",
                 w.name AS "warehouseName",
-                tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+                tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
                 rev.full_name AS "reviewedByName"
          ${baseFrom}
          WHERE ${whereClause}
@@ -486,7 +486,7 @@ export class PartReturnRequestsService {
               (c.state->>'version')::int AS "custodyVersion",
               c.return_due_at AS "returnDueAt",
               w.name AS "warehouseName",
-              tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+              tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
               rev.full_name AS "reviewedByName"
        FROM part_return_requests r
        JOIN part_custodies c ON c.id = r.custody_id

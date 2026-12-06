@@ -1,3 +1,4 @@
+import { SkipGlobalLimit } from '../../common/rate-limit/rate-class.decorator';
 // src/modules/messaging/messaging.controller.ts
 import {
   Body,
@@ -37,6 +38,7 @@ import {
   SendAttachmentDto,
   SendMessageDto,
 } from './messaging.dto';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 type RequestUser = { user: { id: string; role: string } };
 
@@ -142,6 +144,8 @@ export class ConversationsController {
     return { data: message };
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Post(':id/read')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('message:read_thread')
@@ -212,6 +216,7 @@ export class MessagesController {
     return { data: message };
   }
 
+  @SkipGlobalLimit()
   @Get('attachment/stream/:token')
   @ApiOperation({ summary: 'Stream a chat video through its viewing link (byte ranges supported; the link is the authorization)' })
   async streamAttachment(@Param('token') token: string, @Req() request: Request, @Res() response: Response): Promise<void> {
@@ -220,6 +225,7 @@ export class MessagesController {
     sendVideoStream(request, response, stream);
   }
 
+  @SkipGlobalLimit()
   @Get('attachment/stream/:token/poster')
   @ApiOperation({ summary: 'The poster still of a chat video, once ready (404 until then)' })
   async streamAttachmentPoster(@Param('token') token: string, @Req() request: Request, @Res() response: Response): Promise<void> {
@@ -228,6 +234,7 @@ export class MessagesController {
     sendVideoStream(request, response, stream);
   }
 
+  @SkipGlobalLimit()
   @Get(':id/attachment/stream')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('message:read_thread')

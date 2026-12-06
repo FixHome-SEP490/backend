@@ -1,3 +1,4 @@
+import { SkipGlobalLimit } from '../../common/rate-limit/rate-class.decorator';
 // src/modules/ai-diagnosis/ai-diagnosis.controller.ts
 import {
   Body,
@@ -14,6 +15,7 @@ import { AiDiagnosisService } from './ai-diagnosis.service';
 import { AiFeedbackDto, AnalyzeDto, AskDto } from './dto/ai-contract.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AiDiagnosisBookingAuthGuard } from './ai-diagnosis-booking-auth.guard';
+import { AiQuota } from '../security/ai-quota.guard';
 import { AiThrottlerGuard, AI_ANALYZE_PER_MINUTE, AI_ASK_PER_MINUTE } from './ai-throttler.guard';
 import { Throttle } from '@nestjs/throttler';
 
@@ -37,6 +39,7 @@ export class AiDiagnosisController {
   constructor(private readonly aiDiagnosisService: AiDiagnosisService) {}
 
   @Post('ai/diagnoses')
+  @AiQuota('analyze')
   @UseGuards(AiDiagnosisBookingAuthGuard, AiThrottlerGuard)
   @Throttle({ default: { limit: AI_ANALYZE_PER_MINUTE, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
@@ -55,6 +58,7 @@ export class AiDiagnosisController {
   }
 
   @Post('ai/chat/ask')
+  @AiQuota('ask')
   @UseGuards(AiDiagnosisBookingAuthGuard, AiThrottlerGuard)
   @Throttle({ default: { limit: AI_ASK_PER_MINUTE, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
@@ -88,6 +92,7 @@ export class AiDiagnosisController {
     return this.aiDiagnosisService.getAcknowledgements();
   }
 
+  @SkipGlobalLimit()
   @Get('ai/health')
   @ApiOperation({
     summary: 'Whether the AI Service is reachable and both models are attached',
@@ -114,6 +119,7 @@ export class AiDiagnosisController {
    * Older path kept alive because it is already in use elsewhere. Same handler.
    */
   @Post('ai-diagnosis/analyze')
+  @AiQuota('analyze')
   @UseGuards(AiDiagnosisBookingAuthGuard, AiThrottlerGuard)
   @Throttle({ default: { limit: AI_ANALYZE_PER_MINUTE, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)

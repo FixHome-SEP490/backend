@@ -1,3 +1,4 @@
+import { SkipGlobalLimit } from '../../common/rate-limit/rate-class.decorator';
 // src/modules/auth/auth.controller.ts
 import {
   Body,
@@ -7,10 +8,15 @@ import {
   HttpStatus,
   Post,
   Query,
+  Req,
   Res,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
+import { CaptchaService } from '../security/captcha.service';
+import { CAPTCHA_AFTER, loginAttempts } from '../security/login-attempts';
+import { securityMonitor } from '../security/security-monitor';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -52,6 +58,7 @@ export class AuthController {
     private readonly authService: AuthService,
     private readonly googleIdentity: GoogleIdentityService,
     private readonly googleRedirect: GoogleRedirectService,
+    private readonly captcha: CaptchaService,
   ) {}
 
   @Get('availability')
@@ -87,8 +94,12 @@ export class AuthController {
     status: HttpStatus.CONFLICT,
     description: 'Email or phone number already registered',
   })
-  async register(@Body() dto: RegisterDto): Promise<RegisterResponseDto> {
-    return this.authService.register(dto);
+  async register(@Body() dto: RegisterDto, @Req() req: Request): Promise<RegisterResponseDto> {
+    await this.captcha.verify(dto.captchaToken, req);
+    const result = await this.authService.register(dto);
+    securityMonitor.count('register');
+    securityMonitor.event('register', `ip:${req.ip ?? 'unknown'}`);
+    return result;
   }
 
   @Post('verify-register-otp')
@@ -151,7 +162,12 @@ export class AuthController {
     status: HttpStatus.BAD_REQUEST,
     description: 'Cooldown active',
   })
-  async forgotPassword(@Body() dto: ForgotPasswordDto) {
+  async forgotPassword(@Body() dto: ForgotPasswordDto, @Req() req: Request) {
+    const ip = req.ip ?? 'unknown';
+    loginAttempts.assertAllowed('forgot', dto.email, ip);
+    await this.captcha.verify(dto.captchaToken, req);
+    // Every request counts: asking for codes over and over is the abuse here.
+    loginAttempts.failed('forgot', dto.email, ip);
     return this.authService.forgotPassword(dto);
   }
 
@@ -168,13 +184,24 @@ export class AuthController {
     status: HttpStatus.BAD_REQUEST,
     description: 'Invalid or expired OTP',
   })
-  async resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  async resetPassword(@Body() dto: ResetPasswordDto, @Req() req: Request) {
+    const ip = req.ip ?? 'unknown';
+    loginAttempts.assertAllowed('reset', dto.email, ip);
+    try {
+      const result = await this.authService.resetPassword(dto);
+      loginAttempts.succeeded('reset', dto.email, ip);
+      return result;
+    } catch (error) {
+      loginAttempts.failed('reset', dto.email, ip);
+      throw error;
+    }
   }
 
   @Post('login')
   @UseGuards(ThrottlerGuard)
-  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  // Per address, so a room on one wifi can sign in together (PO 05/12/2026). Guessing
+  // one account's password is stopped by the per-account lock (login-attempts.ts).
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with email/phone and password' })
   @ApiResponse({
@@ -190,8 +217,22 @@ export class AuthController {
     status: HttpStatus.FORBIDDEN,
     description: 'Account is locked, suspended, or pending verification',
   })
-  async login(@Body() dto: LoginDto): Promise<AuthResponseDto> {
-    return this.authService.login(dto);
+  async login(@Body() dto: LoginDto, @Req() req: Request): Promise<AuthResponseDto> {
+    const ip = req.ip ?? 'unknown';
+    const identifier = (dto.identifier ?? dto.email ?? '').trim();
+    loginAttempts.assertAllowed('login', identifier, ip);
+    // The web asks for a captcha once this address has typed a wrong password a few times.
+    if (this.captcha.applies(req) && loginAttempts.recentFailures('login', identifier, ip) >= CAPTCHA_AFTER) {
+      await this.captcha.verify(dto.captchaToken, req);
+    }
+    try {
+      const result = await this.authService.login(dto);
+      loginAttempts.succeeded('login', identifier, ip);
+      return result;
+    } catch (error) {
+      if (error instanceof UnauthorizedException) loginAttempts.failed('login', identifier, ip);
+      throw error;
+    }
   }
 
   // ─────────────────────────────── Đăng nhập Google ───────────────────────────
@@ -264,6 +305,7 @@ export class AuthController {
     res.redirect(this.googleIdentity.buildAuthorizationUrl(state));
   }
 
+  @SkipGlobalLimit()
   @Get('google/callback')
   @ApiOperation({
     summary: 'Nhận kết quả từ Google rồi đưa người dùng về lại ứng dụng',

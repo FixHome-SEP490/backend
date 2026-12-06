@@ -8,6 +8,7 @@ import {
   SetMetadata,
   UseGuards,
 } from '@nestjs/common';
+import { securityMonitor } from '../../modules/security/security-monitor';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -82,13 +83,25 @@ class InMemoryRiskRateLimiter {
 
 const sharedLimiter = new InMemoryRiskRateLimiter();
 
+/**
+ * Socket limits whose refusal counts as a strike towards a temporary block.
+ * Typing is left out: the web sends one event per keystroke, so a fast typist
+ * or a held Backspace reaches that limit, and the extra events are only dropped.
+ */
+export const SOCKET_STRIKE_BUCKETS: ReadonlySet<RiskRateLimitBucket> = new Set<RiskRateLimitBucket>([
+  'socket-call-invite',
+]);
+
 /** Shared by the HTTP guard and authenticated Socket.IO event handlers. */
 export function consumeRiskRateLimit(
   bucket: RiskRateLimitBucket,
   subject: string,
   now = Date.now(),
 ): Decision {
-  return sharedLimiter.consume(bucket, subject, now);
+  const decision = sharedLimiter.consume(bucket, subject, now);
+  // HTTP refusals are counted by the exception filter; socket events never reach it.
+  if (!decision.allowed && SOCKET_STRIKE_BUCKETS.has(bucket)) securityMonitor.strike(subject, `socket ${bucket}`, {}, now);
+  return decision;
 }
 
 @Injectable()
@@ -117,6 +130,9 @@ export class RiskRateLimitGuard implements CanActivate {
 
     if (!decision.allowed) {
       response?.setHeader?.('Retry-After', String(decision.retryAfterSeconds));
+      // Allowances over ten minutes or an hour (videos, consultations, new bookings) are
+      // reached by steady work, not by a burst, so they never count towards a temporary block.
+      if (RISK_RATE_LIMITS[bucket].windowMs > MINUTE_MS) (request as { securityNoStrike?: boolean }).securityNoStrike = true;
       throw new HttpException(
         'Too many requests. Please try again later.',
         HttpStatus.TOO_MANY_REQUESTS,

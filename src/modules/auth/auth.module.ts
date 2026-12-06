@@ -16,6 +16,7 @@ import { UsersModule } from '../users/users.module';
 import { MailModule } from '../mail/mail.module';
 import { SmsModule } from '../sms/sms.module';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { CaptchaService } from '../security/captcha.service';
 
 @Module({
   imports: [
@@ -41,6 +42,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
     JwtStrategy,
     GoogleIdentityService,
     GoogleRedirectService,
+    CaptchaService,
   ],
   exports: [AuthService, JwtModule, TypeOrmModule],
 })

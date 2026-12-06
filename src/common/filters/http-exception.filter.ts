@@ -10,6 +10,9 @@ import {
 import { Request, Response } from 'express';
 import { QueryFailedError } from 'typeorm';
 import { logPath } from '../../shared/utils/log-path';
+import { recordRefusal } from '../../modules/security/refusals';
+
+export const THROTTLED_MESSAGE = 'Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút.';
 
 /**
  * Lỗi do middleware của Express ném ra trước khi request chạm tới Nest.
@@ -101,6 +104,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
       if (code === 'INTERNAL_SERVER_ERROR') {
         code = this.getErrorCodeFromStatus(status);
       }
+      // The per-route throttles (sign-in, OTP, AI, vouchers, uploads) answer in English;
+      // the apps may show the message as it is, so say it the way users read it. Refusals
+      // with their own code (RATE_LIMITED, LOGIN_LOCKED, AI_DAILY_QUOTA...) keep their text.
+      if (status === HttpStatus.TOO_MANY_REQUESTS && code === 'TOO_MANY_REQUESTS' && /^[\x20-\x7E]*$/.test(message)) {
+        message = THROTTLED_MESSAGE;
+      }
     } else if (
       exception instanceof QueryFailedError &&
       (exception.driverError as { code?: string }).code === '23505'
@@ -134,6 +143,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
         `Request warning: ${request.method} ${logPath(request.path || request.url.split('?')[0])} (${status}) - ${message}`,
       );
     }
+
+    recordRefusal(request, status, code, message, exception);
 
     response.status(status).json({
       success: false,

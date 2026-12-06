@@ -1,3 +1,4 @@
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 import {
   Body,
   Controller,
@@ -71,6 +72,7 @@ export class WarrantyClaimsManagerController {
     return { data: await this.service.technicianStats(query.windowDays) };
   }
 
+  @RateClassOf('heavy')
   @Get('eligible-technicians')
   @ApiOperation({ summary: 'Manager: active technicians a claim can be assigned to' })
   async eligibleTechnicians() {
