@@ -72,6 +72,8 @@ export const ErrorCodes = {
   CASH_SETTLEMENT_MISMATCH: 'CASH_SETTLEMENT_MISMATCH',
   VALIDATION_FAILED: 'VALIDATION_FAILED',
   CONFLICT: 'CONFLICT',
+  /** The order still holds a voucher reservation, so a payment without that voucher is refused until it is released or expires. */
+  VOUCHER_HOLD_ACTIVE: 'VOUCHER_HOLD_ACTIVE',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_SERVER_ERROR: 'INTERNAL_SERVER_ERROR',
 } as const;
@@ -116,6 +118,7 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.VIDEO_TOO_LONG]: 422,
   [ErrorCodes.VALIDATION_FAILED]: 422,
   [ErrorCodes.CONFLICT]: 409,
+  [ErrorCodes.VOUCHER_HOLD_ACTIVE]: 409,
   [ErrorCodes.NOT_FOUND]: 404,
   [ErrorCodes.INTERNAL_SERVER_ERROR]: 500,
 };

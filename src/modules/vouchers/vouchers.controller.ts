@@ -154,6 +154,16 @@ export class VouchersController {
     return this.vouchers.checkoutPreview(actor, claimId, scopeId);
   }
 
+  @Get('checkout/:scopeId/hold')
+  @Roles(Role.CUSTOMER)
+  @ApiOperation({ summary: 'Voucher đang được giữ cho hóa đơn này (kèm giá xem trước), hoặc null' })
+  hold(
+    @CurrentUser() actor: VoucherActor,
+    @Param('scopeId', new ParseUUIDPipe({ version: '4' })) scopeId: string,
+  ) {
+    return this.vouchers.getHold(actor, scopeId);
+  }
+
   @Post('claim')
   @Roles(Role.CUSTOMER)
   @UseGuards(ThrottlerGuard)

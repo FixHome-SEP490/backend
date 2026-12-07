@@ -15,6 +15,8 @@ import { createHash } from 'node:crypto';
 import { isUUID, validateSync } from 'class-validator';
 import { DataSource, EntityManager, In, JsonContains } from 'typeorm';
 import { AccountStatus, Role } from '../../shared/enums';
+import { BusinessException } from '../../common/exceptions/business.exception';
+import { ErrorCodes } from '../../shared/constants';
 import { User } from '../users/entities/user.entity';
 import { startBackgroundJob } from '../../common/background-job';
 import { REPAIR_FAILURE_ACTION } from '../service-orders/repair-failure-incident';
@@ -509,14 +511,10 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       const usedScope = await manager.find(VoucherReservation, {
         where: { scopeId: dto.scopeId },
       });
-      if (
-        usedScope.some(
-          (item) =>
-            item.state === ReservationState.RESERVED ||
-            item.state === ReservationState.REDEEMED,
-        )
-      )
-        this.conflict();
+      if (usedScope.some((item) => item.state === ReservationState.RESERVED))
+        throw new BusinessException(ErrorCodes.VOUCHER_HOLD_ACTIVE, 'Đơn này đang giữ một voucher khác. Hãy bỏ voucher đó trước khi chọn voucher mới.');
+      if (usedScope.some((item) => item.state === ReservationState.REDEEMED))
+        throw new ConflictException('Đơn này đã dùng một voucher.');
       const held = await manager.count(VoucherReservation, {
         where: { campaignId: campaign.id, state: ReservationState.RESERVED },
       });
@@ -554,7 +552,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Read-only pricing preview. It is deliberately not a reservable payment quote. */
-  async checkoutPreview(actor: VoucherActor, claimId: string, scopeId: string) {
+  async checkoutPreview(actor: VoucherActor, claimId: string, scopeId: string, opts: { ownHold?: boolean } = {}) {
     this.role(actor, Role.CUSTOMER);
     this.uuid(claimId);
     this.uuid(scopeId);
@@ -576,7 +574,8 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       const held = await manager.count(VoucherReservation, {
         where: { campaignId: campaign.id, state: ReservationState.RESERVED },
       });
-      if (campaign.redeemed + held >= campaign.quota)
+      // The hold being read back is not a competing one.
+      if (campaign.redeemed + held - (opts.ownHold ? 1 : 0) >= campaign.quota)
         throw new ConflictException('Ưu đãi đã hết lượt áp dụng.');
       const facts = await loadVoucherPreviewInvoices(manager, actor.id, scopeId);
       const policy = claim.policySnapshot;
@@ -732,6 +731,37 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       return reservation;
     };
     return existingManager ? work(existingManager) : this.transaction(work);
+  }
+
+  /**
+   * Expires the order's RESERVED hold when its 15 minutes are over and no payment is in flight (same proof as the sweep).
+   * Runs inside the caller's transaction and locks only the reservation row, so it can follow the invoice lock a payment already holds.
+   */
+  async expireOverdueForScope(manager: EntityManager, scopeId: string): Promise<void> {
+    const reservation = await manager.findOne(VoucherReservation, {
+      where: { scopeId, state: ReservationState.RESERVED },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!reservation || +reservation.expiresAt > +(await this.now(manager))) return;
+    if ((await this.evidence.canRelease(manager, reservation.id)) !== true) return;
+    reservation.state = ReservationState.EXPIRED;
+    await manager.save(VoucherReservation, reservation);
+    await this.audit(manager, null, 'EXPIRE', reservation.id, {});
+  }
+
+  /** The customer's live hold on a checkout with its priced preview, or null. Lets an app that lost its copy pick the hold up again. */
+  async getHold(actor: VoucherActor, scopeId: string) {
+    this.role(actor, Role.CUSTOMER);
+    this.uuid(scopeId);
+    const hold = await this.transaction(async (manager) => {
+      await this.expireOverdueForScope(manager, scopeId);
+      return manager.findOne(VoucherReservation, {
+        where: { scopeId, customerId: actor.id, state: ReservationState.RESERVED },
+      });
+    });
+    if (!hold) return null;
+    const preview = await this.checkoutPreview(actor, hold.claimId, scopeId, { ownHold: true });
+    return { reservation: customerReservation(hold), preview };
   }
 
   /** Internal sweep entry point; not a background job until registration is approved. */

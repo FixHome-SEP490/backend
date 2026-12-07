@@ -940,6 +940,24 @@ describe('standalone voucher lifecycle (no database concurrency claim)', () => {
       service.apply(customer, { claimId: claim.id, scopeId: randomUUID(), attemptId: randomUUID() }),
     ).rejects.toThrow();
   });
+  it('expires an overdue hold on demand, never a live one or one with a payment possibly in flight', async () => {
+    const { reservation } = await reserve();
+    const state = () => store.rows(VoucherReservation).find((row) => row.id === reservation.id)!.state;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('RESERVED');
+    vi.setSystemTime(new Date(Date.now() + APPLY_TTL_MS + 1000));
+    releasable = false;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('RESERVED');
+    releasable = true;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('EXPIRED');
+  });
+  it('reads back no hold once it is overdue, so an app that lost its copy is not stuck', async () => {
+    await reserve();
+    vi.setSystemTime(new Date(Date.now() + APPLY_TTL_MS + 1000));
+    await expect(service.getHold(customer, facts.scopeId)).resolves.toBeNull();
+  });
   it('fails closed for service scope mismatch and malformed checkout facts', async () => {
     const campaign = await createPublished(admin, {
       ...policy(),

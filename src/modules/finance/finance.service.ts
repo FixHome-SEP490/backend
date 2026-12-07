@@ -148,11 +148,13 @@ export class FinanceService {
   }
   /** Caller holds the scope's invoice locks, shared with Apply/checkout. */
   private async assertLegacyCollectionAllowed(manager: EntityManager, scopeId: string): Promise<void> {
+    // A hold past its 15 minutes (and with no payment in flight) must not block the order; nothing else releases it.
+    await this.vouchersService?.expireOverdueForScope(manager, scopeId);
     const held = await manager.findOne(VoucherReservation, {
       where: { scopeId, state: ReservationState.RESERVED },
     });
     if (held) {
-      throw new BusinessException(ErrorCodes.CONFLICT,
+      throw new BusinessException(ErrorCodes.VOUCHER_HOLD_ACTIVE,
         'Đơn đang áp dụng ưu đãi. Vui lòng tiếp tục thanh toán ưu đãi hoặc hủy áp dụng trước.');
     }
   }
