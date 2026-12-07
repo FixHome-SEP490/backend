@@ -153,7 +153,7 @@ function makeTransactionFixture(seeds: UploadSeed[] = []) {
     audit as never,
     dataSource as never,
     new PrivateBookingPhotoClaimService(),
-    {} as never,
+    { getInt: async (_k: string, d: number) => d } as never,
   );
   return { service, manager, dataSource, bookingRepository, mediaRepository, committed };
 }

@@ -51,6 +51,7 @@ describe('customer evening session contract', () => {
       serviceRepo: { findOneBy: async () => ({ id: 'service', code: 'LEGACY_REPAIR', name: 'Synthetic', isActive: true, pricingMode: 'inspection_required' }) },
       addressRepo: { findOneBy: async () => ({ userId: 'c', line1: 'Synthetic', lat: 10, lng: 106 }) },
       auditLogService: { log: async () => undefined },
+      configService: { getInt: async (_k: string, d: number) => d },
     });
     const result = await service.rebook('old', { id: 'c', role: 'customer' }, { mode: 'scheduled', date: '2030-10-15', slot: 'evening' } as RebookDto);
     const response = toBookingResponse(result.booking);

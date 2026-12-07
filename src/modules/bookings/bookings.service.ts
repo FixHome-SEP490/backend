@@ -197,6 +197,9 @@ export class BookingsService {
     // Check suspension
     const user = await this.userRepo.findOneBy({ id: customer.id });
     if (!user) throw new NotFoundException('User not found');
+    if (!user.isPhoneVerified && (await this.configService.getInt('auth.require_phone_verified', 0)) === 1) {
+      throw new BusinessException(ErrorCodes.PHONE_NOT_VERIFIED, 'Vui lòng xác thực số điện thoại trong mục Bảo mật trước khi đặt lịch');
+    }
     if (user.bookingSuspendedUntil && user.bookingSuspendedUntil > new Date()) {
       throw new BusinessException(
         ErrorCodes.BOOKING_SUSPENDED,

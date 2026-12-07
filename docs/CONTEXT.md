@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-06 21:20 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-07 13:38 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -472,7 +472,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 
-- OTP qua SMS (25/11/2026, Twilio Verify): đăng ký chọn `verifyChannel` EMAIL hoặc SMS; `POST /auth/verify-register-otp` và `/auth/resend-register-otp` nhận `channel`; đường SMS không ghi `otp_verifications` (mã nằm ở Twilio), kích hoạt tài khoản và đặt `users.is_phone_verified`. Xác thực trong profile: `POST /auth/verify-email/send|confirm`, `POST /auth/verify-phone/send|confirm` (JWT). Migration `1794912000000-UserPhoneVerified` thêm cột `is_phone_verified`, CHƯA CHẠY. Tài khoản Twilio trial chỉ gửi được tới số đã verify tester; gửi SMS thật tới số bất kỳ CHƯA KIỂM CHỨNG. Đổi số điện thoại ở `PATCH /me` đặt lại `is_phone_verified=false`.
+- OTP qua SMS (25/11/2026, Twilio Verify): đăng ký chọn `verifyChannel` EMAIL hoặc SMS; `POST /auth/verify-register-otp` và `/auth/resend-register-otp` nhận `channel`; đường SMS không ghi `otp_verifications` (mã nằm ở Twilio), kích hoạt tài khoản và đặt `users.is_phone_verified`. Xác thực trong profile: `POST /auth/verify-email/send|confirm`, `POST /auth/verify-phone/send|confirm` (JWT). Migration `1794912000000-UserPhoneVerified` thêm cột `is_phone_verified` (đã chạy). Tài khoản Twilio trial chỉ gửi được tới số đã verify tester; gửi SMS thật tới số bất kỳ CHƯA KIỂM CHỨNG. Đổi số điện thoại ở `PATCH /me` đặt lại `is_phone_verified=false`. Khoá `system_configs` `auth.require_phone_verified` (int 1/0, mặc định 1, admin sửa được, cache 60 giây): khi bật, khách chưa xác thực SĐT bị `POST /bookings` từ chối (403 `PHONE_NOT_VERIFIED`, mọi đường tạo booking đều qua `BookingsService.create`) và thợ chưa xác thực không nhận được lời mời (`InvitationsService.respond` ACCEPT, kể cả tự nhận việc). Migration `1795700000000-RequirePhoneVerified` thêm khoá và đặt `is_phone_verified=true` cho mọi tài khoản đã có SĐT, đã chạy trên DB dev ngày 07/12/2026.
 - Bằng chứng kỹ năng có cấu trúc (PO 23/11/2026, giai đoạn 1 backend): migration `1794825600000-SkillEvidenceMetadata` thêm 9 cột nullable vào `verification_documents` (loại, nhóm, cơ quan cấp, số hiệu, ngày cấp/hết hạn, số năm khai, trạng thái và ghi chú duyệt) cùng CHECK nhất quán; Đã chạy trên Supabase dùng chung lúc 22:25 ngày 23/11/2026 (9 cột, 8 CHECK, 356 dòng cũ giữ NULL). Chưa có luồng duyệt từng bằng chứng, gợi ý cấp độ hay quyền SM duyệt hồ sơ cuối (giai đoạn 2). `level` vẫn chưa chi phối giá hay phân việc.
 - Duyệt khuôn mặt check-in: ngưỡng 80/60 chọn theo thảo luận, chưa đối chiếu điểm của người thật (cả 143 ảnh `checkin_face` hiện có đều chưa có điểm). Bật `FACE_CHECKIN_REVIEW_ENABLED` chỉ sau khi mobile có màn chờ duyệt. Thông báo chỉ trong ứng dụng, chưa có push ngoài app; quản lý không xử lý kịp thì thợ chờ tại nhà khách.
 - W3 auditfix 0016: blocker whitelist đã sửa và gate unit/PostgreSQL 66 PASS; Lead đã review source và chuẩn bị PR; còn GitHub CI, preflight/migration shared DEV và consumer nullable provenance. Chỉ release qua GitHub CI/PR DEV; không chạy migration shared DEV thủ công. Sau review và migration được duyệt phải rebuild/restart Backend rồi kiểm `/health`; Compose/health, shared DEV, provider thật, browser và Web/Mobile NOT VERIFIED. Full unit/broad E2E của follow-up gate chưa rerun; số 4085/113 ở trên thuộc lượt auditfix trước.
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-07 13:38 (UTC+7) | Hgnv11 | dev | Thêm khoá auth.require_phone_verified và mã PHONE_NOT_VERIFIED: khách chưa xác thực SĐT không đặt lịch, thợ không nhận việc; migration RequirePhoneVerified (đánh dấu tài khoản cũ đã xác thực) đã chạy trên DB dev
 - 2026-12-06 21:20 (UTC+7) | Hgnv11 | dev | Mọi khai trả linh kiện của thợ là một yêu cầu SM duyệt (PO 06/12): declare-return chuyển sang POST /part-returns/requests; bản ghi thêm pendingRequestQty và returnStatus declared khi có yêu cầu chờ; SM duyệt xong cộng lại tồn kho kho cấp trừ phần hư hỏng.
 - 2026-12-06 13:25 (UTC+7) | Hgnv11 | dev | Bản tóm tắt đơn cũ thêm serviceName, cancelledBy, cancelReason; thông báo tự hủy gọi đúng nút "Bắt đầu di chuyển".
 - 2026-12-05 19:52 (UTC+7) | ToanAltF4 | sec/gentle-strikes | Bảo mật nhẹ tay (PO 05/12): chỉ thao tác lặp mới tính strike; đọc/polling, ping vị trí, đánh dấu đã đọc (RateClassOf read), route đăng nhập/refresh/OTP và hạn mức 10 phút/giờ không tính; khoá tái phạm 30 phút; login 20 lần/phút/IP; mọi 429 chung trả câu tiếng Việt
@@ -591,5 +592,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-25 21:33 (UTC+7) | Hgnv11 | dev | Thêm OTP qua SMS (Twilio Verify): chọn kênh khi đăng ký, xác thực email/SĐT trong profile, cột users.is_phone_verified; CHƯA KIỂM CHỨNG với Twilio và DB thật
 - 2026-11-25 20:48 (UTC+7) | Hgnv11 | dev | Duyệt hồ sơ bắt buộc ghi lý do cho kỹ năng không xác nhận, lưu vào phiếu kỹ năng; thợ nhận thông báo SKILL_NOT_CONFIRMED; CHƯA KIỂM CHỨNG với DB thật
 - 2026-11-25 19:58 (UTC+7) | Hgnv11 | dev | Thợ sửa/xóa giấy tờ đã nộp (PATCH, DELETE skill-evidence); SM nhận thông báo TECHNICIAN_PROFILE_SUBMITTED khi thợ gửi hồ sơ; thông báo duyệt hồ sơ nêu kỹ năng chưa xác nhận; CHƯA KIỂM CHỨNG với DB thật
-- 2026-11-25 19:04 (UTC+7) | Hgnv11 | dev | Thêm GET /technicians/me/skill-evidence cho thợ xem lại giấy tờ đã nộp theo file và nhóm; CHƯA KIỂM CHỨNG với DB thật
 

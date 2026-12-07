@@ -19,6 +19,7 @@ function fixture(code = 'QA_LEGACY') {
   };
   stubPendingVisitQuota(manager);
   const bookings = Object.assign(Object.create(BookingsService.prototype), {
+    configService: { getInt: async (_k: string, d: number) => d },
     bookingRepo: { findOneBy: async () => ({ id: 'old', customerId: 'customer', status: BookingStatus.CANCELLED,
       serviceId: service.id, addressId: 'address', quantity: 1, description: 'Synthetic repair' }) },
     userRepo: { findOneBy: async () => ({ id: 'customer' }) },
