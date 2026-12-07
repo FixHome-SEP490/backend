@@ -501,7 +501,11 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       const live = await manager.findOne(VoucherReservation, {
         where: { claimId: claim.id, state: ReservationState.RESERVED },
       });
-      if (live) this.conflict();
+      // The same voucher on the same checkout again (the app lost its copy of the hold): hand back the live hold, same expiry.
+      if (live) {
+        if (live.scopeId === dto.scopeId) return customerReservation(live);
+        this.conflict();
+      }
       const usedScope = await manager.find(VoucherReservation, {
         where: { scopeId: dto.scopeId },
       });

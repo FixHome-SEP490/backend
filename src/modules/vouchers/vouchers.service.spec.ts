@@ -931,6 +931,15 @@ describe('standalone voucher lifecycle (no database concurrency claim)', () => {
     ).rejects.toThrow();
     expect(store.rows(VoucherCampaign)[0].redeemed).toBe(1);
   });
+  it('returns the live hold when the same voucher is applied again to the same checkout', async () => {
+    const { claim, dto } = await reserve();
+    const again = await service.apply(customer, { ...dto, attemptId: randomUUID() });
+    expect(store.rows(VoucherReservation)).toHaveLength(1);
+    expect(again.id).toBe(store.rows(VoucherReservation)[0].id);
+    await expect(
+      service.apply(customer, { claimId: claim.id, scopeId: randomUUID(), attemptId: randomUUID() }),
+    ).rejects.toThrow();
+  });
   it('fails closed for service scope mismatch and malformed checkout facts', async () => {
     const campaign = await createPublished(admin, {
       ...policy(),
