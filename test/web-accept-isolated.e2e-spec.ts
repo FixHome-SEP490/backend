@@ -98,6 +98,7 @@ describe('WEB-ACCEPT isolated real HTTP/JWT/PostgreSQL (three synthetic actors)'
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     await db.runMigrations();
+    await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // Private-schema legacy fixture only: F4 is forward-only in public DEV.
     await db.query('ALTER TABLE support_cases ADD COLUMN IF NOT EXISTS voucher_gross_refund_vnd bigint NULL');
     // Private-schema legacy E2E skips the public cash/reputation migration chain.

@@ -189,6 +189,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     expect(await db.runMigrations()).toHaveLength(db.migrations.length);
+    await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // HTTP uses current entities, including 0015's invoice provenance column.
     // Only historical rollback/adoption tests use a separate pre-cutover DB.
     // A separate database also isolates old migrations' global enum-name checks.
