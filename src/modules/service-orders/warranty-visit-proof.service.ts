@@ -44,10 +44,18 @@ export interface WarrantyVisitProofSummary {
   arrivalResult: CheckInResult | null;
   distanceMeters: number | null;
   faceStatus: WarrantyFaceStatus;
+  /** How well the check-in face matches the registered one (0-100); null when it was not compared (the single-photo upload). */
+  faceSimilarity: number | null;
   faceClearedAt: string | null;
   beforeCount: number;
   afterCount: number;
   completeDistanceMeters: number | null;
+}
+
+/** The match of the newest review that carries one (a retake request does not). */
+function faceSimilarityOf(reviews: CheckinFaceReview[], visitId: string): number | null {
+  const review = reviews.find((r) => r.warrantyVisitId === visitId && r.similarity != null);
+  return review ? Number(review.similarity) : null;
 }
 
 export interface WarrantyEvidenceItemView {
@@ -813,6 +821,7 @@ export class WarrantyVisitProofService {
         arrivalResult: checkIn ? checkIn.result : null,
         distanceMeters: checkIn?.distanceMeters != null ? Number(checkIn.distanceMeters) : null,
         faceStatus,
+        faceSimilarity: faceSimilarityOf(faceReviews, visitId),
         faceClearedAt: visit.faceClearedAt ? visit.faceClearedAt.toISOString() : null,
         beforeCount: counts.before,
         afterCount: counts.after,

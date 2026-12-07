@@ -19,6 +19,7 @@ import {
 import { WarrantyClaimsController } from './warranty-claims.controller';
 import { WarrantyClaimsService } from './warranty-claims.service';
 import { ServiceOrder } from './entities/service-order.entity';
+import { Booking } from '../bookings/entities/booking.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
@@ -83,7 +84,7 @@ const makeService = (options: {
     create: vi.fn((v) => ({ id: 'claim-new', ...v })),
     save: vi.fn(async (v) => v),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
-    manager: { find: vi.fn(async () => []), transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo })) },
+    manager: { find: vi.fn(async () => []), findOneBy: vi.fn(), transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo })) },
   };
   const coverageRepo = {
     find: vi.fn().mockResolvedValue(
@@ -238,6 +239,16 @@ describe('WarrantyClaimsService.create', () => {
 
     await expect(service.create(ORDER_ID, createDto(), CUSTOMER)).rejects.toBeInstanceOf(ForbiddenException);
     expect(claimRepo.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('WarrantyClaimsService.get', () => {
+  it('returns the claim with the order and its service name, which the customer page uses as its title', async () => {
+    const { service, claimRepo } = makeService({ claim: makeClaim({ customerId: CUSTOMER.id }) });
+    (claimRepo.manager.findOneBy as any).mockImplementation(async (entity: unknown) => (
+      entity === Booking ? { id: 'booking-1', serviceNameSnapshot: 'Sửa điều hòa' } : { id: ORDER_ID, code: 'SO-1', bookingId: 'booking-1' }));
+    const view = await service.get('claim-1', CUSTOMER);
+    expect(view.order).toEqual({ id: ORDER_ID, code: 'SO-1', serviceName: 'Sửa điều hòa' });
   });
 });
 

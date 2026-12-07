@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-07 13:38 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-07 21:57 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -552,6 +552,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-07 21:57 (UTC+7) | Hgnv11 | dev | Bảo hành là yêu cầu theo ĐƠN: khách không chọn hạng mục (warranty_coverage_id nullable, covered_coverage_ids); thợ nêu các dòng lỗi khi kiểm tra (coveredCoverageIds hoặc suy từ faultyInvoiceItemIds), quản lý chỉnh được, hoàn tiền mặc định theo các dòng đó; 1 yêu cầu mở mỗi đơn; migration 1795900000000 và 1795900000001; view nhân viên thêm order.warrantyLines và visit.proof.faceSimilarity (ẩn với thợ); view khách thêm order.serviceName và chỉ trả coveredCoverageIds sau khi quản lý duyệt; CHƯA KIỂM CHỨNG với app thật
 - 2026-12-07 13:38 (UTC+7) | Hgnv11 | dev | Thêm khoá auth.require_phone_verified và mã PHONE_NOT_VERIFIED: khách chưa xác thực SĐT không đặt lịch, thợ không nhận việc; migration RequirePhoneVerified (đánh dấu tài khoản cũ đã xác thực) đã chạy trên DB dev
 - 2026-12-06 21:20 (UTC+7) | Hgnv11 | dev | Mọi khai trả linh kiện của thợ là một yêu cầu SM duyệt (PO 06/12): declare-return chuyển sang POST /part-returns/requests; bản ghi thêm pendingRequestQty và returnStatus declared khi có yêu cầu chờ; SM duyệt xong cộng lại tồn kho kho cấp trừ phần hư hỏng.
 - 2026-12-06 13:25 (UTC+7) | Hgnv11 | dev | Bản tóm tắt đơn cũ thêm serviceName, cancelledBy, cancelReason; thông báo tự hủy gọi đúng nút "Bắt đầu di chuyển".
@@ -591,5 +592,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-25 22:39 (UTC+7) | Hgnv11 | dev | GET /technicians/me/skill-evidence trả thêm editable (false khi giấy tờ đã dùng để duyệt kỹ năng hoặc hồ sơ đang chờ xét duyệt), để app khóa Sửa/Xóa; không đổi migration
 - 2026-11-25 21:33 (UTC+7) | Hgnv11 | dev | Thêm OTP qua SMS (Twilio Verify): chọn kênh khi đăng ký, xác thực email/SĐT trong profile, cột users.is_phone_verified; CHƯA KIỂM CHỨNG với Twilio và DB thật
 - 2026-11-25 20:48 (UTC+7) | Hgnv11 | dev | Duyệt hồ sơ bắt buộc ghi lý do cho kỹ năng không xác nhận, lưu vào phiếu kỹ năng; thợ nhận thông báo SKILL_NOT_CONFIRMED; CHƯA KIỂM CHỨNG với DB thật
-- 2026-11-25 19:58 (UTC+7) | Hgnv11 | dev | Thợ sửa/xóa giấy tờ đã nộp (PATCH, DELETE skill-evidence); SM nhận thông báo TECHNICIAN_PROFILE_SUBMITTED khi thợ gửi hồ sơ; thông báo duyệt hồ sơ nêu kỹ năng chưa xác nhận; CHƯA KIỂM CHỨNG với DB thật
 

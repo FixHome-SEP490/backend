@@ -32,6 +32,17 @@ describe('customer warranty claim view', () => {
     expect(view.inspectionScheduledAt).toEqual(new Date('2026-11-22T01:00:00Z'));
   });
 
+  it('shows which warranty lines are faulty only after the manager decided, never the technician proposal', () => {
+    const lines = { coveredCoverageIds: ['cov-bearing'] };
+    for (const status of [WarrantyClaimStatus.SUBMITTED, WarrantyClaimStatus.ACCEPTED, WarrantyClaimStatus.INSPECTED]) {
+      expect(toCustomerClaimView(claim({ status, finalResult: null, ...lines }), visit()).coveredCoverageIds).toEqual([]);
+    }
+    for (const status of [WarrantyClaimStatus.IN_PROGRESS, WarrantyClaimStatus.AWAITING_CUSTOMER, WarrantyClaimStatus.RESOLVED]) {
+      expect(toCustomerClaimView(claim({ status, ...lines }), visit()).coveredCoverageIds).toEqual(['cov-bearing']);
+    }
+    expect(toCustomerClaimView(claim({ coveredCoverageIds: undefined }), visit()).coveredCoverageIds).toEqual([]);
+  });
+
   it('has no result without a visit or an approved conclusion', () => {
     expect(toCustomerClaimView(claim(), undefined).inspection).toBeUndefined();
     expect(toCustomerClaimView(claim({ finalResult: null }), visit()).inspection).toBeUndefined();

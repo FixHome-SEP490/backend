@@ -1,7 +1,7 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { CostItemType } from '../../shared/enums';
+import { CostItemType, WarrantyStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
@@ -14,6 +14,7 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { toClaimView, toVisitView } from './warranty-claim.mapper';
+import { effectiveWarrantyStatus } from './warranty-coverage-status';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
@@ -29,7 +30,8 @@ export class WarrantyClaimReadService {
     @Optional() private readonly proof?: WarrantyVisitProofService,
   ) {}
 
-  async toStaffViews(claims: WarrantyClaim[]): Promise<StaffWarrantyClaimDto[]> {
+  /** `hideFaceSimilarity`: the technician sees whether the face was accepted, not the match score. */
+  async toStaffViews(claims: WarrantyClaim[], options: { hideFaceSimilarity?: boolean } = {}): Promise<StaffWarrantyClaimDto[]> {
     if (!claims.length) return [];
     const unique = <T>(values: T[]) => [...new Set(values)];
 
@@ -43,12 +45,14 @@ export class WarrantyClaimReadService {
       where: { id: In(unique(bookings.map((b) => b.customerId))) },
       select: ['id', 'fullName', 'phoneNumber'],
     });
+    // Every warranty line of the claims' orders: the technician and the manager choose among them, and the page shows their standing.
     const coverages = await this.coverageRepo.find({
-      where: { id: In(unique(claims.flatMap((c) => [c.warrantyCoverageId, ...(c.coveredCoverageIds ?? [])]).filter((id): id is string => !!id))) },
+      where: { serviceOrderId: In(unique(claims.map((c) => c.serviceOrderId))) },
     });
     const itemIds = unique(coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id));
     const items = itemIds.length ? await this.invoiceItemRepo.find({ where: { id: In(itemIds) } }) : [];
     const itemName = new Map(items.map((item) => [item.id, item.description]));
+    const itemById = new Map(items.map((item) => [item.id, item]));
     const visits = await this.visitRepo.find({
       where: { warrantyClaimId: In(claims.map((c) => c.id)) },
       order: { createdAt: 'DESC' },
@@ -78,7 +82,7 @@ export class WarrantyClaimReadService {
       ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
       : new Map();
 
-    return claims.map((claim) => {
+    const views = claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
       const booking = order ? bookingById.get(order.bookingId) : undefined;
       const customer = booking ? customerById.get(booking.customerId) : undefined;
@@ -93,6 +97,24 @@ export class WarrantyClaimReadService {
       return {
         ...toClaimView(claim),
         order: {
+          warrantyLines: coverages
+            .filter((c) => c.serviceOrderId === claim.serviceOrderId)
+            .map((c) => {
+              const item = c.invoiceItemId ? itemById.get(c.invoiceItemId) : undefined;
+              const status = effectiveWarrantyStatus(c);
+              return {
+                id: c.id,
+                kind: item?.type === CostItemType.PARTS_EQUIPMENT ? ('part' as const) : ('labor' as const),
+                name: itemName.get(c.invoiceItemId ?? '') || c.note || 'Bảo hành dịch vụ',
+                invoiceItemId: c.invoiceItemId ?? null,
+                quantity: item?.quantity ?? 1,
+                warrantyDays: c.warrantyDaysSnapshot,
+                expiresAt: c.expiresAt,
+                status,
+                // The same rule resolveCoveredLines applies: not voided, and in warranty on the day the claim was filed.
+                eligible: c.status !== WarrantyStatus.VOIDED && +new Date(c.expiresAt) > +new Date(claim.submittedAt),
+              };
+            }),
           id: claim.serviceOrderId,
           code: order?.code ?? '',
           bookingId: order?.bookingId ?? '',
@@ -126,5 +148,8 @@ export class WarrantyClaimReadService {
           : null,
       };
     });
+    return options.hideFaceSimilarity
+      ? views.map((view) => (view.visit?.proof ? { ...view, visit: { ...view.visit, proof: { ...view.visit.proof, faceSimilarity: null } } } : view))
+      : views;
   }
 }

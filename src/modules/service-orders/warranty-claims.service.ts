@@ -300,7 +300,8 @@ export class WarrantyClaimsService {
       throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
     }
     const order = await this.claimRepo.manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
-    return { ...(await this.viewById(claim.id)), order: order ? { id: order.id, code: order.code } : null };
+    const booking = order ? await this.claimRepo.manager.findOneBy(Booking, { id: order.bookingId }) : null;
+    return { ...(await this.viewById(claim.id)), order: order ? { id: order.id, code: order.code, serviceName: booking?.serviceNameSnapshot ?? '' } : null };
   }
 
   /** Free and busy sessions of the technician who did the job, same shape as a booking's calendar. */

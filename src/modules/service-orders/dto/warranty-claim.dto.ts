@@ -163,6 +163,9 @@ export class WarrantyVisitProofDto {
   @ApiProperty({ enum: ['none', 'pending', 'approved', 'rejected', 'retake'] })
   faceStatus: 'none' | 'pending' | 'approved' | 'rejected' | 'retake';
 
+  @ApiPropertyOptional({ nullable: true, description: 'Match with the registered face, 0-100; null when not compared.' })
+  faceSimilarity: number | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   faceClearedAt: string | null;
 
@@ -270,7 +273,7 @@ export class WarrantyClaimViewDto {
   canReschedule?: boolean;
 
   @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
-  order?: { id: string; code: string } | null;
+  order?: { id: string; code: string; serviceName: string } | null;
 }
 
 export class AcceptWarrantyClaimDto {
@@ -480,6 +483,11 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
     customerPhone: string;
     /** Part lines of the original invoice: the technician names the faulty ones when proposing a part fault. */
     partLines: { id: string; name: string; quantity: number; partSource: string | null }[];
+    /** Every warranty line of the order: the technician ticks the faulty ones when proposing, a manager can change them. */
+    warrantyLines: {
+      id: string; kind: 'labor' | 'part'; name: string; invoiceItemId: string | null; quantity: number; warrantyDays: number;
+      expiresAt: Date; status: string; eligible: boolean;
+    }[];
   };
 
   @ApiPropertyOptional({ nullable: true })
