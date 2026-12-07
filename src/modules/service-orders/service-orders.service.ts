@@ -1561,6 +1561,25 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     return Promise.all(evidence.map(async item => ({ ...item, mediaUrl: await this.evidenceStorage.signedUrl(item.mediaUrl) })));
   }
 
+  /** Manager read: the latest GPS check-in and check-in face outcome of the technician holding the order (similarity stays off the shared order view). */
+  async getArrivalProof(orderId: string, actor: { id: string; role: string }) {
+    await authorizeOrder(this.dataSource.manager, orderId, actor);
+    const technicianId = (await this.assignmentRepo.findOne({ where: { serviceOrderId: orderId, isActive: true } }))?.technicianId;
+    if (!technicianId) return { checkIn: null, face: null };
+    const [checkIn, face] = await Promise.all([
+      this.checkInRepo.findOne({ where: { serviceOrderId: orderId, technicianId }, order: { checkedInAt: 'DESC' } }),
+      this.dataSource.manager.findOne(CheckinFaceReview, { where: { serviceOrderId: orderId, technicianId }, order: { createdAt: 'DESC' } }),
+    ]);
+    return {
+      checkIn: checkIn && {
+        result: checkIn.result, checkedInAt: checkIn.checkedInAt.toISOString(),
+        distanceMeters: checkIn.distanceMeters == null ? null : Number(checkIn.distanceMeters),
+        accuracyMeters: Number(checkIn.accuracyMeters),
+      },
+      face: face && { status: face.status, similarity: face.similarity ?? null, note: face.reviewNote ?? null, at: face.createdAt.toISOString() },
+    };
+  }
+
   async deleteEvidence(
     orderId: string,
     evidenceId: string,

@@ -314,6 +314,16 @@ export class ServiceOrdersController {
     return { data: evidence };
   }
 
+  @Get('service-orders/:id/arrival-proof')
+  @Roles(Role.SERVICE_MANAGER, Role.ADMIN)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Manager: GPS check-in and face match of the technician holding the order' })
+  async getArrivalProof(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.serviceOrdersService.getArrivalProof(id, req.user) };
+  }
+
   @Delete('service-orders/:id/evidence/:evidenceId')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('evidence:upload')
