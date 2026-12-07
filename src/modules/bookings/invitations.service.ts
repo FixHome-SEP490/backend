@@ -257,6 +257,10 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     if (!['ACCEPT', 'DECLINE'].includes(action)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid invitation action');
     const ref = await this.invitationRepo.findOneBy({ id: invitationId, technicianId: technician.id });
     if (!ref) throw new ForbiddenException('Invitation not found');
+    if (action === 'ACCEPT' && (await this.configService.getInt('auth.require_phone_verified', 0)) === 1) {
+      const [row] = await this.dataSource.query('SELECT is_phone_verified AS "ok" FROM users WHERE id = $1', [technician.id]);
+      if (!row?.ok) throw new BusinessException(ErrorCodes.PHONE_NOT_VERIFIED, 'Vui lòng xác thực số điện thoại trong hồ sơ trước khi nhận việc');
+    }
     let accepted: { bookingId: string; serviceOrderId: string; orderCode: string } | null = null;
     const outcome = await this.dataSource.transaction(async manager => {
       // All matching commands lock Booking first; User lock serializes Accept across bookings.

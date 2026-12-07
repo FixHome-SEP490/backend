@@ -62,6 +62,7 @@ import {
   TechnicianServiceOfferingResponseDto,
   UpdateSkillPricingDto,
 } from './dto';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 @ApiTags('Technicians')
 @Controller('technicians')
@@ -112,6 +113,8 @@ export class TechniciansController {
     return { data: await this.techniciansService.setDefaultLaborWarranty(req.user.id, dto) };
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Patch('me/location')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()

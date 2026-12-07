@@ -150,7 +150,10 @@ export class PartReturnsController {
   @Roles(Role.TECHNICIAN)
   async declare(@Param('requestId', ParseUUIDPipe) requestId: string, @Param('itemId', ParseUUIDPipe) itemId: string,
     @Body() body: PartReturnDto, @Req() req: { user: PartCustodyActor }) {
-    return { data: await this.custody.command(requestId, itemId, 'declare_return', body, req.user) };
+    // Every declaration is one request the manager reviews; this route stays so older apps keep working (deprecated, use POST part-returns/requests).
+    if (!this.returnRequests) return { data: await this.custody.command(requestId, itemId, 'declare_return', body, req.user) };
+    return { data: await this.returnRequests.submitReturnRequest(
+      { partRequestId: requestId, partRequestItemId: itemId, quantity: body.quantity, idempotencyKey: body.idempotencyKey }, req.user) };
   }
 
   @Post('part-requests/:requestId/items/:itemId/accept-return')

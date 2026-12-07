@@ -46,7 +46,7 @@ function fixture() {
   const service = new BookingsService(
     bookingRepo as never, {} as never, userRepo as never, serviceRepo as never, addressRepo as never,
     {} as never, {} as never, audit as never,
-    dataSource as never, new PrivateBookingPhotoClaimService(), {} as never,
+    dataSource as never, new PrivateBookingPhotoClaimService(), { getInt: async (_k: string, d: number) => d } as never,
   );
   const dto: CreateBookingDto = { serviceId: 'service-1', addressId: 'address-1',
     description: 'Synthetic repair', preferredStartAt: '2030-10-15T03:00:00.000Z',

@@ -65,6 +65,7 @@ describe('persistent P1 custody', () => {
         if (entity === PartCustodyEntry) entries.push(value);
         if (entity === Notification) notifications.push(...value);
       }),
+      query: vi.fn(async () => []),
     };
     service = new PartCustodyService({ transaction: async cb => cb(db), manager: db } as unknown as DataSource);
   });
@@ -286,6 +287,12 @@ describe('persistent P1 custody', () => {
     expect(order.status).toBe(ServiceOrderStatus.COMPLETED);
     expect(frozen).toBe(true);
   });
+  it('counts a return request waiting for the manager as declared', async () => {
+    tracking(); await enroll();
+    db.query = vi.fn(async (sql) => sql.includes('part_return_requests') ? [{ id: 'custody', qty: 2 }] : []);
+    const [line] = await service.byOrder('order', tech) as Array<Record<string, unknown>>;
+    expect(line).toMatchObject({ pendingRequestQty: 2, declaredQty: 0, returnStatus: 'declared', outstandingQty: 3 });
+  });
   it('lists undeclared obligations for managers and filters the technician queue to the original owner', async () => {
     tracking(); await enroll();
     let owner: string | undefined;
@@ -301,10 +308,11 @@ describe('persistent P1 custody', () => {
     const legacy = await service.pending(managerActor);
     expect(legacy).toHaveLength(1);
     expect(legacy[0]).toMatchObject({ partRequestId: 'request', warehouseAllocated: false });
-    db.query = vi.fn(async (_sql, params) => params[0].map((partRequestId: string) => ({ partRequestId })));
+    db.query = vi.fn(async (sql, params) => sql.includes('part_request_warehouse_allocations') ? params[0].map((partRequestId: string) => ({ partRequestId })) : []);
     expect((await service.pending(managerActor))[0]).toMatchObject({ warehouseAllocated: true });
-    expect(db.query).toHaveBeenCalledTimes(1);
-    expect(db.query.mock.calls[0][1]).toEqual([['request']]);
+    const allocationReads = db.query.mock.calls.filter(([sql]: [string]) => sql.includes('part_request_warehouse_allocations'));
+    expect(allocationReads).toHaveLength(1);
+    expect(allocationReads[0][1]).toEqual([['request']]);
     query.getMany.mockResolvedValueOnce([]);
     db.query = vi.fn();
     expect(await service.pending(managerActor)).toEqual([]);

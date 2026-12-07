@@ -39,13 +39,13 @@ describe('SecurityMonitor: strikes and temporary blocks', () => {
     expect(m.activeBlock('user:b', 'account', T0 + MIN)).toBeNull();
   });
 
-  it('blocks for an hour the second time within 24 hours', () => {
+  it('blocks for 30 minutes the second time within 24 hours (PO 05/12/2026: not too harsh)', () => {
     const m = new SecurityMonitor(T0);
     for (let i = 0; i < 5; i++) m.strike('user:a', `GET /r${i}`, {}, T0 + i);
     const later = T0 + 20 * MIN;
     let second = null;
     for (let i = 0; i < 5; i++) second = m.strike('user:a', `GET /s${i}`, {}, later + i);
-    expect(second && second.until - second.since).toBe(60 * MIN);
+    expect(second && second.until - second.since).toBe(30 * MIN);
   });
 
   it('never blocks an exempt subject (admin), but still records the refusal', () => {

@@ -15,6 +15,8 @@ import { TechnicianSkillVerification } from './entities/technician-skill-verific
 import { ensurePendingSkillVerifications } from './skill-verification-request';
 import { TechnicianServiceArea } from './entities/technician-service-area.entity';
 import { User } from '../users/entities/user.entity';
+import { Address } from '../users/entities/address.entity';
+import { resolveServiceArea } from '../../shared/utils/administrative-areas';
 import { Service } from '../services/entities/service.entity';
 import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -60,6 +62,9 @@ export class TechnicianOnboardingService {
     @InjectRepository(TechnicianSkillVerification)
     private readonly skillVerificationRepo?: Repository<TechnicianSkillVerification>,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional()
+    @InjectRepository(Address)
+    private readonly addressRepo?: Repository<Address>,
   ) {}
 
   private readonly logger = new Logger(TechnicianOnboardingService.name);
@@ -450,6 +455,19 @@ export class TechnicianOnboardingService {
     }
     profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
     await this.profileRepo.save(profile);
+
+    // Booking search reads the technician's origin from the default `addresses` row, so mirror the registered address there.
+    const first = dto.serviceAreas[0];
+    if (this.addressRepo && first && profile.latitude != null && profile.longitude != null) {
+      const area = resolveServiceArea({ provinceCode: first.provinceCode, districtCode: first.districtCode });
+      const fields = {
+        line1: dto.fullAddress, lat: profile.latitude, lng: profile.longitude,
+        province: area.provinceName, district: area.districtName,
+        provinceCode: area.provinceCode, districtCode: area.districtCode,
+      };
+      const current = await this.addressRepo.findOneBy({ userId, isDefault: true });
+      await this.addressRepo.save(current ? Object.assign(current, fields) : this.addressRepo.create({ ...fields, userId, isDefault: true }));
+    }
 
     return this.getOnboardingStatus(userId);
   }

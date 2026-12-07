@@ -83,6 +83,11 @@ type SignalSender = 'caller' | 'callee' | 'either';
  * messages travel through here; the audio itself goes peer-to-peer and never
  * reaches this server.
  */
+// Any origin may open the socket (05/12/2026 security review). Nothing here rides
+// on cookies: every connection proves who it is with its own JWT, so a page on
+// another site gains nothing by connecting. React Native also sends the API's own
+// address as Origin, which an allow-list would have to know about to keep mobile
+// chat and calls working.
 @WebSocketGateway({
   namespace: '/chat',
   cors: { origin: true, credentials: true },

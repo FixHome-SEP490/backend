@@ -25,6 +25,7 @@ import { BroadcastNotificationDto } from './dto/broadcast-notification.dto';
 import { CurrentUser } from '../../common/decorators';
 import { User } from '../users/entities/user.entity';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 @ApiTags('Notifications')
 @ApiBearerAuth()
@@ -123,6 +124,8 @@ export class NotificationsController {
     return result;
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Patch(':id/read')
   @ApiOperation({ summary: 'Mark notification as read' })
   async markAsRead(
@@ -132,6 +135,8 @@ export class NotificationsController {
     return this.notificationsService.markAsRead(id, req.user.id);
   }
 
+  // Sent by the app on its own (pings, read receipts): limited like a read, never a strike.
+  @RateClassOf('read')
   @Patch('read-all')
   @ApiOperation({ summary: 'Mark all notifications as read' })
   async markAllAsRead(@Req() req: { user: { id: string } }) {

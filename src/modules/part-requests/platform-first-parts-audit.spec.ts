@@ -162,6 +162,8 @@ function fixture() {
       return { affected: selected.length };
     },
     create: (_entity, value) => value,
+    // No return request is waiting in these fixtures.
+    query: async () => [],
     save: async (entity, value) => {
       if (!table(entity).includes(value)) table(entity).push(value);
       value.id ??= `synthetic-${table(entity).length}`;

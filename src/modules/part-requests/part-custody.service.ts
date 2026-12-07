@@ -86,7 +86,18 @@ export class PartCustodyService {
     if (!await custodyActivation(manager)) throw new ServiceUnavailableException('Chức năng trả linh kiện chưa được mở.');
   }
 
-  public view(row: PartCustody): Record<string, unknown> {
+  /** Quantity of each custody line still waiting in a PENDING return request (not in the ledger until the manager reviews it). */
+  private async pendingRequestQtyMap(manager: EntityManager, rows: PartCustody[]): Promise<Map<string, number>> {
+    if (!rows.length) return new Map();
+    const found = await manager.query(
+      `SELECT custody_id AS "id", SUM(declared_qty)::int AS qty FROM part_return_requests
+        WHERE status = 'PENDING' AND custody_id = ANY($1::uuid[]) GROUP BY custody_id`,
+      [rows.map(row => row.id)],
+    ) as Array<{ id: string; qty: number | string }>;
+    return new Map(found.map(row => [row.id, Number(row.qty)]));
+  }
+
+  public view(row: PartCustody, pendingRequestQty = 0): Record<string, unknown> {
     const s = row.state;
     const declaredQty = s.declarations.reduce((sum, d) => sum + d.quantity, 0);
     const discrepancies = s.events.filter(event => event.type === 'DISCREPANCY');
@@ -104,7 +115,7 @@ export class PartCustodyService {
       id: row.id, orderId: row.serviceOrderId, partRequestId: row.partRequestId,
       partRequestItemId: row.partRequestItemId, technicianId: row.technicianId, partNameSnapshot: row.partNameSnapshot,
       issuedQty: s.issuedQty, usedQty: s.usedQty, returnDueQty: s.returnDueQty,
-      declaredQty, managerAcceptedQty: s.managerAcceptedQty,
+      declaredQty, pendingRequestQty, managerAcceptedQty: s.managerAcceptedQty,
       returnedGoodQty, returnedDamagedQty, compensatedQty,
       outstandingQty: s.outstandingQty, version: s.version,
       trackingOnly: row.trackingOnly, blocksNewWork: row.trackingOnly && s.outstandingQty > 0,
@@ -114,7 +125,7 @@ export class PartCustodyService {
       usageRecorded: s.events.some(event => event.type === 'USAGE_RECORDED'),
       discrepancies: discrepancies.map(event => ({ declaredQty: event.declaredQty, observedQty: event.observedQty, occurredAt: event.occurredAt })),
       returnStatus: s.returnDueQty === 0 ? 'not_required' : s.outstandingQty === 0 ? 'received' : discrepancies.length ? 'exception' : s.managerAcceptedQty > 0 || compensatedQty > 0 ? 'partially_received'
-        : declaredQty > 0 ? 'declared' : 'outstanding',
+        : declaredQty > 0 || pendingRequestQty > 0 ? 'declared' : 'outstanding',
       cohortActivatedAt: new Date(row.cohortActivatedAt).toISOString(), handedOverAt: new Date(row.handedOverAt).toISOString(),
       receipts: s.receipts.map(r => ({
         quantity: r.quantity,
@@ -139,7 +150,8 @@ export class PartCustodyService {
     const manager = this.dataSource.manager;
     await this.requireActive(manager);
     const rows = await manager.find(PartCustody, { where: { serviceOrderId: orderId }, order: { handedOverAt: 'ASC', id: 'ASC' } });
-    if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) return rows.map(row => this.view(row));
+    const pendingQty = await this.pendingRequestQtyMap(manager, rows);
+    if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role)) return rows.map(row => this.view(row, pendingQty.get(row.id)));
     const owned = rows.filter(row => row.technicianId === actor.id);
     if (rows.length && !owned.length) throw new ForbiddenException('Bạn không có quyền xem nội dung này.');
     if (!rows.length && !await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: orderId, technicianId: actor.id, isActive: true } })) {
@@ -151,7 +163,7 @@ export class PartCustodyService {
       // This grants no mutation authority and exposes no other technician's records.
       return [{ orderId, receiptState: 'UNKNOWN', returnStatus: 'unknown' }];
     }
-    return owned.map(row => this.view(row));
+    return owned.map(row => this.view(row, pendingQty.get(row.id)));
   }
 
   /** Service Manager / Admin: byOrder for several orders in one read; every asked order is a key, empty when it has none. */
@@ -163,7 +175,8 @@ export class PartCustodyService {
       ? await manager.find(PartCustody, { where: { serviceOrderId: In(orderIds) }, order: { handedOverAt: 'ASC', id: 'ASC' } })
       : [];
     const out: Record<string, Record<string, unknown>[]> = Object.fromEntries(orderIds.map(id => [id, []]));
-    for (const row of rows) out[row.serviceOrderId]?.push(this.view(row));
+    const pendingQty = await this.pendingRequestQtyMap(manager, rows);
+    for (const row of rows) out[row.serviceOrderId]?.push(this.view(row, pendingQty.get(row.id)));
     return out;
   }
 
@@ -184,7 +197,7 @@ export class PartCustodyService {
     // Returns declared and not yet received come first (BUG DETECTOR 10), so the cap never hides
     // what the manager has to receive behind parts still held and not declared.
     const rows = await query
-      .orderBy("(SELECT COALESCE(SUM((d->>'quantity')::int), 0) FROM jsonb_array_elements(COALESCE(c.state->'declarations', '[]'::jsonb)) d) > (c.state->>'managerAcceptedQty')::int", 'DESC')
+      .orderBy("((SELECT COALESCE(SUM((d->>'quantity')::int), 0) FROM jsonb_array_elements(COALESCE(c.state->'declarations', '[]'::jsonb)) d) > (c.state->>'managerAcceptedQty')::int OR EXISTS (SELECT 1 FROM part_return_requests r WHERE r.custody_id = c.id AND r.status = 'PENDING'))", 'DESC')
       .addOrderBy('c.handedOverAt', 'ASC').addOrderBy('c.id', 'ASC').take(100).getMany();
     // Whether a return goes back into a warehouse's stock (W2) is read for the whole page in one
     // query, so the manager's queue does not ask the allocation endpoint once per request.
@@ -199,10 +212,11 @@ export class PartCustodyService {
       ) as Array<{ partRequestId: string; warehouseId?: string | null; warehouseName?: string | null }>
       : [];
     const allocByReq = new Map(allocRows.map(row => [row.partRequestId, row]));
+    const pendingQty = await this.pendingRequestQtyMap(this.dataSource.manager, rows);
     return rows.map(row => {
       const alloc = allocByReq.get(row.partRequestId);
       return {
-        ...this.view(row),
+        ...this.view(row, pendingQty.get(row.id)),
         warehouseAllocated: Boolean(alloc),
         ...(alloc?.warehouseId ? { warehouseId: alloc.warehouseId } : {}),
         ...(alloc?.warehouseName ? { warehouseName: alloc.warehouseName } : {}),
@@ -256,8 +270,9 @@ export class PartCustodyService {
         .addOrderBy('c.handedOverAt', 'DESC').addOrderBy('c.id', 'ASC')
         .skip((page - 1) * pageSize).take(pageSize).getMany()
       : [];
+    const pendingQty = await this.pendingRequestQtyMap(manager, rows);
     return {
-      data: rows.map(row => this.view(row)),
+      data: rows.map(row => this.view(row, pendingQty.get(row.id))),
       meta: {
         status, page, pageSize, total,
         needDeclareQty: groups.need_declare.qty, awaitingManagerQty: groups.awaiting_manager.qty,

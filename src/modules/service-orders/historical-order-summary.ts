@@ -10,6 +10,11 @@ export interface HistoricalOrderSummary {
   completedAt: Date | null;
   cancelledAt: Date | null;
   historical: true;
+  /** Who ended the order; customer, manager and admin never carry their own words. */
+  cancelledBy?: 'customer' | 'system' | 'technician' | 'service_manager' | 'admin' | null;
+  /** Only a system sentence or this technician's own words; never what a customer typed. */
+  cancelReason?: string | null;
+  serviceName?: string | null;
 }
 
 export function historicalOrderSummary(order: ServiceOrder): HistoricalOrderSummary {

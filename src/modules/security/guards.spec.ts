@@ -6,7 +6,7 @@ import { GlobalAbuseGuard } from './global-abuse.guard';
 import { AiQuotaGuard } from './ai-quota.guard';
 import { securityMonitor } from './security-monitor';
 import { LoginAttempts, PAIR_LIMIT } from './login-attempts';
-import { recordRefusal, routeShape } from './refusals';
+import { countsAsStrike, recordRefusal, routeShape } from './refusals';
 import { CaptchaService } from './captcha.service';
 
 const SECRET = 'test-secret-for-security-guards-0123456789';
@@ -105,13 +105,49 @@ describe('GlobalAbuseGuard', () => {
 describe('Refusals feed the temporary block', () => {
   it('five refusals on different routes block the account; a refusal caused by the block is not a strike', () => {
     const user = uid();
-    const req = { method: 'GET', path: '/api/v1/x', ip: '1.1.1.1', securitySubject: { subject: `user:${user}`, userId: user, role: 'CUSTOMER' } };
+    const req = { method: 'POST', path: '/api/v1/x', ip: '1.1.1.1', securitySubject: { subject: `user:${user}`, userId: user, role: 'CUSTOMER' } };
     for (let i = 0; i < 4; i++) recordRefusal({ ...req, path: `/api/v1/r${i}` } as never, 429, 'TOO_MANY_REQUESTS', 'x', null);
     expect(securityMonitor.activeBlock(`user:${user}`, 'account')).toBeNull();
     recordRefusal({ ...req, path: '/api/v1/r9' } as never, 429, 'TEMPORARILY_BLOCKED', 'x', null);
     expect(securityMonitor.activeBlock(`user:${user}`, 'account')).toBeNull();
     recordRefusal({ ...req, path: '/api/v1/r5' } as never, 429, 'RATE_LIMITED', 'x', null);
     expect(securityMonitor.activeBlock(`user:${user}`, 'account')).not.toBeNull();
+  });
+
+  it('only repeated actions count (PO 05/12/2026): screens reading on their own and sign-in routes never block', () => {
+    const user = uid();
+    const who = { subject: `user:${user}`, userId: user, role: 'CUSTOMER' };
+    // Reads over the limit, ten different screens: refused, never blocked.
+    for (let i = 0; i < 10; i++) {
+      recordRefusal({ method: 'GET', path: `/api/v1/read${i}`, ip: '1.1.1.1', securitySubject: who, securityRateClass: 'read' } as never, 429, 'RATE_LIMITED', 'x', null);
+    }
+    expect(securityMonitor.activeBlock(who.subject, 'account')).toBeNull();
+    // A room on one wifi signing in, refreshing sessions and asking for OTPs: the address is never blocked.
+    const room = { method: 'POST', ip: '9.9.9.9', securitySubject: { subject: 'ip:9.9.9.9', userId: null, role: null } };
+    for (const path of ['login', 'refresh', 'register', 'verify-register-otp', 'resend-register-otp', 'forgot-password', 'reset-password', 'google/exchange']) {
+      recordRefusal({ ...room, path: `/api/v1/auth/${path}` } as never, 429, 'TOO_MANY_REQUESTS', 'x', null);
+    }
+    expect(securityMonitor.activeBlock('ip:9.9.9.9', 'account')).toBeNull();
+    // Picking technicians over and over is a heavy read and still counts.
+    const picker = uid();
+    const pickerWho = { subject: `user:${picker}`, userId: picker, role: 'CUSTOMER' };
+    for (let i = 0; i < 5; i++) {
+      recordRefusal({ method: 'GET', path: `/api/v1/heavy${i}`, ip: '1.1.1.1', securitySubject: pickerWho, securityRateClass: 'heavy' } as never, 429, 'RATE_LIMITED', 'x', null);
+    }
+    expect(securityMonitor.activeBlock(pickerWho.subject, 'account')).not.toBeNull();
+  });
+
+  it('countsAsStrike: writes and heavy reads count, plain reads and sign-in routes do not', () => {
+    const at = (method: string, securityRateClass?: string) => ({ method, securityRateClass }) as never;
+    expect(countsAsStrike(at('POST', 'write'), '/api/v1/conversations/:id/messages', 'RATE_LIMITED')).toBe(true);
+    expect(countsAsStrike(at('GET', 'heavy'), '/api/v1/bookings/:id/technician-candidates', 'RATE_LIMITED')).toBe(true);
+    expect(countsAsStrike(at('GET', 'read'), '/api/v1/notifications', 'RATE_LIMITED')).toBe(false);
+    expect(countsAsStrike(at('GET'), '/api/v1/bookings/media/stream/:id', 'TOO_MANY_REQUESTS')).toBe(false);
+    expect(countsAsStrike(at('POST'), '/api/v1/ai/chat/ask', 'TOO_MANY_REQUESTS')).toBe(true);
+    expect(countsAsStrike(at('POST', 'write'), '/api/v1/auth/refresh', 'TOO_MANY_REQUESTS')).toBe(false);
+    expect(countsAsStrike(at('POST', 'write'), '/api/v1/auth/login', 'TOO_MANY_REQUESTS')).toBe(false);
+    expect(countsAsStrike(at('POST', 'write'), '/api/v1/auth/logout', 'RATE_LIMITED')).toBe(true);
+    expect(countsAsStrike(at('POST', 'write'), '/api/v1/bookings', 'TEMPORARILY_BLOCKED')).toBe(false);
   });
 
   it('ignores ordinary errors and lists server errors', () => {

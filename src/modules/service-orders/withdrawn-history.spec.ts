@@ -7,6 +7,7 @@ import { Role, ServiceOrderStatus } from '../../shared/enums';
 import { MyOrdersQueryDto } from './dto/order-list-query.dto';
 import { ServiceOrdersController } from './service-orders.controller';
 import { ServiceOrdersService } from './service-orders.service';
+import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 
 function harness() {
   const userId = randomUUID();
@@ -20,12 +21,14 @@ function harness() {
   qb.getManyAndCount = vi.fn(async () => [orders, orders.length]);
   const manager = { findOne: vi.fn(async (_entity, { where }) => ({ id: randomUUID(), ...where, unassignReason: 'Synthetic withdrawal' })),
     findOneBy: vi.fn(async () => null) };
+  const cancellationRepo = { findOne: vi.fn(async (): Promise<Record<string, unknown> | null> => null) };
   const sweep = vi.fn(async () => undefined);
   const full = vi.fn(async order => order);
   const service = Object.assign(Object.create(ServiceOrdersService.prototype), {
     orderRepo: { createQueryBuilder: vi.fn(() => qb) }, dataSource: { manager }, cancelOverdueOrders: sweep, presentOrder: full,
+    cancellationRepo,
   }) as ServiceOrdersService;
-  return { userId, orders, qb, manager, sweep, full, service };
+  return { userId, orders, qb, manager, sweep, full, service, cancellationRepo };
 }
 
 describe('former technician history opt-in', () => {
@@ -49,7 +52,7 @@ describe('former technician history opt-in', () => {
     expect(result.total).toBe(3);
     expect(result.data.map(row => row.status)).toEqual(h.orders.map(row => row.status));
     for (const row of result.data) {
-      expect(Object.keys(row).sort()).toEqual(['id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical'].sort());
+      expect(Object.keys(row).sort()).toEqual(['id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical', 'serviceName'].sort());
       expect(row).toHaveProperty('historical', true);
     }
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE|bookingId|destination|grandTotal|customerNote/);
@@ -72,6 +75,21 @@ describe('former technician history opt-in', () => {
     expect(h.qb.addOrderBy).toHaveBeenCalledWith('o.id', 'DESC');
     expect(h.qb.skip).toHaveBeenCalledWith(2); expect(h.qb.take).toHaveBeenCalledWith(2);
     for (const [, options] of h.manager.findOne.mock.calls) expect(options.where).toMatchObject({ technicianId: h.userId, isActive: false });
+  });
+
+  it('says who cancelled but never carries what the customer typed', async () => {
+    const h = harness();
+    const run = async (cancellation: Record<string, unknown>) => {
+      h.cancellationRepo.findOne.mockResolvedValueOnce(cancellation);
+      const rows = await h.service.findMyOrders(h.userId, Role.TECHNICIAN, { history: 'withdrawn' } as never);
+      return rows.data.find((row: any) => row.status === ServiceOrderStatus.CANCELLED) as any;
+    };
+    const byCustomer = await run({ actor: 'customer', actorUserId: 'someone', reason: 'PRIVATE_REASON' });
+    expect(byCustomer.cancelledBy).toBe('customer'); expect(byCustomer.cancelReason).toBeUndefined();
+    const bySystem = await run({ actor: 'technician', actorUserId: h.userId, reason: NO_DEPARTURE_CANCEL_REASON });
+    expect(bySystem.cancelledBy).toBe('system'); expect(bySystem.cancelReason).toBe(NO_DEPARTURE_CANCEL_REASON);
+    const byOtherTech = await run({ actor: 'technician', actorUserId: 'another', reason: 'OTHER_TECH_WORDS' });
+    expect(byOtherTech.cancelledBy).toBeNull(); expect(byOtherTech.cancelReason).toBeNull();
   });
 
   it.each([Role.CUSTOMER, Role.ADMIN, Role.SERVICE_MANAGER, 'unknown'])('denies history to %s before reads or sweeps', async role => {

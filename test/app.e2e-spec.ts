@@ -189,6 +189,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     expect(await db.runMigrations()).toHaveLength(db.migrations.length);
+    await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // HTTP uses current entities, including 0015's invoice provenance column.
     // Only historical rollback/adoption tests use a separate pre-cutover DB.
     // A separate database also isolates old migrations' global enum-name checks.
@@ -1175,18 +1176,19 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         .expect(400);
   });
   it('rate limits login while health remains available', async () => {
-    // One address, ten different accounts: the per-address limit of 10 a minute. The same account
-    // is locked after 5 wrong passwords (SEP-184), covered in security-cases.ts.
-    for (let i = 0; i < 10; i++)
+    // One address, twenty different accounts: the per-address limit of 20 a minute (PO 05/12/2026,
+    // was 10). The same account is locked after 5 wrong passwords (SEP-184), covered in security-cases.ts.
+    for (let i = 0; i < 20; i++)
       await http()
         .post('/api/v1/auth/login')
         .send({ identifier: `unknown${i}@example.test`, password })
         .expect(401);
     const limited = await http()
       .post('/api/v1/auth/login')
-      .send({ identifier: 'unknown10@example.test', password })
+      .send({ identifier: 'unknown20@example.test', password })
       .expect(429);
     expect(limited.body.error.code).toBe('TOO_MANY_REQUESTS');
+    expect(limited.body.error.message).toBe('Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút.');
     await http().get('/health').expect(200);
   });
   it('database enforces prices and verification uniqueness independently of DTOs', async () => {

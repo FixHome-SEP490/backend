@@ -17,7 +17,7 @@ export interface SecuritySubject {
   role: string | null;
 }
 
-export type RequestWithSubject = Request & { securitySubject?: SecuritySubject };
+export type RequestWithSubject = Request & { securitySubject?: SecuritySubject; securityRateClass?: RateClass };
 
 const vnTime = (ms: number) =>
   new Date(ms).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh' });
@@ -68,6 +68,7 @@ export class GlobalAbuseGuard implements CanActivate {
     const rateClass: RateClass =
       this.reflector.getAllAndOverride<RateClass>(RATE_CLASS_KEY, targets) ??
       (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS' ? 'read' : 'write');
+    req.securityRateClass = rateClass;
     const limit = securityLimits.perMinute(rateClass, who.userId === null);
     const decision = securityMonitor.consume(`global-${rateClass}:${who.subject}`, limit, 60_000);
     if (!decision.allowed) {

@@ -292,7 +292,7 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
     if (query.search?.trim()) {
       params.push(`%${query.search.trim().toLowerCase()}%`);
       conditions.push(
-        `(LOWER(v.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone, '')) LIKE $${params.length} OR LOWER(v.part_request_id::text) LIKE $${params.length})`,
+        `(LOWER(v.part_name_snapshot) LIKE $${params.length} OR LOWER(COALESCE(tech.full_name, '')) LIKE $${params.length} OR LOWER(COALESCE(tech.phone_number, '')) LIKE $${params.length} OR LOWER(v.part_request_id::text) LIKE $${params.length})`,
       );
     }
 
@@ -331,7 +331,7 @@ export class PartReturnViolationsService implements OnModuleInit, OnModuleDestro
                 v.resolved_at AS "resolvedAt", v.resolved_by_user_id AS "resolvedByUserId",
                 v.resolution_reason AS "resolutionReason", v.evidence_urls AS "evidenceUrls",
                 v.created_at AS "createdAt",
-                tech.full_name AS "technicianName", tech.phone AS "technicianPhone",
+                tech.full_name AS "technicianName", tech.phone_number AS "technicianPhone",
                 resolver.full_name AS "resolvedByName", w.name AS "warehouseName"
          ${baseFrom}
          WHERE ${baseWhere}

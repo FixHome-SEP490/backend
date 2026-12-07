@@ -39,7 +39,7 @@ function fixture(session: Record<string, unknown> | null | Error) {
   const service = new BookingsService(
     bookingRepo as never, {} as never, userRepo as never, serviceRepo as never, addressRepo as never,
     {} as never, {} as never, { log: vi.fn() } as never,
-    dataSource as never, new PrivateBookingPhotoClaimService(), {} as never,
+    dataSource as never, new PrivateBookingPhotoClaimService(), { getInt: async (_k: string, d: number) => d } as never,
   );
   const dto: CreateBookingDto = { serviceId: 'service-1', addressId: 'address-1', description: 'Máy lạnh kêu',
     preferredStartAt: '2030-10-15T03:00:00.000Z', preferredEndAt: '2030-10-15T05:00:00.000Z', aiSessionId: 'sess-1' };

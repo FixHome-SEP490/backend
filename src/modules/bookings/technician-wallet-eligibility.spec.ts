@@ -102,6 +102,7 @@ describe('#42 new-work wallet authority', () => {
     Object.assign(f.manager, { queryRunner: { isTransactionActive: true }, findOneByOrFail: async () => invitation });
     const service = Object.assign(Object.create(InvitationsService.prototype), {
       invitationRepo: { findOneBy: async () => invitation },
+      configService: { getInt: async (_k: string, d: number) => d },
       dataSource: { transaction: async (fn: (m: EntityManager) => unknown) => fn(f.asManager) },
       messagingService: { ensureConversation: async () => {}, attachToServiceOrder: async () => {} },
       auditLogService: { logWithManager: async () => {} },
