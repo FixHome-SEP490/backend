@@ -6,7 +6,7 @@ import { WarrantyClaimDetailService } from './warranty-claim-detail.service';
 const FUTURE = new Date(Date.now() + 10 * 86_400_000);
 
 const claim = (overrides: Record<string, unknown> = {}) => ({
-  id: 'claim-1', serviceOrderId: 'order-1', warrantyCoverageId: 'cov-1', status: 'in_progress',
+  id: 'claim-1', serviceOrderId: 'order-1', warrantyCoverageId: null, coveredCoverageIds: ['cov-1'], status: 'in_progress',
   smOverrodeProposal: true, finalResult: 'covered_part', finalReasonCode: null,
   reviewedByManagerId: 'sm-1', reviewedAt: new Date('2026-11-02T01:00:00Z'), customerRespondedAt: null, awaitingSince: null,
   escalatedSupportCaseId: null, declinedByTechnicianId: 'tech-9', declinedAt: new Date('2026-11-01T01:00:00Z'),
@@ -29,6 +29,7 @@ const make = (options: { claim?: unknown; request?: unknown; others?: unknown[] 
     ],
     WarrantyVisit: [{ id: 'v1', technicianId: 'tech-1', status: 'inspected', proposedResult: 'covered_part', faultyInvoiceItemIds: ['line-2'], createdAt: new Date() }],
     PartRequestItem: [{ id: 'i1', partNameSnapshot: 'Board X', quantity: 1, unitPriceSnapshot: '700000', usageStatus: 'pending' }],
+    WarrantyCoverage: [tables.WarrantyCoverage],
     WarrantyClaim: options.others ?? [],
     User: [{ id: 'tech-1', fullName: 'Thợ A' }, { id: 'sm-1', fullName: 'Quản lý B' }, { id: 'tech-9', fullName: 'Thợ C' }],
   };
@@ -59,6 +60,15 @@ describe('manager reads one warranty claim in full', () => {
     expect(result.detail.visits).toEqual([expect.objectContaining({ id: 'v1', technician: { id: 'tech-1', fullName: 'Thợ A' } })]);
     expect(result.detail.partRequest).toBeNull();
     expect(result.detail.otherClaims).toEqual([]);
+  });
+
+  it('marks the line of a claim filed before claims were order-level, and says so when the claim names no line yet', async () => {
+    const legacy = await make({ claim: claim({ warrantyCoverageId: 'cov-1', coveredCoverageIds: null }) }).service.get('claim-1');
+    expect(legacy.detail.originalJob.lines.filter((l) => l.covered).map((l) => l.description)).toEqual(['Board X']);
+
+    const fresh = await make({ claim: claim({ warrantyCoverageId: null, coveredCoverageIds: null }) }).service.get('claim-1');
+    expect(fresh.detail.originalJob.lines.some((l) => l.covered)).toBe(false);
+    expect(fresh.detail.coverage).toBeNull();
   });
 
   it('shows the warranty part with the faulty-part inspection, and who pays', async () => {

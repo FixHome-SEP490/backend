@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { EntityManager } from 'typeorm';
+import { EntityManager, In } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -125,9 +125,12 @@ export class WarrantyCostService {
     if (!order || !invoice || invoice.paymentStatus !== PaymentStatus.PAID) throw invalid('Đơn chưa thanh toán nên không có tiền để hoàn.');
     await assertNoFundedVoucherRefund(manager, invoice.id);
 
-    const coverage = await manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId });
-    const line = coverage?.invoiceItemId ? await manager.findOneBy(InvoiceItem, { id: coverage.invoiceItemId }) : null;
-    const amount = requestedAmount ?? Number(line?.lineTotal ?? 0);
+    // What the claim is worth: the lines the technician found faulty (a claim filed before claims were order-level keeps its own line).
+    const lineIds = claim.coveredCoverageIds?.length ? claim.coveredCoverageIds : claim.warrantyCoverageId ? [claim.warrantyCoverageId] : [];
+    const coverages = lineIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(lineIds) } }) : [];
+    const itemIds = coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id);
+    const covered = itemIds.length ? await manager.find(InvoiceItem, { where: { id: In(itemIds) } }) : [];
+    const amount = requestedAmount ?? covered.reduce((sum, line) => sum + Number(line.lineTotal), 0);
     const total = Number(invoice.grandTotal);
     if (!Number.isSafeInteger(amount) || amount <= 0) throw invalid('Nhập số tiền hoàn lớn hơn 0.');
     const already = await this.customerWallet.refundedForOrder(manager, order.id);

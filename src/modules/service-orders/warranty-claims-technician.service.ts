@@ -18,6 +18,7 @@ import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { Invoice } from './entities/invoice.entity';
 import { InvoiceItem } from './entities/invoice-item.entity';
+import { resolveCoveredLines } from './warranty-covered-lines';
 import { ServiceOrder } from './entities/service-order.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import {
@@ -181,14 +182,14 @@ export class WarrantyClaimsTechnicianService {
         throw invalid('Cần ít nhất một ảnh hoặc video của linh kiện hỏng khi kết luận lỗi linh kiện.');
       }
     }
-    const faulty = dto.result === WarrantyInspectionResult.COVERED_PART ? await this.faultyPartLines(claim.serviceOrderId, dto.faultyInvoiceItemIds ?? [], dto.faultyQuantities) : null;
+    // The customer only asked for a warranty; the technician now says which lines are faulty (and so what the claim is worth).
+    const lines = await resolveCoveredLines(this.claimRepo.manager, claim, dto);
+    const faulty = dto.result === WarrantyInspectionResult.COVERED_PART ? await this.faultyPartLines(claim.serviceOrderId, lines.faultyInvoiceItemIds ?? [], dto.faultyQuantities) : null;
 
     // A workmanship fault with no part costs FixHome nothing and runs against the technician's own interest:
-    // the service manager has nothing to approve, so the claim goes straight to the re-service. Late or voided claims still need a manager.
-    const coverage = dto.result === WarrantyInspectionResult.COVERED_WORKMANSHIP
-      ? await this.claimRepo.manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId })
-      : null;
-    const auto = !!coverage && coverage.status !== WarrantyStatus.VOIDED && !claim.submittedAfterExpiry;
+    // the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
+    // (resolveCoveredLines already refused lines that are voided or were out of warranty when the claim was filed.)
+    const auto = dto.result === WarrantyInspectionResult.COVERED_WORKMANSHIP && !claim.submittedAfterExpiry;
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager
@@ -202,13 +203,14 @@ export class WarrantyClaimsTechnicianService {
                 awaitingSince: null,
                 customerResponse: null,
                 customerRespondedAt: null,
+                coveredCoverageIds: lines.coverageIds,
                 finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP,
                 finalReasonCode: null,
                 smOverrodeProposal: false,
                 reviewedByManagerId: null,
                 reviewedAt: new Date(),
               }
-            : { status: WarrantyClaimStatus.INSPECTED },
+            : { status: WarrantyClaimStatus.INSPECTED, coveredCoverageIds: lines.coverageIds.length ? lines.coverageIds : null },
         );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       await manager.getRepository(WarrantyVisit).update(

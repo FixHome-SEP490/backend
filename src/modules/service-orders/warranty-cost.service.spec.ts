@@ -4,7 +4,7 @@ import { ErrorCodes } from '../../shared/constants/error-codes';
 import { PartRequestType, PartUsageStatus, PaymentStatus, WalletTransactionType, WarrantyStatus } from '../../shared/enums';
 import { WarrantyCostService } from './warranty-cost.service';
 
-const CLAIM = { id: 'claim-1', serviceOrderId: 'order-1', warrantyCoverageId: 'cov-1', technicianId: 'tech-2', declinedByTechnicianId: 'tech-9' } as any;
+const CLAIM = { id: 'claim-1', serviceOrderId: 'order-1', warrantyCoverageId: null, coveredCoverageIds: ['cov-1'], technicianId: 'tech-2', declinedByTechnicianId: 'tech-9' } as any;
 
 const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number; line?: unknown; funded?: boolean; charged?: boolean } = {}) => {
   const entities: Record<string, unknown> = {
@@ -23,7 +23,9 @@ const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number;
       if (entity.name === 'TechnicianAssignment') return { technicianId: 'tech-1' };
       return entities[entity.name] ?? null;
     }),
-    find: vi.fn(async () => []),
+    find: vi.fn(async (entity: { name: string }) => (
+      entity.name === 'WarrantyCoverage' ? [entities.WarrantyCoverage]
+        : entity.name === 'InvoiceItem' ? (entities.InvoiceItem ? [entities.InvoiceItem] : []) : [])),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
     query: vi.fn(async () => (options.funded ? [{ rel: 'voucher_payment_links' }] : [{ rel: null }])),
   };
@@ -64,6 +66,20 @@ describe('settleUnfixed', () => {
       walletId: 'wallet-of-tech-1', type: WalletTransactionType.ADJUSTMENT, debit: true, amount: 300_000,
       allowNegative: true, idempotencyKey: 'WARRANTY_CHARGE:claim-1:UNFIXED', referenceType: 'WARRANTY_CLAIM', referenceId: 'claim-1',
     }));
+  });
+
+  it('defaults to the lines the technician found faulty, and still reads the line of a claim filed before claims were order-level', async () => {
+    const sum = make();
+    sum.manager.find.mockImplementation(async (entity: { name: string }) => (
+      entity.name === 'WarrantyCoverage' ? [{ id: 'cov-1', invoiceItemId: 'line-1' }, { id: 'cov-2', invoiceItemId: 'line-2' }]
+        : entity.name === 'InvoiceItem' ? [{ id: 'line-1', lineTotal: '300000' }, { id: 'line-2', lineTotal: '50000' }] : []));
+    expect(await sum.service.settleUnfixed(sum.manager, { ...CLAIM, coveredCoverageIds: ['cov-1', 'cov-2'] })).toBe(350_000);
+
+    const legacy = make();
+    expect(await legacy.service.settleUnfixed(legacy.manager, { ...CLAIM, warrantyCoverageId: 'cov-1', coveredCoverageIds: null })).toBe(300_000);
+
+    const none = make();
+    await expect(none.service.settleUnfixed(none.manager, { ...CLAIM, coveredCoverageIds: null })).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
   });
 
   it('refunds the amount the manager chose and keeps the coverage when only part of the invoice is refunded', async () => {

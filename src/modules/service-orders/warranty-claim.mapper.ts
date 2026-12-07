@@ -13,7 +13,8 @@ export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date |
   return {
     id: claim.id,
     serviceOrderId: claim.serviceOrderId,
-    warrantyCoverageId: claim.warrantyCoverageId,
+    warrantyCoverageId: claim.warrantyCoverageId ?? null,
+    coveredCoverageIds: claim.coveredCoverageIds ?? [],
     status: claim.status,
     description: claim.description,
     evidenceRefs: claim.evidenceRefs ?? null,

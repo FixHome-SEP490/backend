@@ -31,6 +31,7 @@ import { InvoiceItem } from './entities/invoice-item.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
+import { resolveCoveredLines } from './warranty-covered-lines';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import type { OrderActor } from './order-access';
@@ -145,10 +146,19 @@ export class WarrantyClaimsManagerService {
 
     // The decision and the FixHome part it may hand over are one commit.
     await this.dataSource.transaction(async (tx) => {
+      // The lines the claim covers: what the manager sets, else what the technician found when the result is unchanged.
+      const lines = covered
+        ? await resolveCoveredLines(tx, claim, {
+            result: final,
+            coveredCoverageIds: dto.coveredCoverageIds ?? (final === proposed ? claim.coveredCoverageIds : null),
+            faultyInvoiceItemIds: visit.faultyInvoiceItemIds,
+          })
+        : null;
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: WarrantyClaimStatus.INSPECTED },
         {
           status: covered ? WarrantyClaimStatus.IN_PROGRESS : WarrantyClaimStatus.AWAITING_CUSTOMER,
+          coveredCoverageIds: lines ? lines.coverageIds : null,
           awaitingPrompt: covered ? null : WarrantyCustomerPrompt.CONCLUSION,
           awaitingSince: covered ? null : new Date(),
           customerResponse: null,

@@ -284,7 +284,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
   async sweepExpiredCoverage(now: Date): Promise<void> {
     await this.dataSource.query(
       `UPDATE warranty_coverages SET status = $1 WHERE status = $2 AND expires_at < $3
-         AND NOT EXISTS (SELECT 1 FROM warranty_claims c WHERE c.warranty_coverage_id = warranty_coverages.id AND c.status::text = ANY($4))`,
+         AND NOT EXISTS (SELECT 1 FROM warranty_claims c WHERE c.service_order_id = warranty_coverages.service_order_id AND c.status::text = ANY($4))`,
       [WarrantyStatus.EXPIRED, WarrantyStatus.ACTIVE, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
     );
   }

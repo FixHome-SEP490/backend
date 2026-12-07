@@ -49,9 +49,10 @@ const trimEach = ({ value }: { value: unknown }): unknown =>
     : value;
 
 export class CreateWarrantyClaimDto {
-  @ApiProperty({ format: 'uuid', description: 'Warranty coverage (item) the claim is about' })
+  @ApiPropertyOptional({ format: 'uuid', deprecated: true, description: 'Ignored. A claim is for the whole order; the technician names the faulty lines at the inspection.' })
+  @IsOptional()
   @IsUUID('4')
-  warrantyCoverageId: string;
+  warrantyCoverageId?: string;
 
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
@@ -202,8 +203,11 @@ export class WarrantyClaimViewDto {
   @ApiProperty({ format: 'uuid' })
   serviceOrderId: string;
 
-  @ApiProperty({ format: 'uuid' })
-  warrantyCoverageId: string;
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, deprecated: true, description: 'Only claims filed before claims became order-level carry a line.' })
+  warrantyCoverageId: string | null;
+
+  @ApiProperty({ type: [String], description: 'The warranty lines the technician found faulty; empty until the inspection.' })
+  coveredCoverageIds: string[];
 
   @ApiProperty()
   status: string;
@@ -364,8 +368,15 @@ export class ProposeWarrantyInspectionDto {
   @Transform(trimEach)
   evidenceRefs?: string[];
 
-  @ApiPropertyOptional({ type: [String], description: 'Required for covered_part: the part lines of the original invoice that are faulty' })
-  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.COVERED_PART)
+  @ApiPropertyOptional({ type: [String], description: 'The warranty lines (coverages of the order) the technician found faulty. Required for covered_workmanship and covered_part unless faultyInvoiceItemIds names the parts.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsCanonicalUuid({ each: true })
+  coveredCoverageIds?: string[];
+
+  @ApiPropertyOptional({ type: [String], description: 'covered_part: the part lines of the original invoice that are faulty. Derived from coveredCoverageIds when omitted.' })
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.COVERED_PART && !o.coveredCoverageIds?.length)
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(20)
@@ -473,6 +484,8 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true })
   coverage: { id: string; itemDescription: string; expiresAt: Date } | null;
+  /** The lines the technician found faulty (empty until the inspection). */
+  coveredCoverages: { id: string; itemDescription: string; expiresAt: Date }[];
 
   @ApiPropertyOptional({ type: WarrantyVisitViewDto, nullable: true })
   visit: WarrantyVisitViewDto | null;
@@ -593,6 +606,13 @@ export class ApproveWarrantyProposalDto {
   @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
   overrideReason?: string;
+
+  @ApiPropertyOptional({ type: [String], description: 'The warranty lines the claim covers; defaults to what the technician proposed' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsCanonicalUuid({ each: true })
+  coveredCoverageIds?: string[];
 
   @ApiPropertyOptional({ type: () => [ReplacementPartDto], description: 'FixHome parts to hand over for the re-service. Defaults to the covered part line when the fault is the part' })
   @IsOptional()

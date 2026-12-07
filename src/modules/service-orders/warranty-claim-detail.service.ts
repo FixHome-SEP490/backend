@@ -108,14 +108,18 @@ export class WarrantyClaimDetailService {
     const assignments = await manager.find(TechnicianAssignment, { where: { serviceOrderId: claim.serviceOrderId }, order: { assignedAt: 'ASC' } });
     const invoice = await manager.findOneBy(Invoice, { serviceOrderId: claim.serviceOrderId });
     const lines = invoice ? await manager.find(InvoiceItem, { where: { invoiceId: invoice.id } }) : [];
-    const coverage = await manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId });
+    // The lines the technician found faulty; before the inspection (and for old claims) the line the claim was filed on.
+    const coverageIds = claim.coveredCoverageIds?.length ? claim.coveredCoverageIds : claim.warrantyCoverageId ? [claim.warrantyCoverageId] : [];
+    const coveredLines = coverageIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(coverageIds) } }) : [];
+    const coverage = coveredLines[0] ?? null;
     const visits = await manager.find(WarrantyVisit, { where: { warrantyClaimId: claim.id }, order: { createdAt: 'ASC' } });
     const faultyIds = new Set(visits.flatMap((v) => v.faultyInvoiceItemIds ?? []));
     const faultyQuantities = visits.reduce<Record<string, number>>((all, v) => ({ ...all, ...(v.faultyQuantities ?? {}) }), {});
     const request = await manager.findOneBy(PartRequest, { warrantyClaimId: claim.id });
     const requestItems = request ? await manager.find(PartRequestItem, { where: { partRequestId: request.id } }) : [];
     const others = await manager.find(WarrantyClaim, { where: { serviceOrderId: claim.serviceOrderId, id: Not(claim.id) }, order: { submittedAt: 'DESC' }, take: 10 });
-    const otherCoverages = others.length ? await manager.find(WarrantyCoverage, { where: { id: In(others.map((c) => c.warrantyCoverageId)) } }) : [];
+    const otherIds = others.flatMap((c) => [...(c.coveredCoverageIds ?? []), c.warrantyCoverageId]).filter((id): id is string => !!id);
+    const otherCoverages = otherIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(otherIds) } }) : [];
 
     const userIds = [...new Set([
       ...assignments.map((a) => a.technicianId), ...visits.map((v) => v.technicianId),
@@ -126,7 +130,9 @@ export class WarrantyClaimDetailService {
       const user = id ? users.find((u) => u.id === id) : undefined;
       return user ? { id: user.id, fullName: user.fullName } : null;
     };
-    const lineLabel = (coverageId: string) => {
+    const lineLabel = (claimOf: WarrantyClaim) => {
+      const coverageId = claimOf.coveredCoverageIds?.[0] ?? claimOf.warrantyCoverageId;
+      if (!coverageId) return 'Yêu cầu bảo hành cho cả đơn';
       const itemId = otherCoverages.find((c) => c.id === coverageId)?.invoiceItemId;
       return lines.find((l) => l.id === itemId)?.description ?? 'Bảo hành dịch vụ';
     };
@@ -166,7 +172,7 @@ export class WarrantyClaimDetailService {
             id: l.id, type: l.type, description: l.description, quantity: l.quantity,
             unitPrice: Number(l.unitPrice), lineTotal: Number(l.lineTotal), warrantyDays: l.warrantyDaysSnapshot,
             partSource: l.partSource ?? null, partWarrantyOption: l.partWarrantyOption ?? null,
-            covered: coverage?.invoiceItemId === l.id,
+            covered: coveredLines.some((c) => c.invoiceItemId === l.id),
             faulty: faultyIds.has(l.id),
             faultyQuantity: faultyIds.has(l.id) ? (faultyQuantities[l.id] ?? l.quantity) : 0,
           })),
@@ -196,7 +202,7 @@ export class WarrantyClaimDetailService {
               })),
             }
           : null,
-        otherClaims: others.map((c) => ({ id: c.id, status: c.status, submittedAt: c.submittedAt, itemDescription: lineLabel(c.warrantyCoverageId) })),
+        otherClaims: others.map((c) => ({ id: c.id, status: c.status, submittedAt: c.submittedAt, itemDescription: lineLabel(c) })),
         evidence,
       },
     };

@@ -44,7 +44,7 @@ export class WarrantyClaimReadService {
       select: ['id', 'fullName', 'phoneNumber'],
     });
     const coverages = await this.coverageRepo.find({
-      where: { id: In(unique(claims.map((c) => c.warrantyCoverageId))) },
+      where: { id: In(unique(claims.flatMap((c) => [c.warrantyCoverageId, ...(c.coveredCoverageIds ?? [])]).filter((id): id is string => !!id))) },
     });
     const itemIds = unique(coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id));
     const items = itemIds.length ? await this.invoiceItemRepo.find({ where: { id: In(itemIds) } }) : [];
@@ -82,7 +82,13 @@ export class WarrantyClaimReadService {
       const order = orderById.get(claim.serviceOrderId);
       const booking = order ? bookingById.get(order.bookingId) : undefined;
       const customer = booking ? customerById.get(booking.customerId) : undefined;
-      const coverage = coverageById.get(claim.warrantyCoverageId);
+      const coverage = claim.warrantyCoverageId ? coverageById.get(claim.warrantyCoverageId) : undefined;
+      const describe = (c: WarrantyCoverage) => ({
+        id: c.id,
+        // What the customer is covered for: the invoice line, else the note, else a generic name.
+        itemDescription: itemName.get(c.invoiceItemId ?? '') || c.note || 'Bảo hành dịch vụ',
+        expiresAt: c.expiresAt,
+      });
       const visit = latestVisit.get(claim.id);
       return {
         ...toClaimView(claim),
@@ -98,14 +104,8 @@ export class WarrantyClaimReadService {
             .filter((line) => orderOfInvoice.get(line.invoiceId) === claim.serviceOrderId)
             .map((line) => ({ id: line.id, name: line.description, quantity: line.quantity, partSource: line.partSource ?? null })),
         },
-        coverage: coverage
-          ? {
-              id: coverage.id,
-              // What the customer is covered for: the invoice line, else the note, else a generic name.
-              itemDescription: itemName.get(coverage.invoiceItemId ?? '') || coverage.note || 'Bảo hành dịch vụ',
-              expiresAt: coverage.expiresAt,
-            }
-          : null,
+        coverage: coverage ? describe(coverage) : null,
+        coveredCoverages: (claim.coveredCoverageIds ?? []).map((id) => coverageById.get(id)).filter((c): c is WarrantyCoverage => !!c).map(describe),
         visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
         declineReview: claim.declineReview ?? null,
         declineReasonCode: claim.declineReasonCode ?? null,

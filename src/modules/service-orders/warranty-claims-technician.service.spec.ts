@@ -3,6 +3,7 @@ import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
+import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
   PartRequestStatus,
@@ -20,6 +21,14 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsTechnicianController } from './warranty-claims-technician.controller';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
+
+import { resolveCoveredLines } from './warranty-covered-lines';
+vi.mock('./warranty-covered-lines', () => ({
+  resolveCoveredLines: vi.fn(async (_manager: unknown, _claim: unknown, input: { result: string; faultyInvoiceItemIds?: string[] | null }) => (
+    input.result === 'not_covered' ? { coverageIds: [], faultyInvoiceItemIds: null } : { coverageIds: ['cov-1'], faultyInvoiceItemIds: input.faultyInvoiceItemIds ?? null }
+  )),
+}));
+
 
 const TECH = { id: 'tech-1', role: Role.TECHNICIAN };
 
@@ -308,7 +317,7 @@ describe('technician warranty commands', () => {
     );
     expect(ok.claimTx.update).toHaveBeenCalledWith(
       expect.objectContaining({ status: WarrantyClaimStatus.ACCEPTED }),
-      { status: WarrantyClaimStatus.INSPECTED },
+      { status: WarrantyClaimStatus.INSPECTED, coveredCoverageIds: ['cov-1'] },
     );
     expect(ok.visitTx.update).toHaveBeenCalledWith(
       { id: 'visit-1', status: WarrantyVisitStatus.CHECKED_IN },
@@ -335,10 +344,22 @@ describe('technician warranty commands', () => {
     expect(auto.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1');
     expect(auto.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1');
 
-    for (const f of [await run({ submittedAfterExpiry: true }), await run({}, { status: WarrantyStatus.VOIDED, expiresAt: new Date(Date.now() + 86_400_000) })]) {
-      expect(f.claimTx.update).toHaveBeenCalledWith(expect.anything(), { status: WarrantyClaimStatus.INSPECTED });
-      expect(f.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1');
-    }
+    const late = await run({ submittedAfterExpiry: true });
+    expect(late.claimTx.update).toHaveBeenCalledWith(expect.anything(), { status: WarrantyClaimStatus.INSPECTED, coveredCoverageIds: ['cov-1'] });
+    expect(late.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1');
+  });
+
+  it('names the covered lines at the inspection and refuses lines that are not eligible', async () => {
+    const f = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] });
+    await f.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt', coveredCoverageIds: ['cov-9'] }, TECH);
+    expect(resolveCoveredLines).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), expect.objectContaining({ coveredCoverageIds: ['cov-9'] }));
+
+    const refused = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] });
+    vi.mocked(resolveCoveredLines).mockRejectedValueOnce(new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chọn ít nhất một hạng mục bảo hành còn hiệu lực.'));
+    await expect(
+      refused.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt' }, TECH),
+    ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    expect(refused.claimTx.update).not.toHaveBeenCalled();
   });
 
   it('refuses a not-covered conclusion without evidence and stores the reason when it has one', async () => {
