@@ -40,6 +40,7 @@ describe('Request body size', () => {
     const form = 'multipart/form-data; boundary=x';
     const url = '/api/v1/service-orders/9b0c/checkin-face';
     expect(run(url, 8 * MAX_FORM_BODY_BYTES, form)).toBeUndefined();
+    expect(run('/api/v1/warranty-claims/9b0c/checkin-face', 8 * MAX_FORM_BODY_BYTES, form)).toBeUndefined();
     expect(run(url, MAX_TWO_PHOTO_MULTIPART_BODY_BYTES + 1, form)).toBeInstanceOf(PayloadTooLargeException);
     expect(run(url, 8 * MAX_FORM_BODY_BYTES)).toBeInstanceOf(PayloadTooLargeException);
   });

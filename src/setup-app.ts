@@ -54,6 +54,7 @@ export const FILE_UPLOAD_ROUTES: RegExp[] = [
 export const MAX_TWO_PHOTO_MULTIPART_BODY_BYTES = 21 * 1024 * 1024;
 export const TWO_PHOTO_UPLOAD_ROUTES: RegExp[] = [
   new RegExp(`^/${API_PREFIX}/service-orders/[^/]+/checkin-face$`),
+  new RegExp(`^/${API_PREFIX}/warranty-claims/[^/]+/checkin-face$`),
 ];
 
 /**

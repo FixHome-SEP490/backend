@@ -111,7 +111,8 @@ export class WarrantyVisitProofService {
     private readonly config: ConfigService,
     private readonly notifier: WarrantyNotifier,
     private readonly auditLogService: AuditLogService,
-    @Optional() private readonly checkinFace?: CheckinFaceService,
+    // forwardRef: checkin-face.service and checkin-face-review.service import each other; without it the type can be undefined at load time and @Optional silently injects nothing (no challenge, no face match).
+    @Optional() @Inject(forwardRef(() => CheckinFaceService)) private readonly checkinFace?: CheckinFaceService,
     @Optional() @Inject(forwardRef(() => CheckinFaceReviewService)) private readonly checkinFaceReviews?: CheckinFaceReviewService,
   ) {}
 
@@ -348,10 +349,8 @@ export class WarrantyVisitProofService {
   ): Promise<{ challenge: FaceChallenge | null; token?: string; expiresAt?: string }> {
     const claim = await findOwnWarrantyClaim(this.claimRepo, claimId, technician.id, WarrantyClaimStatus.ACCEPTED);
     const visit = await findLatestWarrantyVisit(this.visitRepo, claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
-    // Same rule as the booking check-in: the face is still photographed, but the liveness challenge
-    // (two photos, real matching) is only asked once FACE_CHECKIN_ENFORCE or the review rule is on.
-    if (!this.checkinFace?.enforced) return { challenge: null };
-    return this.checkinFace.issueChallenge(visit.id, technician.id);
+    // Same rule as the booking check-in: a challenge whenever face match is on (null when off).
+    return this.checkinFace?.issueChallenge(visit.id, technician.id) ?? { challenge: null };
   }
 
   async uploadFace(
