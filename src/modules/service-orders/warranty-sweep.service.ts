@@ -124,7 +124,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
         if (!row || row.faultyReturnChargedAt || !row.faultyReturnDueAt) return null;
         // Only the manager counting units in stops the clock; the technician's hand-in does not.
         row.items = await tx.find(PartRequestItem, { where: { partRequestId: id } });
-        if (!row.items.some((item) => item.faultyReceivedQty < item.quantity)) return null;
+        if (!row.items.some((item) => item.faultyStatus && item.faultyReceivedQty < item.quantity)) return null;
         const due = new Date(row.faultyReturnDueAt).getTime();
         if (due <= now.getTime()) {
           await this.cost.chargeUnreturned(tx, row);

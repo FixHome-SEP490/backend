@@ -173,8 +173,9 @@ describe('a part caused by the technician', () => {
   it('charges only the units the warehouse has not counted in when the deadline passes', async () => {
     const { service, manager, walletService } = make();
     const row = request({ items: [
-      { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 1 },
-      { id: 'it-2', quantity: 1, unitPriceSnapshot: 100_000, faultyReceivedQty: 1 },
+      { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 1, faultyStatus: 'partial' },
+      { id: 'it-2', quantity: 1, unitPriceSnapshot: 100_000, faultyReceivedQty: 1, faultyStatus: 'received' },
+      { id: 'it-3', quantity: 1, unitPriceSnapshot: 900_000, faultyReceivedQty: 0, faultyStatus: null },
     ] });
 
     await service.chargeUnreturned(manager, row);
@@ -219,6 +220,10 @@ describe('a part caused by the technician', () => {
       walletId: 'wallet-of-tech-2', type: WalletTransactionType.ADJUSTMENT, amount: 300_000, idempotencyKey: 'WARRANTY_PART_RETURN:it-1',
     }));
     expect(walletService.mutateBalance.mock.calls[0][0].debit).toBeUndefined();
+
+    const unowed = make();
+    await unowed.service.creditReturned(unowed.manager, { ...request(), chargeTechnician: false }, item);
+    expect(unowed.walletService.mutateBalance).toHaveBeenCalledTimes(1);
 
     const notCharged = make({ charged: false });
     await notCharged.service.creditReturned(notCharged.manager, request(), item);

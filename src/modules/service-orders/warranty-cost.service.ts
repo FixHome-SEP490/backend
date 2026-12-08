@@ -51,7 +51,7 @@ export class WarrantyCostService {
 
   /** Units of a faulty line the warehouse has not counted in yet. */
   private missingValue(items: PartRequestItem[]): number {
-    return items.reduce((sum, item) => sum + Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0), 0);
+    return items.filter((item) => item.faultyStatus).reduce((sum, item) => sum + Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0), 0);
   }
 
   /** The deadline passed with units still not counted in: charge only those, once (the key keeps a retry from charging again). */
@@ -100,10 +100,10 @@ export class WarrantyCostService {
 
   /** A part handed over but returned unused is not charged: give back its share, once. */
   async creditReturned(manager: EntityManager, request: PartRequest, item: PartRequestItem): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY || !request.chargeTechnician || item.usageStatus !== PartUsageStatus.RETURNED) return;
+    if (request.requestType !== PartRequestType.WARRANTY || item.usageStatus !== PartUsageStatus.RETURNED) return;
     const charged = await manager.findOne(WalletTransaction, { where: { idempotencyKey: `WARRANTY_PART:${request.id}` } });
     if (!charged) return;
-    const amount = Number(item.unitPriceSnapshot) * item.quantity;
+    const amount = Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0);
     if (amount <= 0) return;
     const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
     await this.walletService.mutateBalance({

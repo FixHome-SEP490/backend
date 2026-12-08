@@ -16,7 +16,7 @@ const claim = (overrides: Record<string, unknown> = {}) => ({
 /** `found` is what the candidate query returns; `locked` is what the row looks like once locked (it may have changed). */
 const make = (options: { found?: unknown[]; locked?: unknown; visits?: unknown[]; requests?: unknown[]; items?: unknown[]; config?: Record<string, number> } = {}) => {
   const tx = {
-    find: vi.fn(async () => options.items ?? [{ quantity: 1, faultyReceivedQty: 0 }]),
+    find: vi.fn(async () => options.items ?? [{ quantity: 1, faultyReceivedQty: 0, faultyStatus: 'awaiting' }]),
     findOne: vi.fn(async () => ('locked' in options ? options.locked : claim())),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
@@ -291,9 +291,16 @@ describe('faulty part that must come back', () => {
     await open.service.sweepFaultyReturn(NOW);
     expect(open.cost.chargeUnreturned).toHaveBeenCalledWith(expect.anything(), reported);
 
-    const counted = make({ requests: [reported], locked: reported, items: [{ quantity: 2, faultyReceivedQty: 2 }] });
+    const counted = make({ requests: [reported], locked: reported, items: [{ quantity: 2, faultyReceivedQty: 2, faultyStatus: 'received' }] });
     await counted.service.sweepFaultyReturn(NOW);
     expect(counted.cost.chargeUnreturned).not.toHaveBeenCalled();
     expect(counted.notifier.toUser).not.toHaveBeenCalled();
+  });
+
+  it('does not charge a line the technician returned unused: no faulty part is owed', async () => {
+    const reported = part({ faultyReturnDueAt: ago(2) });
+    const none = make({ requests: [reported], locked: reported, items: [{ quantity: 1, faultyReceivedQty: 0, faultyStatus: null }] });
+    await none.service.sweepFaultyReturn(NOW);
+    expect(none.cost.chargeUnreturned).not.toHaveBeenCalled();
   });
 });
