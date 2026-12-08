@@ -277,4 +277,51 @@ describe.skipIf(process.env.VOUCHER_CAMPAIGN_ISOLATED_PG !== '1')('campaign life
     })).rejects.toThrow();
     await db.query('DROP POLICY campaign_probe_policy ON public.voucher_campaigns');
   });
+
+  it('lists Admin-granted vouchers by name, email or phone, deletes unused ones and deletes campaigns on real SQL (PO 08/12/2026)', async () => {
+    await db.query(`ALTER TABLE public.users ADD COLUMN IF NOT EXISTS full_name varchar,
+      ADD COLUMN IF NOT EXISTS email varchar, ADD COLUMN IF NOT EXISTS phone_number varchar`);
+    const draft = await service.createCampaign(admin, { ...terms(10), kind: VoucherKind.PERSONAL });
+    const personal = await service.transitionCampaign(admin, draft.id, { status: 'PUBLISHED', ...command(1) });
+    const people = [
+      { name: 'Nguyễn Thị Lan', email: 'lan@qa.test', phone: '0901234567' },
+      { name: 'Trần Văn Bình', email: 'binh@qa.test', phone: '0987654321' },
+    ];
+    const grants: { claim: string; customer: string }[] = [];
+    for (const person of people) {
+      const actor = await customer();
+      await db.query('UPDATE public.users SET full_name=$2,email=$3,phone_number=$4 WHERE id=$1', [actor.id, person.name, person.email, person.phone]);
+      const grantId = randomUUID();
+      const [row] = await db.query(`INSERT INTO public.voucher_claims(campaign_id,campaign_kind,customer_id,source_kind,source_id,source_key,policy_snapshot)
+        SELECT id,'PERSONAL',$2::uuid,'ADMIN_GRANT',$3::uuid,'ADMIN_GRANT:'||$3::text,policy FROM public.voucher_campaigns WHERE id=$1 RETURNING id`,
+      [personal.id, actor.id, grantId]);
+      grants.push({ claim: row.id, customer: actor.id });
+    }
+    const names = async (query: object) => (await service.listGrants(admin, { page: 1, limit: 20, ...query } as never)).data.map(row => row.customer.fullName);
+    expect(await names({ campaignId: personal.id })).toEqual(['Trần Văn Bình', 'Nguyễn Thị Lan']);
+    expect(await names({ search: 'nguyen thi' })).toEqual(['Nguyễn Thị Lan']);
+    expect(await names({ search: 'BINH@QA' })).toEqual(['Trần Văn Bình']);
+    expect(await names({ search: '+84 90 123' })).toEqual(['Nguyễn Thị Lan']);
+    expect(await names({ search: '0987 654' })).toEqual(['Trần Văn Bình']);
+    expect(await names({ search: '100%_' })).toEqual([]);
+    const page = await service.listGrants(admin, { page: 1, limit: 1 } as never);
+    expect(page.meta).toEqual({ page: 1, limit: 1, total: 2, totalPages: 2 });
+    expect(page.data[0]).toMatchObject({ state: 'UNUSED', holding: false, usedAt: null,
+      campaign: { id: personal.id, code: personal.code, discount: 'FIXED', value: 10000 } });
+    // Deleting an unused voucher: gone from the list and the wallet, the row itself stays (history).
+    const lan = { id: grants[0].customer, role: Role.CUSTOMER };
+    expect((await service.wallet(lan)).map(row => row.id)).toEqual([grants[0].claim]);
+    await service.revokeGrant(admin, grants[0].claim);
+    expect(await names({ campaignId: personal.id })).toEqual(['Trần Văn Bình']);
+    expect(await service.wallet(lan)).toEqual([]);
+    expect(await db.query('SELECT id FROM public.voucher_claims WHERE id=$1', [grants[0].claim])).toHaveLength(1);
+    expect(await names({ status: 'USED' })).toEqual([]);
+    // Deleting the campaign takes it off Admin's lists and archives it.
+    expect((await service.listCampaigns(admin)).map(c => c.id)).toContain(personal.id);
+    await service.deleteCampaign(admin, personal.id);
+    expect((await service.listCampaigns(admin)).map(c => c.id)).not.toContain(personal.id);
+    expect(await names({})).toEqual([]);
+    expect((await db.query('SELECT status,active FROM public.voucher_campaigns WHERE id=$1', [personal.id]))[0]).toEqual({ status: 'ARCHIVED', active: false });
+    expect(await service.wallet({ id: grants[1].customer, role: Role.CUSTOMER })).toEqual([]);
+  });
 });

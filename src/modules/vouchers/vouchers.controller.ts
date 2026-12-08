@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Inject,
   Param,
@@ -28,7 +29,9 @@ import {
   ApplyVoucherDto,
   ClaimVoucherDto,
   CreateVoucherCampaignDto,
+  GrantPersonalVoucherBatchDto,
   GrantPersonalVoucherDto,
+  ListVoucherGrantsQueryDto,
   VoucherCampaignStatusDto,
   UpdateVoucherCampaignDto,
   VoucherCampaignLifecycleDto,
@@ -36,6 +39,11 @@ import {
 import { VoucherActor } from './voucher.types';
 import { VouchersService } from './vouchers.service';
 import { AdminVoucherCampaignDto } from './dto/admin-voucher-campaign-response.dto';
+import {
+  AdminVoucherGrantPageDto,
+  VoucherGrantBatchResultDto,
+  VoucherGrantRevokeResultDto,
+} from './dto/admin-voucher-grant-response.dto';
 import {
   CustomerVoucherClaimDto,
   CustomerGeneralVoucherDto,
@@ -103,6 +111,17 @@ export class VouchersController {
     return this.vouchers.transitionCampaign(actor, id, dto);
   }
 
+  @Delete('campaigns/:id')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Xoá chiến dịch khỏi danh sách: lưu trữ, khách không lưu/dùng được nữa; đơn đã trả tiền giữ nguyên' })
+  @ApiOkResponse({ schema: { properties: { id: { type: 'string' }, deleted: { type: 'boolean' } } } })
+  deleteCampaign(
+    @CurrentUser() actor: VoucherActor,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+  ): Promise<{ id: string; deleted: true }> {
+    return this.vouchers.deleteCampaign(actor, id);
+  }
+
   @Patch('campaigns/:id/status')
   @Roles(Role.ADMIN)
   @ApiOkResponse({ type: AdminVoucherCampaignDto })
@@ -123,6 +142,40 @@ export class VouchersController {
     @Body() dto: GrantPersonalVoucherDto,
   ) {
     return this.vouchers.grantPersonal(actor, id, dto);
+  }
+
+  @Post('campaigns/:id/grants/batch')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Cấp voucher cá nhân cho một hoặc nhiều khách hàng đã chọn' })
+  @ApiCreatedResponse({ type: VoucherGrantBatchResultDto })
+  grantPersonalBatch(
+    @CurrentUser() actor: VoucherActor,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+    @Body() dto: GrantPersonalVoucherBatchDto,
+  ): Promise<VoucherGrantBatchResultDto> {
+    return this.vouchers.grantPersonalBatch(actor, id, dto);
+  }
+
+  @Get('grants')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Voucher đã cấp cho từng khách: ai nhận, đã dùng hay chưa' })
+  @ApiOkResponse({ type: AdminVoucherGrantPageDto })
+  listGrants(
+    @CurrentUser() actor: VoucherActor,
+    @Query() query: ListVoucherGrantsQueryDto,
+  ): Promise<AdminVoucherGrantPageDto> {
+    return this.vouchers.listGrants(actor, query);
+  }
+
+  @Delete('grants/:id')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Xoá voucher đã cấp mà khách chưa dùng' })
+  @ApiOkResponse({ type: VoucherGrantRevokeResultDto })
+  revokeGrant(
+    @CurrentUser() actor: VoucherActor,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+  ): Promise<VoucherGrantRevokeResultDto> {
+    return this.vouchers.revokeGrant(actor, id);
   }
 
   @Get('general')

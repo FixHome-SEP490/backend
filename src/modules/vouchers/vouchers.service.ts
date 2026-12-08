@@ -13,7 +13,7 @@ import {
 import { plainToInstance } from 'class-transformer';
 import { createHash } from 'node:crypto';
 import { isUUID, validateSync } from 'class-validator';
-import { DataSource, EntityManager, In, JsonContains } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, JsonContains } from 'typeorm';
 import { AccountStatus, Role } from '../../shared/enums';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -35,7 +35,15 @@ import {
   VoucherCampaignState,
   RepairFailureVoucherEvent,
 } from './voucher.types';
-import { ApplyVoucherDto, CreateVoucherCampaignDto, GrantPersonalVoucherDto, UpdateVoucherCampaignDto, VoucherCampaignLifecycleDto, VoucherCampaignTermsDto } from './dto/voucher.dto';
+import { ApplyVoucherDto, CreateVoucherCampaignDto, GrantPersonalVoucherBatchDto, GrantPersonalVoucherDto, ListVoucherGrantsQueryDto, MAX_GRANT_BATCH, UpdateVoucherCampaignDto, VoucherCampaignLifecycleDto, VoucherCampaignTermsDto } from './dto/voucher.dto';
+import {
+  AdminVoucherGrantPageDto,
+  VoucherGrantBatchResultDto,
+  VoucherGrantRevokeResultDto,
+  VoucherGrantSkipDto,
+} from './dto/admin-voucher-grant-response.dto';
+import { VN_FROM, VN_TO, foldVietnamese } from '../technicians/admin-technicians.service';
+import { phoneSearchDigits } from '../../shared/utils/list-search';
 import {
   CustomerVoucherClaimDto,
   CustomerGeneralVoucherDto,
@@ -51,6 +59,12 @@ import {
   VoucherReservation,
 } from './entities/voucher.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
+
+/** Audit action that closes a voucher Admin granted by hand (voucher rows cannot be deleted). */
+export const REVOKE_GRANT = 'REVOKE_GRANT';
+/** Audit action that removes a campaign from Admin's list (campaign rows cannot be deleted). */
+export const DELETE_CAMPAIGN = 'DELETE_CAMPAIGN';
+const GRANT_ALREADY_HELD = 'Khách này đang có voucher của chiến dịch này và chưa dùng.';
 
 @Injectable()
 export class VouchersService implements OnModuleInit, OnModuleDestroy {
@@ -270,33 +284,70 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
 
   async listCampaigns(actor: VoucherActor): Promise<VoucherCampaign[]> {
     this.role(actor, Role.ADMIN);
-    return this.transaction((manager) =>
-      manager.find(VoucherCampaign, {
+    return this.transaction(async (manager) => {
+      const deleted = await this.deletedCampaignIds(manager);
+      const campaigns = await manager.find(VoucherCampaign, {
         where: {},
         order: { createdAt: 'DESC' },
-        take: 100,
-      }),
-    );
+        take: 100 + deleted.size,
+      });
+      return campaigns.filter((campaign) => !deleted.has(campaign.id)).slice(0, 100);
+    });
+  }
+
+  /**
+   * Admin deletes a campaign (PO 08/12/2026). Campaign rows are voucher history the database keeps,
+   * so the campaign is archived (no new save, grant or use) and an audit row takes it off Admin's list
+   * and takes its unused vouchers out of customers' wallets. Paid orders, invoices, technician
+   * earnings and the voucher funding ledger are not touched. Refused while a customer is paying with it.
+   */
+  async deleteCampaign(actor: VoucherActor, campaignId: string): Promise<{ id: string; deleted: true }> {
+    this.role(actor, Role.ADMIN);
+    return this.transaction(async (manager) => {
+      const campaign = await this.lockCampaign(manager, campaignId);
+      if ((await this.deletedCampaignIds(manager, [campaign.id])).has(campaign.id)) return { id: campaign.id, deleted: true as const };
+      await this.expireLocked(manager, campaign.id, await this.now(manager));
+      if (await manager.findOne(VoucherReservation, { where: { campaignId: campaign.id, state: ReservationState.RESERVED } }))
+        throw new ConflictException('Đang có khách dùng ưu đãi này để thanh toán. Thử lại sau ít phút.');
+      const before = campaign.status;
+      if (campaign.status !== VoucherCampaignState.ARCHIVED) await this.changeCampaignState(manager, campaign, 'ARCHIVED');
+      await this.audit(manager, actor.id, DELETE_CAMPAIGN, campaign.id, { code: campaign.code, before, version: campaign.version });
+      return { id: campaign.id, deleted: true as const };
+    });
+  }
+
+  private async deletedCampaignIds(manager: EntityManager, campaignIds?: string[]): Promise<Set<string>> {
+    if (campaignIds && !campaignIds.length) return new Set();
+    const rows = await manager.find(VoucherAudit, {
+      where: campaignIds ? { action: DELETE_CAMPAIGN, resourceId: In(campaignIds) } : { action: DELETE_CAMPAIGN },
+    });
+    return new Set(rows.map((row) => row.resourceId));
   }
 
   async wallet(actor: VoucherActor): Promise<CustomerVoucherClaimDto[]> {
     this.role(actor, Role.CUSTOMER);
     return this.transaction(async (manager) => {
-      const claims = await manager.find(VoucherClaim, {
+      const all = await manager.find(VoucherClaim, {
         where: { customerId: actor.id },
         order: { createdAt: 'DESC' },
         take: 100,
       });
+      // A voucher Admin granted is single use: once paid with, or once Admin deleted it, it leaves the wallet (PO 08/12/2026).
+      const revoked = await this.revokedClaimIds(manager, all.filter((claim) => claim.sourceKind === 'ADMIN_GRANT').map((claim) => claim.id));
+      const claims = all.filter((claim) => !revoked.has(claim.id) && !(claim.sourceKind === 'ADMIN_GRANT' && claim.redeemedAt));
       if (!claims.length) return [];
+      const deleted = await this.deletedCampaignIds(manager, [...new Set(claims.map((claim) => claim.campaignId))]);
+      const kept = claims.filter((claim) => claim.redeemedAt || !deleted.has(claim.campaignId));
+      if (!kept.length) return [];
       const campaigns = await manager.find(VoucherCampaign, {
         where: {
-          id: In([...new Set(claims.map((claim) => claim.campaignId))]),
+          id: In([...new Set(kept.map((claim) => claim.campaignId))]),
         },
       });
       const byId = new Map(
         campaigns.map((campaign) => [campaign.id, campaign]),
       );
-      return claims.map((claim) => {
+      return kept.map((claim) => {
         const campaign = byId.get(claim.campaignId);
         if (!campaign) this.unavailable();
         return customerClaim(claim, campaign);
@@ -330,25 +381,185 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
     if (!dto || !isFixHomeUserId(dto.customerId) || !isUUID(dto.grantId, '4'))
       throw new BadRequestException('Mã cấp ưu đãi không hợp lệ.');
     return this.transaction(async (manager) => {
-      const campaign = await this.lockCampaign(manager, campaignId);
-      if (campaign.kind !== VoucherKind.PERSONAL) this.unavailable();
-      const customerId = dto.customerId.toLowerCase();
-      const grantId = dto.grantId.toLowerCase();
+      const { campaign, claims, skipped } = await this.grantLocked(manager, actor, campaignId, [dto]);
+      if (skipped[0]?.reason === 'NOT_ELIGIBLE') throw new NotFoundException('Không tìm thấy khách hàng đủ điều kiện.');
+      if (skipped[0]?.reason === 'ALREADY_GRANTED') throw new ConflictException(GRANT_ALREADY_HELD);
+      return customerClaim(claims[0], campaign);
+    });
+  }
+
+  /**
+   * One PERSONAL campaign to several chosen customers (PO 08/12/2026). All or nothing for capacity:
+   * when the campaign cannot cover every new voucher, nothing is granted. Customers who are not
+   * active customers, or still hold an unused voucher of this campaign, are skipped and reported.
+   */
+  async grantPersonalBatch(
+    actor: VoucherActor,
+    campaignId: string,
+    dto: GrantPersonalVoucherBatchDto,
+  ): Promise<VoucherGrantBatchResultDto> {
+    this.role(actor, Role.ADMIN);
+    const grants = dto?.grants;
+    if (!Array.isArray(grants) || !grants.length || grants.length > MAX_GRANT_BATCH ||
+        grants.some((g) => !g || !isFixHomeUserId(g.customerId) || !isUUID(g.grantId, '4')))
+      throw new BadRequestException('Danh sách cấp ưu đãi không hợp lệ.');
+    const customers = grants.map((g) => g.customerId.toLowerCase());
+    const grantIds = grants.map((g) => g.grantId.toLowerCase());
+    if (new Set(customers).size !== customers.length || new Set(grantIds).size !== grantIds.length)
+      throw new BadRequestException('Mỗi khách hàng chỉ chọn một lần trong một lượt cấp.');
+    return this.transaction(async (manager) => {
+      const { claims, skipped } = await this.grantLocked(manager, actor, campaignId, grants);
+      return {
+        granted: claims.map((claim) => ({ customerId: claim.customerId, claimId: claim.id })),
+        skipped,
+      };
+    });
+  }
+
+  private async grantLocked(
+    manager: EntityManager,
+    actor: VoucherActor,
+    campaignId: string,
+    grants: GrantPersonalVoucherDto[],
+  ): Promise<{ campaign: VoucherCampaign; claims: VoucherClaim[]; skipped: VoucherGrantSkipDto[] }> {
+    const campaign = await this.lockCampaign(manager, campaignId);
+    if (campaign.kind !== VoucherKind.PERSONAL) this.unavailable();
+    const claims: VoucherClaim[] = [];
+    const skipped: VoucherGrantSkipDto[] = [];
+    const fresh: { customerId: string; grantId: string }[] = [];
+    for (const grant of grants) {
+      const customerId = grant.customerId.toLowerCase();
+      const grantId = grant.grantId.toLowerCase();
+      // A retried grant ID reads back the voucher it already made, whatever happened since.
       const existing = await manager.findOne(VoucherClaim, {
         where: { sourceKind: 'ADMIN_GRANT', sourceId: grantId },
       });
       if (existing) {
         if (existing.campaignId !== campaign.id || existing.customerId !== customerId) this.conflict();
-        return customerClaim(existing, campaign);
-      }
-      this.available(campaign, await this.now(manager));
-      const customer = await manager.findOne(User, {
-        where: { id: customerId, role: Role.CUSTOMER, status: AccountStatus.ACTIVE, isActive: true },
-      });
-      if (!customer) throw new NotFoundException('Không tìm thấy khách hàng đủ điều kiện.');
-      const claim = await this.newClaim(manager, campaign, customerId, `ADMIN_GRANT:${grantId}`, actor.id);
-      return customerClaim(claim, campaign);
+        claims.push(existing);
+      } else fresh.push({ customerId, grantId });
+    }
+    if (!fresh.length) return { campaign, claims, skipped };
+    this.available(campaign, await this.now(manager));
+    const ids = fresh.map((g) => g.customerId);
+    const eligible = new Set((await manager.find(User, {
+      where: { id: In(ids), role: Role.CUSTOMER, status: AccountStatus.ACTIVE, isActive: true },
+    })).map((user) => user.id));
+    const held = await manager.find(VoucherClaim, {
+      where: { campaignId: campaign.id, customerId: In(ids), redeemedAt: IsNull() },
     });
+    const revoked = await this.revokedClaimIds(manager, held.map((claim) => claim.id));
+    const holding = new Set(held.filter((claim) => !revoked.has(claim.id)).map((claim) => claim.customerId));
+    const issue = fresh.filter((g) => {
+      if (!eligible.has(g.customerId)) skipped.push({ customerId: g.customerId, reason: 'NOT_ELIGIBLE' });
+      else if (holding.has(g.customerId)) skipped.push({ customerId: g.customerId, reason: 'ALREADY_GRANTED' });
+      else return true;
+      return false;
+    });
+    if (issue.length) {
+      // Every unused voucher still out there may be paid with, so the campaign must cover them all.
+      const outstanding = await manager.count(VoucherClaim, { where: { campaignId: campaign.id, redeemedAt: IsNull() } });
+      const revokedCount = await manager.count(VoucherAudit, {
+        where: { action: REVOKE_GRANT, snapshot: JsonContains({ campaignId: campaign.id }) },
+      });
+      const room = campaign.quota - campaign.redeemed - (outstanding - revokedCount);
+      if (issue.length > room)
+        throw new ConflictException(room > 0
+          ? `Chiến dịch chỉ còn ${room} lượt cấp, chưa cấp cho ai. Bỏ bớt khách hoặc dùng chiến dịch khác.`
+          : 'Chiến dịch đã hết lượt cấp, chưa cấp cho ai. Dùng chiến dịch khác.');
+      for (const g of issue)
+        claims.push(await this.newClaim(manager, campaign, g.customerId, `ADMIN_GRANT:${g.grantId}`, actor.id));
+    }
+    return { campaign, claims, skipped };
+  }
+
+  /** Vouchers Admin granted by hand, newest first; deleted ones are left out. Search by name, email or phone. */
+  async listGrants(actor: VoucherActor, query: ListVoucherGrantsQueryDto): Promise<AdminVoucherGrantPageDto> {
+    this.role(actor, Role.ADMIN);
+    const page = Number.isSafeInteger(query?.page) && query.page > 0 ? query.page : 1;
+    const limit = Number.isSafeInteger(query?.limit) && query.limit > 0 ? Math.min(query.limit, 100) : 20;
+    if (query?.campaignId !== undefined) this.uuid(query.campaignId);
+    const params: unknown[] = [REVOKE_GRANT, DELETE_CAMPAIGN];
+    const where = [`c.source_kind = 'ADMIN_GRANT'`,
+      `NOT EXISTS (SELECT 1 FROM voucher_audit a WHERE a.action = $1 AND a.resource_id = c.id)`,
+      `NOT EXISTS (SELECT 1 FROM voucher_audit d WHERE d.action = $2 AND d.resource_id = c.campaign_id)`];
+    if (query?.campaignId) { params.push(query.campaignId.toLowerCase()); where.push(`c.campaign_id = $${params.length}`); }
+    if (query?.status === 'USED') where.push('c.redeemed_at IS NOT NULL');
+    if (query?.status === 'UNUSED') where.push('c.redeemed_at IS NULL');
+    // eslint-disable-next-line no-control-regex
+    const folded = foldVietnamese((query?.search ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim());
+    if (folded) {
+      params.push(VN_FROM, VN_TO, `%${folded.replace(/[\\%_]/g, (ch) => '\\' + ch)}%`);
+      const [from, to, like] = [params.length - 2, params.length - 1, params.length];
+      const text = ['u.full_name', 'u.email', 'u.phone_number'].map((column) =>
+        `translate(lower(COALESCE(${column}, '')), $${from}, $${to}) LIKE $${like} ESCAPE '\\'`);
+      const digits = phoneSearchDigits(query?.search);
+      if (digits) {
+        params.push(`%${digits}%`);
+        text.push(`regexp_replace(COALESCE(u.phone_number, ''), '[^0-9]', '', 'g') LIKE $${params.length}`);
+      }
+      where.push(`(${text.join(' OR ')})`);
+    }
+    params.push(limit, (page - 1) * limit);
+    const rows: Record<string, any>[] = await this.dataSource.query(`
+      SELECT c.id, c.created_at AS "grantedAt", c.redeemed_at AS "usedAt",
+        v.id AS "campaignId", v.code, v.name, v.policy, v.ends_at AS "endsAt", v.status,
+        u.id AS "customerId", u.full_name AS "fullName", u.email, u.phone_number AS "phoneNumber",
+        EXISTS (SELECT 1 FROM voucher_reservations r WHERE r.claim_id = c.id AND r.state = 'RESERVED') AS holding,
+        clock_timestamp() AS now, count(*) OVER () AS total
+      FROM voucher_claims c
+      JOIN voucher_campaigns v ON v.id = c.campaign_id
+      JOIN users u ON u.id = c.customer_id
+      WHERE ${where.join(' AND ')}
+      ORDER BY c.created_at DESC, c.id
+      LIMIT $${params.length - 1} OFFSET $${params.length}`, params);
+    const total = Number(rows[0]?.total ?? 0);
+    return {
+      data: rows.map((row) => ({
+        id: row.id,
+        grantedAt: row.grantedAt,
+        usedAt: row.usedAt ?? null,
+        state: row.usedAt ? 'USED'
+          : row.status === VoucherCampaignState.ARCHIVED || +new Date(row.endsAt) <= +new Date(row.now) ? 'EXPIRED' : 'UNUSED',
+        holding: row.holding === true,
+        campaign: {
+          id: row.campaignId, code: row.code, name: row.name,
+          discount: row.policy.discount, value: row.policy.value, capVnd: row.policy.capVnd ?? null,
+          minimumVnd: row.policy.minimumVnd, endsAt: row.endsAt, status: row.status,
+        },
+        customer: { id: row.customerId, fullName: row.fullName, email: row.email ?? null, phoneNumber: row.phoneNumber ?? null },
+      })),
+      meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    };
+  }
+
+  /**
+   * Deletes a voucher Admin granted that the customer has not used. Voucher history is append-only in
+   * the database, so the voucher is closed by an audit row: it leaves the wallet and can no longer be applied.
+   */
+  async revokeGrant(actor: VoucherActor, claimId: string): Promise<VoucherGrantRevokeResultDto> {
+    this.role(actor, Role.ADMIN);
+    this.uuid(claimId);
+    return this.transaction(async (manager) => {
+      const initial = await manager.findOne(VoucherClaim, { where: { id: claimId, sourceKind: 'ADMIN_GRANT' } });
+      if (!initial) throw new NotFoundException('Không tìm thấy voucher đã cấp.');
+      // Same lock as apply: a customer cannot start paying with it while it is being deleted.
+      const campaign = await this.lockCampaign(manager, initial.campaignId);
+      if ((await this.revokedClaimIds(manager, [claimId])).has(claimId)) return { id: claimId, revoked: true as const };
+      const claim = await manager.findOne(VoucherClaim, { where: { id: claimId } });
+      if (!claim || claim.redeemedAt) throw new ConflictException('Khách đã dùng voucher này nên không xoá được.');
+      await this.expireLocked(manager, campaign.id, await this.now(manager));
+      if (await manager.findOne(VoucherReservation, { where: { claimId, state: ReservationState.RESERVED } }))
+        throw new ConflictException('Khách đang dùng voucher này để thanh toán. Thử lại sau ít phút.');
+      await this.audit(manager, actor.id, REVOKE_GRANT, claimId, { campaignId: campaign.id, customerId: claim.customerId });
+      return { id: claimId, revoked: true as const };
+    });
+  }
+
+  private async revokedClaimIds(manager: EntityManager, claimIds: string[]): Promise<Set<string>> {
+    if (!claimIds.length) return new Set();
+    const rows = await manager.find(VoucherAudit, { where: { action: REVOKE_GRANT, resourceId: In(claimIds) } });
+    return new Set(rows.map((row) => row.resourceId));
   }
 
   async claim(
@@ -500,6 +711,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
         where: { id: claim.id, customerId: actor.id },
       });
       if (!currentClaim || currentClaim.redeemedAt) this.conflict();
+      if (claim.sourceKind === 'ADMIN_GRANT' && (await this.revokedClaimIds(manager, [claim.id])).has(claim.id)) this.unavailable();
       const live = await manager.findOne(VoucherReservation, {
         where: { claimId: claim.id, state: ReservationState.RESERVED },
       });
@@ -566,6 +778,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
     return this.transaction(async manager => {
       const claim = await manager.findOneBy(VoucherClaim, { id: claimId, customerId: actor.id });
       if (!claim || claim.redeemedAt) this.unavailable();
+      if (!opts.ownHold && claim.sourceKind === 'ADMIN_GRANT' && (await this.revokedClaimIds(manager, [claim.id])).has(claim.id)) this.unavailable();
       const campaign = await manager.findOneBy(VoucherCampaign, { id: claim.campaignId });
       if (!campaign) this.unavailable();
       this.available(campaign, await this.now(manager));
@@ -909,7 +1122,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
   /** Mã trùng trước đây rơi vào lỗi chung "kiểm tra trạng thái thanh toán", admin không biết sửa gì. */
   private async assertCodeFree(manager: EntityManager, code: string, exceptId?: string): Promise<void> {
     const other = await manager.findOne(VoucherCampaign, { where: { code }, select: { id: true } });
-    if (other && other.id !== exceptId) throw new ConflictException('Mã ưu đãi này đã được chiến dịch khác sử dụng. Vui lòng chọn mã khác.');
+    if (other && other.id !== exceptId) throw new ConflictException('Mã ưu đãi này đã được chiến dịch khác sử dụng (kể cả chiến dịch đã xoá). Vui lòng chọn mã khác.');
   }
   private unavailable(): never {
     throw new NotFoundException('Không tìm thấy ưu đãi phù hợp.');

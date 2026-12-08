@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-08 15:48 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-08 22:40 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/admin-personal-vouchers
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -553,6 +553,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 9. Nhật ký cập nhật context
 
+- 2026-12-08 22:40 (UTC+7) | ToanAltF4 | feat/admin-personal-vouchers | Admin cấp voucher cá nhân cho nhiều khách (POST grants/batch), danh sách voucher đã cấp tìm tên/email/SĐT (GET /vouchers/grants), xoá voucher chưa dùng (DELETE grants/:id, audit REVOKE_GRANT), xoá chiến dịch (DELETE campaigns/:id: lưu trữ + audit DELETE_CAMPAIGN, ẩn khỏi danh sách); voucher cấp tay dùng xong biến khỏi ví; tìm SĐT +84/có cách ở danh sách người dùng admin. Không đổi DB.
 - 2026-12-08 15:48 (UTC+7) | Hgnv11 | dev | Sửa check-in mặt bảo hành: CheckinFaceService inject qua forwardRef (trước đó undefined nên không có thử thách, không so khớp), thử thách cấp khi FACE_MATCH_ENABLED như booking, route warranty-claims/:id/checkin-face vào TWO_PHOTO_UPLOAD_ROUTES (hết 413); CHƯA KIỂM CHỨNG trên máy thật- 2026-12-08 04:10 (UTC+7) | Hgnv11 | dev | Khai Trả lại linh kiện thay thế bảo hành đưa faultyStatus của dòng về null: không bị trừ ví quá hạn, khoản đã trừ được hoàn, faulty-return trả 409 khi không còn dòng nợ; đã chạy test, CHƯA KIỂM CHỨNG trên Postgres thật
 - 2026-12-07 21:57 (UTC+7) | Hgnv11 | dev | Bảo hành là yêu cầu theo ĐƠN: khách không chọn hạng mục (warranty_coverage_id nullable, covered_coverage_ids); thợ nêu các dòng lỗi khi kiểm tra (coveredCoverageIds hoặc suy từ faultyInvoiceItemIds), quản lý chỉnh được, hoàn tiền mặc định theo các dòng đó; 1 yêu cầu mở mỗi đơn; migration 1795900000000 và 1795900000001; view nhân viên thêm order.warrantyLines và visit.proof.faceSimilarity (ẩn với thợ); view khách thêm order.serviceName và chỉ trả coveredCoverageIds sau khi quản lý duyệt; CHƯA KIỂM CHỨNG với app thật
 - 2026-12-07 13:38 (UTC+7) | Hgnv11 | dev | Thêm khoá auth.require_phone_verified và mã PHONE_NOT_VERIFIED: khách chưa xác thực SĐT không đặt lịch, thợ không nhận việc; migration RequirePhoneVerified (đánh dấu tài khoản cũ đã xác thực) đã chạy trên DB dev
@@ -592,5 +593,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-26 14:53 (UTC+7) | Hgnv11 | dev | PO 26/11: luồng kỹ năng bị SM từ chối: POST /technicians/me/services/:serviceId/verification/resubmit mở lại phiếu (sao chép giấy tờ, đưa kỹ năng về pending, audit SKILL_RESUBMITTED); POST giấy tờ theo kỹ năng tự mở phiếu cho kỹ năng bị từ chối; PATCH /technicians/me/skill-evidence/:id nhận thêm ảnh mới (storageObjectPath/fileName/fileSize/mimeType, xóa file cũ khi hết dòng trỏ tới); thông báo SKILL_VERIFICATION_APPROVED/REJECTED cho thợ và SKILL_VERIFICATION_RESUBMITTED cho SM; phiếu trả attemptNumber và previousRejectionReason; lý do vẫn theo từng kỹ năng; không đổi migration
 - 2026-11-26 14:11 (UTC+7) | Hgnv11 | dev | PO 25/11: GET /technicians/me/skill-evidence trả thêm status (pending/rejected/approved/in_review, suy từ kỹ năng) và rejectionReason; giấy tờ đã dùng để duyệt bất kỳ kỹ năng nào bị khóa cả sửa, đổi nhóm lẫn xóa (409), giấy tờ của kỹ năng bị từ chối sửa/xóa được và tự gắn sang phiếu mới khi thợ bật lại kỹ năng; thợ không tự đổi level sau khi hồ sơ được duyệt (400); expiresAt đã qua bị từ chối; ghi audit SKILL_EVIDENCE_ATTACHED/UPDATED/DELETED; không đổi migration
 - 2026-11-25 22:39 (UTC+7) | Hgnv11 | dev | GET /technicians/me/skill-evidence trả thêm editable (false khi giấy tờ đã dùng để duyệt kỹ năng hoặc hồ sơ đang chờ xét duyệt), để app khóa Sửa/Xóa; không đổi migration
-- 2026-11-25 21:33 (UTC+7) | Hgnv11 | dev | Thêm OTP qua SMS (Twilio Verify): chọn kênh khi đăng ký, xác thực email/SĐT trong profile, cột users.is_phone_verified; CHƯA KIỂM CHỨNG với Twilio và DB thật
 

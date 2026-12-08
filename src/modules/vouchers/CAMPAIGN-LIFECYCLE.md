@@ -49,7 +49,16 @@ interface CampaignCommand { version: number; commandId: string }
 | `PATCH /campaigns/:id/lifecycle` | `CampaignCommand & {status:'PUBLISHED'\|'PAUSED'\|'ARCHIVED'}` | `Campaign`, 200 |
 | `PATCH /campaigns/:id/status` | `{active:boolean}` | Tương thích API cũ: chỉ PUBLISHED↔PAUSED; không publish DRAFT, không hồi sinh ARCHIVED |
 
-Không có `DELETE`. Dùng ARCHIVED cho thao tác bỏ bản nháp/lưu trữ campaign.
+Cập nhật 08/12/2026 (PO): có `DELETE /campaigns/:id` (Admin). Dòng campaign vẫn không xoá được trong DB:
+server chuyển ARCHIVED (nếu chưa) và ghi audit `DELETE_CAMPAIGN`; campaign biến khỏi `GET /campaigns`,
+voucher chưa dùng của nó biến khỏi ví khách, voucher đã PAID vẫn hiện như lịch sử. Từ chối 409 khi còn reservation
+RESERVED. Mã campaign đã xoá vẫn bị giữ (unique). Không đụng hoá đơn, ledger, tiền thợ.
+
+Voucher cấp tay (PO 08/12/2026): `POST /campaigns/:id/grants/batch` {grants:[{customerId,grantId}] 1..50} trả
+{granted, skipped[NOT_ELIGIBLE|ALREADY_GRANTED]}; đủ chỗ (quota - redeemed - voucher chưa dùng còn hiệu lực) mới cấp, thiếu thì 409
+không cấp ai. `GET /grants?search&campaignId&status=UNUSED|USED&page&limit` (tìm tên/email/SĐT, SĐT gõ +84 hay có cách vẫn khớp).
+`DELETE /grants/:claimId` xoá voucher chưa dùng bằng audit `REVOKE_GRANT` (409 nếu đã dùng hoặc đang giữ khi thanh toán).
+Voucher cấp tay dùng một lần: đã PAID hoặc đã xoá thì không còn trong `GET /wallet`.
 Route grant PERSONAL và các API customer giữ nguyên hợp đồng trước đó.
 
 Chuyển trạng thái hợp lệ:

@@ -129,6 +129,7 @@ describe('voucher transport contracts', () => {
     let role: Role | undefined = Role.CUSTOMER;
     let actorId = randomUUID();
     const preview = vi.fn(async () => ({ previewOnly: true, paymentAvailable: false }));
+    const listGrants = vi.fn(async () => ({ data: [], meta: { page: 1, limit: 20, total: 0, totalPages: 0 } }));
     const builder = Test.createTestingModule({
       imports: [ThrottlerModule.forRoot([{ ttl: 60000, limit: 5 }])],
       controllers: [VouchersController],
@@ -140,6 +141,10 @@ describe('voucher transport contracts', () => {
             wallet: async (actor: { id: string }) => [{ customerId: actor.id }],
             browseGeneral: async () => [{ code: 'GENERAL' }],
             grantPersonal: async () => ({ id: randomUUID() }),
+            grantPersonalBatch: async () => ({ granted: [], skipped: [] }),
+            listGrants,
+            revokeGrant: async (_actor: unknown, id: string) => ({ id, revoked: true }),
+            deleteCampaign: async (_actor: unknown, id: string) => ({ id, deleted: true }),
             claim: async () => ({ id: randomUUID() }),
             apply: async () => ({ id: randomUUID(), state: 'RESERVED' }),
             checkoutPreview: preview,
@@ -181,6 +186,7 @@ describe('voucher transport contracts', () => {
         await request(http).get(`/vouchers/campaigns/${campaignId}`).expect(403);
         await request(http).patch(`/vouchers/campaigns/${campaignId}`).send(edit).expect(403);
         await request(http).patch(`/vouchers/campaigns/${campaignId}/lifecycle`).send(lifecycle).expect(403);
+        await request(http).delete(`/vouchers/campaigns/${campaignId}`).expect(403);
       }
       role = Role.ADMIN;
       await request(http).get(`/vouchers/campaigns/${campaignId}`).expect(200);
@@ -189,7 +195,9 @@ describe('voucher transport contracts', () => {
       await request(http).patch(`/vouchers/campaigns/${campaignId}`).send({ ...edit, redeemed: 1 }).expect(400);
       await request(http).patch(`/vouchers/campaigns/${campaignId}/lifecycle`).send({ ...lifecycle, status: 'DRAFT' }).expect(400);
       await request(http).patch('/vouchers/campaigns/forged/lifecycle').send(lifecycle).expect(400);
-      await request(http).delete(`/vouchers/campaigns/${campaignId}`).expect(404);
+      // PO 08/12/2026: Admin can delete a campaign.
+      expect((await request(http).delete(`/vouchers/campaigns/${campaignId}`).expect(200)).body).toEqual({ id: campaignId, deleted: true });
+      await request(http).delete('/vouchers/campaigns/forged').expect(400);
       role = Role.CUSTOMER;
       const previewClaim = randomUUID();
       const previewScope = randomUUID();
@@ -201,6 +209,10 @@ describe('voucher transport contracts', () => {
       await request(http).get('/vouchers/checkout-preview/forged/forged').expect(400);
       expect((await request(http).get('/vouchers/general').expect(200)).body[0].code).toBe('GENERAL');
       await request(http).post(`/vouchers/campaigns/${randomUUID()}/grants`).send({ customerId: randomUUID(), grantId: randomUUID() }).expect(403);
+      // PO 08/12/2026: granting to a list, the granted list and deleting stay Admin only.
+      await request(http).post(`/vouchers/campaigns/${randomUUID()}/grants/batch`).send({ grants: [{ customerId: randomUUID(), grantId: randomUUID() }] }).expect(403);
+      await request(http).get('/vouchers/grants').expect(403);
+      await request(http).delete(`/vouchers/grants/${randomUUID()}`).expect(403);
       await request(http)
         .post('/vouchers/reservations/forged/release')
         .expect(400);
@@ -228,6 +240,20 @@ describe('voucher transport contracts', () => {
       await request(http).get('/vouchers/general').expect(403);
       await request(http).post(`/vouchers/campaigns/${randomUUID()}/grants`).send({ customerId: randomUUID(), grantId: randomUUID() }).expect(201);
       await request(http).post(`/vouchers/campaigns/${randomUUID()}/grants`).send({ customerId: 'bad', grantId: randomUUID() }).expect(400);
+      const batch = (grants: unknown) => request(http).post(`/vouchers/campaigns/${randomUUID()}/grants/batch`).send({ grants });
+      await batch([{ customerId: randomUUID(), grantId: randomUUID() }, { customerId: randomUUID(), grantId: randomUUID() }]).expect(201);
+      await batch([]).expect(400);
+      await batch([{ customerId: 'bad', grantId: randomUUID() }]).expect(400);
+      await batch(Array.from({ length: 51 }, () => ({ customerId: randomUUID(), grantId: randomUUID() }))).expect(400);
+      await request(http).post('/vouchers/campaigns/forged/grants/batch').send({ grants: [] }).expect(400);
+      await request(http).get('/vouchers/grants?search=0901%20234&status=UNUSED&page=2&limit=10').expect(200);
+      expect(listGrants).toHaveBeenLastCalledWith(expect.objectContaining({ role: Role.ADMIN }), expect.objectContaining({ search: '0901 234', status: 'UNUSED', page: 2, limit: 10 }));
+      await request(http).get('/vouchers/grants?status=DELETED').expect(400);
+      await request(http).get('/vouchers/grants?campaignId=forged').expect(400);
+      await request(http).get('/vouchers/grants?search=' + 'a'.repeat(201)).expect(400);
+      const grantId = randomUUID();
+      expect((await request(http).delete(`/vouchers/grants/${grantId}`).expect(200)).body).toEqual({ id: grantId, revoked: true });
+      await request(http).delete('/vouchers/grants/forged').expect(400);
       await request(http).get('/vouchers/wallet').expect(403);
       await request(http).post('/vouchers/apply').send(apply).expect(403);
       role = Role.TECHNICIAN;
