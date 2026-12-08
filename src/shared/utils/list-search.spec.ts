@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { andWhereTextMatches } from './list-search';
+import { andWhereTextMatches, phoneSearchDigits } from './list-search';
 import { OrderListQueryDto } from '../../modules/service-orders/dto/order-list-query.dto';
 import { BookingListQueryDto } from '../../modules/bookings/dto/booking-list-query.dto';
 
