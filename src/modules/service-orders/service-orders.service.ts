@@ -115,6 +115,8 @@ export type CancellationListItem = Cancellation & {
   orderCode: string | null;
   /** Reputation points this cancellation cost whoever cancelled (negative), or null when it cost nothing. */
   reputationDelta: number | null;
+  /** The manager may still grant a Priority Boost for it (BRX-034); false once reviewed. */
+  boostEligible: boolean;
 };
 
 /** A strike as the review list shows it: whose, and from which order. */
@@ -954,7 +956,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
-  async cancel(orderId: string, body: { reason: string }, actor: { id: string; role: string }): Promise<ServiceOrder> {
+  async cancel(orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean }, actor: { id: string; role: string }): Promise<ServiceOrder> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
     // R-2 (retest 14/11): the SM web asks for 10 to 2,000 characters; the API must hold the same floor for staff.
     if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role) && body.reason.trim().length < 10) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lý do hủy đơn cần ít nhất 10 ký tự.');
@@ -1020,7 +1022,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * closed or dropped the same way, without points, notices or a rematch of its own.
    */
   private async cancelLocked(
-    manager: EntityManager, booking: Booking, orderId: string, body: { reason: string }, actor: { id: string; role: string },
+    manager: EntityManager, booking: Booking, orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean }, actor: { id: string; role: string },
     visit?: { primary: boolean }, waivePenalty = false,
   ): Promise<ServiceOrder> {
     const secondary = visit?.primary === false;
@@ -1118,7 +1120,11 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
     await this.commitTransition(manager, order, ServiceOrderStatus.CANCELLED, actor, body.reason);
     await closeBookingForCancelledOrder(manager, booking.id);
-    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, reason: body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
+    // PO 09/12/2026: the customer may only cancel through a Service Manager (they call in). When the manager
+    // cancels at the customer's request after the technician checked in, the record stays a staff
+    // cancellation (who pressed it) but is marked eligible so the manager can grant the Priority Boost.
+    const forCustomer = Boolean(body.onBehalfOfCustomer) && [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
+    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, reason: forCustomer ? `Theo yêu cầu của khách: ${body.reason}` : body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: forCustomer && arrived ? CompensationStatus.ELIGIBLE : CompensationStatus.NOT_ELIGIBLE }));
     // A customer who cancels an order a technician already holds loses points (PO 08/10/2026); staff cancellations cost nobody points.
     // A visit cancelled together costs the points of one cancellation.
     // waivePenalty: the customer cancels because the technician told them they would be late (PO 31/10/2026).
@@ -1732,6 +1738,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       actorRole: people.get(row.actorUserId)?.role ?? null,
       orderCode: codes.get(row.serviceOrderId) ?? null,
       reputationDelta: points.get(row.id) ?? null,
+      boostEligible: !row.reviewedByUserId && isPriorityBoostEligible(row),
     }));
     return { data, total };
   }
@@ -1802,8 +1809,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     if (!cancellation) {
       throw new BusinessException(ErrorCodes.NOT_FOUND, 'Cancellation not found');
     }
-    // BRX-034: Priority Boost chỉ dành cho lần khách huỷ sau khi thợ đã check-in (đơn đang UNDER_REPAIR),
-    // và chỉ cấp một lần; thợ tự huỷ hay quản lý huỷ thì không có Boost.
+    // BRX-034: Priority Boost chỉ dành cho lần khách huỷ sau khi thợ đã check-in (khách tự huỷ lúc đơn đang
+    // sửa, hoặc quản lý huỷ theo yêu cầu của khách), và chỉ cấp một lần; thợ tự huỷ thì không có Boost.
     if (body.grantPriorityBoost) {
       if (!isPriorityBoostEligible(cancellation)) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chỉ cấp Boost khi khách huỷ sau khi thợ đã đến và check-in.');
@@ -1833,6 +1840,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
           { priorityBoostUntil: boostUntil },
         );
       }
+      cancellation.compensationStatus = CompensationStatus.GRANTED;
     }
 
     if (body.waiveStrike && cancellation.strikeApplied) {
@@ -2384,7 +2392,11 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
   });
 }
 
-/** BRX-034: Priority Boost chỉ khi khách huỷ sau khi thợ đã đến và check-in (đơn đã sang UNDER_REPAIR). */
-export function isPriorityBoostEligible(cancellation: Pick<Cancellation, 'actor' | 'stateAtCancel'>): boolean {
+/**
+ * BRX-034: Priority Boost chỉ khi khách huỷ sau khi thợ đã đến và check-in: khách tự huỷ lúc đơn đã sang
+ * UNDER_REPAIR, hoặc quản lý huỷ theo yêu cầu của khách sau check-in (đánh dấu eligible lúc huỷ, PO 09/12/2026).
+ */
+export function isPriorityBoostEligible(cancellation: Pick<Cancellation, 'actor' | 'stateAtCancel'> & { compensationStatus?: CompensationStatus | null }): boolean {
+  if (cancellation.compensationStatus === CompensationStatus.ELIGIBLE) return true;
   return cancellation.actor === CancelActor.CUSTOMER && cancellation.stateAtCancel === ServiceOrderStatus.UNDER_REPAIR;
 }

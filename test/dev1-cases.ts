@@ -348,6 +348,43 @@ export function registerDev1Cases(context: () => Context) {
       expect((await post(`/cancellations/${customerCancel.id}/review`, manager, { confirmViolation: true })).status).toBe(422);
     });
 
+    it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      // At the door: valid check-in and face, before any repair photo, so the order is still EN_ROUTE
+      // (a repair started is closed through resolve-interruption, not this endpoint).
+      const atDoor = async (orderId: string) => {
+        await post(`/service-orders/${orderId}/en-route`, f.tech).expect(200);
+        expect(unwrap((await post(`/service-orders/${orderId}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200)).body).result).toBe('valid');
+        await evidence(orderId, f.tech, 'checkin_face').expect(201);
+      };
+      const rowOf = async (orderId: string) => unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body).find((c: any) => c.serviceOrderId === orderId);
+      // Before the technician arrives: recorded for the customer, but no Boost to grant.
+      const early = await accept(f);
+      await post(`/service-orders/${early.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true }).expect(200);
+      const earlyRow = await rowOf(early.order.id);
+      expect(earlyRow).toMatchObject({ actor: 'service_manager', compensationStatus: 'not_eligible', boostEligible: false });
+      expect(earlyRow.reason).toBe('Theo yêu cầu của khách: Khách gọi nhờ huỷ đơn');
+      expect((await post(`/cancellations/${earlyRow.id}/review`, manager, { grantPriorityBoost: true })).status).toBe(422);
+      // After a valid check-in: the manager may grant the Boost, once.
+      const late = await accept(f);
+      await atDoor(late.order.id);
+      await post(`/service-orders/${late.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true }).expect(200);
+      const lateRow = await rowOf(late.order.id);
+      expect(lateRow).toMatchObject({ actor: 'service_manager', actorUserId: manager.user.id, compensationStatus: 'eligible', boostEligible: true, reputationDelta: null });
+      await post(`/cancellations/${lateRow.id}/review`, manager, { grantPriorityBoost: true }).expect(200);
+      const [profile] = await db.query('SELECT priority_boost_until FROM technician_profiles WHERE user_id = $1', [f.tech.user.id]);
+      expect(new Date(profile.priority_boost_until).getTime()).toBeGreaterThan(Date.now());
+      expect(await rowOf(late.order.id)).toMatchObject({ compensationStatus: 'granted', boostEligible: false });
+      expect((await post(`/cancellations/${lateRow.id}/review`, manager, { grantPriorityBoost: true })).status).toBe(422);
+      // A plain staff cancellation after check-in stays without a Boost.
+      const plain = await accept(f);
+      await atDoor(plain.order.id);
+      await post(`/service-orders/${plain.order.id}/cancel`, manager, { reason: 'Lý do vận hành của FixHome' }).expect(200);
+      expect(await rowOf(plain.order.id)).toMatchObject({ compensationStatus: 'not_eligible', boostEligible: false, reason: 'Lý do vận hành của FixHome' });
+    });
+
     it('bans a customer below 70 points and lets only staff read and adjust the score (PO 08/10/2026)', async () => {
       const f = await fixture(), db = context().db;
       const points = async (userId: string) => Number((await db.query('SELECT reputation_points FROM users WHERE id = $1', [userId]))[0].reputation_points);

@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { of } from 'rxjs';
 import { CategoriesService } from '../categories/categories.service';
 import { GeoService } from '../geo/geo.service';
-import { ServiceOrdersService } from './service-orders.service';
-import { CancelActor, Role, StrikeStatus } from '../../shared/enums';
+import { ServiceOrdersService, isPriorityBoostEligible } from './service-orders.service';
+import { CancelActor, CompensationStatus, Role, StrikeStatus } from '../../shared/enums';
 import { displayRating, startOfVietnamMonth } from '../technicians/technician-earnings';
 
 describe('#41 public categories', () => {
@@ -90,6 +90,19 @@ describe('#28 violations come from reputation points, not a manual confirmation'
     expect(update).toHaveBeenCalledWith({ userId: 'tech-1' }, expect.objectContaining({ priorityBoostUntil: expect.any(Date) }));
     await expect(s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager)).rejects.toThrow('đã được xử lý');
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('grants the Boost for a manager cancellation made at the customer request after check-in (PO 09/12/2026)', async () => {
+    expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.ELIGIBLE })).toBe(true);
+    expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.NOT_ELIGIBLE })).toBe(false);
+    expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.GRANTED })).toBe(false);
+    const s = setup(CancelActor.SERVICE_MANAGER, 0);
+    Object.assign(s.cancellation, { stateAtCancel: 'en_route', compensationStatus: CompensationStatus.ELIGIBLE });
+    const update = vi.fn(async () => ({}));
+    Object.assign(s.service, { assignmentRepo: { findOne: vi.fn(async () => ({ technicianId: 'tech-1' })) }, techProfileRepo: { update } });
+    const reviewed = await s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager);
+    expect(update).toHaveBeenCalledWith({ userId: 'tech-1' }, expect.objectContaining({ priorityBoostUntil: expect.any(Date) }));
+    expect(reviewed).toMatchObject({ compensationStatus: CompensationStatus.GRANTED, reviewedByUserId: 'sm-1' });
   });
 });
 
