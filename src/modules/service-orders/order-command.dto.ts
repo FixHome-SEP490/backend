@@ -53,6 +53,10 @@ export class ReasonDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @IsString() @IsNotEmpty() @MaxLength(2000) reason: string;
 }
+/** Cancelling one order. A Service Manager may cancel at the customer's request (they called in). */
+export class CancelOrderDto extends ReasonDto {
+  @IsOptional() @IsBoolean() onBehalfOfCustomer?: boolean;
+}
 export class CashDeclarationDto {
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(999999999999) declaredAmount: number;
   @IsOptional() @IsString() @MaxLength(2000) technicianNotes?: string;
