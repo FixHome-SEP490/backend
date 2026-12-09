@@ -21,6 +21,14 @@ import {
 import { WarrantyClaimsManagerController } from './warranty-claims-manager.controller';
 import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
 
+import { resolveCoveredLines } from './warranty-covered-lines';
+vi.mock('./warranty-covered-lines', () => ({
+  resolveCoveredLines: vi.fn(async (_manager: unknown, _claim: unknown, input: { result: string; faultyInvoiceItemIds?: string[] | null }) => (
+    input.result === 'not_covered' ? { coverageIds: [], faultyInvoiceItemIds: null } : { coverageIds: ['cov-1'], faultyInvoiceItemIds: input.faultyInvoiceItemIds ?? null }
+  )),
+}));
+
+
 const SM = { id: 'sm-1', role: Role.SERVICE_MANAGER };
 
 const makeClaim = (overrides: Record<string, unknown> = {}) => ({
@@ -191,6 +199,21 @@ describe('manager approve', () => {
     );
     expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_APPROVED', 'order-1');
     expect(auditLog.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'WARRANTY_PROPOSAL_APPROVED' }));
+  });
+
+  it('stores the lines the claim covers: the manager\'s choice, else what the technician found, none when not covered', async () => {
+    const chosen = makeService({ claim: makeClaim({ coveredCoverageIds: ['cov-tech'] }) });
+    await chosen.service.approve('claim-1', { coveredCoverageIds: ['cov-sm'] }, SM);
+    expect(resolveCoveredLines).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), expect.objectContaining({ coveredCoverageIds: ['cov-sm'] }));
+    expect(chosen.claimRepo.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ coveredCoverageIds: ['cov-1'] }));
+
+    const kept = makeService({ claim: makeClaim({ coveredCoverageIds: ['cov-tech'] }) });
+    await kept.service.approve('claim-1', {}, SM);
+    expect(resolveCoveredLines).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ coveredCoverageIds: ['cov-tech'] }));
+
+    const notCovered = makeService({ visits: [makeVisit({ proposedResult: WarrantyInspectionResult.NOT_COVERED, notCoveredReasonCode: WarrantyNotCoveredReason.CUSTOMER_MISUSE })] });
+    await notCovered.service.approve('claim-1', { customerNote: 'Lỗi do khách tự tháo lắp van sau khi sửa.' }, SM);
+    expect(notCovered.claimRepo.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ coveredCoverageIds: null }));
   });
 
   it('turns an approved not-covered proposal into a question for the customer', async () => {

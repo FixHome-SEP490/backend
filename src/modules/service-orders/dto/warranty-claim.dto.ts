@@ -49,9 +49,10 @@ const trimEach = ({ value }: { value: unknown }): unknown =>
     : value;
 
 export class CreateWarrantyClaimDto {
-  @ApiProperty({ format: 'uuid', description: 'Warranty coverage (item) the claim is about' })
+  @ApiPropertyOptional({ format: 'uuid', deprecated: true, description: 'Ignored. A claim is for the whole order; the technician names the faulty lines at the inspection.' })
+  @IsOptional()
   @IsUUID('4')
-  warrantyCoverageId: string;
+  warrantyCoverageId?: string;
 
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
@@ -162,6 +163,9 @@ export class WarrantyVisitProofDto {
   @ApiProperty({ enum: ['none', 'pending', 'approved', 'rejected', 'retake'] })
   faceStatus: 'none' | 'pending' | 'approved' | 'rejected' | 'retake';
 
+  @ApiPropertyOptional({ nullable: true, description: 'Match with the registered face, 0-100; null when not compared.' })
+  faceSimilarity: number | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   faceClearedAt: string | null;
 
@@ -202,8 +206,11 @@ export class WarrantyClaimViewDto {
   @ApiProperty({ format: 'uuid' })
   serviceOrderId: string;
 
-  @ApiProperty({ format: 'uuid' })
-  warrantyCoverageId: string;
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, deprecated: true, description: 'Only claims filed before claims became order-level carry a line.' })
+  warrantyCoverageId: string | null;
+
+  @ApiProperty({ type: [String], description: 'The warranty lines the technician found faulty; empty until the inspection.' })
+  coveredCoverageIds: string[];
 
   @ApiProperty()
   status: string;
@@ -266,7 +273,7 @@ export class WarrantyClaimViewDto {
   canReschedule?: boolean;
 
   @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
-  order?: { id: string; code: string } | null;
+  order?: { id: string; code: string; serviceName: string } | null;
 }
 
 export class AcceptWarrantyClaimDto {
@@ -364,8 +371,15 @@ export class ProposeWarrantyInspectionDto {
   @Transform(trimEach)
   evidenceRefs?: string[];
 
-  @ApiPropertyOptional({ type: [String], description: 'Required for covered_part: the part lines of the original invoice that are faulty' })
-  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.COVERED_PART)
+  @ApiPropertyOptional({ type: [String], description: 'The warranty lines (coverages of the order) the technician found faulty. Required for covered_workmanship and covered_part unless faultyInvoiceItemIds names the parts.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsCanonicalUuid({ each: true })
+  coveredCoverageIds?: string[];
+
+  @ApiPropertyOptional({ type: [String], description: 'covered_part: the part lines of the original invoice that are faulty. Derived from coveredCoverageIds when omitted.' })
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.COVERED_PART && !o.coveredCoverageIds?.length)
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(20)
@@ -469,10 +483,17 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
     customerPhone: string;
     /** Part lines of the original invoice: the technician names the faulty ones when proposing a part fault. */
     partLines: { id: string; name: string; quantity: number; partSource: string | null }[];
+    /** Every warranty line of the order: the technician ticks the faulty ones when proposing, a manager can change them. */
+    warrantyLines: {
+      id: string; kind: 'labor' | 'part'; name: string; invoiceItemId: string | null; quantity: number; warrantyDays: number;
+      expiresAt: Date; status: string; eligible: boolean;
+    }[];
   };
 
   @ApiPropertyOptional({ nullable: true })
   coverage: { id: string; itemDescription: string; expiresAt: Date } | null;
+  /** The lines the technician found faulty (empty until the inspection). */
+  coveredCoverages: { id: string; itemDescription: string; expiresAt: Date }[];
 
   @ApiPropertyOptional({ type: WarrantyVisitViewDto, nullable: true })
   visit: WarrantyVisitViewDto | null;
@@ -593,6 +614,13 @@ export class ApproveWarrantyProposalDto {
   @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
   overrideReason?: string;
+
+  @ApiPropertyOptional({ type: [String], description: 'The warranty lines the claim covers; defaults to what the technician proposed' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsCanonicalUuid({ each: true })
+  coveredCoverageIds?: string[];
 
   @ApiPropertyOptional({ type: () => [ReplacementPartDto], description: 'FixHome parts to hand over for the re-service. Defaults to the covered part line when the fault is the part' })
   @IsOptional()

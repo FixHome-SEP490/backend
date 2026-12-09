@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { EntityManager } from 'typeorm';
+import { EntityManager, In } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -51,7 +51,7 @@ export class WarrantyCostService {
 
   /** Units of a faulty line the warehouse has not counted in yet. */
   private missingValue(items: PartRequestItem[]): number {
-    return items.reduce((sum, item) => sum + Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0), 0);
+    return items.filter((item) => item.faultyStatus).reduce((sum, item) => sum + Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0), 0);
   }
 
   /** The deadline passed with units still not counted in: charge only those, once (the key keeps a retry from charging again). */
@@ -100,10 +100,10 @@ export class WarrantyCostService {
 
   /** A part handed over but returned unused is not charged: give back its share, once. */
   async creditReturned(manager: EntityManager, request: PartRequest, item: PartRequestItem): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY || !request.chargeTechnician || item.usageStatus !== PartUsageStatus.RETURNED) return;
+    if (request.requestType !== PartRequestType.WARRANTY || item.usageStatus !== PartUsageStatus.RETURNED) return;
     const charged = await manager.findOne(WalletTransaction, { where: { idempotencyKey: `WARRANTY_PART:${request.id}` } });
     if (!charged) return;
-    const amount = Number(item.unitPriceSnapshot) * item.quantity;
+    const amount = Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0);
     if (amount <= 0) return;
     const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
     await this.walletService.mutateBalance({
@@ -125,9 +125,12 @@ export class WarrantyCostService {
     if (!order || !invoice || invoice.paymentStatus !== PaymentStatus.PAID) throw invalid('Đơn chưa thanh toán nên không có tiền để hoàn.');
     await assertNoFundedVoucherRefund(manager, invoice.id);
 
-    const coverage = await manager.findOneBy(WarrantyCoverage, { id: claim.warrantyCoverageId });
-    const line = coverage?.invoiceItemId ? await manager.findOneBy(InvoiceItem, { id: coverage.invoiceItemId }) : null;
-    const amount = requestedAmount ?? Number(line?.lineTotal ?? 0);
+    // What the claim is worth: the lines the technician found faulty (a claim filed before claims were order-level keeps its own line).
+    const lineIds = claim.coveredCoverageIds?.length ? claim.coveredCoverageIds : claim.warrantyCoverageId ? [claim.warrantyCoverageId] : [];
+    const coverages = lineIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(lineIds) } }) : [];
+    const itemIds = coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id);
+    const covered = itemIds.length ? await manager.find(InvoiceItem, { where: { id: In(itemIds) } }) : [];
+    const amount = requestedAmount ?? covered.reduce((sum, line) => sum + Number(line.lineTotal), 0);
     const total = Number(invoice.grandTotal);
     if (!Number.isSafeInteger(amount) || amount <= 0) throw invalid('Nhập số tiền hoàn lớn hơn 0.');
     const already = await this.customerWallet.refundedForOrder(manager, order.id);

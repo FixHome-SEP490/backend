@@ -148,6 +148,13 @@ describe('bringing the faulty part back, counting it in and the manufacturer ver
     expect(f.audit.logWithManager).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses the hand-in when every replacement was returned unused: no faulty part is owed', async () => {
+    const f = make({ requestStatus: PartRequestStatus.RECEIVED });
+    f.item.faultyStatus = null;
+
+    await expect(f.service.returnFaultyPart('pr-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+  });
+
   it('refuses the return before the replacement was received, from another technician, a manager, and a non-warranty request', async () => {
     const early = make({ requestStatus: PartRequestStatus.READY });
     await expect(early.service.returnFaultyPart('pr-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
@@ -274,10 +281,12 @@ describe('handover and use of a warranty part after the order completed', () => 
     const used = make({ requestStatus: PartRequestStatus.RECEIVED });
     await used.service.updateItemUsage('pr-1', 'it-1', { usageStatus: PartUsageStatus.USED } as any, TECH);
     expect(used.item.usageStatus).toBe(PartUsageStatus.USED);
+    expect(used.item.faultyStatus).toBe(FaultyPartStatus.AWAITING);
 
     const returned = make({ requestStatus: PartRequestStatus.RECEIVED });
     await returned.service.updateItemUsage('pr-1', 'it-1', { usageStatus: PartUsageStatus.RETURNED } as any, TECH);
     expect(returned.cost.creditReturned).toHaveBeenCalledWith(expect.anything(), returned.request, expect.objectContaining({ usageStatus: PartUsageStatus.RETURNED }));
+    expect(returned.item.faultyStatus).toBeNull();
 
     const again = make({ requestStatus: PartRequestStatus.RECEIVED });
     again.item.usageStatus = PartUsageStatus.USED;

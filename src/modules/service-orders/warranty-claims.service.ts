@@ -62,36 +62,27 @@ export class WarrantyClaimsService {
     }
 
     const saved = await this.dataSource.transaction('READ COMMITTED', async (manager) => {
-      // Lock the parent even when no claim exists. READ COMMITTED lets a waiter
-      // see the winning claim in the subsequent query after acquiring this lock.
-      const coverage = await manager.getRepository(WarrantyCoverage).findOne({
-        where: { id: dto.warrantyCoverageId, serviceOrderId: orderId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!coverage) {
-        throw new BusinessException(
-          ErrorCodes.NOT_FOUND,
-          'Không tìm thấy hạng mục bảo hành của đơn sửa chữa này.',
-        );
-      }
-      if (coverage.status === WarrantyStatus.VOIDED) {
-        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hạng mục này đã bị hủy bảo hành.');
-      }
-      if (new Date(coverage.expiresAt).getTime() <= Date.now()) {
-        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hạng mục này đã hết hạn bảo hành.');
+      // A claim is for the whole order (the customer does not know what is faulty; the technician names the lines at the inspection).
+      // Lock the order, so two requests cannot both open a claim; READ COMMITTED lets a waiter see the winner's claim afterwards.
+      await manager.getRepository(ServiceOrder).findOne({ where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
+      const now = new Date();
+      const inWarranty = (await manager.getRepository(WarrantyCoverage).find({ where: { serviceOrderId: orderId } }))
+        .some((c) => c.status !== WarrantyStatus.VOIDED && new Date(c.expiresAt).getTime() > now.getTime());
+      if (!inWarranty) {
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Đơn này không còn hạng mục nào trong thời hạn bảo hành.');
       }
 
       const claims = manager.getRepository(WarrantyClaim);
       const openClaim = await claims.findOne({
         where: {
-          warrantyCoverageId: coverage.id,
+          serviceOrderId: orderId,
           status: In([...WARRANTY_CLAIM_ACTIVE_STATUSES]),
         },
       });
       if (openClaim) {
         throw new BusinessException(
           ErrorCodes.CONFLICT,
-          'Hạng mục bảo hành này đang có một yêu cầu chưa xử lý xong.',
+          'Đơn này đang có một yêu cầu bảo hành chưa xử lý xong.',
         );
       }
 
@@ -108,12 +99,11 @@ export class WarrantyClaimsService {
       if (dto.preferredSlot && this.slots) {
         await this.slots.reserve(manager, orderId, original?.id ?? null, dto.preferredDate, dto.preferredSlot);
       }
-      const now = new Date();
       return claims.save(claims.create({
         serviceOrderId: orderId,
         preferredDate: dto.preferredDate ?? null,
         preferredSlot: dto.preferredSlot ?? null,
-        warrantyCoverageId: coverage.id,
+        warrantyCoverageId: null,
         customerId: customer.id,
         technicianId: original?.id ?? null,
         description: dto.description,
@@ -310,7 +300,8 @@ export class WarrantyClaimsService {
       throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
     }
     const order = await this.claimRepo.manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
-    return { ...(await this.viewById(claim.id)), order: order ? { id: order.id, code: order.code } : null };
+    const booking = order ? await this.claimRepo.manager.findOneBy(Booking, { id: order.bookingId }) : null;
+    return { ...(await this.viewById(claim.id)), order: order ? { id: order.id, code: order.code, serviceName: booking?.serviceNameSnapshot ?? '' } : null };
   }
 
   /** Free and busy sessions of the technician who did the job, same shape as a booking's calendar. */

@@ -13,7 +13,8 @@ export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date |
   return {
     id: claim.id,
     serviceOrderId: claim.serviceOrderId,
-    warrantyCoverageId: claim.warrantyCoverageId,
+    warrantyCoverageId: claim.warrantyCoverageId ?? null,
+    coveredCoverageIds: claim.coveredCoverageIds ?? [],
     status: claim.status,
     description: claim.description,
     evidenceRefs: claim.evidenceRefs ?? null,
@@ -48,7 +49,13 @@ export function toCustomerClaimView(
   visit?: WarrantyVisit | null,
   proof?: WarrantyCustomerProofDto | null,
 ): WarrantyClaimViewDto {
-  const view = { ...toClaimView(claim, visit ? visit.scheduledAt ?? null : null), visitCheckedInAt: visit?.checkedInAt ?? null };
+  // The lines the technician found faulty are the technician's proposal until a manager has decided: the customer reads them only then.
+  const decided = DECIDED.has(claim.status);
+  const view = {
+    ...toClaimView(claim, visit ? visit.scheduledAt ?? null : null),
+    coveredCoverageIds: decided ? claim.coveredCoverageIds ?? [] : [],
+    visitCheckedInAt: visit?.checkedInAt ?? null,
+  };
   const withProof = proof !== undefined ? { ...view, proof } : view;
   if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return withProof;
   return {

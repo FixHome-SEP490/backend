@@ -8,13 +8,14 @@ import {
 import { ConfigService } from '@nestjs/config';
 
 /**
- * Phone OTP through Twilio Verify. Twilio generates, stores, expires and
- * rate-limits the code, so nothing is kept in our database.
- * A trial account only delivers to verified numbers.
+ * Phone OTP through eOTP (https://eotp.com.vn). eOTP generates, expires and
+ * rate-limits the code; we only remember the request_id that verify needs.
  */
 @Injectable()
 export class SmsService {
   private readonly logger = new Logger(SmsService.name);
+  // ponytail: in-memory, lost on restart and per instance; move to a DB table if we run several instances
+  private readonly requests = new Map<string, string>();
 
   constructor(private readonly configService: ConfigService) {}
 
@@ -27,41 +28,51 @@ export class SmsService {
   }
 
   async sendOtp(phone: string): Promise<void> {
-    // CustomFriendlyName is refused (403) on this Twilio account; the brand comes from the Verify service name.
-    await this.call('Verifications', { To: this.toE164(phone), Channel: 'sms' });
+    const to = this.toE164(phone);
+    const res = await this.call('send', { phone: to, channel: 'sms' });
+    this.requests.set(to, String(res.request_id));
   }
 
-  /** true when Twilio approves the code; false when it is wrong, expired or already used. */
+  /** true when eOTP approves the code; false when it is wrong, expired or already used. */
   async checkOtp(phone: string, code: string): Promise<boolean> {
-    const res = await this.call('VerificationCheck', {
-      To: this.toE164(phone),
-      Code: code.trim(),
-    });
-    return res.status === 'approved';
+    const to = this.toE164(phone);
+    const requestId = this.requests.get(to);
+    if (!requestId) return false;
+    const res = await this.call('verify', { request_id: requestId, code: code.trim() });
+    if (res.verified) this.requests.delete(to);
+    return res.verified === true;
   }
 
-  private async call(path: string, body: Record<string, string>): Promise<{ status?: string }> {
-    const sid = this.configService.get<string>('TWILIO_ACCOUNT_SID');
-    const token = this.configService.get<string>('TWILIO_AUTH_TOKEN');
-    const service = this.configService.get<string>('TWILIO_VERIFY_SID');
-    if (!sid || !token || !service) {
-      throw new ServiceUnavailableException('SMS chưa được cấu hình (TWILIO_*)');
+  private async call(
+    path: 'send' | 'verify',
+    body: Record<string, string>,
+  ): Promise<{ request_id?: string; verified?: boolean; error?: string }> {
+    const key = this.configService.get<string>('EOTP_API_KEY');
+    const secret = this.configService.get<string>('EOTP_API_SECRET');
+    if (!key || !secret) {
+      throw new ServiceUnavailableException('SMS chưa được cấu hình (EOTP_*)');
     }
 
-    const res = await fetch(`https://verify.twilio.com/v2/Services/${service}/${path}`, {
+    const res = await fetch(`https://eotp.com.vn/api/v1/otp/${path}`, {
       method: 'POST',
       headers: {
-        Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString('base64')}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Api-Key': key,
+        'X-Api-Secret': secret,
+        'Content-Type': 'application/json',
       },
-      body: new URLSearchParams(body),
+      body: JSON.stringify(body),
     });
-    const json = (await res.json().catch(() => ({}))) as { status?: string; message?: string };
+    const json = (await res.json().catch(() => ({}))) as {
+      request_id?: string;
+      verified?: boolean;
+      error?: string;
+    };
 
     if (res.ok) return json;
-    this.logger.error(`Twilio ${path} ${res.status}: ${json.message}`);
-    // A check on a code that expired or was already used answers 404.
-    if (path === 'VerificationCheck' && res.status === 404) return { status: 'expired' };
+    this.logger.error(`eOTP ${path} ${res.status}: ${JSON.stringify(json)}`);
+    // A wrong, expired or cancelled code is a 4xx on verify, not an outage.
+    if (path === 'verify' && res.status >= 400 && res.status < 500 && res.status !== 429)
+      return { verified: false };
     if (res.status === 429) throw new BadRequestException('Gửi quá nhiều lần, vui lòng thử lại sau');
     throw new ServiceUnavailableException('Không gửi được SMS, vui lòng thử lại sau');
   }

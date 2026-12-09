@@ -251,6 +251,9 @@ export class PartRequestsService {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Cần nhận linh kiện thay thế trước khi nộp linh kiện hỏng.');
       }
       if (request.faultyReturnedAt) return { request, fresh: false };
+      if (!request.items.some((item) => item.faultyStatus)) {
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Không có linh kiện hỏng cần nộp.');
+      }
       request.faultyReturnedAt = new Date();
       request.faultyReturnNote = dto.note?.trim() || null;
       const evidence = dto.evidenceRefs?.map((ref) => ref.trim()).filter(Boolean) ?? [];
@@ -1224,6 +1227,8 @@ export class PartRequestsService {
       if (custodyRecorded && dto.usedQty !== undefined && dto.usageStatus !== (dto.usedQty > 0 ? PartUsageStatus.USED : PartUsageStatus.RETURNED)) throw new BadRequestException('Trạng thái sử dụng không khớp số lượng đã dùng.');
       if (custodyRecorded === 'replayed') return item;
       item.usageStatus = dto.usageStatus;
+      // A replacement returned unused means no faulty part is owed for this line.
+      if (warranty && dto.usageStatus === PartUsageStatus.RETURNED) item.faultyStatus = null;
       const saved = await manager.save(PartRequestItem, item);
       if (warranty) await this.warrantyCost()?.creditReturned(manager, request, saved);
 

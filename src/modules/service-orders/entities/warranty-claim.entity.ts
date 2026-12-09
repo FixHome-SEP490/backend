@@ -17,12 +17,17 @@ export class WarrantyClaim extends BaseEntity {
   @JoinColumn({ name: 'service_order_id' })
   serviceOrder: ServiceOrder;
 
-  @Column({ name: 'warranty_coverage_id', type: 'uuid' })
-  warrantyCoverageId: string;
+  /** Legacy: the line a claim was filed on before claims became order-level. Null for claims filed since. */
+  @Column({ name: 'warranty_coverage_id', type: 'uuid', nullable: true })
+  warrantyCoverageId: string | null;
 
-  @ManyToOne(() => WarrantyCoverage, { onDelete: 'RESTRICT' })
+  @ManyToOne(() => WarrantyCoverage, { onDelete: 'RESTRICT', nullable: true })
   @JoinColumn({ name: 'warranty_coverage_id' })
-  warrantyCoverage: WarrantyCoverage;
+  warrantyCoverage: WarrantyCoverage | null;
+
+  /** The warranty lines the technician found faulty at the inspection (a manager may change them); empty until then. */
+  @Column({ name: 'covered_coverage_ids', type: 'uuid', array: true, nullable: true })
+  coveredCoverageIds: string[] | null;
 
   @Column({ name: 'customer_id', type: 'uuid' })
   customerId: string;

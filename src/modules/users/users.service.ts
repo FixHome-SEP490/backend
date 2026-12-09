@@ -114,7 +114,7 @@ export class UsersService {
     }
 
     // "khach hang" finds "Khách hàng"; % and _ typed by the admin are literal.
-    andWhereTextMatches(queryBuilder, ['user.email', 'user.fullName', 'user.phoneNumber'], query.search);
+    andWhereTextMatches(queryBuilder, ['user.email', 'user.fullName', 'user.phoneNumber'], query.search, { phoneColumn: 'user.phoneNumber' });
 
     queryBuilder.orderBy('user.createdAt', 'DESC');
     queryBuilder.skip(query.skip).take(query.limit);

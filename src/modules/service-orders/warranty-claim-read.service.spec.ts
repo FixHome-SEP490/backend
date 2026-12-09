@@ -40,7 +40,7 @@ describe('WarrantyClaimReadService', () => {
       },
       user: { find: vi.fn().mockResolvedValue([{ id: 'customer-1', fullName: 'Khách A', phoneNumber: '0911' }]) },
       coverage: {
-        find: vi.fn().mockResolvedValue([{ id: 'cov-1', note: 'Vòi sen', expiresAt: new Date('2026-10-30T00:00:00.000Z') }]),
+        find: vi.fn().mockResolvedValue([{ id: 'cov-1', serviceOrderId: 'order-1', status: 'active', note: 'Vòi sen', expiresAt: new Date('2026-10-30T00:00:00.000Z') }]),
       },
       invoiceItem: { find: vi.fn(async (query: any) => (query?.where?.invoiceId ? [
         { id: 'part-1', invoiceId: 'inv-1', description: 'Tụ khởi động', quantity: 2, partSource: 'fixhome' },
@@ -73,6 +73,10 @@ describe('WarrantyClaimReadService', () => {
       customerName: 'Khách A',
       customerPhone: '0911',
       partLines: [{ id: 'part-1', name: 'Tụ khởi động', quantity: 2, partSource: 'fixhome' }],
+      warrantyLines: [{
+        id: 'cov-1', kind: 'labor', name: 'Vòi sen', invoiceItemId: null, quantity: 1, warrantyDays: undefined,
+        expiresAt: new Date('2026-10-30T00:00:00.000Z'), status: 'expired', eligible: true,
+      }],
     });
     expect(view.partRequest).toEqual({
       id: 'pr-1', status: 'received', faultyReturnDueAt: new Date('2026-11-12T00:00:00.000Z'), faultyReturnedAt: null,
@@ -164,5 +168,59 @@ describe('WarrantyNotifier', () => {
     const notifier = new WarrantyNotifier({ find: vi.fn() } as any);
     await expect(notifier.toUser('user-1', 'a', 'b', 'T', 'order-1')).resolves.toBeUndefined();
     await expect(notifier.toManagers('a', 'b', 'T', 'order-1')).resolves.toBeUndefined();
+  });
+});
+
+describe('WarrantyClaimReadService warranty lines', () => {
+  it('lists every warranty line of the order with its kind and whether it is eligible for the claim', async () => {
+    const FUTURE = new Date(Date.now() + 90 * 86_400_000);
+    const filed = new Date('2026-12-01T00:00:00Z');
+    const coverages = [
+      { id: 'cov-labor', serviceOrderId: 'order-1', invoiceItemId: 'it-labor', warrantyDaysSnapshot: 30, expiresAt: FUTURE, status: 'active' },
+      { id: 'cov-part', serviceOrderId: 'order-1', invoiceItemId: 'it-part', warrantyDaysSnapshot: 90, expiresAt: FUTURE, status: 'active' },
+      { id: 'cov-voided', serviceOrderId: 'order-1', invoiceItemId: 'it-old', warrantyDaysSnapshot: 90, expiresAt: FUTURE, status: 'voided' },
+      { id: 'cov-before', serviceOrderId: 'order-1', invoiceItemId: null, note: 'Bảo hành bổ sung', warrantyDaysSnapshot: 7, expiresAt: new Date('2026-11-20T00:00:00Z'), status: 'active' },
+    ];
+    const items = [
+      { id: 'it-labor', description: 'Việc 1', type: 'labor', quantity: 1 },
+      { id: 'it-part', description: 'Bạc đạn quạt trần', type: 'parts_equipment', quantity: 2 },
+      { id: 'it-old', description: 'Bạc thau', type: 'parts_equipment', quantity: 1 },
+    ];
+    const service = new WarrantyClaimReadService(
+      { find: vi.fn().mockResolvedValue([{ id: 'order-1', code: 'SO-1', bookingId: 'b-1' }]), manager: MANAGER() } as any,
+      { find: vi.fn().mockResolvedValue([{ id: 'b-1', customerId: 'c-1' }]) } as any,
+      { find: vi.fn().mockResolvedValue([]) } as any,
+      { find: vi.fn().mockResolvedValue(coverages) } as any,
+      { find: vi.fn().mockResolvedValue([]) } as any,
+      { find: vi.fn(async (query: any) => (query?.where?.id ? items : [])) } as any,
+    );
+    const [view] = await service.toStaffViews([{ ...claim, submittedAt: filed }]);
+    const byId = Object.fromEntries(view.order.warrantyLines.map((line) => [line.id, line]));
+    expect(byId['cov-labor']).toMatchObject({ kind: 'labor', name: 'Việc 1', eligible: true, quantity: 1 });
+    expect(byId['cov-part']).toMatchObject({ kind: 'part', name: 'Bạc đạn quạt trần', quantity: 2, invoiceItemId: 'it-part', eligible: true });
+    expect(byId['cov-voided']).toMatchObject({ status: 'voided', eligible: false });
+    expect(byId['cov-before']).toMatchObject({ name: 'Bảo hành bổ sung', eligible: false }); // expired before the claim was filed
+  });
+});
+
+describe('WarrantyClaimReadService face match', () => {
+  const build = () => {
+    const proof = { summaryOf: vi.fn(async () => new Map([['visit-1', { proofRequired: true, faceStatus: 'approved', faceSimilarity: 82 }]])) };
+    return new WarrantyClaimReadService(
+      { find: vi.fn().mockResolvedValue([{ id: 'order-1', code: 'SO-1', bookingId: 'b-1' }]), manager: MANAGER() } as any,
+      { find: vi.fn().mockResolvedValue([{ id: 'b-1', customerId: 'c-1' }]) } as any,
+      { find: vi.fn().mockResolvedValue([]) } as any,
+      { find: vi.fn().mockResolvedValue([]) } as any,
+      { find: vi.fn().mockResolvedValue([{ id: 'visit-1', warrantyClaimId: 'claim-1', status: 'checked_in', createdAt: new Date() }]) } as any,
+      { find: vi.fn().mockResolvedValue([]) } as any,
+      proof as any,
+    );
+  };
+
+  it('gives managers the match score and hides it from the technician, who only sees the status', async () => {
+    const [manager] = await build().toStaffViews([claim]);
+    expect(manager.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: 82 });
+    const [technician] = await build().toStaffViews([claim], { hideFaceSimilarity: true });
+    expect(technician.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: null });
   });
 });

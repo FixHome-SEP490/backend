@@ -18,6 +18,8 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsController } from './warranty-claims.controller';
 import { WarrantyClaimsService } from './warranty-claims.service';
+import { ServiceOrder } from './entities/service-order.entity';
+import { Booking } from '../bookings/entities/booking.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
@@ -74,7 +76,7 @@ const makeService = (options: {
   };
   const claimRepo = {
     findOne: vi.fn().mockImplementation(async ({ where }: any) => {
-      if (where.warrantyCoverageId) return options.openClaim ?? null;
+      if (where.status) return options.openClaim ?? null; // the open-claim lookup of create
       return 'claim' in options ? options.claim : makeClaim();
     }),
     findOneOrFail: vi.fn().mockResolvedValue(makeClaim()),
@@ -82,15 +84,18 @@ const makeService = (options: {
     create: vi.fn((v) => ({ id: 'claim-new', ...v })),
     save: vi.fn(async (v) => v),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
-    manager: { find: vi.fn(async () => []), transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo })) },
+    manager: { find: vi.fn(async () => []), findOneBy: vi.fn(), transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo })) },
   };
   const coverageRepo = {
-    findOne: vi.fn().mockResolvedValue(
-      'coverage' in options
+    find: vi.fn().mockResolvedValue(
+      ('coverage' in options
         ? options.coverage
-        : { id: COVERAGE_ID, serviceOrderId: ORDER_ID, status: WarrantyStatus.ACTIVE, expiresAt: FUTURE },
+        : { id: COVERAGE_ID, serviceOrderId: ORDER_ID, status: WarrantyStatus.ACTIVE, expiresAt: FUTURE })
+        ? [('coverage' in options ? options.coverage : { id: COVERAGE_ID, serviceOrderId: ORDER_ID, status: WarrantyStatus.ACTIVE, expiresAt: FUTURE })]
+        : [],
     ),
   };
+  const orderRepo = { findOne: vi.fn().mockResolvedValue(order) };
   const assignmentRepo = {
     findOne: vi.fn().mockResolvedValue('assignment' in options ? options.assignment : { technicianId: 'tech-1' }),
   };
@@ -105,6 +110,7 @@ const makeService = (options: {
       getRepository: (entity: unknown) => {
         if (entity === WarrantyCoverage) return coverageRepo;
         if (entity === WarrantyClaim) return claimRepo;
+        if (entity === ServiceOrder) return orderRepo;
         if (entity === TechnicianAssignment) return assignmentRepo;
         if (entity === User) return userRepo;
         throw new Error('Unexpected transaction repository');
@@ -117,14 +123,14 @@ const makeService = (options: {
     partRequests as any,
     notifier as any,
   );
-  return { service, claimRepo, coverageRepo, assignmentRepo, partRequests, notifier, txRepo, manager };
+  return { service, claimRepo, coverageRepo, orderRepo, assignmentRepo, partRequests, notifier, txRepo, manager };
 };
 
 const createDto = (overrides = {}) =>
   ({ warrantyCoverageId: COVERAGE_ID, description: 'Vòi nước lại rò rỉ sau ba ngày', ...overrides }) as any;
 
 describe('WarrantyClaimsService.create', () => {
-  it('saves a claim on the coverage, hands it to the technician who did the job and notifies them', async () => {
+  it('saves a claim for the order (no line chosen), hands it to the technician who did the job and notifies them', async () => {
     const { service, claimRepo, notifier } = makeService();
 
     const view = await service.create(ORDER_ID, createDto({ evidenceRefs: ['https://cdn.test/a.jpg'] }), CUSTOMER);
@@ -132,7 +138,7 @@ describe('WarrantyClaimsService.create', () => {
     expect(claimRepo.save).toHaveBeenCalledWith(
       expect.objectContaining({
         serviceOrderId: ORDER_ID,
-        warrantyCoverageId: COVERAGE_ID,
+        warrantyCoverageId: null,
         customerId: CUSTOMER.id,
         technicianId: 'tech-1',
         status: WarrantyClaimStatus.SUBMITTED,
@@ -152,7 +158,7 @@ describe('WarrantyClaimsService.create', () => {
     expect(JSON.stringify(view)).not.toContain('0900');
   });
 
-  it('refuses a claim on a coverage that has expired', async () => {
+  it('refuses a claim when no line of the order is still in warranty', async () => {
     const { service, claimRepo } = makeService({
       coverage: { id: COVERAGE_ID, serviceOrderId: ORDER_ID, status: WarrantyStatus.ACTIVE, expiresAt: PAST },
     });
@@ -196,15 +202,12 @@ describe('WarrantyClaimsService.create', () => {
     expect(claimRepo.save).not.toHaveBeenCalled();
   });
 
-  it('rejects a coverage that belongs to another order or is voided', async () => {
+  it('refuses an order with no coverage at all or only voided ones', async () => {
     const missing = makeService({ coverage: null });
     await expect(missing.service.create(ORDER_ID, createDto(), CUSTOMER)).rejects.toMatchObject({
-      response: { code: ErrorCodes.NOT_FOUND },
+      response: { code: ErrorCodes.VALIDATION_FAILED },
     });
-    expect(missing.coverageRepo.findOne).toHaveBeenCalledWith({
-      where: { id: COVERAGE_ID, serviceOrderId: ORDER_ID },
-      lock: { mode: 'pessimistic_write' },
-    });
+    expect(missing.orderRepo.findOne).toHaveBeenCalledWith({ where: { id: ORDER_ID }, lock: { mode: 'pessimistic_write' } });
 
     const voided = makeService({
       coverage: { id: COVERAGE_ID, serviceOrderId: ORDER_ID, status: WarrantyStatus.VOIDED, expiresAt: FUTURE },
@@ -214,7 +217,15 @@ describe('WarrantyClaimsService.create', () => {
     });
   });
 
-  it('allows one open claim per coverage', async () => {
+  it('does not need a line: the customer does not know what is faulty, and a line sent by an older app is ignored', async () => {
+    const { service, claimRepo } = makeService();
+    await service.create(ORDER_ID, createDto({ warrantyCoverageId: undefined }), CUSTOMER);
+    await service.create(ORDER_ID, createDto({ warrantyCoverageId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' }), CUSTOMER);
+    expect(claimRepo.save).toHaveBeenCalledTimes(2);
+    for (const call of claimRepo.save.mock.calls) expect(call[0]).toMatchObject({ warrantyCoverageId: null });
+  });
+
+  it('allows one open claim per order', async () => {
     const { service, claimRepo } = makeService({ openClaim: makeClaim() });
 
     await expect(service.create(ORDER_ID, createDto(), CUSTOMER)).rejects.toMatchObject({
@@ -228,6 +239,16 @@ describe('WarrantyClaimsService.create', () => {
 
     await expect(service.create(ORDER_ID, createDto(), CUSTOMER)).rejects.toBeInstanceOf(ForbiddenException);
     expect(claimRepo.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('WarrantyClaimsService.get', () => {
+  it('returns the claim with the order and its service name, which the customer page uses as its title', async () => {
+    const { service, claimRepo } = makeService({ claim: makeClaim({ customerId: CUSTOMER.id }) });
+    (claimRepo.manager.findOneBy as any).mockImplementation(async (entity: unknown) => (
+      entity === Booking ? { id: 'booking-1', serviceNameSnapshot: 'Sửa điều hòa' } : { id: ORDER_ID, code: 'SO-1', bookingId: 'booking-1' }));
+    const view = await service.get('claim-1', CUSTOMER);
+    expect(view.order).toEqual({ id: ORDER_ID, code: 'SO-1', serviceName: 'Sửa điều hòa' });
   });
 });
 

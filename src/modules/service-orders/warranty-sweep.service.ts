@@ -124,7 +124,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
         if (!row || row.faultyReturnChargedAt || !row.faultyReturnDueAt) return null;
         // Only the manager counting units in stops the clock; the technician's hand-in does not.
         row.items = await tx.find(PartRequestItem, { where: { partRequestId: id } });
-        if (!row.items.some((item) => item.faultyReceivedQty < item.quantity)) return null;
+        if (!row.items.some((item) => item.faultyStatus && item.faultyReceivedQty < item.quantity)) return null;
         const due = new Date(row.faultyReturnDueAt).getTime();
         if (due <= now.getTime()) {
           await this.cost.chargeUnreturned(tx, row);
@@ -284,7 +284,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
   async sweepExpiredCoverage(now: Date): Promise<void> {
     await this.dataSource.query(
       `UPDATE warranty_coverages SET status = $1 WHERE status = $2 AND expires_at < $3
-         AND NOT EXISTS (SELECT 1 FROM warranty_claims c WHERE c.warranty_coverage_id = warranty_coverages.id AND c.status::text = ANY($4))`,
+         AND NOT EXISTS (SELECT 1 FROM warranty_claims c WHERE c.service_order_id = warranty_coverages.service_order_id AND c.status::text = ANY($4))`,
       [WarrantyStatus.EXPIRED, WarrantyStatus.ACTIVE, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
     );
   }

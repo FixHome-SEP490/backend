@@ -381,14 +381,11 @@ describe('WarrantyVisitProofService', () => {
     ).resolves.toMatchObject({ reviewStatus: null });
   });
 
-  it('asks for the liveness challenge only when face check-in is enforced, like the booking check-in', async () => {
+  it('issues the liveness challenge whenever the face check says so, like the booking check-in', async () => {
     const visit = { id: 'visit-1', warrantyClaimId: 'claim-1', technicianId: TECH.id, status: WarrantyVisitStatus.SCHEDULED, enRouteAt: new Date(), arrivalVerifiedAt: new Date(), faceClearedAt: null };
-    const off = makeService({ faceEnforced: false, visit });
-    await expect(off.service.issueFaceChallenge('claim-1', TECH)).resolves.toEqual({ challenge: null });
-    expect(off.checkinFace.issueChallenge).not.toHaveBeenCalled();
-
-    const on = makeService({ faceEnforced: true, visit });
-    await expect(on.service.issueFaceChallenge('claim-1', TECH)).resolves.toMatchObject({ challenge: 'turn_left', token: 'tok-1' });
+    const { service, checkinFace } = makeService({ faceEnforced: false, visit });
+    await expect(service.issueFaceChallenge('claim-1', TECH)).resolves.toMatchObject({ challenge: 'turn_left', token: 'tok-1' });
+    expect(checkinFace.issueChallenge).toHaveBeenCalledWith('visit-1', TECH.id);
   });
 
   it('blocks stranger technicians with 404 (IDOR protection) across proof operations', async () => {

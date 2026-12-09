@@ -41,7 +41,7 @@ describe('legacy collection versus a reserved voucher', () => {
     const action = scope === 'SOLO'
       ? service.confirmCashSettlement('order-1', { agreed: true }, customer)
       : service.confirmVisitCash('group-1', { agreed: true }, customer);
-    await expect(action).rejects.toMatchObject({ response: { code: 'CONFLICT' } });
+    await expect(action).rejects.toMatchObject({ response: { code: 'VOUCHER_HOLD_ACTIVE' } });
     expect(cash.status).toBe('pending_confirmation');
     expect(save).not.toHaveBeenCalled();
   });
@@ -88,7 +88,7 @@ describe('legacy collection versus a reserved voucher', () => {
               : rail === 'visit vnpay' ? service.createVisitVnpayUrl('group-1', customer, '127.0.0.1')
                 : rail === 'visit cash' ? service.declareVisitCash('group-1', { declaredAmount: 100000 }, technician)
                   : service.initiateInvoicePayment(invoice.id, customer, { idempotencyKey: 'attempt-1' });
-      await expect(action()).rejects.toMatchObject({ response: { code: 'CONFLICT' } });
+      await expect(action()).rejects.toMatchObject({ response: { code: expect.stringMatching(/^(CONFLICT|VOUCHER_HOLD_ACTIVE)$/) } });
       expect(save).not.toHaveBeenCalled();
       expect(wallet.apply).not.toHaveBeenCalled();
     });

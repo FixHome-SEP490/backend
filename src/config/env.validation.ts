@@ -247,18 +247,14 @@ export class EnvironmentVariables {
   @IsOptional()
   MAIL_FROM?: string;
 
-  // SMS OTP (Twilio Verify)
+  // SMS OTP (eOTP)
   @IsString()
   @IsOptional()
-  TWILIO_ACCOUNT_SID?: string;
+  EOTP_API_KEY?: string;
 
   @IsString()
   @IsOptional()
-  TWILIO_AUTH_TOKEN?: string;
-
-  @IsString()
-  @IsOptional()
-  TWILIO_VERIFY_SID?: string;
+  EOTP_API_SECRET?: string;
 
   // VNPay (Optional — required only when payment.mode business config is LIVE)
   @IsString()

@@ -1,6 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -17,8 +19,13 @@ import {
   Min,
   MinLength,
   ValidateIf,
+  ValidateNested,
 } from 'class-validator';
+import { PageLimitQueryDto } from '../../../shared/dto/page-size-query.dto';
 import { VoucherDiscount, VoucherKind } from '../voucher.types';
+
+/** Most customers one grant request may carry. */
+export const MAX_GRANT_BATCH = 50;
 
 export class VoucherCampaignTermsDto {
   @ApiProperty() @Matches(/^[A-Z0-9_-]{3,40}$/) code: string;
@@ -103,4 +110,18 @@ export class GrantPersonalVoucherDto {
   @ApiProperty() @Matches(/^(?:[0-9a-f]{8}-[0-9a-f]{4}-0[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i) customerId: string;
   /** Stable idempotency identity supplied by the administrator's client. */
   @ApiProperty() @IsUUID('4') grantId: string;
+}
+/** Admin grants one PERSONAL campaign to several chosen customers at once (PO 08/12/2026). */
+export class GrantPersonalVoucherBatchDto {
+  @ApiProperty({ type: [GrantPersonalVoucherDto], minItems: 1, maxItems: MAX_GRANT_BATCH })
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(MAX_GRANT_BATCH)
+  @ValidateNested({ each: true }) @Type(() => GrantPersonalVoucherDto)
+  grants: GrantPersonalVoucherDto[];
+}
+/** Vouchers an Admin granted by hand; revoked ones are gone from the list. */
+export class ListVoucherGrantsQueryDto extends PageLimitQueryDto {
+  @ApiPropertyOptional({ description: 'Tên, email hoặc số điện thoại của khách' })
+  @IsOptional() @IsString() @MaxLength(200) search?: string;
+  @ApiPropertyOptional() @IsOptional() @IsUUID('4') campaignId?: string;
+  @ApiPropertyOptional({ enum: ['UNUSED', 'USED'] }) @IsOptional() @IsIn(['UNUSED', 'USED']) status?: 'UNUSED' | 'USED';
 }

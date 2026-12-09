@@ -324,6 +324,103 @@ describe('standalone voucher lifecycle (no database concurrency claim)', () => {
     await expect(service.grantPersonal(admin, other.id, { customerId: customer.id, grantId })).rejects.toThrow();
     await expect(service.grantPersonal(admin, campaign.id, { customerId: stranger.id, grantId: randomUUID() })).rejects.toThrow();
   });
+  it('grants one PERSONAL campaign to a chosen list, skipping non-customers and customers still holding one (PO 08/12/2026)', async () => {
+    const campaign = await createPublished(admin, { ...policy(VoucherKind.PERSONAL), quota: 3 });
+    const second = { id: randomUUID(), role: Role.CUSTOMER };
+    for (const actor of [customer, second]) store.rows(User).push({ id: actor.id, role: Role.CUSTOMER, status: AccountStatus.ACTIVE, isActive: true });
+    store.rows(User).push({ id: admin.id, role: Role.ADMIN, status: AccountStatus.ACTIVE, isActive: true });
+    const grants = [customer.id, second.id, admin.id].map(customerId => ({ customerId, grantId: randomUUID() }));
+    const result = await service.grantPersonalBatch(admin, campaign.id, { grants });
+    expect(result.granted.map(row => row.customerId).sort()).toEqual([customer.id, second.id].sort());
+    expect(result.skipped).toEqual([{ customerId: admin.id, reason: 'NOT_ELIGIBLE' }]);
+    // Retrying the same request reads back the same vouchers, no second copy.
+    const replay = await service.grantPersonalBatch(admin, campaign.id, { grants });
+    expect(replay.granted.map(row => row.claimId).sort()).toEqual(result.granted.map(row => row.claimId).sort());
+    expect(store.rows(VoucherClaim)).toHaveLength(2);
+    // A fresh grant for someone who still holds an unused voucher of this campaign is skipped.
+    const again = await service.grantPersonalBatch(admin, campaign.id, { grants: [{ customerId: customer.id, grantId: randomUUID() }] });
+    expect(again).toEqual({ granted: [], skipped: [{ customerId: customer.id, reason: 'ALREADY_GRANTED' }] });
+    await expect(service.grantPersonal(admin, campaign.id, { customerId: customer.id, grantId: randomUUID() })).rejects.toThrow('chưa dùng');
+    await expect(service.grantPersonalBatch(customer, campaign.id, { grants })).rejects.toThrow();
+    await expect(service.grantPersonalBatch(admin, campaign.id, { grants: [] })).rejects.toThrow();
+    await expect(service.grantPersonalBatch(admin, campaign.id, { grants: [grants[0], { ...grants[0], grantId: randomUUID() }] })).rejects.toThrow();
+    const general = await createPublished(admin, { ...policy(), code: 'GENERALX' });
+    await expect(service.grantPersonalBatch(admin, general.id, { grants: [{ customerId: customer.id, grantId: randomUUID() }] })).rejects.toThrow();
+  });
+  it('grants nothing when the campaign cannot cover every new voucher', async () => {
+    const campaign = await createPublished(admin, { ...policy(VoucherKind.PERSONAL), quota: 2 });
+    const actors = [customer, stranger, { id: randomUUID(), role: Role.CUSTOMER }];
+    for (const actor of actors) store.rows(User).push({ id: actor.id, role: Role.CUSTOMER, status: AccountStatus.ACTIVE, isActive: true });
+    await expect(service.grantPersonalBatch(admin, campaign.id, { grants: actors.map(a => ({ customerId: a.id, grantId: randomUUID() })) }))
+      .rejects.toThrow('còn 2 lượt');
+    expect(store.rows(VoucherClaim)).toHaveLength(0);
+    const two = await service.grantPersonalBatch(admin, campaign.id, { grants: actors.slice(0, 2).map(a => ({ customerId: a.id, grantId: randomUUID() })) });
+    expect(two.granted).toHaveLength(2);
+    await expect(service.grantPersonal(admin, campaign.id, { customerId: actors[2].id, grantId: randomUUID() })).rejects.toThrow('hết lượt');
+    // Deleting an unused voucher frees its place.
+    await service.revokeGrant(admin, two.granted[0].claimId);
+    expect((await service.grantPersonalBatch(admin, campaign.id, { grants: [{ customerId: actors[2].id, grantId: randomUUID() }] })).granted).toHaveLength(1);
+  });
+  it('deletes an unused granted voucher: gone from the wallet, cannot be applied, used or held ones stay', async () => {
+    const campaign = await createPublished(admin, policy(VoucherKind.PERSONAL));
+    store.rows(User).push({ id: customer.id, role: Role.CUSTOMER, status: AccountStatus.ACTIVE, isActive: true });
+    const granted = await service.grantPersonal(admin, campaign.id, { customerId: customer.id, grantId: randomUUID() });
+    expect((await service.wallet(customer)).map(row => row.id)).toEqual([granted.id]);
+    await expect(service.revokeGrant(customer, granted.id)).rejects.toThrow();
+    await expect(service.revokeGrant(admin, randomUUID())).rejects.toThrow('Không tìm thấy');
+    expect(await service.revokeGrant(admin, granted.id)).toEqual({ id: granted.id, revoked: true });
+    expect(await service.revokeGrant(admin, granted.id)).toEqual({ id: granted.id, revoked: true });
+    expect(await service.wallet(customer)).toEqual([]);
+    await expect(service.apply(customer, { claimId: granted.id, scopeId: facts.scopeId, attemptId: randomUUID() })).rejects.toThrow('Không tìm thấy');
+    await expect(service.checkoutPreview(customer, granted.id, facts.scopeId)).rejects.toThrow();
+    // The customer may be granted again after a deletion.
+    const next = await service.grantPersonal(admin, campaign.id, { customerId: customer.id, grantId: randomUUID() });
+    const held = await service.apply(customer, { claimId: next.id, scopeId: facts.scopeId, attemptId: randomUUID() });
+    await expect(service.revokeGrant(admin, next.id)).rejects.toThrow('đang dùng');
+    settlement = { settlementId: randomUUID(), reservationId: held.id, customerId: customer.id, scopeId: facts.scopeId,
+      snapshotId: facts.snapshotId, status: 'SETTLED', settledAt: new Date() };
+    await service.redeemSettled(settlement.settlementId);
+    // Single use: once paid with, it leaves the wallet and cannot be deleted.
+    expect(await service.wallet(customer)).toEqual([]);
+    await expect(service.revokeGrant(admin, next.id)).rejects.toThrow('đã dùng');
+    await expect(service.listGrants(customer, {} as never)).rejects.toThrow();
+  });
+  it('deletes a campaign from Admin list without touching paid vouchers (PO 08/12/2026)', async () => {
+    const draft = await service.createCampaign(admin, { ...policy(), code: 'DRAFTDEL' });
+    const live = await createPublished(admin, policy());
+    const saved = await service.claim(stranger, live.code);
+    const used = await service.claim(customer, live.code);
+    const held = await service.apply(customer, { claimId: used.id, scopeId: facts.scopeId, attemptId: randomUUID() });
+    // Someone is paying with it: refused, nothing changes.
+    await expect(service.deleteCampaign(admin, live.id)).rejects.toThrow('thanh toán');
+    expect((await service.listCampaigns(admin)).map(c => c.id)).toContain(live.id);
+    settlement = { settlementId: randomUUID(), reservationId: held.id, customerId: customer.id, scopeId: facts.scopeId,
+      snapshotId: facts.snapshotId, status: 'SETTLED', settledAt: new Date() };
+    await service.redeemSettled(settlement.settlementId);
+    await expect(service.deleteCampaign(customer, live.id)).rejects.toThrow();
+    expect(await service.deleteCampaign(admin, live.id)).toEqual({ id: live.id, deleted: true });
+    expect(await service.deleteCampaign(admin, live.id)).toEqual({ id: live.id, deleted: true });
+    expect(await service.deleteCampaign(admin, draft.id)).toEqual({ id: draft.id, deleted: true });
+    expect(await service.listCampaigns(admin)).toEqual([]);
+    expect(store.rows(VoucherCampaign).map(c => c.status)).toEqual(['ARCHIVED', 'ARCHIVED']);
+    // The paid voucher stays as history and the count of uses is kept; the unused one leaves the wallet.
+    expect((await service.wallet(customer)).map(row => [row.id, row.status])).toEqual([[used.id, 'REDEEMED']]);
+    expect(await service.wallet(stranger)).toEqual([]);
+    expect(store.rows(VoucherCampaign).find(c => c.id === live.id)!.redeemed).toBe(1);
+    await expect(service.apply(stranger, { claimId: saved.id, scopeId: randomUUID(), attemptId: randomUUID() })).rejects.toThrow();
+    await expect(service.claim(stranger, live.code)).rejects.toThrow();
+    await expect(service.createCampaign(admin, policy())).rejects.toThrow('đã xoá');
+    await expect(service.deleteCampaign(admin, randomUUID())).rejects.toThrow('Không tìm thấy');
+  });
+  it('keeps a used GENERAL voucher in the wallet as before', async () => {
+    const campaign = await createPublished(admin, policy());
+    const claim = await service.claim(customer, campaign.code);
+    const held = await service.apply(customer, { claimId: claim.id, scopeId: facts.scopeId, attemptId: randomUUID() });
+    settlement = { settlementId: randomUUID(), reservationId: held.id, customerId: customer.id, scopeId: facts.scopeId,
+      snapshotId: facts.snapshotId, status: 'SETTLED', settledAt: new Date() };
+    await service.redeemSettled(settlement.settlementId);
+    expect((await service.wallet(customer)).map(row => [row.id, row.status])).toEqual([[claim.id, 'REDEEMED']]);
+  });
   it('issues automatically only from the configured PERSONAL campaign and deduplicates a failed scope', async () => {
     await expect(service.issueAutoCompensation(randomUUID())).rejects.toThrow();
     const configured = await createPublished(admin, { ...policy(VoucherKind.PERSONAL), autoCompensation: true });
@@ -930,6 +1027,33 @@ describe('standalone voucher lifecycle (no database concurrency claim)', () => {
       }),
     ).rejects.toThrow();
     expect(store.rows(VoucherCampaign)[0].redeemed).toBe(1);
+  });
+  it('returns the live hold when the same voucher is applied again to the same checkout', async () => {
+    const { claim, dto } = await reserve();
+    const again = await service.apply(customer, { ...dto, attemptId: randomUUID() });
+    expect(store.rows(VoucherReservation)).toHaveLength(1);
+    expect(again.id).toBe(store.rows(VoucherReservation)[0].id);
+    await expect(
+      service.apply(customer, { claimId: claim.id, scopeId: randomUUID(), attemptId: randomUUID() }),
+    ).rejects.toThrow();
+  });
+  it('expires an overdue hold on demand, never a live one or one with a payment possibly in flight', async () => {
+    const { reservation } = await reserve();
+    const state = () => store.rows(VoucherReservation).find((row) => row.id === reservation.id)!.state;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('RESERVED');
+    vi.setSystemTime(new Date(Date.now() + APPLY_TTL_MS + 1000));
+    releasable = false;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('RESERVED');
+    releasable = true;
+    await service.expireOverdueForScope(store.manager, facts.scopeId);
+    expect(state()).toBe('EXPIRED');
+  });
+  it('reads back no hold once it is overdue, so an app that lost its copy is not stuck', async () => {
+    await reserve();
+    vi.setSystemTime(new Date(Date.now() + APPLY_TTL_MS + 1000));
+    await expect(service.getHold(customer, facts.scopeId)).resolves.toBeNull();
   });
   it('fails closed for service scope mismatch and malformed checkout facts', async () => {
     const campaign = await createPublished(admin, {
