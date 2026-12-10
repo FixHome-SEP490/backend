@@ -46,7 +46,7 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role, EvidenceType } from '../../shared/enums';
-import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, ReasonDto, TrackOrderDto } from './order-command.dto';
+import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
 import { ServiceOrdersService } from './service-orders.service';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -445,7 +445,7 @@ export class ServiceOrdersController {
   @ApiOperation({ summary: 'Cancel service order with strike/compensation logic' })
   async cancel(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: ReasonDto,
+    @Body() body: CancelOrderDto,
     @Req() req: { user: { id: string; role: string } },
   ) {
     const order = await this.serviceOrdersService.cancel(
