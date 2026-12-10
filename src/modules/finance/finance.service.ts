@@ -1,5 +1,4 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
-import { lockCustodyTechnician } from '../part-requests/part-custody.policy';
 import { User } from '../users/entities/user.entity';
 import { forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
@@ -29,7 +28,6 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { CommissionDue } from '../service-orders/entities/commission-due.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
-import { assertInvoiceCollectionAllowed } from './w3-invoice-payment';
 import { readInvoiceFinancialSnapshot } from './invoice-financial-snapshot';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
@@ -75,8 +73,6 @@ import { Quotation } from '../quotations/entities/quotation.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { InvoiceItem } from '../service-orders/entities/invoice-item.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
-import { assertApprovedPartsResolved, assertPartsResolved, closeOrderPartRequests, holderPartRequests, usedPartQuantities } from '../part-requests/part-request-lifecycle';
-import { custodyUsageForInvoice } from '../part-requests/part-custody.policy';
 import { AdditionalCostStatus, CostItemType, EvidenceType, PartSource, QuotationStatus, ServicePricingMode } from '../../shared/enums';
 import { NoChargeInvoiceResponseDto } from './dto';
 import { bindVoucherPaymentLink } from '../vouchers/voucher-payment-link';
@@ -224,7 +220,6 @@ export class FinanceService {
             invoice.serviceOrderId !== scopeId) {
           throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Không tìm thấy đơn sửa chữa.');
         }
-        await assertInvoiceCollectionAllowed(manager, invoice);
         await this.assertNoStoppedCollection(manager, scopeId, scopeKind);
         const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: scopeId, isActive: true } });
         if (!assignment || !order.completionRequestedAt ||
@@ -375,7 +370,6 @@ export class FinanceService {
               invoice.paymentStatus === PaymentStatus.PAID || await isCompletionHeld(manager, scopeId)) {
             throw new BusinessException(ErrorCodes.CONFLICT, 'Đơn hoặc kỹ thuật viên đã thay đổi.');
           }
-          await assertInvoiceCollectionAllowed(manager, invoice);
           const gross = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
           allocations = [{ invoiceId: invoice.id, serviceOrderId: scopeId,
             originalGrossVnd: gross, customerDueVnd: quote?.total.customerDueVnd ?? gross }];
@@ -435,7 +429,6 @@ export class FinanceService {
             groupOrders.set(order.id, { order, invoice });
           }
         }
-        await lockCustodyTechnician(manager, actor.id);
         const now = new Date();
         if (scopeKind === 'SOLO') {
           const allocation = allocations[0];
@@ -567,7 +560,6 @@ export class FinanceService {
             due !== BigInt(this.requireWholeVnd(intent.customerDueVnd, 'Cash intent due'))) invalid();
         // Scan the COMPLETE owned membership, not only the untrusted allocation subset.
         // Even a forged reduced intent/payment must not hide an omitted W3 child.
-        for (const invoice of invoices) await assertInvoiceCollectionAllowed(manager, invoice);
         let expected: { invoiceId: string; serviceOrderId: string; amount: number }[];
         if (intent.status === 'received') {
           if (!intent.visitGroupPaymentId) invalid();
@@ -606,7 +598,6 @@ export class FinanceService {
       if (!invoice || invoice.id !== allocation.invoiceId || invoice.serviceOrderId !== order.id) {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Không tìm thấy đơn sửa chữa.');
       }
-      await assertInvoiceCollectionAllowed(manager, invoice);
     });
   }
 
@@ -923,7 +914,6 @@ export class FinanceService {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được xác nhận miễn phí.');
       }
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
-      await assertInvoiceCollectionAllowed(manager, invoice);
       await this.assertNewCollectionAllowed(manager, order.id);
 
       const payment = paymentRepository.create({
@@ -1108,7 +1098,6 @@ export class FinanceService {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'VNPay chỉ áp dụng cho hóa đơn từ 5.000 ₫. Vui lòng chọn ví hoặc tiền mặt.');
       }
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
-      await assertInvoiceCollectionAllowed(manager, invoice);
       await this.assertNewCollectionAllowed(manager, order.id);
       const txnRef = randomUUID().replace(/-/g, '');
       const requestedAt = new Date();
@@ -1537,7 +1526,6 @@ export class FinanceService {
       }
       await this.assertNoStoppedCollection(manager, orderId);
       await this.assertLegacyCashCompatibility(manager, 'SOLO', orderId);
-      await lockCustodyTechnician(manager, actor.id);
       const existing = await manager.findOne(CashSettlement, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
       if (existing) {
         if (existing.status !== CashSettlementStatus.PENDING_CONFIRMATION ||
@@ -1568,7 +1556,6 @@ export class FinanceService {
       const quote = await this.quoteVoucherRail(manager, { reservationId,
         customerId: group.customerId, scopeId: groupId, scopeKind: 'VISIT_GROUP', rail: 'CASH' });
       await this.visitAccess(manager, groupId, actor, true);
-      await lockCustodyTechnician(manager, actor.id);
       const funded = allocateFundedVisitCharge(await this.readyVisitCharge(manager, groupId), quote);
       await this.assertNoStoppedCollection(manager, groupId, 'VISIT_GROUP');
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
@@ -1640,7 +1627,6 @@ export class FinanceService {
       }
       this.refuseVisitInvoice(await manager.findOne(Booking, { where: { id: order.bookingId } }));
       // Serializes CASH-COLLECTED self-declaration with new jobs and withdrawal writes.
-      await lockCustodyTechnician(manager, actor.id);
       if (
         ![ServiceOrderStatus.UNDER_REPAIR, ServiceOrderStatus.COMPLETED].includes(order.status)
       ) {
@@ -2490,7 +2476,6 @@ export class FinanceService {
    * settled into their wallet. The caller holds the invoice row lock.
    */
   private async markInvoicePaidOnline(manager: EntityManager, invoice: Invoice, payerUserId: string, now: Date): Promise<void> {
-    await assertInvoiceCollectionAllowed(manager, invoice);
     if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được xác nhận miễn phí.');
     }
@@ -2526,10 +2511,6 @@ export class FinanceService {
           actorRole: Role.CUSTOMER,
           reason: 'Work completed by the technician and payment verified',
         });
-        // BUG_DETECTOR_26_PAID_PART_CLOSE: never finalize stock held by a former technician.
-        // The existing lifecycle helper marks only the current holder's RECEIVED requests.
-        if (await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true }))
-          await closeOrderPartRequests(manager, order.id, false);
         await applyOrderCompletionEffects(manager, order, invoice.id, now);
       }
     }
@@ -2540,7 +2521,6 @@ export class FinanceService {
 
   /** Read-only reconciliation of a zero snapshot. Never repairs or replaces a persisted invoice. */
   private async assertNoChargeIntegrity(manager: EntityManager, invoice: Invoice, order: ServiceOrder, booking: Booking): Promise<void> {
-    await assertInvoiceCollectionAllowed(manager, invoice);
     const fail = () => { throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn chưa khớp chi phí đã duyệt. Vui lòng liên hệ FixHome để kiểm tra.'); };
     for (const value of [invoice.grandTotal, invoice.laborTotal, invoice.partsTotal, invoice.fixHomePartsTotal,
       invoice.technicianPartsTotal, invoice.technicianPartWarrantyFeeTotal, invoice.shippingFee, invoice.commissionAmount]) {
@@ -2556,22 +2536,17 @@ export class FinanceService {
       if (booking.fixedUnitPriceSnapshot == null || this.requireWholeVnd(booking.fixedUnitPriceSnapshot, 'Fixed price') !== 0) fail();
     } else if (booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED || !quotation) fail();
     const costs = await manager.find(AdditionalCostRequest, { where: { serviceOrderId: order.id, status: AdditionalCostStatus.APPROVED }, relations: ['items'] });
-    const requests = await holderPartRequests(manager, order.id);
-    assertPartsResolved(requests);
-    const custodyUsage = await custodyUsageForInvoice(manager, order.id);
     const lines = [
       ...(quotation?.items ?? []).map(item => ({ ...item, source: 'quotation' })),
       ...costs.flatMap(cost => cost.items.map(item => ({ ...item, source: cost.id }))),
     ];
-    assertApprovedPartsResolved(lines, requests, quotation?.id ?? null, custodyUsage);
-    const billable = usedPartQuantities(requests, custodyUsage, quotation?.id ?? null, lines);
     for (const line of lines) {
       if (!Object.values(CostItemType).includes(line.type) || !Number.isSafeInteger(line.quantity) || line.quantity < 1 ||
           (line.type === CostItemType.PARTS_EQUIPMENT && !Object.values(PartSource).includes(line.partSource!))) fail();
       const price = this.requireWholeVnd(line.unitPrice, 'Approved price');
       const total = price * line.quantity;
       if (!Number.isSafeInteger(total) || this.requireWholeVnd(line.lineTotal, 'Approved total') !== total) fail();
-      if (billable(line.source, line) * price > 0 || this.requireWholeVnd(line.warrantyFee ?? 0, 'Approved warranty') > 0) fail();
+      if (price > 0 || this.requireWholeVnd(line.warrantyFee ?? 0, 'Approved warranty') > 0) fail();
     }
     if (quotation) {
       const labor = quotation.items.filter(i => i.type === CostItemType.LABOR).reduce((sum, i) => sum + i.quantity * Number(i.unitPrice), 0);
@@ -2582,7 +2557,6 @@ export class FinanceService {
       const labor = cost.items.filter(i => i.type === CostItemType.LABOR).reduce((sum, i) => sum + i.quantity * Number(i.unitPrice), 0);
       const parts = cost.items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((sum, i) => sum + i.quantity * Number(i.unitPrice), 0);
       if (Number(cost.totalLaborDelta) !== labor || Number(cost.totalPartsDelta) !== parts) fail();
-      if (this.requireWholeVnd(cost.shippingFee ?? 0, 'Approved shipping') > 0) fail();
     }
     if (await manager.count(Quotation, { where: { serviceOrderId: order.id, status: QuotationStatus.SENT } }) ||
         await manager.count(AdditionalCostRequest, { where: { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL } })) fail();
@@ -2631,7 +2605,6 @@ export class FinanceService {
         order.completedAt = now;
         await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: ServiceOrderStatus.UNDER_REPAIR, toStatus: order.status,
           actorUserId: actor.id, actorRole: actor.role, reason: 'Customer confirmed NO_CHARGE invoice' });
-        await closeOrderPartRequests(manager, order.id, false);
         await applyOrderCompletionEffects(manager, order, invoice.id, now);
       }
       await manager.save(ServiceOrder, order);
@@ -2825,7 +2798,6 @@ export class FinanceService {
       }
       const amount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
       if (amount <= 0) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hoá đơn không có số tiền cần thanh toán');
-      await assertInvoiceCollectionAllowed(manager, invoice);
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
       const now = new Date();
@@ -2879,7 +2851,6 @@ export class FinanceService {
     manager: EntityManager,
     params: { order: ServiceOrder; invoice: Invoice; settlement: CashSettlement; actor: FinanceActor; now: Date; collectedAmount?: number },
   ): Promise<void> {
-    await assertInvoiceCollectionAllowed(manager, params.invoice);
     if (this.requireWholeVnd(params.invoice.grandTotal, 'Invoice amount') <= 0) {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được khách hàng xác nhận miễn phí.');
     }
@@ -2915,10 +2886,6 @@ export class FinanceService {
           actorRole: actor.role,
           reason: 'Work completed by the technician and payment verified',
         });
-        // BUG_DETECTOR_26_PAID_PART_CLOSE: never finalize stock held by a former technician.
-        // The existing lifecycle helper marks only the current holder's RECEIVED requests.
-        if (await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true }))
-          await closeOrderPartRequests(manager, order.id, false);
         await applyOrderCompletionEffects(manager, order, invoice.id, now);
       }
 
@@ -2974,7 +2941,6 @@ export class FinanceService {
     settlement: CashSettlement | null,
     now: Date,
   ): Promise<void> {
-    await assertInvoiceCollectionAllowed(manager, invoice);
     const commissionDueRepository = manager.getRepository(CommissionDue);
     const platformDueRepository = manager.getRepository(PlatformDue);
     const laborTotal = this.requireWholeVnd(invoice.laborTotal, 'Labor total');
@@ -3188,7 +3154,6 @@ export class FinanceService {
     if (voucherReservationId !== undefined) return this.declareVoucherVisitCash(groupId, dto, actor, voucherReservationId);
     return this.dataSource.transaction(async (manager) => {
       const group = await this.visitAccess(manager, groupId, actor, true);
-      await lockCustodyTechnician(manager, actor.id);
       const charge = await this.readyVisitCharge(manager, groupId);
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');

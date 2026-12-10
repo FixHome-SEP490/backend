@@ -11,7 +11,6 @@ import {
   IsLatitude,
   IsLongitude,
   IsNumber,
-  IsObject,
   IsOptional,
   IsString,
   IsUUID,
@@ -21,7 +20,6 @@ import {
   Min,
   MinLength,
   ValidateIf,
-  ValidateNested,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
@@ -344,8 +342,8 @@ export class WarrantyEvidenceDto {
 }
 
 export class ProposeWarrantyInspectionDto {
-  @ApiProperty({ enum: WarrantyInspectionResult })
-  @IsEnum(WarrantyInspectionResult)
+  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers workmanship only; spare parts are settled between customer and technician.' })
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
   result: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Required when the result is not_covered' })
@@ -371,25 +369,12 @@ export class ProposeWarrantyInspectionDto {
   @Transform(trimEach)
   evidenceRefs?: string[];
 
-  @ApiPropertyOptional({ type: [String], description: 'The warranty lines (coverages of the order) the technician found faulty. Required for covered_workmanship and covered_part unless faultyInvoiceItemIds names the parts.' })
+  @ApiPropertyOptional({ type: [String], description: 'The warranty lines (coverages of the order) the technician found faulty. Required for covered_workmanship.' })
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(30)
   @IsCanonicalUuid({ each: true })
   coveredCoverageIds?: string[];
-
-  @ApiPropertyOptional({ type: [String], description: 'covered_part: the part lines of the original invoice that are faulty. Derived from coveredCoverageIds when omitted.' })
-  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.COVERED_PART && !o.coveredCoverageIds?.length)
-  @IsArray()
-  @ArrayMinSize(1)
-  @ArrayMaxSize(20)
-  @IsCanonicalUuid({ each: true })
-  faultyInvoiceItemIds?: string[];
-
-  @ApiPropertyOptional({ type: 'object', additionalProperties: { type: 'integer' }, description: 'How many of each faulty line are faulty (line id → count, 1..quantity bought); omitted = the whole line' })
-  @IsOptional()
-  @IsObject()
-  faultyQuantities?: Record<string, number>;
 }
 
 export class CompleteWarrantyReServiceDto {
@@ -516,18 +501,6 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'A workmanship fault without parts, approved by the system instead of a manager' })
   autoApproved?: boolean;
 
-  @ApiPropertyOptional({ nullable: true, description: 'The free warranty part and the return of the faulty one' })
-  partRequest?: {
-    id: string;
-    status: string;
-    faultyReturnDueAt: Date | null;
-    faultyReturnedAt: Date | null;
-    faultyReturnChargedAt: Date | null;
-    faultyInspectionResult: string | null;
-    chargeTechnician: boolean;
-    /** The replacement parts and whether the technician has recorded them as used or returned. */
-    items: { id: string; name: string; quantity: number; usageStatus: string; faultyStatus: string | null; faultyReceivedQty: number }[];
-  } | null;
 }
 
 const boolFromQuery = ({ value }: { value: unknown }): unknown =>
@@ -575,23 +548,10 @@ export class ReviewWarrantyDeclineDto {
   note: string;
 }
 
-export class ReplacementPartDto {
-  @ApiProperty({ format: 'uuid' })
-  @IsCanonicalUuid()
-  partCatalogId: string;
-
-  @ApiProperty({ minimum: 1, maximum: 100 })
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  quantity: number;
-}
-
 export class ApproveWarrantyProposalDto {
-  @ApiPropertyOptional({ enum: WarrantyInspectionResult, description: 'Overrides the technician proposal' })
+  @ApiPropertyOptional({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Overrides the technician proposal' })
   @IsOptional()
-  @IsEnum(WarrantyInspectionResult)
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
   result?: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Final reason when not covered' })
@@ -622,13 +582,6 @@ export class ApproveWarrantyProposalDto {
   @IsCanonicalUuid({ each: true })
   coveredCoverageIds?: string[];
 
-  @ApiPropertyOptional({ type: () => [ReplacementPartDto], description: 'FixHome parts to hand over for the re-service. Defaults to the covered part line when the fault is the part' })
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @ValidateNested({ each: true })
-  @Type(() => ReplacementPartDto)
-  replacementParts?: ReplacementPartDto[];
 }
 
 export class RejectWarrantyClaimDto {

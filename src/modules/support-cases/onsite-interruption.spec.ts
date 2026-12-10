@@ -15,9 +15,6 @@ import { OnsiteInterruptionController } from './onsite-interruption.controller';
 import { PERMISSION_KEY, ROLES_KEY } from '../../common/decorators';
 import { ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION } from '../service-orders/onsite-interruption';
 import { QuotationsService } from '../quotations/quotations.service';
-import { PartCustodyService } from '../part-requests/part-custody.service';
-import { createPartCustodySnapshot } from '../part-requests/part-custody.rules';
-import { PartRequestType, PartSource } from '../../shared/enums';
 
 // Persistence double only: real services/receipt checks run; PostgreSQL lock and
 // provider races still require an isolated database, not this serialized harness.
@@ -266,9 +263,6 @@ describe('platform-first verified onsite interruption', () => {
     h.rows.Payment = ['wallet', 'vnpay'].map(provider => ({ id: randomUUID(), invoiceId: h.rows.Invoice[0].id, provider, status: 'verified' }));
     h.rows.CashSettlement = [{ id: randomUUID(), serviceOrderId: h.order.id, status: 'pending' }];
     h.rows.VoucherReservation = [{ id: randomUUID(), scopeId: h.order.id, state: 'RESERVED' }];
-    h.rows.PartRequest = [{ id: randomUUID(), serviceOrderId: h.order.id, status: 'received' }];
-    h.rows.PartCustody = [{ id: randomUUID(), serviceOrderId: h.order.id,
-      state: { issuedQty: 3, usedQty: 1, managerAcceptedQty: 0, outstandingQty: 2 } }];
     const before = structuredClone(h.rows);
     const result = await h.stop();
     for (const entity of Object.keys(before).filter(key => !['AuditLog', 'SupportCase', 'Notification', 'TechnicianAssignment'].includes(key))) {
@@ -278,7 +272,6 @@ describe('platform-first verified onsite interruption', () => {
       quotePreserved: true, moneyPreserved: true, partsPreserved: true, physicalReturnAcceptance: 'MANUAL_SERVICE_MANAGER_ONLY' } });
     expect(h.assignment).toMatchObject({ ...before.TechnicianAssignment[0], isActive: false,
       unassignedAt: new Date(Date.now()), unassignReason: ONSITE_STOP_ACTION });
-    expect(h.rows.PartCustody[0].state.managerAcceptedQty).toBe(0);
   });
 
   it('keeps group siblings, their outcomes, assignments and one checkout untouched under group lock ordering', async () => {
@@ -345,7 +338,7 @@ describe('platform-first verified onsite interruption', () => {
     await expect(authorizeOrder(h.manager, h.order.id, h.tech)).rejects.toThrow();
     await expect((h.orders as any).commitTransition(h.manager, h.order, ServiceOrderStatus.COMPLETED,
       { id: null, role: 'system' }, 'late payment')).rejects.toThrow();
-    await expect(h.orders.reportRepairFailed(h.order.id, { reason: 'beyond_repair', parts: [] }, h.tech))
+    await expect(h.orders.reportRepairFailed(h.order.id, { reason: 'beyond_repair' }, h.tech))
       .rejects.toThrow();
     expect(h.rows.AuditLog).toHaveLength(2);
     expect(h.order.status).toBe('under_repair');
@@ -410,39 +403,6 @@ describe('platform-first verified onsite interruption', () => {
     expect(await h.stop()).toMatchObject({ workStopped: true });
   });
 
-  it('allows only the verified original technician a read-only UNKNOWN return summary when no custody exists', async () => {
-    vi.stubEnv('PART_RETURNS_TRACKING_ENABLED', 'true');
-    try {
-      const h = setup(); await h.stop();
-      h.rows.SupportCase[0].reason = 'Edited mutable case prose';
-      const custody = new PartCustodyService(h.dataSource as never);
-      const before = structuredClone(h.rows);
-      expect(await custody.byOrder(h.order.id, h.tech)).toEqual([{ orderId: h.order.id, receiptState: 'UNKNOWN', returnStatus: 'unknown' }]);
-      expect(h.rows).toEqual(before);
-      await expect(custody.byOrder(h.order.id, { id: randomUUID(), role: Role.TECHNICIAN })).rejects.toMatchObject({ status: 403 });
-      await expect(custody.byOrder(h.order.id, h.customer)).rejects.toMatchObject({ status: 403 });
-      h.rows.PartCustody = [{ serviceOrderId: h.order.id, technicianId: randomUUID() }];
-      await expect(custody.byOrder(h.order.id, h.tech)).rejects.toMatchObject({ status: 403 });
-    } finally { vi.unstubAllEnvs(); }
-  });
-
-  it.each(['missing_final', 'duplicate_final', 'wrong_actor', 'wrong_assignment', 'wrong_checkin', 'new_assignment', 'inactive_feature'])
-    ('does not grant historical part-return access with %s', async kind => {
-      vi.stubEnv('PART_RETURNS_TRACKING_ENABLED', 'true'); vi.stubEnv('P1_CUSTODY_ENABLED', 'false');
-      try {
-        const h = setup(); await h.stop();
-        const final = h.rows.AuditLog.find(row => row.action === ONSITE_STOP_ACTION);
-        if (kind === 'missing_final') h.rows.AuditLog = h.rows.AuditLog.filter(row => row !== final);
-        if (kind === 'duplicate_final') h.rows.AuditLog.push(structuredClone(final));
-        if (kind === 'wrong_actor') final.actorUserId = randomUUID();
-        if (kind === 'wrong_assignment') h.assignment.id = randomUUID();
-        if (kind === 'wrong_checkin') h.checkin.result = CheckInResult.OUT_OF_GEOFENCE;
-        if (kind === 'new_assignment') h.rows.TechnicianAssignment.push({ ...h.assignment, id: randomUUID(), technicianId: randomUUID(), isActive: true });
-        if (kind === 'inactive_feature') vi.stubEnv('PART_RETURNS_TRACKING_ENABLED', 'false');
-        await expect(new PartCustodyService(h.dataSource as never).byOrder(h.order.id, h.tech)).rejects.toMatchObject({ status: kind === 'inactive_feature' ? 503 : 403 });
-      } finally { vi.unstubAllEnvs(); }
-    });
-
   it('denies new quotes, additional costs and completion after release without financial writes', async () => {
     const h = setup(); await h.stop(); const before = structuredClone(h.rows);
     const quotes = Object.assign(Object.create(QuotationsService.prototype), { dataSource: h.dataSource }) as QuotationsService;
@@ -451,33 +411,6 @@ describe('platform-first verified onsite interruption', () => {
     await expect(h.orders.requestCompletion(h.order.id, {}, h.tech)).rejects.toThrow();
     await expect(h.orders.complete(h.order.id, {}, h.tech)).rejects.toThrow();
     expect(h.rows).toEqual(before);
-  });
-
-  it('retains original custody declaration after STOP and reserves physical acceptance for SM', async () => {
-    const h = setup(); await h.stop();
-    h.rows.User.push({ ...h.tech, isActive: true, status: 'active' });
-    const custodyId = randomUUID(); const requestId = randomUUID(); const itemId = randomUUID();
-    h.rows.PartCustody = [{ id: custodyId, serviceOrderId: h.order.id, partRequestId: requestId, partRequestItemId: itemId,
-      technicianId: h.tech.id, trackingOnly: true, cohortActivatedAt: new Date('2026-10-28T01:00:00Z'),
-      handedOverAt: new Date('2026-10-29T02:30:00Z'), state: createPartCustodySnapshot({ serviceOrderId: h.order.id,
-        partRequestId: requestId, partRequestItemId: itemId, requestType: PartRequestType.PRE_REPAIR,
-        additionalCostId: null, partCatalogId: randomUUID(), source: PartSource.FIXHOME,
-        originalCustodianTechnicianId: h.tech.id, issuedQty: 3, usedQty: 1,
-        serviceOrderStatus: h.order.status, invoiceFrozen: false }) }];
-    const custody = new PartCustodyService(h.dataSource as any);
-    vi.stubEnv('PART_RETURNS_TRACKING_ENABLED', 'true'); vi.stubEnv('P1_CUSTODY_ENABLED', 'false');
-    try {
-      const body = { quantity: 2, expectedVersion: 0, idempotencyKey: 'stop-return-001' };
-      expect(await custody.command(requestId, itemId, 'declare_return', body, h.tech)).toMatchObject({
-        managerAcceptedQty: 0, outstandingQty: 2, declaredQty: 2 });
-      for (const role of [Role.TECHNICIAN, Role.ADMIN, Role.CUSTOMER]) {
-        await expect(custody.command(requestId, itemId, 'accept_return', { ...body, quantity: 1, expectedVersion: 1 },
-          { id: h.tech.id, role })).rejects.toThrow();
-      }
-      expect(await custody.command(requestId, itemId, 'accept_return', { quantity: 1, expectedVersion: 1,
-        idempotencyKey: 'stop-sm-partial-001' }, { id: randomUUID(), role: Role.SERVICE_MANAGER })).toMatchObject({
-        managerAcceptedQty: 1, outstandingQty: 1 });
-    } finally { vi.unstubAllEnvs(); }
   });
 
   it('rolls back assignment release and child outcome if final audit persistence fails', async () => {
@@ -544,7 +477,7 @@ describe('platform-first verified onsite interruption', () => {
     await expect(h.orders.findById(h.order.id, { id: randomUUID(), role: Role.CUSTOMER })).rejects.toThrow();
   });
 
-  it.each(['invoice', 'payment_paid', 'payment_pending', 'cash', 'cash_first', 'voucher', 'parts', 'invalid_proof', 'paid_without_invoice', 'evidence_unavailable'])
+  it.each(['invoice', 'payment_paid', 'payment_pending', 'cash', 'cash_first', 'voucher', 'invalid_proof', 'paid_without_invoice', 'evidence_unavailable'])
     ('fails closed for %s and leaves old money/parts unchanged on repeated reads', async kind => {
       const h = setup(); await h.stop();
       if (kind === 'invoice' || kind.startsWith('payment')) h.rows.Invoice = [{ id: randomUUID(), serviceOrderId: h.order.id, grandTotal: 500000, paymentStatus: 'unpaid' }];
@@ -556,10 +489,6 @@ describe('platform-first verified onsite interruption', () => {
         h.rows.VoucherReservation = [{ id: randomUUID(), scopeId: h.order.id, state: 'REDEEMED', claimId: randomUUID() }];
         h.rows.VoucherPaymentLink = [{ id: randomUUID(), scopeId: h.order.id }];
         h.rows.VoucherFundingEntry = [{ id: randomUUID(), linkId: h.rows.VoucherPaymentLink[0].id, kind: 'SUBSIDY_COMMITTED' }];
-      }
-      if (kind === 'parts') {
-        h.rows.PartRequest = [{ id: randomUUID(), serviceOrderId: h.order.id, receivedAt: new Date(), items: [{ partSource: 'FIXHOME', usageStatus: 'used' }] }];
-        h.rows.PartCustody = [{ id: randomUUID(), serviceOrderId: h.order.id, state: { used: 1 } }];
       }
       if (kind === 'invalid_proof') h.rows.AuditLog[1].after.fingerprint = 'tampered';
       if (kind === 'paid_without_invoice') h.order.paymentStatus = PaymentStatus.PAID;

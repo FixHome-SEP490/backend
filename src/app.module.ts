@@ -33,20 +33,17 @@ import { TechnicianVerificationsModule } from './modules/technician-verification
 import { TechnicianOfficeVisitsModule } from './modules/technician-office-visits/technician-office-visits.module';
 import { CustomerVerificationsModule } from './modules/customer-verifications/customer-verifications.module';
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
-import { PartsCatalogModule } from './modules/parts-catalog/parts-catalog.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { MailModule } from './modules/mail/mail.module';
 import { SmsModule } from './modules/sms/sms.module';
 import { GeoModule } from './modules/geo/geo.module';
-import { PartRequestsModule } from './modules/part-requests/part-requests.module';
 import { WalletModule } from './modules/wallet/wallet.module';
 import { VouchersModule } from './modules/vouchers/vouchers.module';
 // Loaded last on purpose: it reaches SupportCasesService, whose file and FinanceService import
 // each other; finance must finish loading first or Nest sees an undefined constructor parameter.
 import { VisitGroupsModule } from './modules/visit-groups/visit-groups.module';
 import { BookingDraftsModule } from './modules/booking-drafts/booking-drafts.module';
-import { WarehousesModule } from './modules/warehouses/warehouses.module';
 import { SecurityModule } from './modules/security/security.module';
 
 @Module({
@@ -83,7 +80,6 @@ import { SecurityModule } from './modules/security/security.module';
     ServiceOrdersModule,
     ReputationModule,
     QuotationsModule,
-    PartRequestsModule,
     NotificationsModule,
     MessagingModule,
     ReviewsModule,
@@ -95,7 +91,6 @@ import { SecurityModule } from './modules/security/security.module';
     TechnicianOfficeVisitsModule,
     CustomerVerificationsModule,
     TechnicianSkillVerificationsModule,
-    PartsCatalogModule,
     SupportCasesModule,
     FinanceModule,
     WalletModule,
@@ -103,7 +98,6 @@ import { SecurityModule } from './modules/security/security.module';
     MailModule,
     SmsModule,
     GeoModule,
-    WarehousesModule,
     SecurityModule,
   ],
 })

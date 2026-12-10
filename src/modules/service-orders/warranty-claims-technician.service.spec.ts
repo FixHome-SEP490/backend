@@ -6,13 +6,10 @@ import { PERMISSION_KEY } from '../../common/decorators/require-permission.decor
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
-  PartRequestStatus,
-  PartUsageStatus,
   Role,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
   WarrantyInspectionResult,
-  WarrantyStatus,
   WarrantyNotCoveredReason,
   WarrantyVisitStatus,
 } from '../../shared/enums';
@@ -248,44 +245,12 @@ describe('technician warranty commands', () => {
     await expect(before.service.reschedule('claim-1', { scheduledAt: '2020-01-01T00:00:00.000Z' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
   });
 
-  it('needs the faulty part lines for a part fault, and only lines of the original invoice', async () => {
-    const claim = makeClaim({ status: WarrantyClaimStatus.ACCEPTED });
-    const visits = [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })];
-    const base = { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện bị nứt ở mối ghép', evidenceRefs: ['photo-1'] };
-
-    const none = makeService({ claim, visits });
-    await expect(none.service.propose('claim-1', base, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
-
-    const stranger = makeService({ claim, visits });
-    await expect(stranger.service.propose('claim-1', { ...base, faultyInvoiceItemIds: ['33333333-3333-4333-8333-333333333333'] }, TECH))
-      .rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
-    expect(stranger.claimTx.update).not.toHaveBeenCalled();
-
-    const labor = makeService({ claim, visits });
-    await labor.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt' }, TECH);
-    expect(labor.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ faultyInvoiceItemIds: null }));
-  });
-
-  it('stores how many of a x3 line are faulty and refuses more than were bought', async () => {
-    const claim = makeClaim({ status: WarrantyClaimStatus.ACCEPTED });
-    const visits = [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })];
-    const partLines = [{ id: LINE_1, quantity: 3 }];
-    const base = { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện bị nứt ở mối ghép', evidenceRefs: ['photo-1'], faultyInvoiceItemIds: [LINE_1] };
-    const ok = makeService({ claim, visits, partLines });
-    await ok.service.propose('claim-1', { ...base, faultyQuantities: { [LINE_1]: 1 } }, TECH);
-    expect(ok.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ faultyQuantities: { [LINE_1]: 1 } }));
-    for (const bad of [4, 0, 1.5]) {
-      const over = makeService({ claim, visits, partLines });
-      await expect(over.service.propose('claim-1', { ...base, faultyQuantities: { [LINE_1]: bad } }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
-    }
-  });
-
   it('proposes a conclusion only after check-in and moves the claim to inspected for manager approval', async () => {
     const early = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
     await expect(
       early.service.propose(
         'claim-1',
-        { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện bị nứt ở mối ghép', evidenceRefs: ['photo-1'], faultyInvoiceItemIds: [LINE_1] },
+        { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt' },
         TECH,
       ),
     ).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
@@ -295,7 +260,7 @@ describe('technician warranty commands', () => {
       visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })],
     });
     await expect(
-      noEvidence.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện bị nứt ở mối ghép' }, TECH),
+      noEvidence.service.propose('claim-1', { result: WarrantyInspectionResult.NOT_COVERED, findings: 'Lỗi do người dùng' }, TECH),
     ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
     expect(noEvidence.claimTx.update).not.toHaveBeenCalled();
 
@@ -307,12 +272,12 @@ describe('technician warranty commands', () => {
     expect(labor.claimTx.update).toHaveBeenCalled();
 
     const ok = makeService({
-      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
+      claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED, submittedAfterExpiry: true }),
       visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })],
     });
     await ok.service.propose(
       'claim-1',
-      { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện bị nứt ở mối ghép', evidenceRefs: ['photo-1'], faultyInvoiceItemIds: [LINE_1, LINE_1, LINE_2] },
+      { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt' },
       TECH,
     );
     expect(ok.claimTx.update).toHaveBeenCalledWith(
@@ -323,9 +288,8 @@ describe('technician warranty commands', () => {
       { id: 'visit-1', status: WarrantyVisitStatus.CHECKED_IN },
       expect.objectContaining({
         status: WarrantyVisitStatus.INSPECTED,
-        proposedResult: WarrantyInspectionResult.COVERED_PART,
+        proposedResult: WarrantyInspectionResult.COVERED_WORKMANSHIP,
         notCoveredReasonCode: null,
-        faultyInvoiceItemIds: [LINE_1, LINE_2],
       }),
     );
     expect(ok.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1');
@@ -426,34 +390,6 @@ describe('technician warranty commands', () => {
     expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', 'order-1');
   });
 
-  it.each([
-    ['the replacement part is not received yet', { status: PartRequestStatus.READY }, [{ usageStatus: PartUsageStatus.PENDING }]],
-    ['a received part is not declared fitted or returned', { status: PartRequestStatus.RECEIVED }, [{ usageStatus: PartUsageStatus.USED }, { usageStatus: PartUsageStatus.PENDING }]],
-  ])('refuses to complete while %s', async (_name, partRequest, partItems) => {
-    const { service, claimTx } = makeService({
-      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
-      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED })],
-      partRequest: { id: 'pr-1', ...partRequest },
-      partItems,
-    });
-
-    await expect(service.complete('claim-1', { notes: 'Đã thay mới van và kiểm tra rò rỉ' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
-    expect(claimTx.update).not.toHaveBeenCalled();
-  });
-
-  it('completes once every replacement part is used or returned; the faulty part may still be handed in later', async () => {
-    const { service, claimTx } = makeService({
-      claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
-      visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED })],
-      partRequest: { id: 'pr-1', status: PartRequestStatus.RECEIVED, faultyReturnedAt: null },
-      partItems: [{ usageStatus: PartUsageStatus.USED }, { usageStatus: PartUsageStatus.RETURNED }],
-    });
-
-    await service.complete('claim-1', { notes: 'Đã thay mới van và kiểm tra rò rỉ' }, TECH);
-
-    expect(claimTx.update).toHaveBeenCalled();
-  });
-
   it('lists only the claims assigned to the caller, optionally by status', async () => {
     const { service, claimRepo, reader } = makeService();
 
@@ -540,14 +476,14 @@ describe('warranty proof enforcement on technician commands', () => {
       proofFail: 'proposal',
     });
     await expect(
-      missing.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH),
+      missing.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Lắp đặt chưa đúng kỹ thuật' }, TECH),
     ).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
 
     const ok = makeService({
       claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }),
       visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN, proofRequired: true })],
     });
-    await ok.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, findings: 'Linh kiện hỏng hoàn toàn', faultyInvoiceItemIds: [LINE_1] }, TECH);
+    await ok.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Lắp đặt chưa đúng kỹ thuật' }, TECH);
     expect(ok.claimTx.update).toHaveBeenCalled();
   });
 

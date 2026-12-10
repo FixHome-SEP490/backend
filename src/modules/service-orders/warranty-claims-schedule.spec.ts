@@ -32,7 +32,7 @@ const make = (options: { claim?: unknown; visit?: unknown; max?: number; clash?:
     availableSessions: vi.fn().mockResolvedValue({ technicianId: 'tech-1', sessions: [] }),
   };
   const config = { getInt: vi.fn().mockResolvedValue(options.max ?? 1) };
-  const service = new WarrantyClaimsService(dataSource as never, claimRepo as never, {} as never, notifier as never, undefined, slots as never, config as never);
+  const service = new WarrantyClaimsService(dataSource as never, claimRepo as never, notifier as never, undefined, slots as never, config as never);
   return { service, claimTx, visitTx, notifier, slots };
 };
 

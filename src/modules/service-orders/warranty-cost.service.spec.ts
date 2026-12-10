@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { describe, expect, it, vi } from 'vitest';
 import { ErrorCodes } from '../../shared/constants/error-codes';
-import { PartRequestType, PartUsageStatus, PaymentStatus, WalletTransactionType, WarrantyStatus } from '../../shared/enums';
+import { PaymentStatus, WalletTransactionType, WarrantyStatus } from '../../shared/enums';
 import { WarrantyCostService } from './warranty-cost.service';
 
 const CLAIM = { id: 'claim-1', serviceOrderId: 'order-1', warrantyCoverageId: null, coveredCoverageIds: ['cov-1'], technicianId: 'tech-2', declinedByTechnicianId: 'tech-9' } as any;
@@ -39,16 +39,6 @@ const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number;
   const service = new WarrantyCostService(walletService as any, customerWallet as any, reputation as any, config as any);
   return { service, manager, walletService, customerWallet, reputation, config };
 };
-
-const request = (overrides: Record<string, unknown> = {}) =>
-  ({
-    id: 'pr-1', technicianId: 'tech-2', warrantyClaimId: 'claim-1', requestType: PartRequestType.WARRANTY, chargeTechnician: true,
-    items: [
-      { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, usageStatus: PartUsageStatus.PENDING },
-      { id: 'it-2', quantity: 1, unitPriceSnapshot: 100_000, usageStatus: PartUsageStatus.PENDING },
-    ],
-    ...overrides,
-  }) as any;
 
 describe('settleUnfixed', () => {
   it('refunds the customer wallet and charges the original technician the same amount, defaulting to the covered line', async () => {
@@ -129,109 +119,6 @@ describe('settleUnfixed', () => {
     await service.settleUnfixed(manager, { ...CLAIM, technicianId: null });
 
     expect(walletService.mutateBalance).not.toHaveBeenCalled();
-  });
-});
-
-describe('a part caused by the technician', () => {
-  it('is charged for the received units once the manufacturer rejects the claim, once', async () => {
-    const { service, manager, walletService } = make();
-    const line = { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 1 } as any;
-
-    await service.chargeRejected(manager, request(), line);
-
-    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
-      walletId: 'wallet-of-tech-2', type: WalletTransactionType.ADJUSTMENT, debit: true, amount: 150_000,
-      allowNegative: true, idempotencyKey: 'WARRANTY_PART_REJECT:it-1', referenceId: 'claim-1',
-    }));
-  });
-
-  it('is never charged for a rejection on a non-warranty request, or for a line nothing was received of', async () => {
-    const { service, manager, walletService } = make();
-
-    await service.chargeRejected(manager, request({ requestType: PartRequestType.ADDITIONAL }), { id: 'it-1', quantity: 1, unitPriceSnapshot: 1000, faultyReceivedQty: 1 } as any);
-    await service.chargeRejected(manager, request(), { id: 'it-1', quantity: 1, unitPriceSnapshot: 1000, faultyReceivedQty: 0 } as any);
-
-    expect(walletService.mutateBalance).not.toHaveBeenCalled();
-  });
-
-  it('starts a deadline for bringing the faulty part back when the replacement is received', async () => {
-    const { service, manager, config } = make();
-    const row = request();
-    config.getInt.mockResolvedValue(5);
-
-    await service.startReturnClock(manager, row);
-
-    expect(config.getInt).toHaveBeenCalledWith('warranty.faulty_return_days', 7);
-    const days = (row.faultyReturnDueAt.getTime() - Date.now()) / 86_400_000;
-    expect(days).toBeGreaterThan(4.99);
-    expect(days).toBeLessThan(5.01);
-    const other = make();
-    await other.service.startReturnClock(other.manager, request({ requestType: PartRequestType.ADDITIONAL }));
-    expect(other.manager.update).not.toHaveBeenCalled();
-  });
-
-  it('charges only the units the warehouse has not counted in when the deadline passes', async () => {
-    const { service, manager, walletService } = make();
-    const row = request({ items: [
-      { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 1, faultyStatus: 'partial' },
-      { id: 'it-2', quantity: 1, unitPriceSnapshot: 100_000, faultyReceivedQty: 1, faultyStatus: 'received' },
-      { id: 'it-3', quantity: 1, unitPriceSnapshot: 900_000, faultyReceivedQty: 0, faultyStatus: null },
-    ] });
-
-    await service.chargeUnreturned(manager, row);
-
-    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
-      debit: true, amount: 150_000, allowNegative: true, idempotencyKey: 'WARRANTY_PART:pr-1',
-    }));
-    expect(manager.update).toHaveBeenCalledWith(expect.anything(), 'pr-1', { faultyReturnChargedAt: expect.any(Date) });
-  });
-
-  it('charges nothing at the deadline when every unit was counted in', async () => {
-    const { service, manager, walletService } = make();
-
-    await service.chargeUnreturned(manager, request({ items: [{ id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 2 }] }));
-
-    expect(walletService.mutateBalance).not.toHaveBeenCalled();
-  });
-
-  it('gives back the price of units counted in after the overdue charge, once per count-in', async () => {
-    const { service, manager, walletService } = make();
-    const line = { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, faultyReceivedQty: 1 } as any;
-
-    await service.refundReceived(manager, request({ faultyReturnChargedAt: new Date() }), line, 1);
-
-    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
-      type: WalletTransactionType.ADJUSTMENT, amount: 150_000, idempotencyKey: 'WARRANTY_PART_RECEIVED:it-1:1',
-    }));
-    expect(walletService.mutateBalance.mock.calls[0][0].debit).toBeUndefined();
-
-    const neverCharged = make();
-    await neverCharged.service.refundReceived(neverCharged.manager, request(), line, 1);
-    expect(neverCharged.walletService.mutateBalance).not.toHaveBeenCalled();
-  });
-
-  it('is credited back for a returned item only if it was charged', async () => {
-    const { service, manager, walletService } = make();
-    const item = { id: 'it-1', quantity: 2, unitPriceSnapshot: 150_000, usageStatus: PartUsageStatus.RETURNED } as any;
-
-    await service.creditReturned(manager, request(), item);
-
-    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
-      walletId: 'wallet-of-tech-2', type: WalletTransactionType.ADJUSTMENT, amount: 300_000, idempotencyKey: 'WARRANTY_PART_RETURN:it-1',
-    }));
-    expect(walletService.mutateBalance.mock.calls[0][0].debit).toBeUndefined();
-
-    const unowed = make();
-    await unowed.service.creditReturned(unowed.manager, { ...request(), chargeTechnician: false }, item);
-    expect(unowed.walletService.mutateBalance).toHaveBeenCalledTimes(1);
-
-    const notCharged = make({ charged: false });
-    await notCharged.service.creditReturned(notCharged.manager, request(), item);
-    expect(notCharged.walletService.mutateBalance).not.toHaveBeenCalled();
-
-    const used = make();
-    await used.service.creditReturned(used.manager, request(), { ...item, usageStatus: PartUsageStatus.USED });
-    expect(used.walletService.mutateBalance).not.toHaveBeenCalled();
   });
 });
 

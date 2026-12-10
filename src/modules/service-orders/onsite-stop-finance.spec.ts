@@ -3,8 +3,6 @@ import type { EntityManager } from 'typeorm';
 import { PaymentStatus } from '../../shared/enums';
 import { CashPaymentIntent } from '../finance/entities/cash-payment-intent.entity';
 import { Payment } from '../finance/entities/payment.entity';
-import { PartCustody } from '../part-requests/entities/part-custody.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { VoucherClaim, VoucherReservation } from '../vouchers/entities/voucher.entity';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
@@ -53,14 +51,13 @@ describe('stopped-work finance view', () => {
         [Invoice, [{ id: 'i1', paymentStatus: 'unpaid' }]], [CashSettlement, [{ id: 'c1', status: 'declared' }]],
         [CashPaymentIntent, [{ id: 'ci1', status: 'open' }]], [VoucherReservation, [{ id: 'r1', state: 'held', claimId: 'vc1' }]],
         [VoucherClaim, [{ id: 'vc1' }]], [VoucherPaymentLink, [{ id: 'l1' }]], [VoucherFundingEntry, [{ id: 'f1', kind: 'x' }]],
-        [PartRequest, [{ id: 'pr1' }]], [PartCustody, [{ id: 'pc1' }]],
       ]);
-      // CashPaymentIntent and PartCustody fail: everything before the first failure is kept, the rest is empty.
-      const { manager } = managerWith(all, [CashPaymentIntent, PartCustody]);
+      // CashPaymentIntent and VoucherFundingEntry fail: everything before the first failure is kept, the rest is empty.
+      const { manager } = managerWith(all, [CashPaymentIntent, VoucherFundingEntry]);
       const view = await loadOnsiteStopFinance(manager, order, booking, { proof: null });
       expect(view?.evidence).toMatchObject({
         invoices: [{ id: 'i1', paymentStatus: 'unpaid' }], payments: [], cashSettlements: [{ id: 'c1', status: 'declared' }],
-        cashIntents: [], voucherReservations: [], voucherClaims: [], voucherLinks: [], voucherFunding: [], partRequests: [], partCustodies: [],
+        cashIntents: [], voucherReservations: [], voucherClaims: [], voucherLinks: [], voucherFunding: [],
       });
       expect(view?.reasonCodes).toContain('EVIDENCE_UNAVAILABLE');
       expect(view?.customer.state).toBe('FINANCIAL_REVIEW_REQUIRED');

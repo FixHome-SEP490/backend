@@ -24,10 +24,6 @@ vi.mock('../vouchers/voucher-payment-link', () => ({ bindVoucherPaymentLink: vi.
 vi.mock('../vouchers/voucher-cash-credit', () => ({ commitConfirmedCashVoucherFunding: vi.fn() }));
 vi.mock('../vouchers/voucher-provider-ledger', () => ({ recordSignedVoucherVnpayOutcome: vi.fn() }));
 vi.mock('../vouchers/voucher-funding-lock', () => ({ lockVoucherFundingReservation: vi.fn() }));
-vi.mock('../part-requests/part-custody.policy', async importOriginal => ({
-  ...(await importOriginal<typeof import('../part-requests/part-custody.policy')>()),
-  lockCustodyTechnician: vi.fn(),
-}));
 
 const actor = { id: 'customer-1', role: 'customer' };
 const quote = { total: { originalGrossVnd: 100000, customerDueVnd: 50000 },

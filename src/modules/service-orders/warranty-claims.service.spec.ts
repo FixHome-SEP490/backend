@@ -102,7 +102,6 @@ const makeService = (options: {
   const userRepo = {
     findOne: vi.fn().mockImplementation(async ({ where }: any) => ('technicianActive' in options && !options.technicianActive ? null : { id: where.id })),
   };
-  const partRequests = { settleWarrantyRequest: vi.fn().mockResolvedValue(undefined) };
   const notifier = { toUser: vi.fn().mockResolvedValue(undefined), toManagers: vi.fn().mockResolvedValue(undefined) };
   const dataSource = {
     manager,
@@ -120,10 +119,9 @@ const makeService = (options: {
   const service = new WarrantyClaimsService(
     dataSource as any,
     claimRepo as any,
-    partRequests as any,
     notifier as any,
   );
-  return { service, claimRepo, coverageRepo, orderRepo, assignmentRepo, partRequests, notifier, txRepo, manager };
+  return { service, claimRepo, coverageRepo, orderRepo, assignmentRepo, notifier, txRepo, manager };
 };
 
 const createDto = (overrides = {}) =>
@@ -257,8 +255,8 @@ describe('WarrantyClaimsService.respond', () => {
 
   const asking = (prompt: WarrantyCustomerPrompt | null) => makeClaim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, awaitingPrompt: prompt });
 
-  it('closes the claim as fixed when the customer confirms the finished work, and settles the part request', async () => {
-    const { service, txRepo, partRequests, notifier } = makeService({ claim: asking(WarrantyCustomerPrompt.COMPLETION) });
+  it('closes the claim as fixed when the customer confirms the finished work', async () => {
+    const { service, txRepo, notifier } = makeService({ claim: asking(WarrantyCustomerPrompt.COMPLETION) });
 
     await service.respond(ORDER_ID, 'claim-1', { decision: 'agree' }, CUSTOMER);
 
@@ -266,7 +264,6 @@ describe('WarrantyClaimsService.respond', () => {
       expect.objectContaining({ id: 'claim-1', status: WarrantyClaimStatus.AWAITING_CUSTOMER }),
       expect.objectContaining({ status: WarrantyClaimStatus.RESOLVED, outcomeCode: 'fixed', customerResponse: 'agreed' }),
     );
-    expect(partRequests.settleWarrantyRequest).toHaveBeenCalledWith(expect.anything(), 'claim-1');
     expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID);
     expect(notifier.toManagers).not.toHaveBeenCalled();
   });
@@ -283,12 +280,11 @@ describe('WarrantyClaimsService.respond', () => {
   });
 
   it('leaves the close to a manager when the claim has no recorded question', async () => {
-    const { service, txRepo, partRequests, notifier } = makeService({ claim: asking(null) });
+    const { service, txRepo, notifier } = makeService({ claim: asking(null) });
 
     await service.respond(ORDER_ID, 'claim-1', { decision: 'agree' }, CUSTOMER);
 
     expect(txRepo.update).toHaveBeenCalledWith(expect.anything(), { customerResponse: 'agreed', customerRespondedAt: expect.any(Date) });
-    expect(partRequests.settleWarrantyRequest).not.toHaveBeenCalled();
     expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', ORDER_ID);
   });
 
@@ -338,7 +334,6 @@ describe('WarrantyClaimsService.respond', () => {
     await expect(
       agree.service.respond(ORDER_ID, 'claim-1', { decision: 'agree' }, CUSTOMER),
     ).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
-    expect(agree.partRequests.settleWarrantyRequest).not.toHaveBeenCalled();
 
     const dispute = makeService({ claim: awaiting });
     dispute.claimRepo.update.mockResolvedValueOnce({ affected: 0 });
