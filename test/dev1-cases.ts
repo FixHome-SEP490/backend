@@ -2128,48 +2128,6 @@ export function registerDev1Cases(context: () => Context) {
       }
     });
 
-    it('adds the 27/10 parts (electrical, lighting, gas refills...) once, on the real schema', async () => {
-      const { applyPartsAdditions20261027, partsAdditions20261027 } = runtimeRequire('./dist/database/catalog-v2/parts-additions-2026-10-27.js');
-      const items = partsAdditions20261027() as { sku: string; sellingPrice: number }[];
-      const skus = items.map((p) => p.sku);
-      const before = await context().db.query('SELECT sku FROM fixhome_parts WHERE sku = ANY($1)', [skus]);
-      try {
-        const first = await applyPartsAdditions20261027(context().db);
-        expect(first.inserted.length + first.skipped.length).toBe(items.length);
-        const rows = await context().db.query(
-          'SELECT sku, selling_price::float AS price, is_active FROM fixhome_parts WHERE sku = ANY($1)', [skus],
-        );
-        expect(rows).toHaveLength(items.length);
-        expect(rows.find((r: any) => r.sku === 'ACG001')).toMatchObject({ price: 250000, is_active: true });
-        expect(rows.find((r: any) => r.sku === 'OUT001')).toMatchObject({ price: 25000, is_active: true });
-        const second = await applyPartsAdditions20261027(context().db);
-        expect(second.inserted).toEqual([]);
-      } finally {
-        const added = skus.filter((sku) => !before.some((r: any) => r.sku === sku));
-        await context().db.query('DELETE FROM fixhome_parts WHERE sku = ANY($1)', [added]);
-      }
-    });
-
-    it('gives the AI Service every active part price without a login, and nothing else about parts', async () => {
-      const [part] = await context().db.query(
-        `INSERT INTO fixhome_parts (sku, name, selling_price, is_active) VALUES ($1, 'Linh kiện thử giá', 123456, true) RETURNING id`,
-        [`E2E-${randomUUID().slice(0, 8)}`],
-      );
-      const [hidden] = await context().db.query(
-        `INSERT INTO fixhome_parts (sku, name, selling_price, is_active) VALUES ($1, 'Linh kiện đã tắt', 99, false) RETURNING id`,
-        [`E2E-${randomUUID().slice(0, 8)}`],
-      );
-      try {
-        const body = unwrap((await request(context().app.getHttpServer()).get('/api/v1/parts/prices').expect(200)).body);
-        const mine = body.items.find((p: any) => p.name === 'Linh kiện thử giá');
-        expect(mine).toEqual({ sku: expect.stringMatching(/^E2E-/), name: 'Linh kiện thử giá', price: 123456 });
-        expect(body.items.some((p: any) => p.name === 'Linh kiện đã tắt')).toBe(false);
-        expect(body.items.every((p: any) => Object.keys(p).sort().join() === 'name,price,sku')).toBe(true);
-      } finally {
-        await context().db.query('DELETE FROM fixhome_parts WHERE id = ANY($1)', [[part.id, hidden.id]]);
-      }
-    });
-
     it('keeps a "sai rồi" the assistant noticed in the conversation, with what was turned down', async () => {
       const { AiDiagnosisService } = runtimeRequire('./dist/modules/ai-diagnosis/ai-diagnosis.service.js');
       const { of } = runtimeRequire('rxjs');
@@ -2383,27 +2341,5 @@ export function registerDev1Cases(context: () => Context) {
       unwrap((await as(customer).patch(legacy.id, { line1: '1 Đường Cũ', lat: 10.776, lng: 106.7 }).expect(200)).body);
     });
 
-    it('reads the part return and violation lists for staff and technicians, with search (bug 05/12/2026: tech.phone)', async () => {
-      // The routes are mounted only when part-return tracking is on, which this app is not;
-      // the lists are plain SQL, so run them against this database directly.
-      const db = context().db;
-      const { PartReturnRequestsService } = runtimeRequire('./dist/modules/part-requests/part-return-requests.service.js');
-      const { PartReturnViolationsService } = runtimeRequire('./dist/modules/part-requests/part-return-violations.service.js');
-      const requests = new PartReturnRequestsService(db, {});
-      const violations = new PartReturnViolationsService(db, {});
-      const manager = await context().register();
-      const tech = await context().register();
-      const actors = [
-        { id: manager.user.id, role: 'service_manager' },
-        { id: manager.user.id, role: 'admin' },
-        { id: tech.user.id, role: 'technician' },
-      ];
-      for (const actor of actors) {
-        for (const query of [{}, { search: '0909' }]) {
-          await expect(requests.listReturnRequests(query, actor), `requests ${actor.role}`).resolves.toBeDefined();
-          await expect(violations.listViolations(query, actor), `violations ${actor.role}`).resolves.toBeDefined();
-        }
-      }
-    });
   });
 }

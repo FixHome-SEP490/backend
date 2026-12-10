@@ -23,7 +23,7 @@ export class DropPartsWarehouse1796100000000 implements MigrationInterface {
     //    audit_logs) call these functions. DROP ... CASCADE removes those triggers with them.
     await q.query(`DO $$ DECLARE r record; BEGIN
       FOR r IN SELECT p.oid::regprocedure AS sig FROM pg_proc p
-        WHERE p.pronamespace = 'public'::regnamespace
+        WHERE p.pronamespace = current_schema()::regnamespace
           AND (p.proname LIKE 'w3\\_%' OR p.proname IN (
             'delivery_command_guard', 'delivery_consent_append_only', 'delivery_consent_journal_complete',
             'delivery_consent_scope_matches', 'delivery_consent_session_guard', 'delivery_evidence_scope_guard',
