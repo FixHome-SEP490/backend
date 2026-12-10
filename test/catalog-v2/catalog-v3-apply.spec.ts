@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyCatalogV3, catalogV3PartItems, CATALOG_V3_SERVICE_CODES } from '../../src/database/catalog-v2/catalog-v3-apply';
+import { applyCatalogV3, CATALOG_V3_SERVICE_CODES } from '../../src/database/catalog-v2/catalog-v3-apply';
 import { CATALOG_V2_APPROVED_FIXED_TIERS } from '../../src/database/catalog-v2/catalog-v2-approved-price-tiers';
 
 /** DB giả mô phỏng catalog V2 đang chạy sau khi đã xoá máy bơm (PU-01, PU-02). */
@@ -74,18 +74,10 @@ describe('Catalog V3 additions onto the running V2 catalog', () => {
     expect(sql).not.toMatch(/delete from|truncate |drop table|update "services"|update "service_price_variants"|is_active" = false/);
   });
 
-  it('adds 44 V3 parts and fixes 11 market prices, then a rerun changes nothing', async () => {
+  it('a rerun changes nothing', async () => {
     const f = fakeDatabase();
-    const { newParts, priceFixes } = catalogV3PartItems();
-    expect(newParts).toHaveLength(44);
-    expect(priceFixes).toHaveLength(11);
-    expect(priceFixes.find(p => p.sku === 'HA036')?.sellingPrice).toBe(10000);
-    const first = await applyCatalogV3(f.db);
-    expect(first.partsInserted).toHaveLength(44);
-    expect(first.partPricesUpdated).toEqual(['HA001']);
-    expect(f.parts.get('HA001')?.selling_price).toBe(15000);
-    const second = await applyCatalogV3(f.db);
-    expect(second).toEqual({ servicesInserted: [], variantsInserted: [], partsInserted: [], partPricesUpdated: [] });
+    await applyCatalogV3(f.db);
+    expect(await applyCatalogV3(f.db)).toEqual({ servicesInserted: [], variantsInserted: [] });
   });
 
   it('refuses a variant whose DB price or scope drifted from the approved table', async () => {

@@ -1,11 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
   AccountStatus,
-  PartSource,
   Role,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
@@ -13,8 +12,6 @@ import {
   WarrantyVisitStatus,
 } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
-import { PartRequestsService } from '../part-requests/part-requests.service';
-import { QuotationItem } from '../quotations/entities/quotation-item.entity';
 import { User } from '../users/entities/user.entity';
 import {
   ApproveWarrantyProposalDto,
@@ -26,8 +23,6 @@ import {
   StaffWarrantyClaimDto,
   TechnicianWarrantyStatDto,
 } from './dto/warranty-claim.dto';
-import { AdditionalCostItem } from './entities/additional-cost-item.entity';
-import { InvoiceItem } from './entities/invoice-item.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
@@ -62,7 +57,6 @@ export class WarrantyClaimsManagerService {
     private readonly auditLog: AuditLogService,
     private readonly dataSource: DataSource,
     private readonly cost: WarrantyCostService,
-    private readonly partRequests: PartRequestsService,
   ) {}
 
   async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number }> {
@@ -144,7 +138,7 @@ export class WarrantyClaimsManagerService {
     if (!covered && !dto.customerNote) throw invalid('Cần nhập nội dung giải thích gửi cho khách hàng.');
     if (final !== proposed && !dto.overrideReason) throw invalid('Cần ghi lý do khi đổi kết luận của kỹ thuật viên.');
 
-    // The decision and the FixHome part it may hand over are one commit.
+    // The decision is one commit.
     await this.dataSource.transaction(async (tx) => {
       // The lines the claim covers: what the manager sets, else what the technician found when the result is unchanged.
       const lines = covered
@@ -172,7 +166,6 @@ export class WarrantyClaimsManagerService {
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
-      if (covered) await this.openPartSupport(tx, claim, final, dto, manager, visit);
     });
 
     await this.audit(manager, 'WARRANTY_PROPOSAL_APPROVED', claim, { proposed }, { final, reasonCode, overridden: final !== proposed, overrideReason: dto.overrideReason ?? null });
@@ -183,42 +176,6 @@ export class WarrantyClaimsManagerService {
       await this.notifier.toUser(claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành', 'Vui lòng xem kết luận và cho biết bạn có đồng ý không.', 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId);
     }
     return this.view(await this.mustFind(claim.id));
-  }
-
-  /**
-   * FixHome supplies the replacement part only when the fault is the part (PO 04/11/2026). A
-   * fault in the technician's workmanship still gets the part, but the technician pays for it;
-   * a part the technician bought stays theirs to replace.
-   */
-  private async openPartSupport(
-    tx: EntityManager,
-    claim: WarrantyClaim,
-    final: WarrantyInspectionResult,
-    dto: ApproveWarrantyProposalDto,
-    actor: OrderActor,
-    visit: WarrantyVisit,
-  ): Promise<void> {
-    let parts = dto.replacementParts ?? [];
-    if (!parts.length && final === WarrantyInspectionResult.COVERED_PART) {
-      // The technician saw the faulty parts: supply those lines, FixHome ones only (a part the technician bought stays theirs).
-      const lineIds = visit.faultyInvoiceItemIds ?? [];
-      const lines = lineIds.length ? await tx.find(InvoiceItem, { where: { id: In(lineIds) } }) : [];
-      const merged = new Map<string, number>();
-      for (const line of lines) {
-        if (line.partSource !== PartSource.FIXHOME) continue;
-        const source = line.sourceItemId
-          ? (await tx.findOneBy(QuotationItem, { id: line.sourceItemId })) ?? (await tx.findOneBy(AdditionalCostItem, { id: line.sourceItemId }))
-          : null;
-        if (!source?.partCatalogId) throw invalid('Chọn linh kiện FixHome cấp cho lần bảo hành này.');
-        merged.set(source.partCatalogId, (merged.get(source.partCatalogId) ?? 0) + (visit.faultyQuantities?.[line.id] ?? line.quantity));
-      }
-      parts = [...merged].map(([partCatalogId, quantity]) => ({ partCatalogId, quantity }));
-    }
-    if (!parts.length) return;
-    if (!claim.technicianId) throw invalid('Cần phân công kỹ thuật viên trước khi cấp linh kiện.');
-    await this.partRequests.createWarrantyRequest(tx, {
-      claim, items: parts, actor,
-    });
   }
 
   /**
@@ -318,7 +275,6 @@ export class WarrantyClaimsManagerService {
         await tx.getRepository(WarrantyClaim).update({ id: claim.id }, { refundAmount: refund });
         await this.cost.penalize(tx, claim, 'unfixed', manager.id, 'không khắc phục được trong hạn bảo hành');
       }
-      await this.partRequests.settleWarrantyRequest(tx, claim.id);
     });
 
     await this.audit(manager, 'WARRANTY_CLAIM_CLOSED', claim, { status: claim.status }, { outcome: dto.outcome, refund });

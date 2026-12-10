@@ -3,8 +3,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { CostItemType, WarrantyStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
 import { Invoice } from './entities/invoice.entity';
@@ -65,9 +63,6 @@ export class WarrantyClaimReadService {
       ? await this.invoiceItemRepo.find({ where: { invoiceId: In(invoices.map((i) => i.id)), type: CostItemType.PARTS_EQUIPMENT } })
       : [];
     const orderOfInvoice = new Map(invoices.map((i) => [i.id, i.serviceOrderId]));
-    const requests = await manager.find(PartRequest, { where: { warrantyClaimId: In(claims.map((c) => c.id)) } });
-    const requestByClaim = new Map(requests.map((r) => [r.warrantyClaimId as string, r]));
-    const requestItems = requests.length ? await manager.find(PartRequestItem, { where: { partRequestId: In(requests.map((r) => r.id)) } }) : [];
 
     const orderById = new Map(orders.map((o) => [o.id, o]));
     const bookingById = new Map(bookings.map((b) => [b.id, b]));
@@ -135,17 +130,6 @@ export class WarrantyClaimReadService {
         refundAmount: claim.refundAmount ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,
         autoApproved: claim.finalResult === 'covered_workmanship' && !!claim.reviewedAt && !claim.reviewedByManagerId,
-        partRequest: requestByClaim.has(claim.id)
-          ? (() => {
-              const r = requestByClaim.get(claim.id) as PartRequest;
-              return {
-                id: r.id, status: r.status, faultyReturnDueAt: r.faultyReturnDueAt ?? null, faultyReturnedAt: r.faultyReturnedAt ?? null,
-                faultyReturnChargedAt: r.faultyReturnChargedAt ?? null, faultyInspectionResult: r.faultyInspectionResult ?? null,
-                chargeTechnician: r.chargeTechnician,
-                items: requestItems.filter((i) => i.partRequestId === r.id).map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, usageStatus: i.usageStatus, faultyStatus: i.faultyStatus ?? null, faultyReceivedQty: i.faultyReceivedQty ?? 0 })),
-              };
-            })()
-          : null,
       };
     });
     return options.hideFaceSimilarity

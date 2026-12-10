@@ -7,8 +7,8 @@ const LINE = '11111111-1111-4111-8111-111111111111';
 const check = (body: object) => validate(plainToInstance(ProposeWarrantyInspectionDto, body));
 
 describe('propose inspection payload', () => {
-  it('accepts a part fault without photo links: field-proof visits use private photos', async () => {
-    expect(await check({ result: 'covered_part', findings: 'Lỗi linh kiện bạc đạn', faultyInvoiceItemIds: [LINE] })).toEqual([]);
+  it('refuses a part fault: warranty covers workmanship only', async () => {
+    expect(await check({ result: 'covered_part', findings: 'Lỗi linh kiện bạc đạn' })).not.toEqual([]);
   });
 
   it('accepts not covered without photo links too (the service decides whether links are needed)', async () => {

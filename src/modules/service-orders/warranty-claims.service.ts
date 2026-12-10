@@ -12,7 +12,6 @@ import {
   WarrantyStatus,
   WarrantyVisitStatus,
 } from '../../shared/enums';
-import { PartRequestsService } from '../part-requests/part-requests.service';
 import { User } from '../users/entities/user.entity';
 import {
   CreateWarrantyClaimDto,
@@ -41,7 +40,6 @@ export class WarrantyClaimsService {
     private readonly dataSource: DataSource,
     @InjectRepository(WarrantyClaim)
     private readonly claimRepo: Repository<WarrantyClaim>,
-    private readonly partRequests: PartRequestsService,
     private readonly notifier: WarrantyNotifier,
     @Optional() private readonly proof?: WarrantyVisitProofService,
     @Optional() private readonly slots?: WarrantySlotsService,
@@ -226,7 +224,6 @@ export class WarrantyClaimsService {
         if (result.affected !== 1) {
           throw new BusinessException(ErrorCodes.CONFLICT, 'Bạn đã phản hồi yêu cầu bảo hành này.');
         }
-        if (prompt) await this.partRequests.settleWarrantyRequest(manager, claim.id);
       });
       if (prompt) {
         await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', 'Khách hàng đã đồng ý, yêu cầu bảo hành đã đóng.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);

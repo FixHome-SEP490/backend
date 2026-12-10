@@ -7,7 +7,6 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { Payment } from './entities/payment.entity';
@@ -24,7 +23,6 @@ function setup(amount = 0) {
   const booking: any = { id: 'booking', customerId: 'customer', pricingModeSnapshot: 'inspection_required' };
   const quote: any = { id: 'quote', status: 'approved', laborTotal: amount, partsTotal: 0,
     items: [{ id: 'qi', type: CostItemType.LABOR, quantity: 1, unitPrice: amount, lineTotal: amount }] };
-  const requests: any[] = [];
   const audits: any[] = [];
   const writes: any[] = [];
   const payments: any[] = [];
@@ -48,7 +46,7 @@ function setup(amount = 0) {
     }),
     findOneBy: async (entity: any) => entity === TechnicianAssignment ? { technicianId: 'tech' } : entity === Booking ? booking : null,
     findOneOrFail: async (entity: any, options: any) => manager.findOne(entity, options),
-    find: async (entity: any) => entity === PartRequest ? requests : entity === InvoiceItem ? [{ type: 'labor', quantity: 1, unitPrice: amount, lineTotal: amount, warrantyDaysSnapshot: 0 }] : [],
+    find: async (entity: any) => entity === InvoiceItem ? [{ type: 'labor', quantity: 1, unitPrice: amount, lineTotal: amount, warrantyDaysSnapshot: 0 }] : [],
     count: vi.fn(async entity => entity === RepairEvidence ? 1 : entity === SupportCase && held ? 1 : 0),
     query: async () => [{ held }],
     getRepository: (entity: any) => entity === Payment ? {
@@ -73,7 +71,7 @@ function setup(amount = 0) {
     paymentVerificationPort: { verify: vi.fn() },
     settlementService: { trySettleOrder: vi.fn() },
   });
-  return { service, invoice, order, booking, quote, requests, audits, writes, payments, cash, manager, hold: () => { held = true; } };
+  return { service, invoice, order, booking, quote, audits, writes, payments, cash, manager, hold: () => { held = true; } };
 }
 
 describe('P013 genuine free invoice confirmation', () => {
@@ -118,15 +116,6 @@ describe('P013 genuine free invoice confirmation', () => {
     expect(s.writes).toHaveLength(0); expect(s.payments).toHaveLength(0);
   });
 
-  it('B06 allows a positive approved part excluded by a matching received RETURNED record', async () => {
-    const s = setup(); s.quote.partsTotal = 100;
-    s.quote.items.push({ id: 'part-line', type: 'parts_equipment', partSource: 'fixhome', partCatalogId: 'sku', quantity: 1, unitPrice: 100, lineTotal: 100 });
-    s.requests.push({ requestType: 'quotation', quotationId: 'quote', status: 'received', receivedAt: new Date(), technicianId: 'tech',
-      items: [{ id: 'part', partSource: 'fixhome', partCatalogId: 'sku', quantity: 1, usageStatus: 'returned' }] });
-    await s.service.confirmNoChargeInvoice('invoice', customer);
-    expect(s.invoice.paymentStatus).toBe('paid');
-  });
-
   it.each(['labor', 'technician', 'used-fixhome', 'after-evidence', 'pending-approval'])('B06 refuses zero confirmation for %s inconsistency', async scenario => {
     const s = setup();
     if (scenario === 'labor') {
@@ -137,8 +126,6 @@ describe('P013 genuine free invoice confirmation', () => {
       s.quote.partsTotal = 100;
       s.quote.items.push({ id: 'part-line', type: 'parts_equipment', partSource: fixhome ? 'fixhome' : 'technician',
         partCatalogId: fixhome ? 'sku' : null, quantity: 1, unitPrice: 100, lineTotal: 100 });
-      if (fixhome) s.requests.push({ requestType: 'quotation', quotationId: 'quote', status: 'received', technicianId: 'tech',
-        items: [{ partSource: 'fixhome', partCatalogId: 'sku', quantity: 1, usageStatus: 'used' }] });
     }
     if (scenario === 'after-evidence') s.manager.count.mockImplementation(async () => 0);
     if (scenario === 'pending-approval') s.manager.count.mockImplementation(async entity => entity === Quotation || entity === RepairEvidence ? 1 : 0);
@@ -152,14 +139,13 @@ describe('P013 genuine free invoice confirmation', () => {
     expect(s.writes).toHaveLength(0);
   });
 
-  it.each(['other-customer', 'cancelled', 'not-complete', 'paid-historical', 'positive', 'negative', 'pending-parts'])('B06 rejects %s without a mutation', async scenario => {
+  it.each(['other-customer', 'cancelled', 'not-complete', 'paid-historical', 'positive', 'negative'])('B06 rejects %s without a mutation', async scenario => {
     const s = setup();
     if (scenario === 'cancelled') s.order.status = 'cancelled';
     if (scenario === 'not-complete') s.order.completionRequestedAt = null;
     if (scenario === 'paid-historical') s.invoice.paymentStatus = 'paid';
     if (scenario === 'positive') s.invoice.grandTotal = 1;
     if (scenario === 'negative') s.invoice.grandTotal = -1;
-    if (scenario === 'pending-parts') s.requests.push({ technicianId: 'tech', status: 'requested', items: [] });
     await expect(s.service.confirmNoChargeInvoice('invoice', { ...customer, id: scenario === 'other-customer' ? 'outsider' : customer.id })).rejects.toThrow();
     expect(s.writes).toHaveLength(0);
   });

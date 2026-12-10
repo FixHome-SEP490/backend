@@ -5,8 +5,6 @@ import { DataSource } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import { Role } from '../../shared/enums';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
 import { Invoice } from './entities/invoice.entity';
@@ -65,25 +63,6 @@ export interface WarrantyClaimDetailDto extends StaffWarrantyClaimDto {
     };
     coverage: { id: string; startsAt: Date; expiresAt: Date; warrantyDays: number; status: string } | null;
     visits: (ReturnType<typeof toVisitView> & { technician: Person })[];
-    partRequest: {
-      id: string;
-      status: string;
-      chargeTechnician: boolean;
-      faultyInspectionResult: string | null;
-      faultyInspectionNote: string | null;
-      faultyInspectionEvidence: string[] | null;
-      faultyInspectedAt: Date | null;
-      faultyReturnDueAt: Date | null;
-      faultyReturnedAt: Date | null;
-      faultyReturnNote: string | null;
-      faultyReturnEvidence: string[] | null;
-      faultyReturnChargedAt: Date | null;
-      items: {
-        id: string; name: string; quantity: number; unitPrice: number; usageStatus: string;
-        /** Where the faulty units of this line are, and how many the warehouse counted in. */
-        faultyStatus: string | null; faultyReceivedQty: number; faultyResultNote: string | null; faultyResultEvidence: string[] | null;
-      }[];
-    } | null;
     otherClaims: { id: string; status: string; submittedAt: Date; itemDescription: string }[];
     evidence?: WarrantyEvidenceItemView[];
   };
@@ -115,8 +94,6 @@ export class WarrantyClaimDetailService {
     const visits = await manager.find(WarrantyVisit, { where: { warrantyClaimId: claim.id }, order: { createdAt: 'ASC' } });
     const faultyIds = new Set(visits.flatMap((v) => v.faultyInvoiceItemIds ?? []));
     const faultyQuantities = visits.reduce<Record<string, number>>((all, v) => ({ ...all, ...(v.faultyQuantities ?? {}) }), {});
-    const request = await manager.findOneBy(PartRequest, { warrantyClaimId: claim.id });
-    const requestItems = request ? await manager.find(PartRequestItem, { where: { partRequestId: request.id } }) : [];
     const others = await manager.find(WarrantyClaim, { where: { serviceOrderId: claim.serviceOrderId, id: Not(claim.id) }, order: { submittedAt: 'DESC' }, take: 10 });
     const otherIds = others.flatMap((c) => [...(c.coveredCoverageIds ?? []), c.warrantyCoverageId]).filter((id): id is string => !!id);
     const otherCoverages = otherIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(otherIds) } }) : [];
@@ -184,24 +161,6 @@ export class WarrantyClaimDetailService {
             }
           : null,
         visits: visits.map((v) => ({ ...toVisitView(v, proofByVisit.get(v.id) ?? null), technician: person(v.technicianId) })),
-        partRequest: request
-          ? {
-              id: request.id, status: request.status, chargeTechnician: request.chargeTechnician,
-              faultyInspectionResult: request.faultyInspectionResult ?? null,
-              faultyInspectionNote: request.faultyInspectionNote ?? null,
-              faultyInspectionEvidence: request.faultyInspectionEvidence ?? null,
-              faultyInspectedAt: request.faultyInspectedAt ?? null,
-              faultyReturnDueAt: request.faultyReturnDueAt ?? null,
-              faultyReturnedAt: request.faultyReturnedAt ?? null,
-              faultyReturnNote: request.faultyReturnNote ?? null,
-              faultyReturnEvidence: request.faultyReturnEvidence ?? null,
-              faultyReturnChargedAt: request.faultyReturnChargedAt ?? null,
-              items: requestItems.map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, unitPrice: Number(i.unitPriceSnapshot), usageStatus: i.usageStatus,
-                faultyStatus: i.faultyStatus ?? null, faultyReceivedQty: i.faultyReceivedQty ?? 0,
-                faultyResultNote: i.faultyResultNote ?? null, faultyResultEvidence: i.faultyResultEvidence ?? null,
-              })),
-            }
-          : null,
         otherClaims: others.map((c) => ({ id: c.id, status: c.status, submittedAt: c.submittedAt, itemDescription: lineLabel(c) })),
         evidence,
       },

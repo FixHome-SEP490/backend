@@ -54,12 +54,6 @@ jobs:
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
           CASH_REPUTATION_ISOLATED_PG: '1'
-      - name: Isolated W3 warehouse delivery PostgreSQL migration gate
-        run: npx vitest run src/database/w3-dev-release-gate.spec.ts src/database/w3-dev-release.postgres.spec.ts
-        env:
-          W3_DEV_ISOLATED_PG: '1'
-      - name: W3 zero-fee invoice PostgreSQL regression
-        run: npx vitest run --config vitest.config.e2e.ts test/warehouse-delivery-physical.e2e-spec.ts -t '0016'
       - name: Integration tests
         run: npm run test:e2e
         env:
@@ -131,8 +125,6 @@ jobs:
             # Production.
             # On failure, DO NOT restart the working Backend container.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml build backend
-            # Apply the exact additive geo schema before the unchanged W3/cash migration gates.
-            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e WAREHOUSE_GEO_DEV_RELEASE=1 backend node dist/database/warehouse-geo-dev-release.js
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js
             # BUG DETECTOR 59: visit_groups.address_id nullable + ON DELETE SET NULL (existing column/constraint only).
@@ -145,17 +137,13 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_ACCOUNT_PERMISSIONS_DEV_RELEASE=1 backend node dist/database/sm-account-permissions-dev-release.js
             # Check-in face review (PO 20/11/2026): checkin_face_reviews table + one system_configs key (additive; the feature itself stays off until FACE_CHECKIN_REVIEW_ENABLED).
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CHECKIN_FACE_REVIEWS_DEV_RELEASE=1 backend node dist/database/checkin-face-reviews-dev-release.js
-            # Lightweight part return & violations (additive tables/columns/configs) before W3/cash gates.
-            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e LIGHTWEIGHT_PART_RETURN_DEV_RELEASE=1 backend node dist/database/lightweight-part-return-dev-release.js
-            # Commission config save failed on DEV: w3_commission_config_versions.revision lost IDENTITY (existing column only, no new table).
-            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e COMMISSION_REVISION_DEV_RELEASE=1 backend node dist/database/commission-revision-dev-release.js
-            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e W3_DEV_RELEASE=1 backend node dist/database/w3-dev-release.js
+            # Platform = labor only: drop parts/warehouse/custody/delivery/W3 tables (idempotent, IF EXISTS). Must run before the cash gate.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e PARTS_WAREHOUSE_DROP_DEV_RELEASE=1 backend node dist/database/drop-parts-warehouse-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CASH_REPUTATION_DEV_RELEASE=1 -e CASH_FIRST_DEV_ACTIVATION="$activation" backend node dist/database/cash-reputation-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml up -d --no-build backend
             active="$(docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml ps -q backend)"
             test -n "$active"
-            runtime_flags="$(docker inspect "$active" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(PART_RETURNS_TRACKING_ENABLED|P1_CUSTODY_ENABLED|CASH_FIRST_ENABLED|CASH_LEGACY_COMPAT_ENABLED)=')"
-            printf '%s\n' "$runtime_flags" | grep -Fxq 'PART_RETURNS_TRACKING_ENABLED=true'
+            runtime_flags="$(docker inspect "$active" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(P1_CUSTODY_ENABLED|CASH_FIRST_ENABLED|CASH_LEGACY_COMPAT_ENABLED)=')"
             printf '%s\n' "$runtime_flags" | grep -Fxq 'P1_CUSTODY_ENABLED=false'
             printf '%s\n' "$runtime_flags" | grep -Fxq "CASH_FIRST_ENABLED=$desired_cash_first"
             if [ "$desired_cash_first" = true ]; then
