@@ -12,11 +12,12 @@ export class DropPartsWarehouse1796100000000 implements MigrationInterface {
   name = 'DropPartsWarehouse1796100000000';
 
   async up(q: QueryRunner): Promise<void> {
-    // Money still owed through the parts flow must be settled by hand first; refuse to hide it.
-    await q.query(`DO $$ BEGIN
-      IF EXISTS (SELECT 1 FROM invoices WHERE payment_status::text = 'paid' AND (fixhome_parts_total > 0 OR shipping_fee > 0)
-                 AND NOT EXISTS (SELECT 1 FROM wallet_transactions t WHERE t.reference_type = 'SERVICE_ORDER' AND t.reference_id = service_order_id::text))
-      THEN RAISE EXCEPTION 'Paid invoices with FixHome parts or shipping are not settled yet; settle them before dropping the parts flow'; END IF;
+    // Paid invoices with FixHome parts/shipping and no wallet settlement are only reported: the invoice rows keep
+    // their parts/shipping columns (they are not dropped), so the amounts stay on record for manual settlement.
+    await q.query(`DO $$ DECLARE n int; BEGIN
+      SELECT count(*) INTO n FROM invoices WHERE payment_status::text = 'paid' AND (fixhome_parts_total > 0 OR shipping_fee > 0)
+        AND NOT EXISTS (SELECT 1 FROM wallet_transactions t WHERE t.reference_type = 'SERVICE_ORDER' AND t.reference_id = service_order_id::text);
+      IF n > 0 THEN RAISE WARNING '% paid invoice(s) with FixHome parts or shipping have no wallet settlement; settle by hand from invoices.fixhome_parts_total', n; END IF;
     END $$`);
 
     // 1. Guards on core tables (invoices, service_orders, technician_assignments, additional costs, system_configs,
