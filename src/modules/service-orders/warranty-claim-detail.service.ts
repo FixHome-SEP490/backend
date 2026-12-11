@@ -18,6 +18,7 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
 import { WarrantyVisitProofService, type WarrantyEvidenceItemView } from './warranty-visit-proof.service';
+import type { PartDeclarationView } from './part-records';
 
 type Person = { id: string; fullName: string } | null;
 
@@ -37,6 +38,7 @@ export interface WarrantyClaimDetailDto extends StaffWarrantyClaimDto {
     };
     declined: { by: Person; at: Date | null; reasonCode: string | null; note: string | null } | null;
     originalJob: {
+      partRecords: PartDeclarationView[];
       completedAt: Date | null;
       paymentStatus: string;
       laborTotal: number;
@@ -138,6 +140,7 @@ export class WarrantyClaimDetailService {
           ? { by: person(claim.declinedByTechnicianId), at: claim.declinedAt ?? null, reasonCode: claim.declineReasonCode ?? null, note: claim.declineNote ?? null }
           : null,
         originalJob: {
+          partRecords: view.originalPartRecords ?? [],
           completedAt: order?.completedAt ?? null,
           paymentStatus: invoice?.paymentStatus ?? order?.paymentStatus ?? 'unpaid',
           laborTotal: Number(invoice?.laborTotal ?? order?.laborTotal ?? 0),

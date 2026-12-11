@@ -30,6 +30,8 @@ import { Optional } from '@nestjs/common';
 import { recordVisitOutcome } from '../bookings/visit-group-guard';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
+import { Service } from '../services/entities/service.entity';
+import { approvePartDeclarations, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
 export { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
 type Actor = { id: string; role: string };
 
@@ -85,6 +87,12 @@ export class QuotationsService {
     return validated;
   }
 
+  /** Rows as the apps read them: with the parts declared next to each. Reference prices stay out of every total. */
+  private async withParts<T extends { id: string }>(manager: EntityManager, key: 'quotationId' | 'additionalCostRequestId', rows: T[]): Promise<Array<T & { partDeclarations: PartDeclarationView[] }>> {
+    const byId = await loadDeclarationViews(manager, key, rows.map(r => r.id), await loadPartConfig(this.configService));
+    return rows.map(r => Object.assign(r, { partDeclarations: byId.get(r.id) ?? [] }));
+  }
+
   async createQuotation(orderId: string, dto: CreateQuotationDto, actor: Actor): Promise<Quotation> {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
@@ -95,10 +103,16 @@ export class QuotationsService {
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
       const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0);
+      // Parts are agreed outside FixHome, so labor is the only money here: it may not be set below the service's own floor.
+      const floor = Number((await manager.findOneBy(Service, { id: booking.serviceId }))?.minPrice ?? 0);
+      if (floor > 0 && laborTotal < floor) {
+        throw new BusinessException(ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM, `Tiền công tối thiểu cho dịch vụ này là ${floor.toLocaleString('vi-VN')} đ`, { minimumVnd: floor });
+      }
       const version = await manager.count(Quotation, { where: { serviceOrderId: orderId } }) + 1;
       await manager.update(Quotation, { serviceOrderId: orderId, status: QuotationStatus.SENT }, { status: QuotationStatus.SUPERSEDED });
       const quote = await manager.save(Quotation, manager.create(Quotation, { serviceOrderId: orderId, technicianId: actor.id, status: QuotationStatus.SENT, version, laborTotal, partsTotal, note: dto.note || null, sentAt: new Date() }));
       quote.items = await manager.save(QuotationItem, items.map(item => manager.create(QuotationItem, { ...item, quotationId: quote.id, lineTotal: item.quantity*item.unitPrice, warrantyDaysSnapshot: item.warrantyDays ?? 0 })));
+      const declared = await savePartDeclarations(manager, orderId, { quotationId: quote.id }, dto.partDeclarations);
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'QUOTATION_CREATED', resourceType: 'quotation', resourceId: quote.id, after: { version, laborTotal, partsTotal } });
       if (this.notificationsService && booking.customerId) {
         void this.notificationsService.createNotification({
@@ -110,19 +124,19 @@ export class QuotationsService {
           referenceType: 'SERVICE_ORDER',
         });
       }
-      return quote;
+      return Object.assign(quote, { partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
     });
   }
 
   async findByOrderId(orderId: string, actor: Actor): Promise<Quotation[]> {
     await authorizeOrder(this.dataSource.manager, orderId, actor);
-    return this.quotationRepo.find({ where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } });
+    return this.withParts(this.dataSource.manager, 'quotationId', await this.quotationRepo.find({ where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
   }
   async findById(id: string, actor: Actor): Promise<Quotation> {
     const quote = await this.quotationRepo.findOne({ where: { id }, relations: ['items'] });
     if (!quote) throw new ForbiddenException('Quotation not found');
     await authorizeOrder(this.dataSource.manager, quote.serviceOrderId, actor);
-    return quote;
+    return (await this.withParts(this.dataSource.manager, 'quotationId', [quote]))[0];
   }
 
   async decideQuotation(id: string, action: 'APPROVE' | 'REJECT', actor: Actor): Promise<Quotation> {
@@ -154,6 +168,7 @@ export class QuotationsService {
       if (action === 'APPROVE') {
         await manager.save(QuotationItem, quote.items);
         await manager.update(ServiceOrder, order.id, { laborTotal: quote.laborTotal, partsTotal: quote.partsTotal, grandTotal: Number(quote.laborTotal)+Number(quote.partsTotal)+quote.items.reduce((v,i)=>v+Number(i.warrantyFee ?? 0),0) });
+        await approvePartDeclarations(manager, { quotationId: quote.id });
       } else {
         await this.closeNoAgreement(manager, order, actor, 'Official quotation rejected; no agreement');
         // Refused on site: this device of a visit is not repaired and costs nothing.
@@ -212,6 +227,7 @@ export class QuotationsService {
       evidenceUrls: dto.evidenceUrls ?? null,
     }));
     cost.items = await manager.save(AdditionalCostItem, items.map(item=>manager.create(AdditionalCostItem, { ...item, requestId: cost.id, lineTotal: item.quantity*item.unitPrice, warrantyDays: item.warrantyDays ?? 0 })));
+    const declared = await savePartDeclarations(manager, order.id, { additionalCostRequestId: cost.id }, dto.partDeclarations);
     await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ADDITIONAL_COST_CREATED', resourceType: 'additional_cost_request', resourceId: cost.id, after: { supersedesId, labor, parts } });
     if (this.notificationsService) {
       void (async () => {
@@ -233,14 +249,14 @@ export class QuotationsService {
         }
       })();
     }
-    return cost;
+    return Object.assign(cost, { partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
   }
 
   async findAdditionalCostsByOrderId(orderId: string, actor: Actor): Promise<AdditionalCostRequest[]> {
     return this.dataSource.transaction(async manager => {
       await authorizeOrder(manager, orderId, actor, 'read', true);
       await expireAdditionalCosts(manager, orderId);
-      return manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } });
+      return this.withParts(manager, 'additionalCostRequestId', await manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
     });
   }
 
@@ -261,6 +277,7 @@ export class QuotationsService {
           partsTotal: Number(order.partsTotal) + Number(cost.totalPartsDelta),
           grandTotal: Number(order.grandTotal) + Number(cost.totalLaborDelta) + Number(cost.totalPartsDelta) + cost.items.reduce((v, i) => v + Number(i.warrantyFee ?? 0), 0),
         });
+        await approvePartDeclarations(manager, { additionalCostRequestId: cost.id });
       }
       cost.status = target;
       cost.decidedAt = new Date();

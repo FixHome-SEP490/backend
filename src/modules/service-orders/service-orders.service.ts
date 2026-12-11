@@ -21,6 +21,8 @@ import { Invoice } from './entities/invoice.entity';
 import { InvoiceItem } from './entities/invoice-item.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { applyOrderCompletionEffects } from './order-completion-effects';
+import { assertPartRecordsComplete, loadPartConfig, summarizePartRecords, type PartRecordSummary } from './part-records';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { AdditionalCostRequest } from './entities/additional-cost-request.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { AdditionalCostItem } from './entities/additional-cost-item.entity';
@@ -46,6 +48,8 @@ import {
   InvitationStatus,
   CheckInResult,
   EvidenceType,
+  PART_EVIDENCE_TYPES,
+  PartDeclarationStatus,
   CancelActor,
   CompensationStatus,
   StrikeStatus,
@@ -426,7 +430,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    return { data: await this.presentOrders(data), total };
+    return { data: await this.presentOrders(data, true), total };
   }
 
   async findMyOrders(
@@ -480,7 +484,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data), total };
+    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data, [Role.SERVICE_MANAGER, Role.ADMIN].includes(role as Role)), total };
     // A technician sees the full order only while holding it; one they stepped off is a short summary.
     const mine = data.length
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
@@ -540,7 +544,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException('Order not found or access denied');
     }
     await this.checkOrderAccess(order, actor);
-    return this.presentOrder(order);
+    return this.presentOrder(order, [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role));
   }
 
   async getStoppedWorkFinance(id: string, actor: { id: string; role: string }) {
@@ -586,7 +590,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * Transition to EN_ROUTE.
    */
-  private async presentOrder(order: ServiceOrder): Promise<ServiceOrder> {
+  private async presentOrder(order: ServiceOrder, includePartFlags = false): Promise<ServiceOrder> {
     const manager = this.dataSource.manager;
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
     // Both read models start from an interruption receipt; without one (almost every order) neither reads further.
@@ -614,6 +618,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       checkinFaceReview: assignment ? await latestCheckinFaceReview(manager, order.id, assignment.technicianId) : null,
       beforeEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.BEFORE } }),
       afterEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }),
+      partRecord: (await summarizePartRecords(manager, [order.id], includePartFlags, await loadPartConfig(this.configService))).get(order.id)!,
     });
   }
 
@@ -622,7 +627,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * instead of about 18 queries per order (20 orders were ~360 round trips to the database, 3-6 s).
    * The rare order with an on-site interruption record keeps the per-order proof checks.
    */
-  private async presentOrders(orders: ServiceOrder[]): Promise<ServiceOrder[]> {
+  private async presentOrders(orders: ServiceOrder[], includePartFlags = false): Promise<ServiceOrder[]> {
     if (!orders.length) return [];
     const manager = this.dataSource.manager;
     const orderIds = orders.map(o => o.id);
@@ -680,6 +685,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (!faceReviewBy.has(key)) faceReviewBy.set(key, { status: row.status as 'pending' | 'approved' | 'rejected', note: row.reviewNote ?? null });
     }
     const departEarlyMinutes = bookings.some(b => b.preferredStartAt) ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+    const partRecords = await summarizePartRecords(manager, orderIds, includePartFlags, await loadPartConfig(this.configService));
 
     return Promise.all(orders.map(async order => {
       const booking = bookingById.get(order.bookingId);
@@ -706,6 +712,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         checkinFaceReview: assignment ? faceReviewBy.get(`${order.id}:${assignment.technicianId}`) ?? null : null,
         beforeEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.BEFORE}`) ?? 0,
         afterEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.AFTER}`) ?? 0,
+        partRecord: partRecords.get(order.id)!,
       });
     }));
   }
@@ -1443,7 +1450,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
-  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean }, actor: { id: string; role: string }, file?: EvidenceFile, faceReview?: CheckinFaceOutcome): Promise<RepairEvidence> {
+  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean; partDeclarationId?: string }, actor: { id: string; role: string }, file?: EvidenceFile, faceReview?: CheckinFaceOutcome): Promise<RepairEvidence> {
     this.evidenceStorage.validate(file);
     if (body.deferAutoStart === true && body.type !== EvidenceType.BEFORE) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'deferAutoStart is only supported for BEFORE evidence');
     if (body.capturedAt && new Date(body.capturedAt) > new Date()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence timestamp cannot be in the future');
@@ -1468,6 +1475,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chụp ảnh khuôn mặt check-in trước khi chụp ảnh máy');
       }
       if (body.type === EvidenceType.BEFORE) await assertCheckinFaceCleared(manager, orderId, actor.id);
+      if (PART_EVIDENCE_TYPES.includes(body.type)) {
+        // Part photos belong to one declared part, document it only while the technician may still edit its record.
+        if (!body.partDeclarationId) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'partDeclarationId is required for part photos');
+        const decl = await manager.findOneBy(OrderPartDeclaration, { id: body.partDeclarationId, serviceOrderId: orderId });
+        if (!decl || decl.status !== PartDeclarationStatus.APPROVED) throw new BusinessException(ErrorCodes.PART_DECLARATION_LOCKED, 'Hồ sơ linh kiện đã khóa');
+        if (await manager.count(RepairEvidence, { where: { partDeclarationId: decl.id, type: body.type } }) >= 5) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence limit exceeded');
+        return;
+      }
+      if (body.partDeclarationId) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'partDeclarationId is only for part photos');
       const count = await manager.count(RepairEvidence, { where: { serviceOrderId: orderId, type: body.type } });
       if (count >= max) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence limit exceeded');
     };
@@ -1481,7 +1497,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     try {
       const saved = await this.dataSource.transaction(async manager => {
         await checkEligible(manager); // re-validate: state may have changed during the upload
-        const evidence = { uploaderId: actor.id, type: body.type, mediaUrl, mimeType: file.mimetype, fileSize: file.size, note: body.note || null, capturedAt };
+        const evidence = { uploaderId: actor.id, type: body.type, mediaUrl, mimeType: file.mimetype, fileSize: file.size, note: body.note || null, capturedAt, partDeclarationId: body.partDeclarationId ?? null };
         const row = await manager.save(RepairEvidence, manager.create(RepairEvidence, { ...evidence, serviceOrderId: orderId }));
         // The check-in face is shown once for a visit; each device still gets its own photos.
         if (body.type === EvidenceType.CHECKIN_FACE) {
@@ -1556,6 +1572,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       }
       if (found.type === EvidenceType.BEFORE && order.status !== ServiceOrderStatus.EN_ROUTE) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Ảnh trước khi sửa đã dùng để bắt đầu sửa, không xoá được');
+      }
+      if (found.partDeclarationId && (await manager.findOneBy(OrderPartDeclaration, { id: found.partDeclarationId }))?.status !== PartDeclarationStatus.APPROVED) {
+        throw new BusinessException(ErrorCodes.PART_DECLARATION_LOCKED, 'Hồ sơ linh kiện đã khóa');
       }
       await manager.delete(RepairEvidence, { id: evidenceId, serviceOrderId: orderId });
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'EVIDENCE_DELETE', resourceType: 'service_order', resourceId: orderId, before: { evidenceId, type: found.type, mediaUrl: found.mediaUrl } });
@@ -1999,6 +2018,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     await expireAdditionalCosts(manager, order.id);
     const required = await this.configService.getInt('evidence.after.min_count', 1);
     if (await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }) < required) throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_AFTER, 'AFTER evidence required');
+    await assertPartRecordsComplete(manager, order.id);
     if (await manager.count(AdditionalCostRequest, { where: { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL } }) || await manager.count(Quotation, { where: { serviceOrderId: order.id, status: QuotationStatus.SENT } })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Pending financial approval');
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
     if (booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE && !await manager.findOneBy(Quotation, { serviceOrderId: order.id, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Approved quotation required');
@@ -2220,6 +2240,7 @@ interface OrderViewParts {
   checkinFaceReview: CheckinFaceReviewView;
   beforeEvidenceCount: number;
   afterEvidenceCount: number;
+  partRecord: PartRecordSummary;
 }
 
 /**
@@ -2276,6 +2297,8 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
     checkinFaceReview: parts.checkinFaceReview,
     beforeEvidenceCount: parts.beforeEvidenceCount,
     afterEvidenceCount: parts.afterEvidenceCount,
+    // Only the summary leaves: the raw column would let a technician or customer read what the other reported.
+    partRecord: parts.partRecord, customerReportedPartsPaidVnd: undefined,
     timeline: orderTimeline(order, parts.history),
   });
 }

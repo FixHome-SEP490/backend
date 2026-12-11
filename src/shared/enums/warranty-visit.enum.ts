@@ -27,6 +27,8 @@ export enum WarrantyNotCoveredReason {
   /** Disaster, fire, flood, lightning or similar event outside anyone's control. */
   FORCE_MAJEURE = 'force_majeure',
   TRANSPORT_DAMAGE = 'transport_damage',
+  /** The part itself is faulty (manufacturer defect), not the installation: FixHome only warrants workmanship. */
+  PART_DEFECT = 'part_defect',
   OTHER = 'other',
 }
 

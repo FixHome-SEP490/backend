@@ -66,7 +66,8 @@ describe('Booking Swagger contract: ordered invitations', () => {
     expect(evidenceBody && 'content' in evidenceBody ? evidenceBody.content?.['multipart/form-data']?.schema : undefined).toMatchObject({
       required: ['type', 'file'],
       properties: {
-        type: { enum: ['before', 'after', 'additional', 'checkin_face'] },
+        type: { enum: ['before', 'after', 'additional', 'checkin_face', 'part_old', 'part_new', 'part_installed', 'part_receipt'] },
+        partDeclarationId: { type: 'string', format: 'uuid' },
         file: { type: 'string', format: 'binary' },
       },
     });

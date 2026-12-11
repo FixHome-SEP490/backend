@@ -34,6 +34,7 @@ import { ServiceOrderStateMachine } from '../service-orders/service-order-state-
 import { OrderStatusHistory } from '../service-orders/entities/order-status-history.entity';
 import { isCompletionHeld } from '../support-cases/completion-hold';
 import { hasOnsiteInterruption } from '../service-orders/onsite-interruption';
+import { assertPartRecordsComplete } from '../service-orders/part-records';
 import { applyOrderCompletionEffects } from '../service-orders/order-completion-effects';
 import { Payment } from './entities/payment.entity';
 import { CashPaymentIntent, type CashIntentScope } from './entities/cash-payment-intent.entity';
@@ -2594,6 +2595,7 @@ export class FinanceService {
       if (await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }) < required) {
         throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_AFTER, 'Cần ảnh sau sửa chữa trước khi hoàn tất đơn.');
       }
+      await assertPartRecordsComplete(manager, order.id);
       const now = new Date();
       invoice.paymentStatus = PaymentStatus.PAID;
       invoice.paidAt = now;
