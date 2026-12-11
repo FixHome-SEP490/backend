@@ -20,6 +20,7 @@ import {
   Min,
   MinLength,
   ValidateIf,
+  ValidateNested,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
@@ -30,7 +31,9 @@ import {
   WarrantyEvidenceType,
   WarrantyInspectionResult,
   WarrantyNotCoveredReason,
+  PartSealStatus,
 } from '../../../shared/enums';
+import type { PartCheck, PartDeclarationView } from '../part-records';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 import { HasLetterOrDigit, NoUnsafeText } from '../../../shared/validation/text.validators';
 
@@ -272,6 +275,15 @@ export class WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
   order?: { id: string; code: string; serviceName: string } | null;
+
+  @ApiPropertyOptional({ description: 'Parts installed on the original job (serial, photos, seal), the evidence the claim is judged against.' })
+  originalPartRecords?: PartDeclarationView[];
+
+  @ApiPropertyOptional({ nullable: true, description: 'Seal and serial the technician saw at the inspection. Customers read it once the claim is decided.' })
+  partChecks?: PartCheck[] | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Staff only: a torn or missing seal, or a serial that no longer matches, suggests someone else worked on the part.' })
+  partSuggestion?: { result: 'not_covered'; reasonCode: 'third_party_repair' } | null;
 }
 
 export class AcceptWarrantyClaimDto {
@@ -341,6 +353,16 @@ export class WarrantyEvidenceDto {
   capturedAt?: string;
 }
 
+/** What the technician saw on one part installed on the original job. */
+export class WarrantyPartCheckDto {
+  @ApiProperty({ format: 'uuid' }) @IsCanonicalUuid() declarationId: string;
+  @ApiProperty({ enum: PartSealStatus }) @IsEnum(PartSealStatus) sealStatus: PartSealStatus;
+  @ApiPropertyOptional({ maxLength: 120, description: 'Serial printed on the part now; compared with the one recorded at installation.' })
+  @Transform(trim) @IsOptional() @IsString() @MaxLength(120) observedSerial?: string;
+  @ApiProperty({ maxLength: WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, description: 'Photo of the seal and part as it is now.' })
+  @Transform(trim) @IsString() @MinLength(1) @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH) photoRef: string;
+}
+
 export class ProposeWarrantyInspectionDto {
   @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers workmanship only; spare parts are settled between customer and technician.' })
   @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
@@ -375,6 +397,14 @@ export class ProposeWarrantyInspectionDto {
   @ArrayMaxSize(30)
   @IsCanonicalUuid({ each: true })
   coveredCoverageIds?: string[];
+
+  @ApiPropertyOptional({ type: () => WarrantyPartCheckDto, isArray: true, description: 'Required, one entry for every part installed on the original job, when the order has any.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => WarrantyPartCheckDto)
+  partChecks?: WarrantyPartCheckDto[];
 }
 
 export class CompleteWarrantyReServiceDto {

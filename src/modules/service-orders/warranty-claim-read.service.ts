@@ -14,6 +14,8 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { toClaimView, toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { PartRecordsService } from './part-records.service';
+import { partSuggestion } from './part-records';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -26,6 +28,7 @@ export class WarrantyClaimReadService {
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
     @InjectRepository(InvoiceItem) private readonly invoiceItemRepo: Repository<InvoiceItem>,
     @Optional() private readonly proof?: WarrantyVisitProofService,
+    @Optional() private readonly partRecords?: PartRecordsService,
   ) {}
 
   /** `hideFaceSimilarity`: the technician sees whether the face was accepted, not the match score. */
@@ -77,6 +80,8 @@ export class WarrantyClaimReadService {
       ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
       : new Map();
 
+    const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(unique(claims.map((c) => c.serviceOrderId))) : new Map();
+
     const views = claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
       const booking = order ? bookingById.get(order.bookingId) : undefined;
@@ -124,6 +129,9 @@ export class WarrantyClaimReadService {
         coverage: coverage ? describe(coverage) : null,
         coveredCoverages: (claim.coveredCoverageIds ?? []).map((id) => coverageById.get(id)).filter((c): c is WarrantyCoverage => !!c).map(describe),
         visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
+        originalPartRecords: partsByOrder.get(claim.serviceOrderId) ?? [],
+        partChecks: visit?.partChecks ?? null,
+        partSuggestion: partSuggestion(visit?.partChecks),
         declineReview: claim.declineReview ?? null,
         declineReasonCode: claim.declineReasonCode ?? null,
         outcomeCode: claim.outcomeCode ?? null,

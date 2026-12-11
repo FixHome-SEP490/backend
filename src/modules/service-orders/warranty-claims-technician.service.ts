@@ -11,6 +11,9 @@ import {
   WarrantyVisitStatus,
 } from '../../shared/enums';
 import { resolveCoveredLines } from './warranty-covered-lines';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
+import { serialMatches, type PartCheck } from './part-records';
+import { PartDeclarationStatus } from '../../shared/enums';
 import {
   AcceptWarrantyClaimDto,
   CheckInWarrantyVisitDto,
@@ -164,6 +167,7 @@ export class WarrantyClaimsTechnicianService {
     }
     // The customer only asked for a warranty; the technician now says which lines are faulty (and so what the claim is worth).
     const lines = await resolveCoveredLines(this.claimRepo.manager, claim, dto);
+    const partChecks = await this.partChecksOf(claim.serviceOrderId, dto);
 
     // A workmanship fault costs FixHome nothing and runs against the technician's own interest:
     // the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
@@ -200,6 +204,7 @@ export class WarrantyClaimsTechnicianService {
           notCoveredReasonCode: notCovered ? (dto.notCoveredReasonCode ?? null) : null,
           findings: dto.findings,
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
+          partChecks,
         },
       );
     });
@@ -286,6 +291,24 @@ export class WarrantyClaimsTechnicianService {
     const visit = visits.find((v) => statuses.includes(v.status));
     if (!visit) throw conflict('Lượt kiểm tra chưa ở bước phù hợp. Hãy xác nhận đã đến nơi trước.');
     return visit;
+  }
+
+  /** Every part installed on the original job must be checked: seal and serial are what tells a fault in the work from someone else's hands. */
+  private async partChecksOf(orderId: string, dto: ProposeWarrantyInspectionDto): Promise<PartCheck[] | null> {
+    const installed = await this.claimRepo.manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, status: PartDeclarationStatus.INSTALLED } });
+    const given = dto.partChecks ?? [];
+    const ids = new Set(installed.map((d) => d.id));
+    if (!installed.length) {
+      if (given.length) throw invalid('Đơn này không có linh kiện đã lắp để kiểm tra.');
+      return null;
+    }
+    if (given.length !== ids.size || new Set(given.map((c) => c.declarationId)).size !== ids.size || given.some((c) => !ids.has(c.declarationId))) {
+      throw invalid('Cần kiểm tra tem và serial của tất cả linh kiện đã lắp trong đơn gốc.');
+    }
+    return given.map((c) => {
+      const decl = installed.find((d) => d.id === c.declarationId)!;
+      return { declarationId: c.declarationId, sealStatus: c.sealStatus, observedSerial: c.observedSerial?.trim() || null, serialMatches: serialMatches(decl, c.observedSerial), photoRef: c.photoRef };
+    });
   }
 
   private async viewOf(claimId: string): Promise<StaffWarrantyClaimDto> {

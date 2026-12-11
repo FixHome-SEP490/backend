@@ -35,6 +35,9 @@ import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { OrderStatusHistory } from './entities/order-status-history.entity';
 import { ArrivalCheckIn } from './entities/arrival-check-in.entity';
 import { RepairEvidence } from './entities/repair-evidence.entity';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
+import { PartRecordsController } from './part-records.controller';
+import { PartRecordsService } from './part-records.service';
 import { Cancellation } from './entities/cancellation.entity';
 import { CancellationStrike } from './entities/cancellation-strike.entity';
 import { Invoice } from './entities/invoice.entity';
@@ -73,6 +76,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
       OrderStatusHistory,
       ArrivalCheckIn,
       RepairEvidence,
+      OrderPartDeclaration,
       CheckinFaceReview,
       Cancellation,
       CancellationStrike,
@@ -95,6 +99,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
   ],
   controllers: [
     ServiceOrdersController,
+    PartRecordsController,
     WarrantyClaimsController,
     WarrantyClaimsTechnicianController,
     WarrantyClaimsManagerController,
@@ -115,6 +120,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
     WarrantySweepService,
     WarrantyVisitProofService,
     WarrantySlotsService,
+    PartRecordsService,
   ],
   exports: [ServiceOrdersService, WarrantyVisitProofService],
 })

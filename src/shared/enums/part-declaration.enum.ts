@@ -1,0 +1,27 @@
+// src/shared/enums/part-declaration.enum.ts
+/** Where a declared part comes from. Paid outside FixHome either way. */
+export enum PartDeclarationSource {
+  TECHNICIAN_BOUGHT = 'technician_bought',
+  CUSTOMER_SUPPLIED = 'customer_supplied',
+}
+
+export enum PartDeclarationStatus {
+  /** Listed in a quotation or extra-cost request the customer has not approved yet. */
+  DECLARED = 'declared',
+  /** The customer approved it; the technician still has to document it. */
+  APPROVED = 'approved',
+  INSTALLED = 'installed',
+  NOT_USED = 'not_used',
+}
+
+export enum OldPartDisposition {
+  CUSTOMER_KEPT = 'customer_kept',
+  TECHNICIAN_TOOK = 'technician_took',
+}
+
+/** State of the technician's seal on an installed part, seen at a warranty visit. */
+export enum PartSealStatus {
+  INTACT = 'intact',
+  BROKEN = 'broken',
+  MISSING = 'missing',
+}

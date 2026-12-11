@@ -25,6 +25,7 @@ import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { authorizeOrder, type OrderActor } from './order-access';
 import { toCustomerClaimView } from './warranty-claim.mapper';
+import { PartRecordsService } from './part-records.service';
 import { presentCoverages } from './warranty-coverage-status';
 import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from './entities/service-order.entity';
@@ -44,6 +45,7 @@ export class WarrantyClaimsService {
     @Optional() private readonly proof?: WarrantyVisitProofService,
     @Optional() private readonly slots?: WarrantySlotsService,
     @Optional() private readonly config?: BusinessConfigService,
+    @Optional() private readonly partRecords?: PartRecordsService,
   ) {}
 
   async create(
@@ -140,7 +142,8 @@ export class WarrantyClaimsService {
     });
     const visits = await this.latestVisits(claims.map((claim) => claim.id));
     const proofs = this.proof ? await this.proof.customerProofsOf(claims, visits) : new Map();
-    return claims.map((claim) => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id)));
+    const parts = await this.partRecords?.installedByOrder([orderId]);
+    return claims.map((claim) => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id), parts?.get(claim.serviceOrderId) ?? []));
   }
 
   async tracking(claimId: string, customer: OrderActor): Promise<{
@@ -179,10 +182,11 @@ export class WarrantyClaimsService {
     ]);
     const [views, visits] = await Promise.all([presentCoverages(manager, coverages), this.latestVisits(claims.map(claim => claim.id))]);
     const proofs = this.proof ? await this.proof.customerProofsOf(claims, visits) : new Map();
+    const parts = await this.partRecords?.installedByOrder(ids);
     return ids.map(orderId => ({
       orderId,
       coverages: views.filter(view => view.serviceOrderId === orderId),
-      claims: claims.filter(claim => claim.serviceOrderId === orderId).map(claim => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id))),
+      claims: claims.filter(claim => claim.serviceOrderId === orderId).map(claim => toCustomerClaimView(claim, visits.get(claim.id), proofs.get(claim.id), parts?.get(orderId) ?? [])),
     }));
   }
 
@@ -276,7 +280,8 @@ export class WarrantyClaimsService {
     const visits = await this.latestVisits([id]);
     const proofs = this.proof ? await this.proof.customerProofsOf([claim], visits) : new Map();
     const max = await this.maxReschedules();
-    return { ...toCustomerClaimView(claim, visits.get(id), proofs.get(id)), canReschedule: this.canReschedule(claim, visits.get(id), max) };
+    const parts = await this.partRecords?.installedByOrder([claim.serviceOrderId]);
+    return { ...toCustomerClaimView(claim, visits.get(id), proofs.get(id), parts?.get(claim.serviceOrderId) ?? []), canReschedule: this.canReschedule(claim, visits.get(id), max) };
   }
 
   private async maxReschedules(): Promise<number> {

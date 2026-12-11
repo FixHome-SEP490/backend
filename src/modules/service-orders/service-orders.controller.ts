@@ -214,7 +214,7 @@ export class ServiceOrdersController {
   }
 
   @Post('service-orders/:id/evidence')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 4 } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5 } }))
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('evidence:upload')
   @HttpCode(HttpStatus.CREATED)
@@ -224,7 +224,8 @@ export class ServiceOrdersController {
   @ApiBody({ schema: {
     type: 'object', required: ['type', 'file'],
     properties: {
-      type: { type: 'string', enum: ['before', 'after', 'additional', 'checkin_face'], example: 'before' },
+      type: { type: 'string', enum: ['before', 'after', 'additional', 'checkin_face', 'part_old', 'part_new', 'part_installed', 'part_receipt'], example: 'before' },
+      partDeclarationId: { type: 'string', format: 'uuid', description: 'Required for part_* types, forbidden otherwise.' },
       file: { type: 'string', format: 'binary', description: 'One JPEG, PNG or WebP image up to 10 MB.' },
       note: { type: 'string', maxLength: 2000, description: 'Optional short evidence note.' },
       capturedAt: { type: 'string', format: 'date-time', description: 'Optional ISO 8601 capture timestamp.' },

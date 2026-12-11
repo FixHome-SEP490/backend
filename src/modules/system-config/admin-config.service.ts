@@ -66,6 +66,10 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'geofence.min_gps_accuracy_meters':   { type: 'int', min: 5, max: 10000 },
   'evidence.before.min_count':          { type: 'int', min: 0, max: 10 },
   'evidence.after.min_count':           { type: 'int', min: 0, max: 10 },
+  'parts.receipt_required_from_vnd':    { type: 'int', min: 0, max: 100000000 },
+  'parts.markup_flag_pct':              { type: 'int', min: 0, max: 1000 },
+  'parts.reference_ratio_flag':         { type: 'int', min: 1, max: 100 },
+  'parts.customer_paid_mismatch_pct':   { type: 'int', min: 0, max: 1000 },
   'evidence.max_file_mb':               { type: 'int', min: 1, max: 50 },
   'strike.window.days':                 { type: 'int', min: 1, max: 365 },
   'strike.customer.threshold':          { type: 'int', min: 1, max: 20 },
@@ -171,6 +175,11 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: null,
   },
+  // ACTIVE: part records (part-records.ts)
+  'parts.receipt_required_from_vnd': { status: 'ACTIVE', evidence: null },
+  'parts.markup_flag_pct': { status: 'ACTIVE', evidence: null },
+  'parts.reference_ratio_flag': { status: 'ACTIVE', evidence: null },
+  'parts.customer_paid_mismatch_pct': { status: 'ACTIVE', evidence: null },
   // TO_WIRE: KYC DTO still hard-codes 10 MB limit; no BusinessConfigService read found
   'evidence.max_file_mb': {
     status: 'TO_WIRE',
