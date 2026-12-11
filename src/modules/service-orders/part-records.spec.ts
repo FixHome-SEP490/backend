@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  assertPartRecordsComplete, computeMissing, partSuggestion, receiptRequiredFor, serialMatches, summarizePartRecords, toPartDeclarationViews,
+  assertPartRecordsComplete, computeMissing, savePartDeclarations, partSuggestion, receiptRequiredFor, serialMatches, summarizePartRecords, toPartDeclarationViews,
   type PartConfig,
 } from './part-records';
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
@@ -116,5 +116,17 @@ describe('summarizePartRecords flags', () => {
     const s = await run([installed({ referencePriceVnd: 100000 })], { laborTotal: 9000000, customerReportedPartsPaidVnd: 150000 }, true, ['o1']);
     expect(s.flags).toEqual(expect.arrayContaining(['CUSTOMER_PAID_MISMATCH', 'SERIAL_DUPLICATE']));
     expect((await run([installed({ referencePriceVnd: 100000 })], { laborTotal: 9000000, customerReportedPartsPaidVnd: 105000 }, true)).flags).toEqual([]);
+  });
+});
+
+describe('savePartDeclarations', () => {
+  it('stores 0 for a customer-supplied part whatever price is sent, keeps the price of a bought one', async () => {
+    const manager = { create: (_: unknown, v: object) => v, save: async (_: unknown, v: object[]) => v } as never;
+    const out = await savePartDeclarations(manager, 'o1', { quotationId: 'q1' }, [
+      { name: 'A', quantity: 1, source: PartDeclarationSource.CUSTOMER_SUPPLIED, referencePriceVnd: 900000 },
+      { name: 'B', quantity: 1, source: PartDeclarationSource.TECHNICIAN_BOUGHT, referencePriceVnd: 250000 },
+      { name: 'C', quantity: 1, source: PartDeclarationSource.CUSTOMER_SUPPLIED },
+    ]);
+    expect(out.map(d => d.referencePriceVnd)).toEqual([0, 250000, 0]);
   });
 });
