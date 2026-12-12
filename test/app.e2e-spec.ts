@@ -91,7 +91,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   // Trusted test fixture: production public registration is customer-only.
   const provisionTechnician = async (): Promise<Session> => {
     const session = await register();
-    await db.query('UPDATE users SET role = $1 WHERE id = $2', ['technician', session.user.id]);
+    await db.query('UPDATE users SET role = $1, date_of_birth = $2 WHERE id = $3', ['technician', '1990-01-01', session.user.id]);
     await db.query('INSERT INTO technician_profiles (user_id) VALUES ($1)', [session.user.id]);
     return freshLogin(session);
   };
