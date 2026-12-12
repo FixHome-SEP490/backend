@@ -215,6 +215,11 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
        AND indexname = 'idx_office_visits_review_attempt'`,
       [schema],
     )).toEqual([{ indexname: 'idx_office_visits_review_attempt' }]);
+    expect(await db.query(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = 'additional_cost_items' AND column_name = 'price_source'`,
+      [schema],
+    )).toEqual([{ column_name: 'price_source' }]);
     await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // HTTP uses current entities, including 0015's invoice provenance column.
     // Only historical rollback/adoption tests use a separate pre-cutover DB.
@@ -224,14 +229,14 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
       extra: { options: '-c search_path=public' } }).initialize();
     await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
-    // The KYC, review mode and declaration schema changes run in the main
+    // The KYC, review mode, additional-cost and declaration schema changes run in the main
     // private schema above. Preserve the two-migration historical replay.
     const privateMigrationNames = new Set(db.migrations.map(migration => migration.name ?? migration.constructor.name));
     const replayExcludedNames = new Set([
       'W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
       'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
       'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
-      'TechnicianDeclaration1797000000000',
+      'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;

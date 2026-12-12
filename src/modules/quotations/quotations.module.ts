@@ -11,10 +11,12 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { MediaModule } from '../media/media.module';
 
 @Module({
   imports: [
     NotificationsModule,
+    MediaModule,
     TypeOrmModule.forFeature([
       Quotation,
       QuotationItem,

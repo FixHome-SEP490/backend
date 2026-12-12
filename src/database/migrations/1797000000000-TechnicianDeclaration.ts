@@ -1,6 +1,9 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 export class TechnicianDeclaration1797000000000 implements MigrationInterface {
+  // Every migration declares its name: the DEV cash/reputation gate sorts the image's migrations by it.
+  name = 'TechnicianDeclaration1797000000000';
+
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE technician_profiles
       ADD COLUMN personal_declaration_at timestamptz,
