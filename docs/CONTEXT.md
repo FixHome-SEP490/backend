@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-12 11:09 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-dashboard-kyc-be
+> Cập nhật lần cuối: 2026-12-12 11:26 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: fixhome-sm-dashboard-kyc-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -93,6 +93,8 @@ Ba điều không đổi giữa các repo:
 Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức của nhóm). Mâu thuẫn giữa code và tài liệu thì ghi vào mục 8 và hỏi PO, không tự quyết.
 
 ## 3. Trạng thái hiện tại
+
+Upload chứng từ KYC của quản lý dịch vụ dừng đọc ngay khi vượt giới hạn và hủy `Busboy` sau khi callback phân tích kết thúc. Khi phải bỏ phần body chưa đọc do quá giới hạn hoặc lỗi khởi tạo parser, backend gửi `Connection: close` trước khi đóng kết nối. Giới hạn là 10 MiB mỗi tệp và 11 MiB mỗi body. Request sai loại nội dung vẫn nhận 415 sau xác thực.
 
 KYC/profile review DEV gate source: opt-in release applies only `KycStaffSupplementDocuments1796200000001` and `TechnicianProfileReviewMode1796200000002` after preflight; it requires `PartRecords1796200000000` already present in the exact migration ledger, checks the private KYC bucket and database ACL/RLS, then runs atomically before the strict cash gate. Both backend ACL checks resolve `current_user` on the same QueryRunner, so a pooler login alias is not treated as a PostgreSQL role name. KYC gate unit checks 17/17, typecheck passes, lint has 0 errors/11 existing warnings. A dedicated disposable PostgreSQL gate is wired into CI for success/replay, concurrent first-run serialization and rollback after second-migration DDL; native gate NOT RUN locally. Shared DEV database/Storage, CI execution and Web/Mobile behavior are NOT VERIFIED.
 
@@ -567,6 +569,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 9. Nhật ký cập nhật context
 
+- 2026-12-12 11:26 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Sửa vòng đời parser khi upload chứng từ KYC quá giới hạn và báo `Connection: close` khi phải bỏ body chưa đọc.
 - 2026-12-12 11:09 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Sửa KYC ACL pre/postflight dùng current_user trên cùng QueryRunner để không resolve login pooler như role; thêm gate PostgreSQL cô lập vào CI, phủ idempotency/concurrent/rollback, NOT RUN locally.
 - 2026-12-12 10:56 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Thêm gate DEV riêng cho hai migration KYC/profile review, cờ online review mặc định tắt và runbook preflight; PartRecords, DB/Storage thực, cross-repo và runtime chưa xác minh.
 - 2026-12-11 00:30 (UTC+7) | Hgnv11 | feat/part-records | Hồ sơ linh kiện: khai báo trong báo giá/phát sinh (không vào tiền), ảnh theo từng linh kiện, chặn bàn giao khi thiếu hồ sơ, sàn tiền công, cờ cho SM, kiểm tem và serial khi bảo hành; migration 1796200000000 chưa chạy, runtime NOT VERIFIED
@@ -606,5 +609,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-26 19:48 (UTC+7) | Hgnv11 | dev | approve kỹ năng từng phiếu không bắt tệp chứng chỉ FixHome cấp nữa (body rỗng được, nếu gửi thì đủ bốn trường); web đổi hộp thoại duyệt thành xác nhận
 - 2026-11-26 18:20 (UTC+7) | Hgnv11 | feat/warranty-same-technician | PO 26/11: bảo hành do chính thợ làm đơn xử lý, UI không còn giao lại hay từ chối; khách đồng ý hoặc khiếu nại bảo hành thì SM nhận thông báo WARRANTY_CUSTOMER_RESPONSE_NEEDED; job quét tự đóng claim khách đã đồng ý nhưng SM chưa đóng sau warranty.customer_response_hours; close chỉ cho kết cục rejected khi kết luận là not_covered; không đổi migration; backend giữ nguyên assign/decline
 - 2026-11-26 17:21 (UTC+7) | ToanAltF4 | fix/part-returns-groups-302 | BUG 302: GET /part-returns/mine nhận status (need_declare, awaiting_manager, completed, all) có phân trang, meta đủ số đếm ba nhóm từ một query; không có status trả như cũ
-- 2026-11-26 16:56 (UTC+7) | Hgnv11 | dev | technician-skill-verifications: thêm POST technicians/me/services/:serviceId/verification/documents/reuse (gắn giấy tờ đã nộp sang kỹ năng khác, bỏ qua giấy tờ đã có, không nhận giấy tờ của người khác hoặc hết hạn); attachEvidence và attachEvidenceToCategories chặn giấy tờ trùng trên cùng một kỹ năng (cùng file, hoặc cùng loại và cùng số hiệu): 409 khi theo kỹ năng, bỏ qua kỹ năng đã có khi theo nhóm; GET technicians/me/skill-evidence trả thêm serviceIds. Không migration.
 

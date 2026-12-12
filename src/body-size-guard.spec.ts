@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { request as httpRequest, type ClientRequest, type Server } from 'node:http';
+import { request as httpRequest, type ClientRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PayloadTooLargeException, UnauthorizedException, ValidationPipe, type CanActivate, type ExecutionContext, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -250,6 +250,14 @@ describe('Nest staff KYC multipart request', () => {
     expect(service.create).toHaveBeenCalledOnce();
   });
 
+  it('accepts a file of exactly 10 MiB', async () => {
+    const response = await sendMultipart(port, makeMultipart('exact-file-cap', bodyPadding(10 * 1024 * 1024)));
+    expect(response.status).toBe(201);
+    expect(service.create).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String), actor, expect.any(Object), expect.objectContaining({ size: 10 * 1024 * 1024 }),
+    );
+  });
+
   it('returns one standard 413 envelope for a chunked body one byte over 11 MiB', async () => {
     const chunks = makeMultipart('bounded', Buffer.from('safe fixture'));
     const bodyLength = Buffer.concat(chunks).length;
@@ -268,6 +276,8 @@ describe('Nest staff KYC multipart request', () => {
         statusCode: 413,
         error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request payload is too large' },
       });
+      expect(response.headers.connection).toBe('close');
+      expect(interceptorStarts).toBe(1);
       expect(service.create).toHaveBeenCalledTimes(callsBefore);
       await new Promise((resolve) => setImmediate(resolve));
       expect(filterCatchSpy).toHaveBeenCalledOnce();
@@ -291,7 +301,7 @@ describe('Nest staff KYC multipart request', () => {
     expect(filterCatchSpy).toHaveBeenCalledOnce();
   });
 
-  it('returns 413 for a file over 10 MiB while the complete multipart body stays below 11 MiB', async () => {
+  it('returns one 413 and retires the connection for a file over 10 MiB below the 11 MiB body cap', async () => {
     const chunks = makeMultipart('bounded', Buffer.alloc(10 * 1024 * 1024 + 1, 0x61));
     const bodyLength = Buffer.concat(chunks).length;
     expect(bodyLength).toBeLessThan(MAX_MULTIPART_BODY_BYTES);
@@ -302,10 +312,12 @@ describe('Nest staff KYC multipart request', () => {
     expect(response.body).toMatchObject({
       success: false,
       statusCode: 413,
-      error: { code: 'PAYLOAD_TOO_LARGE' },
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request payload is too large' },
     });
+    expect(response.headers.connection).toBe('close');
     expect(service.create).toHaveBeenCalledTimes(callsBefore);
     expect(filterCatchSpy).toHaveBeenCalledOnce();
+    expect(interceptorSettles).toBe(1);
   });
 
   it('rejects non-multipart content after auth instead of waiting for Multer request end', async () => {
@@ -349,6 +361,7 @@ describe('Nest staff KYC multipart request', () => {
         const response = await client.response;
         expect(response.status).toBe(400);
         expect(response.body).toMatchObject({ success: false, statusCode: 400 });
+        expect(response.headers.connection).toBe('close');
         expect(service.create).toHaveBeenCalledTimes(callsBefore);
         expect(filterCatchSpy).toHaveBeenCalledOnce();
         await client.closed;
@@ -467,11 +480,12 @@ function makeMultipart(note: string, file: Buffer): Buffer[] {
 
 function openStaffRequest(port: number, contentType = 'multipart/form-data; boundary=' + multipartBoundary, contentLength?: number) {
   const headers: Record<string, string> = { 'content-type': contentType };
-  if (contentLength !== undefined) headers['content-length'] = String(contentLength);
+  if (contentLength === undefined) headers['transfer-encoding'] = 'chunked';
+  else headers['content-length'] = String(contentLength);
   let responseStarted = false;
   let rejectResponse!: (error: Error) => void;
   let request!: ClientRequest;
-  const response = new Promise<{ status: number; body: any }>((resolve, reject) => {
+  const response = new Promise<{ status: number; body: any; headers: IncomingHttpHeaders }>((resolve, reject) => {
     rejectResponse = reject;
     request = httpRequest({ host: '127.0.0.1', port, method: 'POST', path: staffUploadRoute, headers }, (incoming) => {
       responseStarted = true;
@@ -480,7 +494,7 @@ function openStaffRequest(port: number, contentType = 'multipart/form-data; boun
       incoming.on('end', () => {
         const raw = Buffer.concat(body).toString('utf8');
         try {
-          resolve({ status: incoming.statusCode ?? 0, body: JSON.parse(raw) });
+          resolve({ status: incoming.statusCode ?? 0, body: JSON.parse(raw), headers: incoming.headers });
         } catch {
           reject(new Error('Nest upload returned HTTP ' + (incoming.statusCode ?? 0) + ' with body ' + (raw || '<empty>')));
         }

@@ -68,16 +68,12 @@ export class StaffSupplementUploadInterceptor implements NestInterceptor {
       request.unpipe(counter);
       counter?.unpipe(busboy);
       request.pause();
-      if (busboy && !busboy.destroyed) busboy.destroy(error);
 
-      const stopRequest = () => {
-        if (!request.destroyed) request.destroy();
-      };
-      if (response.writableFinished || response.destroyed) stopRequest();
-      else {
-        response.once('finish', stopRequest);
-        response.once('close', stopRequest);
-      }
+      // Busboy still uses its current file stream after emitting 'limit'.
+      queueMicrotask(() => {
+        if (busboy && !busboy.destroyed) busboy.destroy(error);
+        stopUnreadRequestAfterResponse(request, response);
+      });
       resolveBodyLimit(error);
     };
 
@@ -155,7 +151,10 @@ export class StaffSupplementUploadInterceptor implements NestInterceptor {
       if (result.kind === 'parser-error') {
         if (bodyLimitError) throw bodyLimitError;
         if (requestIsUnavailable(request, response)) return of(undefined);
-        if (!counter) stopUnreadRequestAfterResponse(request, response);
+        if (!counter) {
+          request.pause();
+          stopUnreadRequestAfterResponse(request, response);
+        }
         throw result.error;
       }
 
@@ -180,7 +179,6 @@ function requestIsUnavailable(request: Request, response: Response): boolean {
 }
 
 function stopUnreadRequestAfterResponse(request: Request, response: Response): void {
-  request.pause();
   const stop = () => {
     response.removeListener('finish', stop);
     response.removeListener('close', stop);
@@ -188,6 +186,8 @@ function stopUnreadRequestAfterResponse(request: Request, response: Response): v
   };
   if (response.writableFinished || response.destroyed) stop();
   else {
+    // The unread body will be discarded by closing this connection after the response.
+    response.setHeader('Connection', 'close');
     response.once('finish', stop);
     response.once('close', stop);
   }
