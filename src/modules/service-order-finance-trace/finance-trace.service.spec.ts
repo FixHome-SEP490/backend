@@ -1,0 +1,159 @@
+import { describe, expect, it, vi } from 'vitest';
+import { FinanceTraceService } from './finance-trace.service';
+import { Role } from '../../shared/enums';
+
+const ORDER_ID = '11111111-1111-4111-8111-111111111111';
+const INVOICE_ID = '22222222-2222-4222-8222-222222222222';
+const GROUP_ID = '33333333-3333-4333-8333-333333333333';
+const OTHER_ORDER = '44444444-4444-4444-8444-444444444444';
+const OTHER_INVOICE = '55555555-5555-4555-8555-555555555555';
+
+function repo(overrides: Record<string, unknown> = {}) { return { find: vi.fn().mockResolvedValue([]), findOne: vi.fn().mockResolvedValue(null), findOneBy: vi.fn().mockResolvedValue(null), ...overrides }; }
+function queryBuilder(rows: unknown[]) {
+  const calls: Array<[string, unknown]> = [];
+  const qb: any = {};
+  for (const method of ['where', 'andWhere', 'select', 'orderBy', 'addOrderBy', 'take']) qb[method] = vi.fn((...args: unknown[]) => { calls.push([method, args]); return qb; });
+  qb.getMany = vi.fn().mockResolvedValue(rows);
+  return { qb, calls };
+}
+function makeService({ group = false, invoicePresent = true, platformDueRows = [], initialPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'], finalPermissions, finalRole }: { group?: boolean; invoicePresent?: boolean; platformDueRows?: any[]; initialPermissions?: string[]; finalPermissions?: string[]; finalRole?: string } = {}) {
+  const access = (permissions: string[], role: string = Role.SERVICE_MANAGER) => ({ role, isActive: true, status: 'active', permissions, permissionOverrides: null });
+  const groupPayment = { id: 'group-payment', visitGroupId: GROUP_ID, rail: 'vnpay', status: 'verified', amount: 160000, allocations: [
+    { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, amount: 60000 },
+    { invoiceId: OTHER_INVOICE, serviceOrderId: OTHER_ORDER, amount: 100000 },
+  ], requestedAt: new Date('2026-12-12T03:00:00Z'), verifiedAt: null, failureCode: null };
+  const intent = { id: 'cash-intent', scopeKind: 'VISIT_GROUP', scopeId: GROUP_ID, status: 'received', grossVnd: 160000, customerDueVnd: 160000, receivedAmountVnd: 160000, receivedAt: new Date('2026-12-12T03:00:00Z'), cashSettlementId: null, visitGroupPaymentId: 'group-payment', allocations: [
+    { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, originalGrossVnd: 70000, customerDueVnd: 60000 },
+    { invoiceId: OTHER_INVOICE, serviceOrderId: OTHER_ORDER, originalGrossVnd: 120000, customerDueVnd: 100000 },
+  ] };
+  const soloIntent = { id: 'solo-cash-intent', scopeKind: 'SOLO', scopeId: ORDER_ID, status: 'received', grossVnd: 120000, customerDueVnd: 100000, receivedAmountVnd: 100000, receivedAt: new Date('2026-12-12T03:00:00Z'), cashSettlementId: null, visitGroupPaymentId: null, allocations: [
+    { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, originalGrossVnd: 120000, customerDueVnd: 100000 },
+  ] };
+  const voucherLink = { id: 'voucher-link', scopeKind: 'VISIT_GROUP', rail: 'CASH', originalGrossVnd: 320000, eligibleBaseVnd: 200000, subsidyVnd: 20000, customerDueVnd: 300000, allocationSnapshot: [
+    { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, originalGrossVnd: 120000, eligibleBaseVnd: 80000, subsidyVnd: 10000, customerDueVnd: 110000 },
+    { invoiceId: OTHER_INVOICE, serviceOrderId: OTHER_ORDER, originalGrossVnd: 200000, eligibleBaseVnd: 120000, subsidyVnd: 10000, customerDueVnd: 190000 },
+  ] };
+  const groupQb = queryBuilder(group ? [groupPayment] : []);
+  const intentQb = queryBuilder(group ? [intent] : invoicePresent ? [soloIntent] : []);
+  const voucherQb = queryBuilder(group ? [voucherLink] : []);
+  const invoice = invoicePresent ? {
+    id: INVOICE_ID, serviceOrderId: ORDER_ID, laborTotal: '100000', partsTotal: '0', fixHomePartsTotal: '0', technicianPartsTotal: '0',
+    technicianPartWarrantyFeeTotal: '0', shippingFee: '0', shippingPolicyVersion: 'LEGACY_100_0', customerShippingShare: null,
+    technicianShippingShare: null, grandTotal: '100000', commissionBase: 'LABOR', commissionRateSnapshot: null,
+    commissionAmount: null, paymentStatus: 'unpaid', issuedAt: new Date('2026-12-12T02:00:00Z'), paidAt: null,
+  } : null;
+  const dataSource = { query: vi.fn().mockResolvedValueOnce([access(initialPermissions)]).mockResolvedValueOnce([access(finalPermissions ?? ['order:read_related', 'invoice:read_related', 'support:read_all'], finalRole)]) };
+  const platformDues = repo({ find: vi.fn(async (options: any) => platformDueRows.filter(row => row.serviceOrderId === options.where.serviceOrderId && row.invoiceId === options.where.invoiceId)) });
+  const service = new FinanceTraceService(
+    repo({ findOne: vi.fn().mockResolvedValue({ id: ORDER_ID, bookingId: 'booking', code: 'FH-TRACE', status: 'accepted', paymentStatus: 'unpaid' }) }) as any,
+    repo({ findOne: vi.fn().mockResolvedValue({ id: 'booking', visitGroupId: group ? GROUP_ID : null }) }) as any,
+    repo({ findOne: vi.fn().mockResolvedValue(invoice) }) as any,
+    repo() as any,
+    repo() as any,
+    repo() as any,
+    repo({ createQueryBuilder: vi.fn(() => intentQb.qb) }) as any,
+    repo({ createQueryBuilder: vi.fn(() => groupQb.qb) }) as any,
+    repo() as any,
+    platformDues as any,
+    repo() as any,
+    repo() as any,
+    repo() as any,
+    repo({ createQueryBuilder: vi.fn(() => voucherQb.qb) }) as any,
+    repo() as any,
+    dataSource as any,
+  );
+  return { service, dataSource, groupQb, intentQb, voucherQb, platformDues };
+}
+
+describe('FinanceTraceService', () => {
+  it('returns only the selected order and invoice allocation for group payment and cash intent', async () => {
+    const { service, groupQb, intentQb, voucherQb } = makeService({ group: true });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+
+    expect(result.scope).toBe('VISIT_GROUP');
+    expect(result.invoice?.commissionRateSnapshot).toBeNull();
+    expect(result.invoice?.commissionAmount).toBeNull();
+    expect(result.visitGroupPayment?.payments).toEqual([expect.objectContaining({ amount: 160000, selectedAllocation: expect.objectContaining({ invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, amount: 60000 }) })]);
+    expect(result.cashIntents).toEqual([expect.objectContaining({ grossVnd: 70000, customerDueVnd: 60000, groupReceivedAmountVnd: 160000 })]);
+    expect(result.voucherFunding.link).toEqual(expect.objectContaining({ invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, originalGrossVnd: 120000, subsidyVnd: 10000, customerDueVnd: 110000 }));
+    expect(result.voucherFunding.link).not.toHaveProperty('eligibleBaseVnd', 200000);
+    expect(JSON.stringify(result)).not.toContain(OTHER_ORDER);
+    expect(JSON.stringify(result)).not.toContain(OTHER_INVOICE);
+    expect(JSON.stringify(result)).not.toContain('idempotency');
+    expect(JSON.stringify(result)).not.toContain('providerReference');
+    expect(groupQb.calls.find(([method]) => method === 'andWhere')?.[1][1]).toEqual(expect.objectContaining({ allocation: JSON.stringify([{ serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID }]) }));
+    expect(intentQb.calls.find(([method]) => method === 'andWhere')?.[1][1]).toEqual(expect.objectContaining({ allocation: JSON.stringify([{ serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID }]) }));
+    expect(voucherQb.calls.find(([method]) => method === 'andWhere')?.[1][1]).toEqual(expect.objectContaining({ allocation: JSON.stringify([{ serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID }]) }));
+  });
+
+  it('keeps absent invoice and snapshot facts null', async () => {
+    const { service, intentQb, platformDues } = makeService({ invoicePresent: false, platformDueRows: [{ id: 'legacy-due', serviceOrderId: ORDER_ID, invoiceId: OTHER_INVOICE, dueAmount: 80000 }] });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+    expect(result.invoice).toBeNull();
+    expect(result.paymentAttempts).toEqual([]);
+    expect(result.cashIntents).toEqual([]);
+    expect(result.dues.platformDues).toEqual([]);
+    expect(intentQb.qb.where).not.toHaveBeenCalled();
+    expect(platformDues.find).not.toHaveBeenCalled();
+    expect(result.voucherFunding).toEqual({ available: false, link: null, entries: [] });
+  });
+
+  it('filters SOLO cash allocations before limiting so earlier mismatches cannot hide a later match', async () => {
+    const { service, intentQb } = makeService();
+    const candidates: any[] = Array.from({ length: 20 }, (_, index) => ({
+      id: `mismatched-cash-intent-${index}`,
+      allocations: [{ serviceOrderId: ORDER_ID, invoiceId: OTHER_INVOICE }],
+    }));
+    candidates.push({
+      id: 'solo-cash-intent',
+      scopeKind: 'SOLO', status: 'received', grossVnd: 120000, customerDueVnd: 100000,
+      receivedAmountVnd: 100000, receivedAt: new Date('2026-12-12T03:00:00Z'), cashSettlementId: null, visitGroupPaymentId: null,
+      allocations: [{ serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID, originalGrossVnd: 120000, customerDueVnd: 100000 }],
+    });
+    intentQb.qb.getMany.mockImplementation(async () => {
+      const allocationParams = intentQb.calls.find(([method]) => method === 'andWhere')?.[1][1] as { allocation?: string } | undefined;
+      const allocation = allocationParams?.allocation ? JSON.parse(allocationParams.allocation)[0] : null;
+      const matching = allocation
+        ? candidates.filter(row => row.allocations.some(item => item.serviceOrderId === allocation.serviceOrderId && item.invoiceId === allocation.invoiceId))
+        : candidates;
+      return matching.slice(0, 20);
+    });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+
+    expect(result.cashIntents).toEqual([expect.objectContaining({ id: 'solo-cash-intent', grossVnd: 120000, customerDueVnd: 100000 })]);
+    expect(intentQb.calls.find(([method]) => method === 'where')?.[1]).toEqual(['ci.scopeKind = :scopeKind AND ci.scopeId = :scopeId', { scopeKind: 'SOLO', scopeId: ORDER_ID }]);
+    expect(intentQb.calls.find(([method]) => method === 'andWhere')?.[1]).toEqual(['ci.allocations @> CAST(:allocation AS jsonb)', { allocation: JSON.stringify([{ serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID }]) }]);
+    expect(intentQb.calls.findIndex(([method]) => method === 'andWhere')).toBeLessThan(intentQb.calls.findIndex(([method]) => method === 'take'));
+  });
+
+  it('queries platform dues for the current invoice before applying the row limit', async () => {
+    const mismatchedDue = { id: 'legacy-due', serviceOrderId: ORDER_ID, invoiceId: OTHER_INVOICE, dueAmount: 80000 };
+    const { service, platformDues } = makeService({ platformDueRows: [mismatchedDue] });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+
+    expect(platformDues.find).toHaveBeenCalledWith(expect.objectContaining({ where: { serviceOrderId: ORDER_ID, invoiceId: INVOICE_ID }, take: 100 }));
+    expect(result.dues.platformDues).toEqual([]);
+  });
+
+  it('rejects support details when support permission is revoked before response', async () => {
+    const { service } = makeService({ finalPermissions: ['order:read_related', 'invoice:read_related'] });
+    await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  });
+
+  it('requires both order and invoice permissions even though route metadata is multi-name', async () => {
+    const { service } = makeService({ initialPermissions: ['invoice:read_related'] });
+    await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  });
+
+  it.each(['order:read_related', 'invoice:read_related'])('rejects when %s is revoked after the read starts', async (revoked) => {
+    const finalPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'].filter(permission => permission !== revoked);
+    const { service, dataSource } = makeService({ finalPermissions });
+    await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+    expect(dataSource.query).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a role change before returning the trace', async () => {
+    const { service } = makeService({ finalRole: Role.ADMIN });
+    await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  });
+});

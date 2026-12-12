@@ -6,7 +6,9 @@ import {
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { Booking } from '../bookings/entities/booking.entity';
-import { EvidenceType, OldPartDisposition, PartDeclarationSource, PartDeclarationStatus, PartSealStatus } from '../../shared/enums';
+import { EvidenceType, OldPartDisposition, PartDeclarationSource, PartDeclarationStatus, PartSealStatus, Role } from '../../shared/enums';
+import { PartRecordsController } from './part-records.controller';
+import { PartRecordsService } from './part-records.service';
 
 const cfg: PartConfig = { receiptFromVnd: 500000, markupPct: 30, ratio: 3, mismatchPct: 10 };
 const photos = { old: 1, new: 1, installed: 1, receipt: 0 };
@@ -84,6 +86,40 @@ describe('toPartDeclarationViews', () => {
     expect(a.receiptRequired).toBe(true);
     expect(a.missing).toEqual(['PART_INSTALLED_PHOTO', 'PART_RECEIPT_PHOTO', 'RECEIPT_AMOUNT']);
     expect(i.missing).toEqual([]);
+  });
+});
+
+describe('staff part photo access', () => {
+  it.each([
+    [Role.SERVICE_MANAGER, 'true', 'expiring', true],
+    [Role.ADMIN, 'true', 'expiring', true],
+    [Role.SERVICE_MANAGER, 'true', undefined, false],
+    [Role.SERVICE_MANAGER, undefined, 'expiring', false],
+    [Role.TECHNICIAN, 'true', 'expiring', false],
+  ])('uses the expiring signer only on explicit staff list requests (%s, all=%s, photoAccess=%s)', async (role, all, photoAccess, expiring) => {
+    const reference = 'cloudinary://evidence/fixhome/evidence/order/owner/photo';
+    const evidence = { id: 'e1', type: EvidenceType.PART_NEW, partDeclarationId: 'd1', mediaUrl: reference, mimeType: 'image/png', createdAt: new Date() };
+    const manager = {
+      findOne: vi.fn().mockResolvedValue({ id: 'o1', bookingId: 'b1' }),
+      findOneBy: vi.fn().mockResolvedValue({ serviceOrderId: 'o1' }),
+      find: vi.fn().mockImplementation(async (entity) => entity === OrderPartDeclaration ? [decl()] : [evidence]),
+    };
+    const storage = {
+      signedUrl: vi.fn().mockResolvedValue('https://fixture.invalid/legacy'),
+      expiringPhotoUrl: vi.fn().mockResolvedValue('https://fixture.invalid/expiring'),
+    };
+    const controller = new PartRecordsController(new PartRecordsService(
+      { manager } as any, { getInt: vi.fn((_key, fallback) => fallback) } as any, {} as any, storage as any,
+    ));
+    const result = await controller.list('o1', all, { user: { id: 'user1', role } }, photoAccess);
+    if (expiring) {
+      expect(storage.expiringPhotoUrl).toHaveBeenCalledWith(reference, 'image/png');
+      expect(storage.signedUrl).not.toHaveBeenCalled();
+      expect(result.data[0].photos.partNew[0].mediaUrl).toBe('https://fixture.invalid/expiring');
+    } else {
+      expect(storage.signedUrl).toHaveBeenCalledWith(reference);
+      expect(storage.expiringPhotoUrl).not.toHaveBeenCalled();
+    }
   });
 });
 

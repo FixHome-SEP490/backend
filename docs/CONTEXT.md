@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-12 21:11 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: fixhome-sm-r5-orders-be
+> Cập nhật lần cuối: 2026-12-12 22:06 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r5-orders-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -94,6 +94,7 @@ Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức c
 
 ## 3. Trạng thái hiện tại
 
+- R5-52 bổ sung tra cứu giao dịch theo đơn cho SM/Admin. Hóa đơn, lần thanh toán, tiền mặt, khoản phải thu, hoàn tiền và voucher hiển thị theo nguồn đã lưu, giữ khoản chưa ghi nhận là null.
 - R5-51 thêm bảng đơn chỉ đọc dùng dữ liệu đơn hiện có cho SM và Admin. Bộ lọc dịch vụ và ngày Việt Nam được áp dụng trước khi tính tổng và phân trang.
 - R4-41 BE bổ sung API chỉ đọc `/api/v1/service-manager/matching` cho hàng đợi, chi tiết và candidate diagnostics; yêu cầu `booking:read_all` được xác minh trước và sau truy vấn. Hàng đợi gom mỗi `VisitGroup` thành một đơn vị theo lead có sequence nhỏ nhất, đếm trước phân trang, và chỉ tìm theo tên có cấu trúc hoặc mã/UUID. Response bỏ ghi chú, địa chỉ, GPS, mô tả tự do và nhãn thiết bị do khách nhập. Candidate diagnostics dùng `BookingsService.getCandidatesWithDiagnostics` trên lead với `asVisit`; số liệu không có từ method hiện tại trả `null`. Web/Mobile parity và môi trường dữ liệu dùng chung CHƯA KIỂM CHỨNG.
 - R3 thêm danh bạ vận hành chỉ đọc cho SM và Admin có `user:read_all`. Kết quả che số điện thoại và email, bỏ CCCD, địa chỉ đầy đủ, GPS, ví và số tiền. Quyền đọc thực tế được kiểm tra trước truy vấn và trước khi trả phản hồi. Các mục liên kết dùng giao của quyền tại hai thời điểm.
@@ -296,6 +297,7 @@ Response thành công `{ success, statusCode, message, data, meta? }`; lỗi `{ 
 
 ## 5. Hợp đồng với repo khác
 
+- `GET /service-orders/:id/finance-trace` yêu cầu cả `order:read_related` và `invoice:read_related` trước và sau khi đọc. Chỉ trả phân bổ khớp đơn và hóa đơn, giữ số tiền lượt nhóm riêng. `GET /service-orders/:id/part-declarations?all=true&photoAccess=expiring` cấp URL ảnh ký hết hạn sau 300 giây cho SM/Admin theo MIME đã lưu. Bản ghi thiếu định dạng tin cậy không có URL xem.
 - `GET /service-orders/board` dùng `order:read_related` và vai trò SM/Admin. Thêm `serviceId`, `dateField=createdAt|scheduledAt`, `dateFrom` và `dateTo` theo ngày ICT. Mặc định `createdAt`, biên cuối bao gồm cả ngày đã chọn. Giữ thứ tự `createdAt DESC, id DESC`. Tuyến mới không gọi sweep. Kiểm thử trọng tâm và SQL PGlite đạt. Tích hợp DEV CHƯA KIỂM CHỨNG.
 - R3 nhận GET `/service-manager/technicians`, `/technicians/:id`, `/technicians/:id/schedule`, `/customers` và `/customers/:id` dưới cùng tiền tố. Danh sách lọc trước phân trang và trả `{data,meta}`. Lọc danh tính khách cần `technician:verify`, sắp xếp theo số đơn cần `order:read_related`. Lịch theo `Asia/Ho_Chi_Minh`, từ 1 đến 14 ngày với `toDateExclusive`, giữ lịch sử và đánh dấu `isCurrentAttempt`. Kiểm thử tập trung và SQL lịch trên PGlite đã đạt. Tích hợp runtime Backend–Web và PostgreSQL của DEV CHƯA KIỂM CHỨNG.
 - Backend contract: `TECHNICIAN_ONLINE_REVIEW_ENABLED` accepts only `true` or `false` and defaults to `false`; staff detail returns additive `onlineReviewEnabled`. Web/Mobile consumer parity is NOT VERIFIED.
@@ -489,6 +491,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 
+- R5-52 đã kiểm thử tập trung hợp đồng truy vấn và chữ ký ảnh bằng SDK với dữ liệu giả. PostgreSQL E2E, lượt xem ảnh hợp lệ và từ chối URL đã hết hạn trên Cloudinary thật, cùng tích hợp DEV Backend–Web CHƯA KIỂM CHỨNG.
 - KYC/profile review release remains blocked until the owned `PartRecords1796200000000` release is applied and its exact ledger row exists; this repo has no dedicated PartRecords release yet, and the cash gate is unchanged. No shared DB/Storage call was made; native PostgreSQL gate NOT RUN locally. Target DB and Storage configuration are checked independently; their project relationship is NOT VERIFIED. Stop if `verification_documents` has policies, views/functions, effective `anon`/`authenticated` access, or unexpected table/column ACLs; the gate never revokes grants. Preserve backend CRUD access and verify the six configured private-bucket MIME types. Online profiles must be switched to `in_person` before turning the flag off; Web/Mobile integration is NOT VERIFIED.
 
 - Hồ sơ linh kiện (11/12/2026): migration `1796200000000-PartRecords` chưa chạy trên PostgreSQL (chỉ có spec chuỗi SQL), runtime và e2e NOT VERIFIED; Web chưa có giao diện, nên SM chưa thấy `partRecord.flags` và gợi ý bảo hành trên console. Sàn tiền công dùng `services.min_price`: nếu catalog dùng cột này làm cận dưới giá ước tính chứ không phải sàn công thật thì phải rà soát dữ liệu trước khi bật. `photoRef` của `partChecks` chỉ kiểm độ dài như `evidenceRefs`, chưa kiểm ảnh thuộc lượt kiểm tra.
@@ -573,6 +576,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-12 22:06 (UTC+7) | Codex | fixhome-sm-r5-orders-be | Bổ sung truy xuất tài chính theo hóa đơn và URL ảnh linh kiện có thời hạn cho staff.
 - 2026-12-12 21:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r5-orders-be | Thêm bảng đơn chỉ đọc, lọc dịch vụ và khoảng ngày ICT trên máy chủ.
 
 - 2026-12-12 16:30 (UTC+7) | Codex | fixhome-sm-r4-matching-be | Ghi hợp đồng API matching chỉ đọc và giới hạn dữ liệu candidate chưa được method hiện tại cung cấp.
@@ -612,6 +616,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-28 08:41 (UTC+7) | Hgnv11 | dev | Thợ từ chối thì khách có thông báo, khách hủy booking thì thợ đang giữ lời mời có thông báo, hồ sơ hỗ trợ và yêu cầu dừng/đổi thợ báo cho bên còn lại.
 - 2026-11-27 23:47 (UTC+7) | Hgnv11 | dev | PO 27/11: thợ không được từ chối bảo hành (bỏ POST /warranty-claims/:id/decline); thợ im lặng 48h giữ claim và chỉ bị gắn cờ cho SM; claim in_progress quá 168h nhắc SM; không nhận claim sau expires_at; khách đồng ý thì claim tự resolved/rejected, phản đối chỉ chuyển disputed và lưu customer_response_note (migration 1795000000000, CHƯA chạy trên DB chung, phải chạy trước khi deploy), không mở support case; thêm POST /service-orders/:id/warranty-claims/:claimId/cancel; SM duyệt claim vẫn đóng được ca disputed khi không còn SM khác; web/mobile CHƯA kiểm: phải bỏ nút từ chối và nút đóng sau khi khách đồng ý, hiển thị lý do phản đối
 - 2026-11-27 23:15 (UTC+7) | Hgnv11 | dev | Khách chọn "đổi thợ" sau báo trễ thì thợ bị đổi nhận thông báo DELAY_DECISION_SWITCH.
-- 2026-11-27 20:37 (UTC+7) | Hgnv11 | dev | chặn nhận việc vì linh kiện FixHome chưa trả chỉ áp dụng khi quá 1 ngày sau khi đơn hoàn tất (trước đây chặn ngay khi còn nợ, không hạn); không migration; CHƯA KIỂM CHỨNG trên PostgreSQL thật, CHƯA deploy
-- 2026-11-27 01:41 (UTC+7) | Hgnv11 | dev | GET /visit-groups/:id/checkout: thiết bị state interrupted hoặc failed đã đặt lại (có InterruptionRebookSource hoặc RepairFailureRebookSource) trả thêm rebooked: true và rebookedTo {bookingId, visitGroupId} để client ẩn nút đặt lại (bản nháp đã dùng sẽ 403) và dẫn tới lịch mới; CHƯA deploy
-- 2026-11-26 20:04 (UTC+7) | Hgnv11 | feat/sms-friendly-name | SMS OTP gửi kèm CustomFriendlyName=FixHome để tin hiện tên FixHome thay vì tên service mẫu của Twilio trial; CHƯA KIỂM CHỨNG với Twilio thật, nếu trial bỏ qua tham số thì phải nâng cấp tài khoản để đổi tên service

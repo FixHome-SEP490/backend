@@ -77,7 +77,7 @@ export interface PartDeclarationView {
   missing: PartMissing[];
 }
 
-type Sign = (mediaUrl: string) => Promise<string>;
+type Sign = (mediaUrl: string, mimeType?: string | null) => Promise<string>;
 
 const photoKey: Record<string, keyof PartDeclarationView['photos']> = {
   [EvidenceType.PART_OLD]: 'partOld', [EvidenceType.PART_NEW]: 'partNew',
@@ -94,7 +94,7 @@ export async function toPartDeclarationViews(
     const photos: PartDeclarationView['photos'] = { partOld: [], partNew: [], partInstalled: [], partReceipt: [] };
     for (const e of (byDecl.get(d.id) ?? []).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())) {
       const key = photoKey[e.type];
-      if (key) photos[key].push({ id: e.id, type: e.type, mediaUrl: sign ? await sign(e.mediaUrl) : e.mediaUrl, capturedAt: e.capturedAt ?? null, createdAt: e.createdAt });
+      if (key) photos[key].push({ id: e.id, type: e.type, mediaUrl: sign ? await sign(e.mediaUrl, e.mimeType) : e.mediaUrl, capturedAt: e.capturedAt ?? null, createdAt: e.createdAt });
     }
     const receiptRequired = receiptRequiredFor(d, cfg);
     return {
