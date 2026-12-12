@@ -34,7 +34,7 @@ export class KycOrphanSweepService implements OnModuleInit, OnModuleDestroy {
     const bucket = process.env.SUPABASE_KYC_BUCKET?.trim() || 'kyc-private';
     const rows: { name: string }[] = await this.dataSource.query(
       `SELECT o.name FROM storage.objects o
-        WHERE o.bucket_id = $1 AND o.name LIKE 'kyc/%'
+        WHERE o.bucket_id = $1 AND (o.name LIKE 'kyc/%' OR o.name LIKE 'kyc-staff/%')
           AND o.created_at < now() - make_interval(hours => $2)
           AND NOT EXISTS (SELECT 1 FROM verification_documents d WHERE d.storage_object_path = o.name)
           AND NOT EXISTS (SELECT 1 FROM customer_verification_documents c WHERE c.storage_object_path = o.name)

@@ -99,6 +99,12 @@ describe('deriveReviewStage', () => {
     expect(deriveReviewStage({ ...base, identityVerified: true })).not.toBe('approved');
   });
 
+  it('moves an online review directly to profile review and keeps in-person review attempt-scoped', () => {
+    expect(deriveReviewStage({ ...base, identityVerified: true, reviewMode: 'online' })).toBe('profile_review');
+    expect(deriveReviewStage({ ...base, identityVerified: true, reviewMode: 'online', hasScheduledVisit: true })).toBe('visit_scheduled');
+    expect(deriveReviewStage({ ...base, identityVerified: true, reviewMode: 'in_person', hasAttendedVisit: true })).toBe('profile_review');
+  });
+
   it('allows one more booking after the first miss, then blocks', () => {
     const missed = { ...base, identityVerified: true };
     expect(deriveReviewStage({ ...missed, missedVisits: 1 })).toBe('visit_required');

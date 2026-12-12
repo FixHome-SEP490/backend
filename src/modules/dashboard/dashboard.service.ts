@@ -1,7 +1,7 @@
 import { initialRating } from '../technicians/initial-rating';
 // src/modules/dashboard/dashboard.service.ts
 import { completedOrderEarnings, displayRating, startOfVietnamMonth } from '../technicians/technician-earnings';
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
@@ -15,11 +15,85 @@ import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import {
   BookingStatus,
+  AccountStatus,
+  Role,
   ServiceOrderStatus,
   InvitationStatus,
   PaymentStatus,
+  SupportCaseStatus,
+  SupportCaseType,
 } from '../../shared/enums';
 import { tidyAddressText } from '../../shared/utils/address-text';
+import { VN_OFFSET_MS } from '../../shared/utils/vn-time';
+import { effectivePermissions } from '../rbac/rbac.service';
+import {
+  OperationalDashboardDto,
+  OperationalDashboardRecentOrderDto,
+  OperationalDashboardSupportByStatusDto,
+  OperationalDashboardTrendDto,
+} from './dto/operational-dashboard.dto';
+
+const OPERATIONAL_DASHBOARD_PERMISSION = 'dashboard:read_operational';
+const SUPPORT_READ_PERMISSION = 'support:read_all';
+const ORDER_READ_PERMISSION = 'order:read_related';
+const RECENT_ORDER_LIMIT = 6;
+const ORDER_TREND_DAYS = 30;
+
+interface OperationalAccessRow {
+  role: string;
+  isActive: boolean;
+  status: string;
+  permissions: string[];
+  permissionOverrides: Record<string, boolean> | null;
+}
+
+interface CountRow {
+  count: string | number;
+}
+
+interface TrendRow {
+  date: string;
+  count: string | number;
+}
+
+interface SupportStatusRow {
+  open: string | number;
+  inReview: string | number;
+  replacementOpen: string | number;
+  replacementInReview: string | number;
+}
+
+function addCalendarDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+function vietnamOrderTrendRange(asOf: Date) {
+  const today = new Date(asOf.getTime() + VN_OFFSET_MS).toISOString().slice(0, 10);
+  const toDateExclusive = addCalendarDays(today, 1);
+  const fromDate = addCalendarDays(today, -(ORDER_TREND_DAYS - 1));
+  return {
+    fromDate,
+    toDateExclusive,
+    startAt: `${fromDate}T00:00:00.000+07:00`,
+    endAt: `${toDateExclusive}T00:00:00.000+07:00`,
+  };
+}
+
+function orderTrendPoints(fromDate: string, rows: TrendRow[]) {
+  const countsByDate = new Map(rows.map((row) => [row.date, Number(row.count)]));
+  return Array.from({ length: ORDER_TREND_DAYS }, (_, index) => {
+    const date = addCalendarDays(fromDate, index);
+    return { date, count: countsByDate.get(date) ?? 0 };
+  });
+}
+
+function isoOrNull(value: Date | string | null | undefined): string | null {
+  if (value == null) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
 
 @Injectable()
 export class DashboardService {
@@ -188,29 +262,196 @@ export class DashboardService {
     };
   }
 
+  private async currentOperationalAccess(actorId: string): Promise<{ support: boolean; orders: boolean }> {
+    let row: OperationalAccessRow | undefined;
+    try {
+      const rows = (await this.orderRepo.manager.query(
+        `SELECT u.role::text AS role,
+                u.is_active AS "isActive",
+                u.status::text AS status,
+                COALESCE(array_agg(DISTINCT p.code::text) FILTER (WHERE p.code IS NOT NULL), ARRAY[]::text[]) AS permissions,
+                us.permission_overrides AS "permissionOverrides"
+           FROM users u
+           LEFT JOIN roles r ON r.code = u.role::text
+           LEFT JOIN role_permissions rp ON rp.role_id = r.id
+           LEFT JOIN permissions p ON p.id = rp.permission_id
+                                AND p.code = ANY($3::text[])
+           LEFT JOIN user_scopes us ON us.user_id = u.id
+          WHERE u.id = $1::uuid
+            AND u.role::text = ANY($2::text[])
+            AND u.is_active IS TRUE
+            AND u.status::text = $4
+          GROUP BY u.id, u.role, u.is_active, u.status, us.permission_overrides`,
+        [
+          actorId,
+          [Role.SERVICE_MANAGER, Role.ADMIN],
+          [OPERATIONAL_DASHBOARD_PERMISSION, SUPPORT_READ_PERMISSION, ORDER_READ_PERMISSION],
+          AccountStatus.ACTIVE,
+        ],
+      )) as OperationalAccessRow[];
+      row = rows[0];
+    } catch {
+      this.logger.warn('Operational dashboard authorization could not be verified');
+      throw new ServiceUnavailableException('Unable to verify dashboard authorization');
+    }
+
+    if (!row || row.isActive !== true || row.status !== AccountStatus.ACTIVE) {
+      throw new ForbiddenException('You do not have permission to view the operational dashboard');
+    }
+    const permissions = effectivePermissions(row.role, new Set(row.permissions ?? []), row.permissionOverrides);
+    if (!permissions.has(OPERATIONAL_DASHBOARD_PERMISSION)) {
+      throw new ForbiddenException('You do not have permission to view the operational dashboard');
+    }
+    return {
+      support: permissions.has(SUPPORT_READ_PERMISSION),
+      orders: permissions.has(ORDER_READ_PERMISSION),
+    };
+  }
+
+  private async readOperationalSupportCounts(): Promise<OperationalDashboardSupportByStatusDto | null> {
+    try {
+      const rows = (await this.orderRepo.manager.query(
+        `SELECT COUNT(*) FILTER (WHERE status = $1::support_case_status_enum)::int AS "open",
+                COUNT(*) FILTER (WHERE status = $2::support_case_status_enum)::int AS "inReview",
+                COUNT(*) FILTER (WHERE status = $1::support_case_status_enum
+                                      AND case_type = $3::support_case_type_enum)::int AS "replacementOpen",
+                COUNT(*) FILTER (WHERE status = $2::support_case_status_enum
+                                      AND case_type = $3::support_case_type_enum)::int AS "replacementInReview"
+           FROM support_cases
+          WHERE status IN ($1::support_case_status_enum, $2::support_case_status_enum)`,
+        [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW, SupportCaseType.TECHNICIAN_REPLACEMENT],
+      )) as SupportStatusRow[];
+      const row = rows[0];
+      if (!row) return null;
+      return {
+        open: Number(row.open),
+        inReview: Number(row.inReview),
+        replacementOpen: Number(row.replacementOpen),
+        replacementInReview: Number(row.replacementInReview),
+      };
+    } catch {
+      this.logger.warn('Operational dashboard support metrics are unavailable');
+      return null;
+    }
+  }
+
+  private async readOrderTrend(asOf: Date): Promise<OperationalDashboardTrendDto | null> {
+    const range = vietnamOrderTrendRange(asOf);
+    try {
+      const rows = (await this.orderRepo.manager.query(
+        `SELECT to_char(o.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS date,
+                COUNT(*)::int AS count
+           FROM service_orders o
+          WHERE o.created_at >= $1::timestamptz
+            AND o.created_at < $2::timestamptz
+          GROUP BY to_char(o.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD')
+          ORDER BY date`,
+        [range.startAt, range.endAt],
+      )) as TrendRow[];
+      return {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        fromDate: range.fromDate,
+        toDateExclusive: range.toDateExclusive,
+        points: orderTrendPoints(range.fromDate, rows),
+      };
+    } catch {
+      this.logger.warn('Operational dashboard order trend is unavailable');
+      return null;
+    }
+  }
+
+  private async readRecentOrders(): Promise<OperationalDashboardRecentOrderDto[] | null> {
+    try {
+      const rows = (await this.orderRepo.manager.query(
+        `WITH recent_orders AS (
+           SELECT o.id, o.booking_id, o.code, o.status, o.created_at, o.scheduled_at
+             FROM service_orders o
+            WHERE EXISTS (
+                    SELECT 1 FROM bookings eligible_booking
+                     WHERE eligible_booking.id = o.booking_id
+                  )
+            ORDER BY o.created_at DESC, o.id DESC
+            LIMIT $1::int
+         )
+         SELECT recent_orders.id AS id,
+                recent_orders.code AS code,
+                recent_orders.status::text AS status,
+                recent_orders.created_at AS "createdAt",
+                recent_orders.scheduled_at AS "scheduledAt",
+                b.service_name_snapshot AS "serviceName",
+                customer.full_name AS "customerName",
+                technician.full_name AS "technicianName"
+           FROM recent_orders
+           INNER JOIN bookings b ON b.id = recent_orders.booking_id
+           LEFT JOIN users customer ON customer.id = b.customer_id
+           LEFT JOIN LATERAL (
+             SELECT ta.technician_id
+               FROM technician_assignments ta
+              WHERE ta.service_order_id = recent_orders.id
+                AND (ta.is_active IS TRUE OR recent_orders.status::text = $2)
+              ORDER BY ta.is_active DESC, ta.assigned_at DESC, ta.id DESC
+              LIMIT 1
+           ) selected_assignment ON TRUE
+           LEFT JOIN users technician ON technician.id = selected_assignment.technician_id
+          ORDER BY recent_orders.created_at DESC, recent_orders.id DESC`,
+        [RECENT_ORDER_LIMIT, ServiceOrderStatus.COMPLETED],
+      )) as Array<{
+        id: string;
+        code: string | null;
+        status: string;
+        createdAt: Date | string;
+        scheduledAt: Date | string | null;
+        serviceName: string | null;
+        customerName: string | null;
+        technicianName: string | null;
+      }>;
+      return rows.map((row) => {
+        const createdAt = isoOrNull(row.createdAt);
+        if (!createdAt) throw new Error('Invalid order timestamp');
+        return {
+          id: row.id,
+          code: row.code ?? null,
+          status: row.status,
+          createdAt,
+          scheduledAt: isoOrNull(row.scheduledAt),
+          serviceName: row.serviceName ?? null,
+          customerName: row.customerName ?? null,
+          technicianName: row.technicianName ?? null,
+        };
+      });
+    } catch {
+      this.logger.warn('Operational dashboard recent orders are unavailable');
+      return null;
+    }
+  }
+
   /**
-   * Operations dashboard (Service Manager):
-   * Summary of all orders by status, unassigned bookings, pending cancellations.
+   * Operations dashboard (Service Manager / Admin): preserves legacy totals and
+   * adds permission-scoped support/order details plus an independently aggregated ICT trend.
    */
-  async getOperationalDashboard() {
+  async getOperationalDashboard(actorId: string): Promise<OperationalDashboardDto> {
+    const access = await this.currentOperationalAccess(actorId);
+    const asOf = new Date();
     const ordersByStatus = await this.orderRepo
       .createQueryBuilder('o')
       .select('o.status', 'status')
       .addSelect('COUNT(*)', 'count')
       .groupBy('o.status')
-      .getRawMany();
+      .getRawMany<OperationalDashboardDto['ordersByStatus'][number]>();
+
+    const activeStatuses = new Set([
+      ServiceOrderStatus.ACCEPTED,
+      ServiceOrderStatus.EN_ROUTE,
+      ServiceOrderStatus.UNDER_REPAIR,
+    ]);
+    const activeOrders = ordersByStatus.reduce(
+      (total, row) => total + (activeStatuses.has(row.status as ServiceOrderStatus) ? Number(row.count) : 0),
+      0,
+    );
 
     // IsNull(): a plain null in a TypeORM where is dropped, which counted every cancellation.
     const pendingCancellations = await this.cancellationRepo.count({
       where: { reviewedByUserId: IsNull() },
-    });
-
-    const activeOrders = await this.orderRepo.count({
-      where: [
-        { status: ServiceOrderStatus.ACCEPTED },
-        { status: ServiceOrderStatus.EN_ROUTE },
-        { status: ServiceOrderStatus.UNDER_REPAIR },
-      ],
     });
 
     const matchingBookings = await this.bookingRepo.count({
@@ -220,25 +461,52 @@ export class DashboardService {
       ],
     });
 
-    // PO 09/10/2026: "Cần thay đổi thợ" reports still waiting for the manager, and
-    // orders the system cancelled because the technician never set out (last 7 days).
-    const [attention] = await this.cancellationRepo.manager.query(
-      `SELECT
-         (SELECT COUNT(*)::int FROM "support_cases"
-           WHERE "case_type" = 'technician_replacement' AND "status" IN ('open', 'in_review')) AS "openReplacementCases",
-         (SELECT COUNT(*)::int FROM "cancellations"
-           WHERE "reason" = $1 AND "created_at" >= now() - interval '7 days') AS "noDepartureCancellations7d"`,
-      [NO_DEPARTURE_CANCEL_REASON],
-    );
+    // Keep the historical cancellation metric separate from open work and anchor
+    // its rolling window to this response's exact 168-hour UTC interval.
+    let noDepartureCancellations7d: number | null = null;
+    try {
+      const [noDeparture] = (await this.cancellationRepo.manager.query(
+        `SELECT COUNT(*)::int AS count
+           FROM cancellations
+          WHERE reason = $2
+            AND created_at >= ($1::timestamptz - interval '168 hours')
+            AND created_at < $1::timestamptz`,
+        [asOf.toISOString(), NO_DEPARTURE_CANCEL_REASON],
+      )) as CountRow[];
+      if (noDeparture?.count !== undefined && noDeparture.count !== null) {
+        const count = Number(noDeparture.count);
+        if (Number.isFinite(count)) noDepartureCancellations7d = count;
+      }
+    } catch {
+      this.logger.warn('Operational dashboard no-departure cancellations are unavailable');
+    }
 
-    return {
+    const [trend, recentOrders, supportByStatus] = await Promise.all([
+      this.readOrderTrend(asOf),
+      access.orders ? this.readRecentOrders() : Promise.resolve(null),
+      access.support ? this.readOperationalSupportCounts() : Promise.resolve(null),
+    ]);
+
+    // Make one final current-principal snapshot the cutoff for this in-flight response.
+    const finalAccess = await this.currentOperationalAccess(actorId);
+    const result: OperationalDashboardDto = {
+      asOf: asOf.toISOString(),
       ordersByStatus,
       activeOrders,
       matchingBookings,
       pendingCancellations,
-      openReplacementCases: Number(attention?.openReplacementCases ?? 0),
-      noDepartureCancellations7d: Number(attention?.noDepartureCancellations7d ?? 0),
     };
+    if (noDepartureCancellations7d !== null) {
+      result.noDepartureCancellations7d = noDepartureCancellations7d;
+    }
+    if (trend) result.orderTrend = trend;
+    if (access.orders && finalAccess.orders && recentOrders) result.recentOrders = recentOrders;
+    if (access.support && finalAccess.support && supportByStatus) {
+      result.supportByStatus = supportByStatus;
+      result.openSupportCases = supportByStatus.open + supportByStatus.inReview;
+      result.openReplacementCases = supportByStatus.replacementOpen + supportByStatus.replacementInReview;
+    }
+    return result;
   }
 
   /**

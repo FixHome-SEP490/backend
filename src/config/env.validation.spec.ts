@@ -52,6 +52,12 @@ describe('Environment Validation', () => {
     expect(config.JWT_REFRESH_EXPIRES_IN).toBe('7d');
     expect(config.SUPABASE_KYC_BUCKET).toBe('kyc-private');
     expect(config.SUPABASE_KYC_SIGNED_URL_TTL_SECONDS).toBe(300);
+    expect(config.TECHNICIAN_ONLINE_REVIEW_ENABLED).toBe('false');
+  });
+
+  it('accepts only an explicit boolean string for online technician review', () => {
+    expect(validate({ ...validConfig, TECHNICIAN_ONLINE_REVIEW_ENABLED: 'true' }).TECHNICIAN_ONLINE_REVIEW_ENABLED).toBe('true');
+    expect(() => validate({ ...validConfig, TECHNICIAN_ONLINE_REVIEW_ENABLED: 'yes' })).toThrow(/TECHNICIAN_ONLINE_REVIEW_ENABLED/);
   });
 
   it.each(['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'])(

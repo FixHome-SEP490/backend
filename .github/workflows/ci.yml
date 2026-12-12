@@ -54,6 +54,10 @@ jobs:
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
           CASH_REPUTATION_ISOLATED_PG: '1'
+      - name: Isolated KYC/profile review PostgreSQL migration gate
+        run: npx vitest run src/database/kyc-profile-review.postgres.spec.ts
+        env:
+          KYC_PROFILE_REVIEW_ISOLATED_PG: '1'
       - name: Integration tests
         run: npm run test:e2e
         env:
@@ -139,6 +143,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CHECKIN_FACE_REVIEWS_DEV_RELEASE=1 backend node dist/database/checkin-face-reviews-dev-release.js
             # Platform = labor only: drop parts/warehouse/custody/delivery/W3 tables (idempotent, IF EXISTS). Must run before the cash gate.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e PARTS_WAREHOUSE_DROP_DEV_RELEASE=1 backend node dist/database/drop-parts-warehouse-dev-release.js
+            # SM KYC/profile review: read-only Storage/ACL preflight, then only the exact two additive migrations before the strict cash gate.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CASH_REPUTATION_DEV_RELEASE=1 -e CASH_FIRST_DEV_ACTIVATION="$activation" backend node dist/database/cash-reputation-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml up -d --no-build backend
             active="$(docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml ps -q backend)"

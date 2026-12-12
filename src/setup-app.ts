@@ -46,6 +46,12 @@ export const FILE_UPLOAD_ROUTES: RegExp[] = [
   new RegExp(`^/${API_PREFIX}/service-orders/[^/]+/evidence$`),
 ];
 
+/** One staff KYC supplement: Multer enforces the single 10 MiB file limit. */
+const STAFF_KYC_SUPPLEMENT_UPLOAD_ROUTE = new RegExp(
+  `^/${API_PREFIX}/admin/technician-verifications/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/supplemental-documents$`,
+  'i',
+);
+
 /**
  * Check-in face with liveness (09/11/2026): two photos of up to 10 MB each (multer enforces it per file).
  * Missing from the lists above it fell under the 1 MB form limit and every upload came back 413.
@@ -83,6 +89,11 @@ export function formBodySizeGuard(req: Request, _res: Response, next: NextFuncti
   }
   if (multipart && TWO_PHOTO_UPLOAD_ROUTES.some((route) => route.test(path))) {
     if (declared > MAX_TWO_PHOTO_MULTIPART_BODY_BYTES) next(new PayloadTooLargeException('Request payload is too large'));
+    else next();
+    return;
+  }
+  if (multipart && req.method?.toUpperCase() === 'POST' && STAFF_KYC_SUPPLEMENT_UPLOAD_ROUTE.test(path)) {
+    if (declared > MAX_MULTIPART_BODY_BYTES) next(new PayloadTooLargeException('Request payload is too large'));
     else next();
     return;
   }

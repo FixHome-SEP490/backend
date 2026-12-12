@@ -45,6 +45,49 @@ describe('KycStorageService', () => {
     ).not.toThrow();
   });
 
+  it('writes supplements to an immutable staff-only key and reads bytes without issuing a client URL', async () => {
+    const owner = '11111111-1111-4111-8111-111111111111';
+    const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const post = vi.spyOn(axios, 'post').mockResolvedValue({ data: {} } as never);
+    const uploaded = await storage.uploadStaffSupplement(owner, bytes, 'image/jpeg');
+
+    expect(uploaded.storageObjectPath).toMatch(new RegExp(`^kyc-staff/${owner}/[0-9a-f-]{36}\\.jpg$`));
+    expect(post).toHaveBeenCalledWith(
+      `https://project.supabase.co/storage/v1/object/kyc-private/${uploaded.storageObjectPath}`,
+      bytes,
+      expect.objectContaining({ maxRedirects: 0, headers: expect.objectContaining({ 'x-upsert': 'false', 'Content-Type': 'image/jpeg' }) }),
+    );
+    expect(() => storage.validateStaffSupplementPath(uploaded.storageObjectPath, '22222222-2222-4222-8222-222222222222')).toThrow(BadRequestException);
+
+    const get = vi.spyOn(axios, 'get').mockResolvedValue({ data: Uint8Array.from(bytes).buffer } as never);
+    const downloaded = await storage.downloadStaffSupplement(uploaded.storageObjectPath, owner);
+    expect(downloaded).toEqual(bytes);
+    expect(get.mock.calls[0][0]).not.toContain('token=');
+    expect(get.mock.calls[0][1]).toEqual(expect.objectContaining({ maxRedirects: 0 }));
+  });
+
+  it('maps a malformed storage origin to a generic 503 without exposing configuration', async () => {
+    const malformed = 'not-a-storage-origin-service-role-secret-for-test-only';
+    const misconfigured = new KycStorageService({
+      get: (key: string) => ({
+        SUPABASE_URL: malformed,
+        SUPABASE_SERVICE_ROLE_KEY: serviceRoleKey,
+        SUPABASE_KYC_BUCKET: 'kyc-private',
+      })[key],
+    } as any);
+    const post = vi.spyOn(axios, 'post');
+
+    const error = await misconfigured.uploadStaffSupplement(
+      '11111111-1111-4111-8111-111111111111',
+      Buffer.from('safe fixture'),
+      'application/pdf',
+    ).then(() => null, (caught: unknown) => caught as ServiceUnavailableException);
+    expect(error).toBeInstanceOf(ServiceUnavailableException);
+    expect(error?.getStatus()).toBe(503);
+    expect(error?.message).not.toContain(malformed);
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('requests a bounded signed URL without returning the service-role key', async () => {
     vi.spyOn(axios, 'post').mockResolvedValue({
       data: {

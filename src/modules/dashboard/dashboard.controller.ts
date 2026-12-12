@@ -4,6 +4,9 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Role } from '../../shared/enums';
 import { DashboardService } from './dashboard.service';
 
 @ApiTags('Dashboard')
@@ -32,12 +35,12 @@ export class DashboardController {
   }
 
   @Get('operations')
-  @UseGuards(JwtAuthGuard, PermissionGuard)
-  @RequirePermission('dashboard:read_operational')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.SERVICE_MANAGER, Role.ADMIN)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get operations dashboard (Service Manager / Admin)' })
-  async getOperationalDashboard() {
-    const data = await this.dashboardService.getOperationalDashboard();
+  async getOperationalDashboard(@Req() req: { user: { id: string } }) {
+    const data = await this.dashboardService.getOperationalDashboard(req.user.id);
     return { data };
   }
 
