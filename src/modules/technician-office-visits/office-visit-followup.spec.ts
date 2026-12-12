@@ -89,7 +89,15 @@ describe('ProfileReviewService.reopen', () => {
     Object.assign(profiles, { manager });
     const audit = { log: vi.fn(), logWithManagerStrict: vi.fn().mockResolvedValue(undefined) };
     const notifications = { createNotification: vi.fn() };
-    const service = new ProfileReviewService(profiles as never, visits as never, {} as never, {} as never, audit as never, notifications as never);
+    const service = new ProfileReviewService(
+      profiles as never,
+      visits as never,
+      {} as never,
+      {} as never,
+      { get: vi.fn().mockReturnValue('false') } as never,
+      audit as never,
+      notifications as never,
+    );
     return { service, profiles, visits, audit, notifications, rows };
   };
 

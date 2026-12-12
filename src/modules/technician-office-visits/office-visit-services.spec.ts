@@ -263,6 +263,7 @@ function reviewHarness(opts: { attended: boolean; profile?: Record<string, unkno
     {} as never,
     {} as never,
     config() as never,
+    { get: vi.fn().mockReturnValue('false') } as never,
     audit as never,
     notifications as never,
   );

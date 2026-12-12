@@ -36,6 +36,7 @@ function harness(requests: object[], kyc: object | null = null) {
     visitRepo as never,
     verificationRepo as never,
     { getInt: vi.fn().mockResolvedValue(2) } as never,
+    { get: vi.fn().mockReturnValue('false') } as never,
     {} as never,
     undefined,
   );
@@ -197,6 +198,7 @@ function approvalHarness(options: {
     visitRepo as never,
     {} as never,
     { getInt: vi.fn().mockResolvedValue(2) } as never,
+    { get: vi.fn().mockReturnValue('true') } as never,
     audit as never,
   );
   const versionFor = (selectedDocuments = documents) => createSkillReviewVersion(

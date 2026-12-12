@@ -8,7 +8,11 @@ import { OfficeVisit, OfficeVisitStatus } from './entities/office-visit.entity';
 import { createReviewToken } from './review-attempt';
 import { ProfileReviewService } from './profile-review.service';
 
-function build(scheduled = false, notifications?: { createNotification: ReturnType<typeof vi.fn> }) {
+function build(
+  scheduled = false,
+  notifications?: { createNotification: ReturnType<typeof vi.fn> },
+  onlineReviewEnabled = false,
+) {
   const profile = {
     id: 'profile-1', userId: 'tech-1', reviewAttemptId: 'attempt-1', reviewMode: null,
     reviewRevision: 0, onboardingStatus: OnboardingStatus.SUBMITTED,
@@ -29,12 +33,13 @@ function build(scheduled = false, notifications?: { createNotification: ReturnTy
     [User, userRepo], [TechnicianVerification, kycRepo], [TechnicianProfile, profileRepo], [OfficeVisit, visitRepo],
   ]);
   const transactionState = { committed: false };
-  const manager = {
-    transaction: async (callback: (m: unknown) => unknown) => {
+  const transaction = vi.fn(async (callback: (m: unknown) => unknown) => {
       const result = await callback(manager);
       transactionState.committed = true;
       return result;
-    },
+    });
+  const manager = {
+    transaction,
     getRepository: (entity: unknown) => repos.get(entity),
   };
   Object.assign(profileRepo, { manager });
@@ -42,17 +47,18 @@ function build(scheduled = false, notifications?: { createNotification: ReturnTy
   const service = new ProfileReviewService(
     profileRepo as never,
     visitRepo as never,
-    {} as never,
+    kycRepo as never,
     { getInt: vi.fn().mockResolvedValue(2) } as never,
+    { get: vi.fn().mockReturnValue(onlineReviewEnabled ? 'true' : 'false') } as never,
     audit as never,
     notifications as never,
   );
-  return { service, profile, profileRepo, audit, visitRows, transactionState };
+  return { service, profile, profileRepo, audit, visitRows, transactionState, transaction };
 }
 
 describe('ProfileReviewService.setReviewMode', () => {
   it('sets online mode with a current token and returns a fresh token and profile stage', async () => {
-    const h = build();
+    const h = build(false, undefined, true);
     const token = createReviewToken(h.profile as never, 'kyc-current');
     const result = await h.service.setReviewMode('tech-1', 'sm-1', {
       mode: 'online', expectedReviewToken: token,
@@ -64,7 +70,7 @@ describe('ProfileReviewService.setReviewMode', () => {
   });
 
   it('rejects stale review tokens without saving or auditing', async () => {
-    const h = build();
+    const h = build(false, undefined, true);
     await expect(h.service.setReviewMode('tech-1', 'sm-1', {
       mode: 'online', expectedReviewToken: 'stale',
     })).rejects.toThrow(ConflictException);
@@ -74,7 +80,7 @@ describe('ProfileReviewService.setReviewMode', () => {
 
   it('does not notify when the review-mode transaction rolls back', async () => {
     const notifications = { createNotification: vi.fn() };
-    const h = build(false, notifications);
+    const h = build(false, notifications, true);
     h.audit.logWithManagerStrict.mockRejectedValue(new Error('audit failed'));
     const token = createReviewToken(h.profile as never, 'kyc-current');
 
@@ -88,7 +94,7 @@ describe('ProfileReviewService.setReviewMode', () => {
 
   it('treats the same mode with the current token as a no-op', async () => {
     const notifications = { createNotification: vi.fn() };
-    const h = build(false, notifications);
+    const h = build(false, notifications, true);
     h.profile.reviewMode = 'online';
     const token = createReviewToken(h.profile as never, 'kyc-current');
     const result = await h.service.setReviewMode('tech-1', 'sm-1', {
@@ -108,7 +114,7 @@ describe('ProfileReviewService.setReviewMode', () => {
       mode: 'in_person', expectedReviewToken: token,
     })).rejects.toThrow(BadRequestException);
 
-    const withVisit = build(true);
+    const withVisit = build(true, undefined, true);
     const scheduledToken = createReviewToken(withVisit.profile as never, 'kyc-current');
     await expect(withVisit.service.setReviewMode('tech-1', 'sm-1', {
       mode: 'online', expectedReviewToken: scheduledToken,
@@ -116,9 +122,46 @@ describe('ProfileReviewService.setReviewMode', () => {
     expect(withVisit.profileRepo.save).not.toHaveBeenCalled();
   });
 
-  it('notifies the applicant once after a real mode change without exposing the internal reason', async () => {
+  it('keeps online selection dark with no transaction, write, audit, or notification', async () => {
     const notifications = { createNotification: vi.fn() };
     const h = build(false, notifications);
+    const token = createReviewToken(h.profile as never, 'kyc-current');
+
+    await expect(h.service.setReviewMode('tech-1', 'sm-1', {
+      mode: 'online', expectedReviewToken: token,
+    })).rejects.toThrow(ConflictException);
+
+    expect(h.profileRepo.save).not.toHaveBeenCalled();
+    expect(h.audit.logWithManagerStrict).not.toHaveBeenCalled();
+    expect(notifications.createNotification).not.toHaveBeenCalled();
+    expect(h.transaction).not.toHaveBeenCalled();
+  });
+
+  it('reports online review disabled in staff detail by default', async () => {
+    const h = build();
+    await expect(h.service.get('tech-1')).resolves.toMatchObject({ onlineReviewEnabled: false });
+  });
+
+  it('reports online review enabled in staff detail when explicitly configured', async () => {
+    const h = build(false, undefined, true);
+    await expect(h.service.get('tech-1')).resolves.toMatchObject({ onlineReviewEnabled: true });
+  });
+
+  it('blocks an already-online approval while dark without writing', async () => {
+    const h = build();
+    h.profile.reviewMode = 'online';
+    await expect(h.service.approve('tech-1', 'sm-1', {
+      skills: [{ skillId: 'skill-1', level: 'ADVANCED', approved: true }],
+    })).rejects.toThrow(ConflictException);
+
+    expect(h.profileRepo.save).not.toHaveBeenCalled();
+    expect(h.audit.logWithManagerStrict).not.toHaveBeenCalled();
+    expect(h.transactionState.committed).toBe(false);
+  });
+
+  it('notifies the applicant once after a real mode change without exposing the internal reason', async () => {
+    const notifications = { createNotification: vi.fn() };
+    const h = build(false, notifications, true);
     const token = createReviewToken(h.profile as never, 'kyc-current');
     const reason = 'Bản giấy cần được đối chiếu trực tiếp.';
 

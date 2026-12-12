@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { ConfigService } from '@nestjs/config';
 import { In, IsNull, Not, Repository } from 'typeorm';
 import { OnboardingStatus, SkillEvidenceReviewStatus, VerificationStatus } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
@@ -62,9 +63,14 @@ export class ProfileReviewService {
     @InjectRepository(OfficeVisit) private readonly visits: Repository<OfficeVisit>,
     @InjectRepository(TechnicianVerification) private readonly verifications: Repository<TechnicianVerification>,
     private readonly config: BusinessConfigService,
+    private readonly env: ConfigService,
     private readonly audit: AuditLogService,
     @Optional() private readonly notifications?: NotificationsService,
   ) {}
+
+  private onlineReviewEnabled(): boolean {
+    return this.env.get<string>('TECHNICIAN_ONLINE_REVIEW_ENABLED', 'false') === 'true';
+  }
 
   private async stageOf(profile: TechnicianProfile, visits: OfficeVisit[], latestKyc: TechnicianVerification | null): Promise<ReviewStage | null> {
     const maxMissed = await this.config.getInt('office.max_missed_visits', 2);
@@ -216,6 +222,7 @@ export class ProfileReviewService {
       technicianId,
       stage: await this.stageOf(profile, visits, kyc ?? null),
       reviewMode: profile.reviewMode ?? null,
+      onlineReviewEnabled: this.onlineReviewEnabled(),
       reviewToken: createReviewToken(profile, kyc?.id ?? null),
       experienceExceedsAge: Number.isFinite(age) && profile.yearsExperience > age,
       missingRequirements,
@@ -266,6 +273,9 @@ export class ProfileReviewService {
   }
 
   async setReviewMode(technicianId: string, reviewerId: string, dto: SetProfileReviewModeDto) {
+    if (dto.mode === 'online' && !this.onlineReviewEnabled()) {
+      throw new ConflictException('Duyệt trực tuyến hiện chưa được mở.');
+    }
     const reason = dto.reason?.trim() ?? '';
     if (dto.mode === 'in_person' && reason.length < MIN_REASON) {
       throw new BadRequestException('Cần ghi lý do nội bộ (ít nhất 5 ký tự) khi yêu cầu gặp trực tiếp.');
@@ -355,6 +365,9 @@ export class ProfileReviewService {
       const kyc = await lockLatestKyc(manager, technicianId);
       const profile = await lockTechnicianProfile(manager, technicianId);
       if (!profile) throw new NotFoundException('Technician profile not found');
+      if (profile.reviewMode === 'online' && !this.onlineReviewEnabled()) {
+        throw new ConflictException('Duyệt trực tuyến hiện chưa được mở. Hãy chuyển hồ sơ sang gặp trực tiếp trước khi duyệt.');
+      }
       assertReviewToken(profile, kyc?.id ?? null, dto.expectedReviewToken);
       if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED) throw new ConflictException('Hồ sơ không còn ở trạng thái chờ duyệt.');
       if (profile.verificationStatus === VerificationStatus.VERIFIED) throw new ConflictException('Hồ sơ đã được duyệt.');
