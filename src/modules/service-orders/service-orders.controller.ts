@@ -2,7 +2,7 @@
 import { ReviewCancellationDto } from './dto/review-cancellation.dto';
 import { RepairFailedDto } from './dto/repair-failed.dto';
 import { DelayDecisionDto, DelayNoticeDto, DelayReportDto } from './dto/delay-notice.dto';
-import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
+import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
 import { PageSizeQueryDto } from '../../shared/dto/page-size-query.dto';
 import {
   Controller,
@@ -94,13 +94,34 @@ export class ServiceOrdersController {
   @RequirePermission('order:read_related')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'List all service orders (SM / Admin board)' })
-  async findAll(@Query() query: OrderBoardQueryDto) {
+  async findAll(@Query() query: OrderListQueryDto) {
     const result = await this.serviceOrdersService.findAll({
       page: query.page,
       limit: query.pageSize,
       status: query.status,
       statuses: query.statuses,
       search: query.search,
+    });
+    return { data: result.data, meta: { total: result.total } };
+  }
+
+  @Get('service-orders/board')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List service orders for the SM / Admin board (read-only, filtered)' })
+  async findBoard(@Query() query: OrderBoardQueryDto) {
+    const result = await this.serviceOrdersService.findBoard({
+      page: query.page,
+      limit: query.pageSize,
+      status: query.status,
+      statuses: query.statuses,
+      search: query.search,
+      serviceId: query.serviceId,
+      dateField: query.dateField,
+      dateFrom: query.dateFrom,
+      dateTo: query.dateTo,
     });
     return { data: result.data, meta: { total: result.total } };
   }
