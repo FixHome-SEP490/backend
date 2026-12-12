@@ -45,6 +45,7 @@ import { VouchersModule } from './modules/vouchers/vouchers.module';
 import { VisitGroupsModule } from './modules/visit-groups/visit-groups.module';
 import { BookingDraftsModule } from './modules/booking-drafts/booking-drafts.module';
 import { SecurityModule } from './modules/security/security.module';
+import { ServiceManagerMatchingModule } from './modules/service-manager-matching/service-manager-matching.module';
 
 @Module({
   imports: [
@@ -99,6 +100,7 @@ import { SecurityModule } from './modules/security/security.module';
     SmsModule,
     GeoModule,
     SecurityModule,
+    ServiceManagerMatchingModule,
   ],
 })
 export class AppModule {}

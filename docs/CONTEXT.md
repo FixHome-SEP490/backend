@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-12 16:11 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: fixhome-sm-r3-directory-be
+> Cập nhật lần cuối: 2026-12-12 16:30 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r4-matching-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -94,6 +94,7 @@ Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức c
 
 ## 3. Trạng thái hiện tại
 
+- R4-41 BE bổ sung API chỉ đọc `/api/v1/service-manager/matching` cho hàng đợi, chi tiết và candidate diagnostics; yêu cầu `booking:read_all` được xác minh trước và sau truy vấn. Hàng đợi gom mỗi `VisitGroup` thành một đơn vị theo lead có sequence nhỏ nhất, đếm trước phân trang, và chỉ tìm theo tên có cấu trúc hoặc mã/UUID. Response bỏ ghi chú, địa chỉ, GPS, mô tả tự do và nhãn thiết bị do khách nhập. Candidate diagnostics dùng `BookingsService.getCandidatesWithDiagnostics` trên lead với `asVisit`; số liệu không có từ method hiện tại trả `null`. Web/Mobile parity và môi trường dữ liệu dùng chung CHƯA KIỂM CHỨNG.
 - R3 thêm danh bạ vận hành chỉ đọc cho SM và Admin có `user:read_all`. Kết quả che số điện thoại và email, bỏ CCCD, địa chỉ đầy đủ, GPS, ví và số tiền. Quyền đọc thực tế được kiểm tra trước truy vấn và trước khi trả phản hồi. Các mục liên kết dùng giao của quyền tại hai thời điểm.
 Upload chứng từ KYC của quản lý dịch vụ dừng đọc ngay khi vượt giới hạn và hủy `Busboy` sau khi callback phân tích kết thúc. Khi phải bỏ phần body chưa đọc do quá giới hạn hoặc lỗi khởi tạo parser, backend gửi `Connection: close` trước khi đóng kết nối. Giới hạn là 10 MiB mỗi tệp và 11 MiB mỗi body. Request sai loại nội dung vẫn nhận 415 sau xác thực.
 
@@ -570,6 +571,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+
+- 2026-12-12 16:30 (UTC+7) | Codex | fixhome-sm-r4-matching-be | Ghi hợp đồng API matching chỉ đọc và giới hạn dữ liệu candidate chưa được method hiện tại cung cấp.
 - 2026-12-12 16:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r3-directory-be | Thêm danh bạ vận hành R3 chỉ đọc, quyền theo mục và lịch theo lượt xét duyệt.
 
 - 2026-12-12 11:26 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Sửa vòng đời parser khi upload chứng từ KYC quá giới hạn và báo `Connection: close` khi phải bỏ body chưa đọc.
@@ -610,5 +613,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-27 01:41 (UTC+7) | Hgnv11 | dev | GET /visit-groups/:id/checkout: thiết bị state interrupted hoặc failed đã đặt lại (có InterruptionRebookSource hoặc RepairFailureRebookSource) trả thêm rebooked: true và rebookedTo {bookingId, visitGroupId} để client ẩn nút đặt lại (bản nháp đã dùng sẽ 403) và dẫn tới lịch mới; CHƯA deploy
 - 2026-11-26 20:04 (UTC+7) | Hgnv11 | feat/sms-friendly-name | SMS OTP gửi kèm CustomFriendlyName=FixHome để tin hiện tên FixHome thay vì tên service mẫu của Twilio trial; CHƯA KIỂM CHỨNG với Twilio thật, nếu trial bỏ qua tham số thì phải nâng cấp tài khoản để đổi tên service
 - 2026-11-26 19:48 (UTC+7) | Hgnv11 | dev | approve kỹ năng từng phiếu không bắt tệp chứng chỉ FixHome cấp nữa (body rỗng được, nếu gửi thì đủ bốn trường); web đổi hộp thoại duyệt thành xác nhận
-- 2026-11-26 18:20 (UTC+7) | Hgnv11 | feat/warranty-same-technician | PO 26/11: bảo hành do chính thợ làm đơn xử lý, UI không còn giao lại hay từ chối; khách đồng ý hoặc khiếu nại bảo hành thì SM nhận thông báo WARRANTY_CUSTOMER_RESPONSE_NEEDED; job quét tự đóng claim khách đã đồng ý nhưng SM chưa đóng sau warranty.customer_response_hours; close chỉ cho kết cục rejected khi kết luận là not_covered; không đổi migration; backend giữ nguyên assign/decline
-
