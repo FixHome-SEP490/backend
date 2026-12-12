@@ -33,6 +33,13 @@ const SUPABASE_STORAGE_API_PREFIX = '/storage/v1';
 const SUPABASE_OBJECT_SIGN_PREFIX = '/object/sign/';
 const SUPABASE_OBJECT_UPLOAD_SIGN_PREFIX = '/object/upload/sign/';
 const SUPABASE_OBJECT_INFO_PREFIX = '/object/info/';
+const MAX_STAFF_SUPPLEMENT_BYTES = 10 * 1024 * 1024;
+const STAFF_SUPPLEMENT_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'application/pdf': 'pdf',
+};
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const KYC_UPLOAD_MIME_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -288,6 +295,89 @@ export class KycStorageService {
       return Buffer.from(response.data);
     } catch {
       throw new ServiceUnavailableException('Private KYC storage could not be read');
+    }
+  }
+
+  /** Uploads one server-validated staff document to an immutable private key. */
+  async uploadStaffSupplement(
+    ownerId: string,
+    bytes: Buffer,
+    mimeType: string,
+  ): Promise<{ storageObjectPath: string; extension: string }> {
+    const extension = STAFF_SUPPLEMENT_EXTENSIONS[mimeType];
+    if (!UUID_PATTERN.test(ownerId) || !extension || !Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_STAFF_SUPPLEMENT_BYTES) {
+      throw new BadRequestException('Invalid supplemental document');
+    }
+    const storageObjectPath = `kyc-staff/${ownerId.toLowerCase()}/${randomUUID()}.${extension}`;
+    this.validateStaffSupplementPath(storageObjectPath, ownerId);
+    const baseUrl = this.config.get<string>('SUPABASE_URL')?.trim();
+    const serviceRoleKey = this.config.get<string>('SUPABASE_SERVICE_ROLE_KEY')?.trim();
+    if (!baseUrl || !serviceRoleKey) {
+      throw new ServiceUnavailableException('Private KYC storage is not configured');
+    }
+    let providerOrigin: string;
+    try {
+      const providerUrl = new URL(baseUrl);
+      if (!['http:', 'https:'].includes(providerUrl.protocol) || providerUrl.username || providerUrl.password) {
+        throw new Error('Invalid private storage origin');
+      }
+      providerOrigin = providerUrl.origin;
+    } catch {
+      throw new ServiceUnavailableException('Private KYC storage is not configured');
+    }
+    const encodedPath = storageObjectPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+    const endpoint = `${providerOrigin}${SUPABASE_STORAGE_API_PREFIX}/object/${encodeURIComponent(this.getBucket())}/${encodedPath}`;
+    try {
+      await axios.post(endpoint, bytes, {
+        timeout: 15000,
+        maxBodyLength: MAX_STAFF_SUPPLEMENT_BYTES,
+        maxRedirects: 0,
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': mimeType,
+          'x-upsert': 'false',
+        },
+      });
+    } catch {
+      // A timeout can leave an unreferenced object. The 24h sweep owns cleanup.
+      throw new ServiceUnavailableException('Private KYC storage could not save the document');
+    }
+    return { storageObjectPath, extension };
+  }
+
+  /** Reads a staff object only after the service has authorized the exact row and owner. */
+  async downloadStaffSupplement(storageObjectPath: string, ownerId: string): Promise<Buffer> {
+    this.validateStaffSupplementPath(storageObjectPath, ownerId);
+    const baseUrl = this.config.get<string>('SUPABASE_URL')?.trim();
+    const serviceRoleKey = this.config.get<string>('SUPABASE_SERVICE_ROLE_KEY')?.trim();
+    if (!baseUrl || !serviceRoleKey) {
+      throw new ServiceUnavailableException('Private KYC storage is not configured');
+    }
+    const encodedPath = storageObjectPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+    try {
+      const response = await axios.get<ArrayBuffer>(
+        `${new URL(baseUrl).origin}${SUPABASE_STORAGE_API_PREFIX}/object/${encodeURIComponent(this.getBucket())}/${encodedPath}`,
+        {
+          responseType: 'arraybuffer',
+          timeout: 10000,
+          maxContentLength: MAX_STAFF_SUPPLEMENT_BYTES,
+          maxRedirects: 0,
+          headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` },
+        },
+      );
+      const bytes = Buffer.from(response.data);
+      if (bytes.length === 0 || bytes.length > MAX_STAFF_SUPPLEMENT_BYTES) throw new Error('Invalid private document');
+      return bytes;
+    } catch {
+      throw new ServiceUnavailableException('Private KYC storage could not be read');
+    }
+  }
+
+  validateStaffSupplementPath(storageObjectPath: string, ownerId: string): void {
+    const pattern = new RegExp(`^kyc-staff/${ownerId.toLowerCase()}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(jpg|png|pdf)$`, 'i');
+    if (!UUID_PATTERN.test(ownerId) || typeof storageObjectPath !== 'string' || !pattern.test(storageObjectPath)) {
+      throw new BadRequestException('Invalid staff KYC object path');
     }
   }
 

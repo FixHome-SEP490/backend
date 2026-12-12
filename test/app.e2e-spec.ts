@@ -189,6 +189,32 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     expect(await db.runMigrations()).toHaveLength(db.migrations.length);
+    expect(db.migrations.some(migration => migration.name === 'KycStaffSupplementDocuments1796200000001')).toBe(true);
+    expect(await db.query(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = 'verification_documents'
+         AND column_name = 'is_staff_supplement'`,
+      [schema],
+    )).toEqual([{ column_name: 'is_staff_supplement' }]);
+    expect(db.migrations.some(migration => migration.name === 'TechnicianProfileReviewMode1796200000002')).toBe(true);
+    expect(await db.query(
+      `SELECT table_name, column_name FROM information_schema.columns
+       WHERE table_schema = $1 AND (
+         (table_name = 'technician_profiles' AND column_name IN ('review_attempt_id', 'review_mode', 'review_revision')) OR
+         (table_name = 'technician_office_visits' AND column_name = 'review_attempt_id')
+       ) ORDER BY table_name, column_name`,
+      [schema],
+    )).toEqual([
+      { table_name: 'technician_office_visits', column_name: 'review_attempt_id' },
+      { table_name: 'technician_profiles', column_name: 'review_attempt_id' },
+      { table_name: 'technician_profiles', column_name: 'review_mode' },
+      { table_name: 'technician_profiles', column_name: 'review_revision' },
+    ]);
+    expect(await db.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'technician_office_visits'
+       AND indexname = 'idx_office_visits_review_attempt'`,
+      [schema],
+    )).toEqual([{ indexname: 'idx_office_visits_review_attempt' }]);
     await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // HTTP uses current entities, including 0015's invoice provenance column.
     // Only historical rollback/adoption tests use a separate pre-cutover DB.
@@ -198,10 +224,13 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
       extra: { options: '-c search_path=public' } }).initialize();
     await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
+    // The new migration is exercised in the main private schema above. Keep it
+    // out of this historical public replay database so its rollback baseline stays fixed.
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(m =>
       db.migrations.some(current => current.name === m.name) &&
       !['W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
-        'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000'].includes(m.name)));
+        'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
+        'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002'].includes(m.name)));
     expect(await replayDb.runMigrations()).toHaveLength(replayDb.migrations.length);
     expect(await replayDb.query("SELECT convalidated FROM pg_constraint WHERE conrelid='invoices'::regclass AND conname='ck_invoice_shipping_cutover_closed'"))
       .toEqual([{ convalidated: true }]);

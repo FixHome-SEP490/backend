@@ -40,6 +40,7 @@ import {
   toTechnicianVerificationResponse,
   toTechnicianVerificationResponseList,
 } from './technician-verifications.mapper';
+import { lockActiveReviewer, lockLatestKyc, lockTechnicianProfile } from '../technician-office-visits/review-attempt';
 
 @Injectable()
 export class TechnicianVerificationsService {
@@ -104,7 +105,7 @@ export class TechnicianVerificationsService {
         .getRepository(User)
         .findOne({
           where: { id: technicianId },
-          lock: { mode: 'pessimistic_write' },
+          lock: { mode: 'for_no_key_update' },
         });
       if (
         !technician ||
@@ -305,7 +306,8 @@ export class TechnicianVerificationsService {
     status: VerificationStatus,
     rejectionReason: string | null,
   ): Promise<TechnicianVerification> {
-    return this.verificationRepository.manager.transaction(async (manager) => {
+    const outcome = await this.verificationRepository.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, reviewerId, [Role.ADMIN, Role.SERVICE_MANAGER]);
       const verifications = manager.getRepository(TechnicianVerification);
       const verification = await verifications.findOne({ where: { id } });
       if (!verification)
@@ -314,20 +316,31 @@ export class TechnicianVerificationsService {
         .getRepository(User)
         .findOne({
           where: { id: verification.technicianId },
-          lock: { mode: 'pessimistic_write' },
+          lock: { mode: 'for_no_key_update' },
         });
       if (
         !technician ||
+        technician.role !== Role.TECHNICIAN ||
         technician.status !== AccountStatus.ACTIVE ||
         !technician.isActive
       )
         throw new ForbiddenException('Technician account is inactive');
+      const latestKyc = await lockLatestKyc(manager, verification.technicianId);
+      if (latestKyc?.id !== id) {
+        throw new ConflictException('Only the latest identity review can be processed.');
+      }
+      const profile = await lockTechnicianProfile(manager, verification.technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      if (latestKyc.status !== VerificationStatus.PENDING) {
+        throw new ConflictException('Verification request is already processed');
+      }
+      const reviewedAt = new Date();
       const result = await verifications.update(
         { id, status: VerificationStatus.PENDING },
         {
           status,
           reviewedById: reviewerId,
-          reviewedAt: new Date(),
+          reviewedAt,
           rejectionReason,
           // Frozen at approval: the profile name can be edited later, the
           // identity that was checked against the ID card cannot.
@@ -343,26 +356,17 @@ export class TechnicianVerificationsService {
 
       // Confirming identity only invites the technician to the office (PO 09/11/2026). The technician becomes
       // APPROVED, gets a wallet and can take jobs only after the profile review that follows the visit.
-      const profileUpdate: Partial<TechnicianProfile> =
-        status === VerificationStatus.VERIFIED
-          ? { identityVerifiedAt: new Date(), verificationStatus: VerificationStatus.PENDING }
-          : { verificationStatus: status };
+      profile.verificationStatus = status === VerificationStatus.VERIFIED ? VerificationStatus.PENDING : status;
+      if (status === VerificationStatus.VERIFIED) profile.identityVerifiedAt = reviewedAt;
       if (status === VerificationStatus.REJECTED) {
-        profileUpdate.onboardingStatus = OnboardingStatus.REJECTED;
+        profile.onboardingStatus = OnboardingStatus.REJECTED;
       }
-
-      const profileResult = await manager
-        .getRepository(TechnicianProfile)
-        .update(
-          { userId: verification.technicianId },
-          profileUpdate,
-        );
-      if (profileResult.affected !== 1)
-        throw new NotFoundException('Technician profile not found');
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
 
       await this.auditLogService.logWithManagerStrict(manager, {
         actorUserId: reviewerId,
-        actorRole: Role.SERVICE_MANAGER,
+        actorRole: reviewer.role,
         action:
           status === VerificationStatus.VERIFIED
             ? 'KYC_VERIFICATION_APPROVED'
@@ -372,34 +376,11 @@ export class TechnicianVerificationsService {
         before: { status: verification.status },
         after: {
           status,
-          profileVerificationStatus: profileUpdate.verificationStatus,
+          profileVerificationStatus: profile.verificationStatus,
           reviewedById: reviewerId,
           rejectionReason,
         },
       });
-
-      if (this.notificationsService) {
-        if (status === VerificationStatus.VERIFIED) {
-          void this.notificationsService.createNotification({
-            userId: verification.technicianId,
-            title: 'Danh tính đã được xác nhận - Đặt lịch lên trụ sở',
-            message:
-              'Danh tính của bạn đã được xác nhận. Vui lòng chọn trụ sở và giờ hẹn để gặp trực tiếp, mang theo bản công chứng bằng cấp để FixHome kiểm tra và duyệt hồ sơ.',
-            type: 'KYC_IDENTITY_APPROVED',
-            referenceType: 'technician_verification',
-            referenceId: id,
-          });
-        } else if (status === VerificationStatus.REJECTED) {
-          void this.notificationsService.createNotification({
-            userId: verification.technicianId,
-            title: 'Hồ sơ xác thực KYC cần bổ sung',
-            message: `Hồ sơ xác thực của bạn chưa đạt yêu cầu. Lý do: ${rejectionReason || 'Vui lòng kiểm tra lại thông tin và giấy tờ'}.`,
-            type: 'KYC_REJECTED',
-            referenceType: 'technician_verification',
-            referenceId: id,
-          });
-        }
-      }
 
       const updated = await verifications.findOne({
         where: { id },
@@ -407,8 +388,43 @@ export class TechnicianVerificationsService {
       });
       if (!updated)
         throw new NotFoundException('Verification request not found');
-      return updated;
+      return { updated, technicianId: verification.technicianId, reviewMode: profile.reviewMode ?? null };
     });
+    if (this.notificationsService) {
+      if (status === VerificationStatus.VERIFIED) {
+        const copy = outcome.reviewMode === 'online'
+          ? {
+              title: 'Danh tính đã được xác nhận',
+              message: 'Danh tính đã được xác nhận. FixHome đang xét duyệt hồ sơ và sẽ thông báo kết quả.',
+            }
+          : outcome.reviewMode === 'in_person'
+            ? {
+                title: 'Danh tính đã được xác nhận - Đặt lịch lên trụ sở',
+                message: 'Danh tính của bạn đã được xác nhận. Vui lòng chọn trụ sở và giờ hẹn để gặp trực tiếp, mang theo bản công chứng bằng cấp để FixHome kiểm tra và duyệt hồ sơ.',
+              }
+            : {
+                title: 'Danh tính đã được xác nhận',
+                message: 'Danh tính của bạn đã được xác nhận. FixHome sẽ thông báo bước tiếp theo.',
+              };
+        void this.notificationsService.createNotification({
+          userId: outcome.technicianId,
+          ...copy,
+          type: 'KYC_IDENTITY_APPROVED',
+          referenceType: 'technician_verification',
+          referenceId: id,
+        });
+      } else if (status === VerificationStatus.REJECTED) {
+        void this.notificationsService.createNotification({
+          userId: outcome.technicianId,
+          title: 'Hồ sơ xác thực KYC cần bổ sung',
+          message: `Hồ sơ xác thực của bạn chưa đạt yêu cầu. Lý do: ${rejectionReason || 'Vui lòng kiểm tra lại thông tin và giấy tờ'}.`,
+          type: 'KYC_REJECTED',
+          referenceType: 'technician_verification',
+          referenceId: id,
+        });
+      }
+    }
+    return outcome.updated;
   }
 
   async getSignedDocumentAccess(
@@ -421,6 +437,9 @@ export class TechnicianVerificationsService {
       relations: ['verification'],
     });
     if (!document || !document.verification) {
+      throw new NotFoundException('Verification document not found');
+    }
+    if (document.isStaffSupplement === true) {
       throw new NotFoundException('Verification document not found');
     }
     if (

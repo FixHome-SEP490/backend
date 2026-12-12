@@ -20,6 +20,7 @@ import { Notification } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
+import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
 import { User } from '../users/entities/user.entity';
 import {
   BookOfficeVisitDto,
@@ -31,6 +32,14 @@ import {
 import { OfficeVisit, OfficeVisitStatus } from './entities/office-visit.entity';
 import { VisitOffice } from './entities/visit-office.entity';
 import { computeSlots, isBookableSlot, rankOfficesByDistance } from './office-visit-rules';
+import {
+  currentAttemptVisits,
+  lockActiveReviewer,
+  lockActiveTechnician,
+  lockLatestKyc,
+  lockReviewVisits,
+  lockTechnicianProfile,
+} from './review-attempt';
 
 const minutes = (time: string | null | undefined): number | null => {
   if (!time) return null;
@@ -114,22 +123,28 @@ export class OfficeVisitsService implements OnModuleInit, OnModuleDestroy {
     return profile;
   }
 
-  private async missedCount(technicianId: string): Promise<number> {
-    return this.visits.count({ where: { technicianId, status: OfficeVisitStatus.MISSED } });
-  }
-
   /** Lịch hiện tại, trụ sở sắp theo khoảng cách (gần nhất được gợi ý) và các lượt còn trống của từng trụ sở. */
   async getMine(userId: string) {
     const profile = await this.profileOrFail(userId);
     const cfg = await this.settings();
-    const [current, missed, activeOffices] = await Promise.all([
-      this.visits.findOne({ where: { technicianId: userId, status: OfficeVisitStatus.SCHEDULED }, relations: ['office'] }),
-      this.missedCount(userId),
+    const [allReviews, kyc, activeOffices] = await Promise.all([
+      this.visits.find({ where: { technicianId: userId, status: In([OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, OfficeVisitStatus.MISSED]) } }),
+      this.visits.manager.getRepository(TechnicianVerification).findOne({
+        where: { technicianId: userId },
+        order: { submittedAt: 'DESC', createdAt: 'DESC', id: 'DESC' },
+      }),
       this.offices.find({ where: { isActive: true } }),
     ]);
-    const attended = await this.visits.exists({ where: { technicianId: userId, status: OfficeVisitStatus.ATTENDED } });
+    const ownVisits = currentAttemptVisits(profile, allReviews);
+    const missed = allReviews.filter((visit) => visit.status === OfficeVisitStatus.MISSED).length;
+    const currentRow = ownVisits.find((visit) => visit.status === OfficeVisitStatus.SCHEDULED) ?? null;
+    const current = currentRow ? await this.visits.findOne({ where: { id: currentRow.id }, relations: ['office'] }) : null;
+    const attended = ownVisits.some((visit) => visit.status === OfficeVisitStatus.ATTENDED);
+    const earlierScheduled = allReviews.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED && !ownVisits.includes(visit));
     const blocked = missed >= cfg.maxMissed;
-    const canBook = !!profile.identityVerifiedAt && !blocked && !attended && profile.verificationStatus !== VerificationStatus.VERIFIED;
+    const canBook = !!profile.identityVerifiedAt && kyc?.status === VerificationStatus.VERIFIED &&
+      (profile.reviewAttemptId == null && profile.reviewMode == null || profile.onboardingStatus === OnboardingStatus.SUBMITTED) &&
+      profile.reviewMode !== 'online' && !blocked && !attended && !earlierScheduled && profile.verificationStatus !== VerificationStatus.VERIFIED;
 
     const now = new Date();
     const upcoming = await this.visits.find({ where: { officeId: In(activeOffices.map((o) => o.id)), status: OfficeVisitStatus.SCHEDULED } });
@@ -180,31 +195,49 @@ export class OfficeVisitsService implements OnModuleInit, OnModuleDestroy {
     const cfg = await this.settings();
     const at = new Date(dto.scheduledAt);
     const result = await this.visits.manager.transaction(async (manager) => {
-      const profile = await manager.getRepository(TechnicianProfile).findOne({ where: { userId }, lock: { mode: 'pessimistic_write' } });
+      await lockActiveTechnician(manager, userId);
+      const kyc = await lockLatestKyc(manager, userId);
+      const profile = await lockTechnicianProfile(manager, userId);
       if (!profile) throw new NotFoundException('Technician profile not found');
-      if (!profile.identityVerifiedAt) throw new ForbiddenException('Danh tính chưa được xác nhận nên chưa đặt lịch được.');
+      if (!profile.identityVerifiedAt || kyc?.status !== VerificationStatus.VERIFIED) throw new ForbiddenException('Danh tính chưa được xác nhận nên chưa đặt lịch được.');
       if (profile.verificationStatus === VerificationStatus.VERIFIED || profile.onboardingStatus === OnboardingStatus.APPROVED) {
         throw new BadRequestException('Hồ sơ đã được duyệt.');
       }
+      if ((profile.reviewAttemptId != null || profile.reviewMode != null) && profile.onboardingStatus !== OnboardingStatus.SUBMITTED) {
+        throw new ConflictException('Hồ sơ phải ở trạng thái chờ duyệt trước khi đặt lịch cho lượt xét duyệt hiện tại.');
+      }
+      if (profile.reviewMode === 'online') throw new ForbiddenException('Hồ sơ đang được xét duyệt trực tuyến.');
+      // Khóa trụ sở để hai thợ không cùng chiếm lượt cuối.
+      const office = await manager.getRepository(VisitOffice).findOne({ where: { id: dto.officeId, isActive: true }, lock: { mode: 'pessimistic_write' } });
+      if (!office) throw new NotFoundException('Không tìm thấy trụ sở');
       const visits = manager.getRepository(OfficeVisit);
-      if (await visits.exists({ where: { technicianId: userId, status: OfficeVisitStatus.ATTENDED } })) {
+      const lockedVisits = await lockReviewVisits(manager, userId);
+      const ownVisits = currentAttemptVisits(profile, lockedVisits);
+      if (lockedVisits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED && !ownVisits.includes(visit))) {
+        throw new ConflictException('Có lịch hẹn thuộc lượt xét duyệt trước chưa xử lý. Vui lòng liên hệ quản lý dịch vụ.');
+      }
+      if (ownVisits.some((visit) => visit.status === OfficeVisitStatus.ATTENDED)) {
         throw new BadRequestException('Bạn đã gặp trực tiếp, hồ sơ đang chờ duyệt.');
       }
-      const missed = await visits.count({ where: { technicianId: userId, status: OfficeVisitStatus.MISSED } });
+      const missed = lockedVisits.filter((visit) => visit.status === OfficeVisitStatus.MISSED).length;
       if (missed >= cfg.maxMissed) {
         throw new ForbiddenException(
           `Bạn đã vắng ${missed} lần.${cfg.supportPhone ? ` Vui lòng liên hệ quản lý dịch vụ qua số ${cfg.supportPhone} để được hỗ trợ.` : ' Vui lòng liên hệ quản lý dịch vụ để được hỗ trợ.'}`,
         );
       }
-      // Khóa trụ sở để hai thợ không cùng chiếm lượt cuối.
-      const office = await manager.getRepository(VisitOffice).findOne({ where: { id: dto.officeId, isActive: true }, lock: { mode: 'pessimistic_write' } });
-      if (!office) throw new NotFoundException('Không tìm thấy trụ sở');
-      await visits.update({ technicianId: userId, status: OfficeVisitStatus.SCHEDULED }, { status: OfficeVisitStatus.CANCELLED });
+      const scheduled = ownVisits.filter((visit) => visit.status === OfficeVisitStatus.SCHEDULED);
+      if (scheduled.length > 1) throw new ConflictException('Có nhiều lịch hẹn đang chờ xử lý. Vui lòng liên hệ quản lý dịch vụ.');
+      for (const prior of scheduled) {
+        const cancelled = await visits.update({ id: prior.id, status: OfficeVisitStatus.SCHEDULED }, { status: OfficeVisitStatus.CANCELLED });
+        if (cancelled.affected !== 1) throw new ConflictException('Lịch hẹn đã thay đổi. Vui lòng tải lại.');
+      }
       const booked = (await visits.find({ where: { officeId: office.id, status: OfficeVisitStatus.SCHEDULED } })).map((v) => v.scheduledAt);
       if (!isBookableSlot(office, at, { now: new Date(), daysAhead: cfg.daysAhead, minNoticeHours: cfg.minNoticeHours, booked })) {
         throw new BadRequestException('Giờ hẹn không hợp lệ hoặc đã hết chỗ. Vui lòng chọn giờ khác.');
       }
-      const saved = await visits.save(visits.create({ technicianId: userId, officeId: office.id, scheduledAt: at, status: OfficeVisitStatus.SCHEDULED }));
+      const saved = await visits.save(visits.create({ technicianId: userId, reviewAttemptId: profile.reviewAttemptId ?? null, officeId: office.id, scheduledAt: at, status: OfficeVisitStatus.SCHEDULED }));
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
       return { ...saved, office };
     });
     void this.notifyManagersOfBooking(userId, result as OfficeVisit).catch((error: unknown) =>
@@ -280,37 +313,86 @@ export class OfficeVisitsService implements OnModuleInit, OnModuleDestroy {
     return visit;
   }
 
-  async markAttended(id: string, adminId: string, dto: MarkOfficeVisitDto = {}, actorRole: Role = Role.ADMIN) {
-    const visit = await this.scheduledVisitOrFail(id);
-    await this.visits.update(id, { status: OfficeVisitStatus.ATTENDED, attendedAt: new Date(), attendedById: adminId, note: dto.note ?? null });
-    await this.audit.log({
-      actorUserId: adminId, actorRole, action: 'OFFICE_VISIT_ATTENDED', resourceType: 'technician_office_visit', resourceId: id,
-      before: { status: visit.status }, after: { status: OfficeVisitStatus.ATTENDED },
+  async markAttended(id: string, adminId: string, dto: MarkOfficeVisitDto = {}, _actorRole: Role = Role.ADMIN) {
+    const identifiedVisit = await this.scheduledVisitOrFail(id);
+    const result = await this.visits.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, adminId, [Role.SERVICE_MANAGER]);
+      const technician = await manager.getRepository(User).findOne({
+        where: { id: identifiedVisit.technicianId },
+        lock: { mode: 'for_no_key_update' },
+      });
+      if (!technician || technician.role !== Role.TECHNICIAN) throw new NotFoundException('Technician not found');
+      await lockLatestKyc(manager, identifiedVisit.technicianId);
+      const profile = await lockTechnicianProfile(manager, identifiedVisit.technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      const visits = await lockReviewVisits(manager, identifiedVisit.technicianId);
+      const visit = currentAttemptVisits(profile, visits).find((row) => row.id === id && row.status === OfficeVisitStatus.SCHEDULED);
+      if (!visit) throw new ConflictException('Lịch hẹn không thuộc lượt xét duyệt hiện tại hoặc đã được xử lý.');
+      const now = new Date();
+      const update = await manager.getRepository(OfficeVisit).update(
+        { id, status: OfficeVisitStatus.SCHEDULED },
+        { status: OfficeVisitStatus.ATTENDED, attendedAt: now, attendedById: adminId, note: dto.note ?? null },
+      );
+      if (update.affected !== 1) throw new ConflictException('Lịch hẹn đã thay đổi. Vui lòng tải lại.');
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: adminId, actorRole: reviewer.role, action: 'OFFICE_VISIT_ATTENDED', resourceType: 'technician_office_visit', resourceId: id,
+        before: { status: visit.status, reviewAttemptId: visit.reviewAttemptId ?? null },
+        after: { status: OfficeVisitStatus.ATTENDED, reviewAttemptId: visit.reviewAttemptId ?? null },
+      });
+      return { id, technicianId: identifiedVisit.technicianId, status: OfficeVisitStatus.ATTENDED };
     });
     void this.notifications?.createNotification({
-      userId: visit.technicianId,
+      userId: result.technicianId,
       title: 'Đã ghi nhận buổi gặp trực tiếp',
       message: 'FixHome đã ghi nhận buổi gặp. Hồ sơ của bạn đang được duyệt, bạn sẽ nhận thông báo khi có kết quả.',
       type: 'OFFICE_VISIT_ATTENDED',
       referenceType: 'technician_office_visit',
       referenceId: id,
     });
-    return { id, status: OfficeVisitStatus.ATTENDED };
+    return { id, status: result.status };
   }
 
   /** Vắng: lần đầu cho đặt lại, đủ `office.max_missed_visits` lần thì khóa đặt lịch và báo số hỗ trợ. */
   async markMissed(id: string, adminId: string | null, dto: MarkOfficeVisitDto = {}, actorRole: Role | null = Role.ADMIN) {
-    const visit = await this.scheduledVisitOrFail(id);
-    await this.visits.update(id, { status: OfficeVisitStatus.MISSED, note: dto.note ?? null });
+    const identifiedVisit = await this.scheduledVisitOrFail(id);
     const cfg = await this.settings();
-    const missed = await this.missedCount(visit.technicianId);
-    const blocked = missed >= cfg.maxMissed;
-    await this.audit.log({
-      actorUserId: adminId, actorRole, action: 'OFFICE_VISIT_MISSED', resourceType: 'technician_office_visit', resourceId: id,
-      before: { status: visit.status }, after: { status: OfficeVisitStatus.MISSED, missed, blocked },
+    const result = await this.visits.manager.transaction(async (manager) => {
+      const reviewer = adminId
+        ? await lockActiveReviewer(manager, adminId, [Role.SERVICE_MANAGER])
+        : null;
+      const technician = await manager.getRepository(User).findOne({
+        where: { id: identifiedVisit.technicianId },
+        lock: { mode: 'for_no_key_update' },
+      });
+      if (!technician || technician.role !== Role.TECHNICIAN) throw new NotFoundException('Technician not found');
+      await lockLatestKyc(manager, identifiedVisit.technicianId);
+      const profile = await lockTechnicianProfile(manager, identifiedVisit.technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      const visits = await lockReviewVisits(manager, identifiedVisit.technicianId);
+      const visit = currentAttemptVisits(profile, visits).find((row) => row.id === id && row.status === OfficeVisitStatus.SCHEDULED);
+      if (!visit) throw new ConflictException('Lịch hẹn không thuộc lượt xét duyệt hiện tại hoặc đã được xử lý.');
+      const priorMissed = visits.filter((row) => row.status === OfficeVisitStatus.MISSED).length;
+      const update = await manager.getRepository(OfficeVisit).update(
+        { id, status: OfficeVisitStatus.SCHEDULED },
+        { status: OfficeVisitStatus.MISSED, note: dto.note ?? null },
+      );
+      if (update.affected !== 1) throw new ConflictException('Lịch hẹn đã thay đổi. Vui lòng tải lại.');
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      const missed = priorMissed + 1;
+      const blocked = missed >= cfg.maxMissed;
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: adminId, actorRole: reviewer?.role ?? actorRole, action: 'OFFICE_VISIT_MISSED', resourceType: 'technician_office_visit', resourceId: id,
+        before: { status: visit.status, reviewAttemptId: visit.reviewAttemptId ?? null },
+        after: { status: OfficeVisitStatus.MISSED, reviewAttemptId: visit.reviewAttemptId ?? null, missed, blocked },
+      });
+      return { technicianId: identifiedVisit.technicianId, missed, blocked };
     });
+    const { missed, blocked } = result;
     void this.notifications?.createNotification({
-      userId: visit.technicianId,
+      userId: result.technicianId,
       title: blocked ? 'Bạn đã vắng buổi hẹn nhiều lần - Liên hệ quản lý dịch vụ' : 'Bạn đã vắng buổi hẹn - Vui lòng đặt lại lịch',
       message: blocked
         ? `Bạn đã vắng ${missed} lần nên chưa đặt lịch được nữa.${cfg.supportPhone ? ` Vui lòng liên hệ quản lý dịch vụ qua số ${cfg.supportPhone} để được hỗ trợ.` : ' Vui lòng liên hệ quản lý dịch vụ để được hỗ trợ.'}`
@@ -323,14 +405,33 @@ export class OfficeVisitsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Sau khi đã hỗ trợ thợ bị khóa: các lượt vắng không còn tính, thợ đặt lại được. */
-  async resetMissed(technicianId: string, adminId: string, actorRole: Role = Role.ADMIN) {
-    const result = await this.visits.update(
-      { technicianId, status: OfficeVisitStatus.MISSED },
-      { status: OfficeVisitStatus.CANCELLED, note: 'Quản lý cho phép đặt lại' },
-    );
-    await this.audit.log({
-      actorUserId: adminId, actorRole, action: 'OFFICE_VISIT_RESET', resourceType: 'technician_profile', resourceId: technicianId,
-      before: { cleared: result.affected ?? 0 }, after: {},
+  async resetMissed(technicianId: string, adminId: string, _actorRole: Role = Role.ADMIN) {
+    const cleared = await this.visits.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, adminId, [Role.SERVICE_MANAGER]);
+      const technician = await manager.getRepository(User).findOne({ where: { id: technicianId }, lock: { mode: 'for_no_key_update' } });
+      if (!technician || technician.role !== Role.TECHNICIAN) throw new NotFoundException('Technician not found');
+      await lockLatestKyc(manager, technicianId);
+      const profile = await lockTechnicianProfile(manager, technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      const visits = await lockReviewVisits(manager, technicianId);
+      const missedVisits = visits.filter((visit) => visit.status === OfficeVisitStatus.MISSED);
+      let count = 0;
+      for (const visit of missedVisits) {
+        const update = await manager.getRepository(OfficeVisit).update(
+          { id: visit.id, status: OfficeVisitStatus.MISSED },
+          { status: OfficeVisitStatus.CANCELLED, note: 'Quản lý cho phép đặt lại' },
+        );
+        if (update.affected !== 1) throw new ConflictException('Lượt vắng đã thay đổi. Vui lòng tải lại.');
+        count += 1;
+      }
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: adminId, actorRole: reviewer.role, action: 'OFFICE_VISIT_RESET', resourceType: 'technician_profile', resourceId: technicianId,
+        before: { cleared: count, reviewAttemptId: profile.reviewAttemptId ?? null },
+        after: { reviewAttemptId: profile.reviewAttemptId ?? null },
+      });
+      return count;
     });
     void this.notifications?.createNotification({
       userId: technicianId,
@@ -340,7 +441,7 @@ export class OfficeVisitsService implements OnModuleInit, OnModuleDestroy {
       referenceType: 'technician_profile',
       referenceId: technicianId,
     });
-    return { cleared: result.affected ?? 0 };
+    return { cleared };
   }
 
   // ── Tác vụ nền ─────────────────────────────────────────────────────────

@@ -10,7 +10,9 @@ import {
   CreateVisitOfficeDto,
   MarkOfficeVisitDto,
   QueryOfficeVisitsDto,
+  ReopenProfileDto,
   RejectProfileDto,
+  SetProfileReviewModeDto,
   UpdateVisitOfficeDto,
 } from './dto/office-visit.dto';
 import { OfficeVisitsService } from './office-visits.service';
@@ -125,6 +127,17 @@ export class AdminProfileReviewsController {
   }
 
   @Roles(Role.SERVICE_MANAGER)
+  @Patch(':technicianId/review-mode')
+  @ApiOperation({ summary: 'Admin: select the current profile verification mode' })
+  setReviewMode(
+    @Param('technicianId', ParseUUIDPipe) technicianId: string,
+    @Req() req: Req,
+    @Body() dto: SetProfileReviewModeDto,
+  ) {
+    return this.reviews.setReviewMode(technicianId, req.user.id, dto);
+  }
+
+  @Roles(Role.SERVICE_MANAGER)
   @Patch(':technicianId/approve')
   @ApiOperation({ summary: 'Admin: final profile approval after the office visit (confirms skill levels)' })
   approve(@Param('technicianId', ParseUUIDPipe) technicianId: string, @Req() req: Req, @Body() dto: ApproveProfileDto) {
@@ -133,9 +146,13 @@ export class AdminProfileReviewsController {
 
   @Roles(Role.SERVICE_MANAGER)
   @Patch(':technicianId/reopen')
-  @ApiOperation({ summary: 'Admin: reopen a rejected profile so the technician books another office visit' })
-  reopen(@Param('technicianId', ParseUUIDPipe) technicianId: string, @Req() req: Req) {
-    return this.reviews.reopen(technicianId, req.user.id);
+  @ApiOperation({ summary: 'Admin: reopen a rejected profile for a fresh review attempt' })
+  reopen(
+    @Param('technicianId', ParseUUIDPipe) technicianId: string,
+    @Req() req: Req,
+    @Body() dto: ReopenProfileDto,
+  ) {
+    return this.reviews.reopen(technicianId, req.user.id, dto);
   }
 
   @Roles(Role.SERVICE_MANAGER)

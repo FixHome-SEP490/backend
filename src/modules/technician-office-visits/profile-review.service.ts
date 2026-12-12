@@ -1,21 +1,55 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Not, Repository } from 'typeorm';
-import { OnboardingStatus, Role, VerificationStatus } from '../../shared/enums';
+import { OnboardingStatus, SkillEvidenceReviewStatus, VerificationStatus } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { TechnicianSkill } from '../technicians/entities/technician-skill.entity';
 import { TechnicianSkillVerification } from '../technicians/entities/technician-skill-verification.entity';
+import { TechnicianServiceArea } from '../technicians/entities/technician-service-area.entity';
+import { Service } from '../services/entities/service.entity';
 import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
 import { VerificationDocument } from '../technician-verifications/entities/verification-document.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
-import { ApproveProfileDto, RejectProfileDto } from './dto/office-visit.dto';
+import { ageInYearsOnVnToday } from '../../shared/utils/vn-time';
+import { ApproveProfileDto, RejectProfileDto, ReopenProfileDto, SetProfileReviewModeDto } from './dto/office-visit.dto';
 import { OfficeVisit, OfficeVisitStatus } from './entities/office-visit.entity';
-import { deriveReviewStage } from './office-visit-rules';
+import { deriveReviewStage, type ReviewStage } from './office-visit-rules';
+import {
+  assertReviewToken,
+  createReviewToken,
+  createSkillReviewVersion,
+  currentAttemptVisits,
+  latestVerificationBySkill,
+  lockActiveReviewer,
+  lockActiveTechnician,
+  lockLatestKyc,
+  lockReviewVisits,
+  lockTechnicianProfile,
+  newReviewAttemptId,
+} from './review-attempt';
 
 const MIN_REASON = 5;
+
+function isCurrentApplicantSkillEvidence(
+  document: VerificationDocument,
+  technicianId: string,
+  skillVerificationId: string,
+): boolean {
+  const path = document.storageObjectPath?.trim();
+  const segments = path?.split('/') ?? [];
+  return document.skillVerificationId === skillVerificationId &&
+    document.issuedById == null &&
+    document.isStaffSupplement !== true &&
+    segments.length >= 3 &&
+    segments[0] === 'kyc' &&
+    segments[1] === technicianId &&
+    segments.slice(2).every((segment) => segment.length > 0 && segment !== '.' && segment !== '..') &&
+    document.reviewStatus !== SkillEvidenceReviewStatus.INVALID &&
+    document.reviewStatus !== SkillEvidenceReviewStatus.NEED_MORE;
+}
 
 /**
  * Duyệt hồ sơ cuối (Admin): sau khi danh tính đã được xác nhận và thợ đã gặp trực tiếp, admin kiểm bản công chứng,
@@ -32,16 +66,18 @@ export class ProfileReviewService {
     @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
-  private async stageOf(profile: TechnicianProfile, visits: OfficeVisit[], kycRejected: boolean) {
+  private async stageOf(profile: TechnicianProfile, visits: OfficeVisit[], latestKyc: TechnicianVerification | null): Promise<ReviewStage | null> {
     const maxMissed = await this.config.getInt('office.max_missed_visits', 2);
+    const currentVisits = currentAttemptVisits(profile, visits);
     return deriveReviewStage({
       onboardingStatus: profile.onboardingStatus,
       profileVerified: profile.verificationStatus === VerificationStatus.VERIFIED,
-      identityVerified: !!profile.identityVerifiedAt,
-      kycRejected,
+      identityVerified: !!profile.identityVerifiedAt && latestKyc?.status === VerificationStatus.VERIFIED,
+      kycRejected: latestKyc?.status === VerificationStatus.REJECTED,
       profileRejectionReason: profile.profileReviewRejectionReason ?? null,
-      hasScheduledVisit: visits.some((v) => v.status === OfficeVisitStatus.SCHEDULED),
-      hasAttendedVisit: visits.some((v) => v.status === OfficeVisitStatus.ATTENDED),
+      reviewMode: profile.reviewMode ?? null,
+      hasScheduledVisit: currentVisits.some((v) => v.status === OfficeVisitStatus.SCHEDULED),
+      hasAttendedVisit: currentVisits.some((v) => v.status === OfficeVisitStatus.ATTENDED),
       missedVisits: visits.filter((v) => v.status === OfficeVisitStatus.MISSED).length,
       maxMissedVisits: maxMissed,
     });
@@ -50,27 +86,49 @@ export class ProfileReviewService {
   /** Thợ đã được xác nhận danh tính nhưng chưa được duyệt hồ sơ. */
   async list() {
     const profiles = await this.profiles.find({
-      where: { identityVerifiedAt: Not(IsNull()), verificationStatus: Not(VerificationStatus.VERIFIED) },
+      where: {
+        identityVerifiedAt: Not(IsNull()),
+        verificationStatus: Not(VerificationStatus.VERIFIED),
+        onboardingStatus: In([OnboardingStatus.SUBMITTED, OnboardingStatus.REJECTED]),
+      },
       relations: ['user'],
       order: { identityVerifiedAt: 'DESC' },
       take: 200,
     });
-    const visits = profiles.length
-      ? await this.visits.find({ where: { technicianId: In(profiles.map((p) => p.userId)) }, relations: ['office'], order: { scheduledAt: 'DESC' } })
-      : [];
+    const technicianIds = profiles.map((profile) => profile.userId);
+    const [visits, kycRows] = technicianIds.length
+      ? await Promise.all([
+          this.visits.find({
+            where: { technicianId: In(technicianIds), status: In([OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, OfficeVisitStatus.MISSED]) },
+            relations: ['office'],
+            order: { scheduledAt: 'DESC', id: 'DESC' },
+          }),
+          this.verifications.find({
+            where: { technicianId: In(technicianIds) },
+            order: { submittedAt: 'DESC', createdAt: 'DESC', id: 'DESC' },
+          }),
+        ])
+      : [[], []];
+    const latestKycByTechnician = new Map<string, TechnicianVerification>();
+    for (const kyc of kycRows) {
+      if (!latestKycByTechnician.has(kyc.technicianId)) latestKycByTechnician.set(kyc.technicianId, kyc);
+    }
     return Promise.all(
       profiles.map(async (profile) => {
-        const own = visits.filter((v) => v.technicianId === profile.userId);
+        const history = visits.filter((v) => v.technicianId === profile.userId);
+        const own = currentAttemptVisits(profile, history);
         const next = own.find((v) => v.status === OfficeVisitStatus.SCHEDULED) ?? own.find((v) => v.status === OfficeVisitStatus.ATTENDED) ?? null;
+        const latestKyc = latestKycByTechnician.get(profile.userId);
         return {
           technicianId: profile.userId,
           fullName: profile.user?.fullName ?? '',
           email: profile.user?.email ?? '',
           phoneNumber: profile.user?.phoneNumber ?? null,
           identityVerifiedAt: profile.identityVerifiedAt?.toISOString() ?? null,
-          stage: await this.stageOf(profile, own, false),
+          reviewMode: profile.reviewMode ?? null,
+          stage: await this.stageOf(profile, history, latestKyc ?? null),
           visit: next ? { id: next.id, status: next.status, scheduledAt: next.scheduledAt.toISOString(), officeName: next.office?.name ?? '' } : null,
-          missedVisits: own.filter((v) => v.status === OfficeVisitStatus.MISSED).length,
+          missedVisits: history.filter((v) => v.status === OfficeVisitStatus.MISSED).length,
         };
       }),
     );
@@ -89,6 +147,7 @@ export class ProfileReviewService {
     const byFile = new Map<string, { verificationId: string; document: VerificationDocument; skillIds: string[] }>();
     for (const request of requests) {
       for (const document of request.documents ?? []) {
+        if (document.isStaffSupplement === true) continue;
         const key = document.storageObjectPath ?? document.id;
         const entry = byFile.get(key) ?? { verificationId: request.id, document, skillIds: [] };
         entry.skillIds.push(request.technicianSkillId);
@@ -111,6 +170,20 @@ export class ProfileReviewService {
     }));
   }
 
+  private missingRequirements(profile: TechnicianProfile, latestKyc: TechnicianVerification | null): string[] {
+    const missing: string[] = [];
+    if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED) missing.push('profile_not_submitted');
+    if (!profile.identityVerifiedAt || latestKyc?.status !== VerificationStatus.VERIFIED) missing.push('identity_not_verified');
+    const user = profile.user;
+    if (!user?.dateOfBirth) missing.push('date_of_birth_missing');
+    if (!user?.gender) missing.push('gender_missing');
+    if (!user?.citizenIdNumber) missing.push('citizen_id_missing');
+    if (!profile.fullAddress) missing.push('address_missing');
+    if (!(profile.serviceAreas ?? []).length) missing.push('service_area_missing');
+    if (!(profile.skills ?? []).some((skill) => skill.isActive)) missing.push('active_skill_missing');
+    return missing;
+  }
+
   async get(technicianId: string) {
     const profile = await this.profiles.findOne({
       where: { userId: technicianId },
@@ -120,11 +193,32 @@ export class ProfileReviewService {
     if (!profile) throw new NotFoundException('Technician profile not found');
     const [visits, kyc] = await Promise.all([
       this.visits.find({ where: { technicianId }, relations: ['office'], order: { scheduledAt: 'DESC' } }),
-      this.verifications.findOne({ where: { technicianId }, relations: ['documents'], order: { submittedAt: 'DESC' } }),
+      this.verifications.findOne({
+        where: { technicianId },
+        relations: ['documents'],
+        order: { submittedAt: 'DESC', createdAt: 'DESC', id: 'DESC' },
+      }),
     ]);
+    const skillIds = (profile.skills ?? []).map((skill) => skill.id);
+    const skillVerifications = skillIds.length
+      ? await this.profiles.manager.getRepository(TechnicianSkillVerification).find({
+          where: { technicianSkillId: In(skillIds) },
+          relations: ['documents'],
+          order: { submittedAt: 'DESC', createdAt: 'DESC', id: 'DESC' },
+        })
+      : [];
+    const latestSkillReviews = latestVerificationBySkill(skillVerifications);
+    const documentsByReview = new Map(skillVerifications.map((review) => [review.id, review.documents ?? []]));
+    const dob = profile.user?.dateOfBirth;
+    const age = dob ? ageInYearsOnVnToday(dob instanceof Date ? dob.toISOString().slice(0, 10) : String(dob).slice(0, 10)) : Number.NaN;
+    const missingRequirements = this.missingRequirements(profile, kyc);
     return {
       technicianId,
-      stage: await this.stageOf(profile, visits, kyc?.status === VerificationStatus.REJECTED),
+      stage: await this.stageOf(profile, visits, kyc ?? null),
+      reviewMode: profile.reviewMode ?? null,
+      reviewToken: createReviewToken(profile, kyc?.id ?? null),
+      experienceExceedsAge: Number.isFinite(age) && profile.yearsExperience > age,
+      missingRequirements,
       technician: {
         fullName: profile.user?.fullName ?? '',
         email: profile.user?.email ?? '',
@@ -147,14 +241,22 @@ export class ProfileReviewService {
         declaredLevel: s.declaredLevel ?? null,
         level: s.level,
         verificationStatus: s.verificationStatus,
+        isActive: s.isActive,
+        reviewVersion: createSkillReviewVersion(
+          s,
+          latestSkillReviews.get(s.id) ?? null,
+          documentsByReview.get(latestSkillReviews.get(s.id)?.id ?? '') ?? [],
+        ),
       })),
       evidence: await this.openEvidence(profile.skills ?? []),
       // Ảnh bản công chứng nộp cùng hồ sơ xác minh (`certificate`); xem qua endpoint truy cập tài liệu của hồ sơ xác minh.
       verificationId: kyc?.id ?? null,
       faceMatchScore: kyc?.faceMatchScore ?? null,
-      documents: (kyc?.documents ?? []).map((d) => ({ id: d.id, documentType: d.documentType, fileName: d.fileName })),
+      documents: (kyc?.documents ?? []).filter((d) => d.isStaffSupplement !== true).map((d) => ({ id: d.id, documentType: d.documentType, fileName: d.fileName })),
       visits: visits.map((v) => ({
         id: v.id,
+        reviewAttemptId: v.reviewAttemptId ?? null,
+        isCurrentAttempt: (v.reviewAttemptId ?? null) === (profile.reviewAttemptId ?? null),
         status: v.status,
         scheduledAt: v.scheduledAt.toISOString(),
         officeName: v.office?.name ?? '',
@@ -163,63 +265,266 @@ export class ProfileReviewService {
     };
   }
 
+  async setReviewMode(technicianId: string, reviewerId: string, dto: SetProfileReviewModeDto) {
+    const reason = dto.reason?.trim() ?? '';
+    if (dto.mode === 'in_person' && reason.length < MIN_REASON) {
+      throw new BadRequestException('Cần ghi lý do nội bộ (ít nhất 5 ký tự) khi yêu cầu gặp trực tiếp.');
+    }
+    if (reason && (reason.length < MIN_REASON || reason.length > 500)) {
+      throw new BadRequestException('Lý do nội bộ phải từ 5 đến 500 ký tự.');
+    }
+
+    const transition = await this.profiles.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, reviewerId);
+      await lockActiveTechnician(manager, technicianId);
+      const kyc = await lockLatestKyc(manager, technicianId);
+      const profile = await lockTechnicianProfile(manager, technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      const visits = await lockReviewVisits(manager, technicianId);
+      assertReviewToken(profile, kyc?.id ?? null, dto.expectedReviewToken);
+      if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED || profile.verificationStatus === VerificationStatus.VERIFIED) {
+        throw new ConflictException('Chỉ thay đổi phương thức cho hồ sơ đang chờ duyệt.');
+      }
+      if (!profile.identityVerifiedAt || kyc?.status !== VerificationStatus.VERIFIED) {
+        throw new BadRequestException('Danh tính chưa được xác nhận.');
+      }
+      if (dto.mode === 'online' && visits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED)) {
+        throw new ConflictException('Hồ sơ đang có lịch hẹn chưa xử lý. Hãy xử lý lịch hiện tại trước khi chọn duyệt trực tuyến.');
+      }
+      if (profile.reviewMode === dto.mode) {
+        return {
+          changed: false,
+          result: {
+            technicianId,
+            reviewMode: profile.reviewMode,
+            stage: await this.stageOf(profile, visits, kyc),
+            reviewToken: createReviewToken(profile, kyc?.id ?? null),
+          },
+        };
+      }
+
+      const before = profile.reviewMode ?? null;
+      profile.reviewMode = dto.mode;
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: reviewerId,
+        actorRole: reviewer.role,
+        action: 'TECHNICIAN_PROFILE_REVIEW_MODE_SET',
+        resourceType: 'technician_profile',
+        resourceId: technicianId,
+        before: { reviewMode: before, reviewAttemptId: profile.reviewAttemptId ?? null },
+        after: { reviewMode: dto.mode, reviewAttemptId: profile.reviewAttemptId ?? null, reason: reason || null },
+      });
+      return {
+        changed: true,
+        result: {
+          technicianId,
+          reviewMode: profile.reviewMode,
+          stage: await this.stageOf(profile, visits, kyc),
+          reviewToken: createReviewToken(profile, kyc?.id ?? null),
+        },
+        notificationReferenceId: kyc.id,
+      };
+    });
+    if (transition.changed && this.notifications) {
+      const message = dto.mode === 'online'
+        ? 'Danh tính đã được xác nhận. FixHome đang xét duyệt hồ sơ và sẽ thông báo kết quả.'
+        : 'FixHome sẽ hướng dẫn bạn đặt lịch gặp trực tiếp.';
+      void Promise.resolve(this.notifications.createNotification({
+        userId: technicianId,
+        title: 'Cập nhật phương thức xét duyệt hồ sơ',
+        message,
+        type: 'KYC_IDENTITY_APPROVED',
+        referenceType: 'technician_verification',
+        referenceId: transition.notificationReferenceId,
+      })).catch(() => undefined);
+    }
+    return transition.result;
+  }
+
   async approve(technicianId: string, adminId: string, dto: ApproveProfileDto) {
-    if (!dto.skills.some((s) => s.approved)) throw new BadRequestException('Cần xác nhận ít nhất một kỹ năng.');
-    if (dto.skills.some((s) => !s.approved && (s.reason?.trim().length ?? 0) < MIN_REASON)) {
+    if (!dto.skills?.length || !dto.skills.some((skill) => skill.approved)) throw new BadRequestException('Cần xác nhận ít nhất một kỹ năng.');
+    if (dto.skills.some((skill) => !skill.approved && (skill.reason?.trim().length ?? 0) < MIN_REASON)) {
       throw new BadRequestException(`Cần ghi lý do (ít nhất ${MIN_REASON} ký tự) cho mỗi kỹ năng chưa xác nhận.`);
     }
     const notConfirmed: { name: string; reason: string }[] = [];
     const result = await this.profiles.manager.transaction(async (manager) => {
-      const profile = await manager.getRepository(TechnicianProfile).findOne({ where: { userId: technicianId }, lock: { mode: 'pessimistic_write' } });
+      const reviewer = await lockActiveReviewer(manager, adminId);
+      const target = await lockActiveTechnician(manager, technicianId);
+      const kyc = await lockLatestKyc(manager, technicianId);
+      const profile = await lockTechnicianProfile(manager, technicianId);
       if (!profile) throw new NotFoundException('Technician profile not found');
-      if (!profile.identityVerifiedAt) throw new BadRequestException('Danh tính chưa được xác nhận.');
+      assertReviewToken(profile, kyc?.id ?? null, dto.expectedReviewToken);
+      if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED) throw new ConflictException('Hồ sơ không còn ở trạng thái chờ duyệt.');
       if (profile.verificationStatus === VerificationStatus.VERIFIED) throw new ConflictException('Hồ sơ đã được duyệt.');
-      const attended = await manager.getRepository(OfficeVisit).exists({ where: { technicianId, status: OfficeVisitStatus.ATTENDED } });
-      if (!attended) throw new BadRequestException('Chỉ duyệt hồ sơ sau khi đã gặp trực tiếp tại trụ sở.');
-
-      const skills = await manager.getRepository(TechnicianSkill).find({ where: { technicianId: profile.id }, relations: ['service'] });
-      const byId = new Map(skills.map((s) => [s.id, s]));
-      const skillReviews = manager.getRepository(TechnicianSkillVerification);
-      const now = new Date();
-      for (const decision of dto.skills) {
-        const skill = byId.get(decision.skillId);
-        if (!skill) throw new BadRequestException('Có kỹ năng không thuộc hồ sơ của thợ này.');
-        const status = decision.approved ? VerificationStatus.VERIFIED : VerificationStatus.REJECTED;
-        const rejectionReason = decision.approved ? null : (decision.reason?.trim() ?? null);
-        if (!decision.approved) notConfirmed.push({ name: skill.service?.name ?? 'Dịch vụ', reason: rejectionReason ?? '' });
-        skill.level = decision.level;
-        skill.verificationStatus = status;
-        await manager.getRepository(TechnicianSkill).save(skill);
-        // Phiếu duyệt kỹ năng: đóng phiếu đang mở hoặc tạo phiếu đã xử lý, để không vi phạm index một phiếu mở mỗi kỹ năng.
-        const open = await skillReviews.findOne({ where: { technicianSkillId: skill.id, status: VerificationStatus.PENDING } });
-        if (open) await skillReviews.update(open.id, { status, reviewedById: adminId, reviewedAt: now, rejectionReason });
-        else await skillReviews.save(skillReviews.create({ technicianSkillId: skill.id, status, reviewedById: adminId, reviewedAt: now, rejectionReason }));
+      if (!profile.identityVerifiedAt || kyc?.status !== VerificationStatus.VERIFIED) throw new BadRequestException('Danh tính chưa được xác nhận.');
+      if (!target.dateOfBirth || !target.gender || !target.citizenIdNumber || !profile.fullAddress) {
+        throw new BadRequestException('Hồ sơ còn thiếu thông tin cá nhân hoặc địa chỉ.');
       }
 
+      const visits = await lockReviewVisits(manager, technicianId);
+      if (visits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED)) {
+        throw new ConflictException('Hồ sơ đang có lịch hẹn chưa xử lý. Hãy xử lý lịch hiện tại trước khi duyệt.');
+      }
+      const currentVisits = currentAttemptVisits(profile, visits);
+      if (profile.reviewMode !== 'online' && !currentVisits.some((visit) => visit.status === OfficeVisitStatus.ATTENDED)) {
+        throw new BadRequestException('Chỉ duyệt hồ sơ sau khi đã gặp trực tiếp trong lượt hiện tại.');
+      }
+
+      const areaRepo = manager.getRepository(TechnicianServiceArea);
+      const serviceAreas = await areaRepo.find({ where: { technicianId: profile.id }, order: { id: 'ASC' } });
+      if (serviceAreas.length === 0) throw new BadRequestException('Hồ sơ chưa có khu vực phục vụ.');
+
+      const skillsRepo = manager.getRepository(TechnicianSkill);
+      const skillIds = (await skillsRepo.find({ where: { technicianId: profile.id }, select: { id: true }, order: { id: 'ASC' } })).map((skill) => skill.id);
+      const skillReviewRepo = manager.getRepository(TechnicianSkillVerification);
+      const reviewRows = skillIds.length
+        ? await skillReviewRepo.find({
+            where: { technicianSkillId: In(skillIds) },
+            order: { id: 'ASC' },
+            lock: { mode: 'pessimistic_write' },
+          })
+        : [];
+      const reviewIds = reviewRows.map((review) => review.id);
+      const documents = reviewIds.length
+        ? await manager.getRepository(VerificationDocument).find({
+            where: { skillVerificationId: In(reviewIds) },
+            order: { id: 'ASC' },
+            lock: { mode: 'pessimistic_write' },
+          })
+        : [];
+      const documentsByReview = new Map<string, VerificationDocument[]>();
+      for (const document of documents) {
+        if (!document.skillVerificationId) continue;
+        const list = documentsByReview.get(document.skillVerificationId) ?? [];
+        list.push(document);
+        documentsByReview.set(document.skillVerificationId, list);
+      }
+      const latestReviews = latestVerificationBySkill(reviewRows);
+      const skills = await skillsRepo.find({
+        where: { technicianId: profile.id },
+        order: { id: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
+      });
+      const activeSkills = skills.filter((skill) => skill.isActive);
+      if (activeSkills.length === 0) throw new BadRequestException('Hồ sơ chưa có kỹ năng đang hoạt động.');
+      const decisionsById = new Map(dto.skills.map((decision) => [decision.skillId, decision]));
+      if (decisionsById.size !== dto.skills.length || decisionsById.size !== activeSkills.length || activeSkills.some((skill) => !decisionsById.has(skill.id))) {
+        throw new BadRequestException('Quyết định phải bao gồm mỗi kỹ năng đang hoạt động đúng một lần.');
+      }
+      const legacy = profile.reviewAttemptId == null && profile.reviewMode == null;
+      for (const skill of activeSkills) {
+        const decision = decisionsById.get(skill.id);
+        if (!decision) throw new BadRequestException('Có kỹ năng không thuộc hồ sơ của thợ này.');
+        const latest = latestReviews.get(skill.id) ?? null;
+        const version = createSkillReviewVersion(skill, latest, documentsByReview.get(latest?.id ?? '') ?? []);
+        if (decision.expectedSkillReviewVersion) {
+          if (decision.expectedSkillReviewVersion !== version) throw new ConflictException('Bằng chứng kỹ năng đã thay đổi. Vui lòng tải lại hồ sơ.');
+        } else if (!legacy) {
+          throw new ConflictException('Thiếu phiên bản bằng chứng kỹ năng. Vui lòng tải lại hồ sơ.');
+        }
+      }
+
+      const serviceIds = [...new Set(activeSkills.map((skill) => skill.serviceId))];
+      const services = serviceIds.length
+        ? await manager.getRepository(Service).find({ where: { id: In(serviceIds), isActive: true }, select: { id: true, name: true } })
+        : [];
+      if (services.length !== serviceIds.length) throw new BadRequestException('Một số dịch vụ không tồn tại hoặc đã bị vô hiệu hóa.');
+      const serviceNames = new Map(services.map((service) => [service.id, service.name]));
+      const decisions = activeSkills.map((skill) => {
+        const decision = decisionsById.get(skill.id)!;
+        const latest = latestReviews.get(skill.id) ?? null;
+        const evidence = latest ? documentsByReview.get(latest.id) ?? [] : [];
+        if (decision.approved) {
+          if (skill.verificationStatus === VerificationStatus.VERIFIED && latest?.status === VerificationStatus.VERIFIED) {
+            if (decision.level !== skill.level) {
+              throw new ConflictException('Kỹ năng đã xác nhận không thể đổi cấp độ trong lượt này.');
+            }
+            return { skill, decision, latest, carryForward: true };
+          }
+          if (skill.verificationStatus === VerificationStatus.VERIFIED && latest?.status !== VerificationStatus.PENDING) {
+            throw new ConflictException('Lịch sử kỹ năng đã thay đổi; yêu cầu thành viên gửi lại minh chứng hiện hành.');
+          }
+          if (latest?.status !== VerificationStatus.PENDING) {
+            throw new BadRequestException('Mỗi kỹ năng được xác nhận phải có yêu cầu đang chờ và minh chứng hợp lệ.');
+          }
+          if (!evidence.some((document) => isCurrentApplicantSkillEvidence(document, technicianId, latest.id))) {
+            throw new BadRequestException('Mỗi kỹ năng được xác nhận phải có minh chứng hiện hành do thành viên cung cấp.');
+          }
+          return { skill, decision, latest, carryForward: false };
+        }
+        if (latest?.status === VerificationStatus.VERIFIED ||
+          (skill.verificationStatus === VerificationStatus.VERIFIED && latest?.status !== VerificationStatus.PENDING)) {
+          throw new ConflictException('Kỹ năng đã xác nhận không thể bị thay đổi trong lượt này.');
+        }
+        return { skill, decision, latest, carryForward: false };
+      });
+      if (!decisions.some(({ decision, carryForward }) => decision.approved && carryForward) &&
+        !decisions.some(({ decision, latest }) => decision.approved && latest?.status === VerificationStatus.PENDING)) {
+        throw new BadRequestException('Cần ít nhất một kỹ năng đủ minh chứng để xác nhận.');
+      }
+      const now = new Date();
+      for (const skill of activeSkills) {
+        const decision = decisionsById.get(skill.id)!;
+        const reviewDecision = decisions.find((candidate) => candidate.skill.id === skill.id)!;
+        if (reviewDecision.carryForward) continue;
+        const status = decision.approved ? VerificationStatus.VERIFIED : VerificationStatus.REJECTED;
+        const rejectionReason = decision.approved ? null : (decision.reason?.trim() ?? null);
+        if (!decision.approved) notConfirmed.push({ name: serviceNames.get(skill.serviceId) ?? 'Dịch vụ', reason: rejectionReason ?? '' });
+        skill.level = decision.level;
+        skill.verificationStatus = status;
+        await skillsRepo.save(skill);
+
+        const latest = reviewDecision.latest;
+        if (latest?.status === VerificationStatus.PENDING) {
+          await skillReviewRepo.update(latest.id, { status, reviewedById: adminId, reviewedAt: now, rejectionReason });
+        } else {
+          if (decision.approved) throw new BadRequestException('Minh chứng kỹ năng hiện hành không còn hợp lệ.');
+          await skillReviewRepo.save(skillReviewRepo.create({
+            technicianSkillId: skill.id,
+            status,
+            reviewedById: adminId,
+            reviewedAt: now,
+            rejectionReason,
+          }));
+        }
+      }
+
+      const before = { onboardingStatus: profile.onboardingStatus, verificationStatus: profile.verificationStatus };
       profile.verificationStatus = VerificationStatus.VERIFIED;
       profile.onboardingStatus = OnboardingStatus.APPROVED;
       profile.profileReviewRejectionReason = null;
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
       await manager.getRepository(TechnicianProfile).save(profile);
 
-      const wallets = manager.getRepository(Wallet);
-      if (!(await wallets.findOne({ where: { technicianId } }))) await wallets.save(wallets.create({ technicianId, balance: 0 }));
+      await manager.getRepository(Wallet).createQueryBuilder()
+        .insert()
+        .values({ technicianId, balance: 0 })
+        .orIgnore()
+        .execute();
 
       await this.audit.logWithManagerStrict(manager, {
         actorUserId: adminId,
-        actorRole: Role.SERVICE_MANAGER,
+        actorRole: reviewer.role,
         action: 'TECHNICIAN_PROFILE_APPROVED',
         resourceType: 'technician_profile',
         resourceId: technicianId,
-        before: { onboardingStatus: OnboardingStatus.SUBMITTED },
-        after: { onboardingStatus: OnboardingStatus.APPROVED, skills: dto.skills },
+        before,
+        after: {
+          onboardingStatus: OnboardingStatus.APPROVED,
+          verificationStatus: VerificationStatus.VERIFIED,
+          reviewAttemptId: profile.reviewAttemptId ?? null,
+          reviewMode: profile.reviewMode ?? null,
+          skills: dto.skills.map(({ skillId, level, approved, reason }) => ({ skillId, level, approved, reason: reason?.trim() ?? null })),
+        },
       });
       return { technicianId, onboardingStatus: OnboardingStatus.APPROVED };
     });
     void this.notifications?.createNotification({
       userId: technicianId,
       title: 'Hồ sơ đã được duyệt - Nạp tiền ví để nhận việc',
-      message:
-        'Chúc mừng bạn đã trở thành Đối tác Kỹ thuật viên FixHome! Số dư ví ban đầu là 0 ₫. Vui lòng nạp tối thiểu 200.000 ₫ vào ví để bắt đầu tiếp nhận các đơn sửa chữa từ khách hàng.',
+      message: 'Chúc mừng bạn đã trở thành Đối tác Kỹ thuật viên FixHome! Vui lòng nạp tối thiểu 200.000 ₫ vào ví để bắt đầu tiếp nhận các đơn sửa chữa từ khách hàng.',
       type: 'WALLET_TOPUP_REQUIRED',
       referenceType: 'wallet',
       referenceId: technicianId,
@@ -238,47 +543,86 @@ export class ProfileReviewService {
   }
 
   async reject(technicianId: string, adminId: string, dto: RejectProfileDto) {
-    const profile = await this.profiles.findOne({ where: { userId: technicianId } });
-    if (!profile) throw new NotFoundException('Technician profile not found');
-    if (!profile.identityVerifiedAt) throw new BadRequestException('Danh tính chưa được xác nhận.');
-    if (profile.verificationStatus === VerificationStatus.VERIFIED) throw new ConflictException('Hồ sơ đã được duyệt.');
-    await this.profiles.update(profile.id, { onboardingStatus: OnboardingStatus.REJECTED, profileReviewRejectionReason: dto.reason });
-    await this.audit.log({
-      actorUserId: adminId, actorRole: Role.SERVICE_MANAGER, action: 'TECHNICIAN_PROFILE_REJECTED', resourceType: 'technician_profile', resourceId: technicianId,
-      before: { onboardingStatus: profile.onboardingStatus }, after: { onboardingStatus: OnboardingStatus.REJECTED, reason: dto.reason },
+    const result = await this.profiles.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, adminId);
+      await lockActiveTechnician(manager, technicianId);
+      const kyc = await lockLatestKyc(manager, technicianId);
+      const profile = await lockTechnicianProfile(manager, technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      assertReviewToken(profile, kyc?.id ?? null, dto.expectedReviewToken);
+      if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED || profile.verificationStatus === VerificationStatus.VERIFIED) {
+        throw new ConflictException('Hồ sơ không còn ở trạng thái chờ duyệt.');
+      }
+      if (!profile.identityVerifiedAt || kyc?.status !== VerificationStatus.VERIFIED) throw new BadRequestException('Danh tính chưa được xác nhận.');
+      const visits = await lockReviewVisits(manager, technicianId);
+      const before = { onboardingStatus: profile.onboardingStatus, reviewAttemptId: profile.reviewAttemptId ?? null };
+      profile.onboardingStatus = OnboardingStatus.REJECTED;
+      profile.profileReviewRejectionReason = dto.reason.trim();
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: adminId,
+        actorRole: reviewer.role,
+        action: 'TECHNICIAN_PROFILE_REJECTED',
+        resourceType: 'technician_profile',
+        resourceId: technicianId,
+        before,
+        after: { onboardingStatus: OnboardingStatus.REJECTED, reviewAttemptId: profile.reviewAttemptId ?? null, reason: dto.reason.trim(), scheduledVisitIds: visits.filter((visit) => visit.status === OfficeVisitStatus.SCHEDULED).map((visit) => visit.id) },
+      });
+      return { technicianId, onboardingStatus: OnboardingStatus.REJECTED };
     });
     void this.notifications?.createNotification({
       userId: technicianId,
       title: 'Hồ sơ cần bổ sung',
-      message: `Hồ sơ của bạn chưa đạt yêu cầu. Lý do: ${dto.reason}.`,
+      message: `Hồ sơ của bạn chưa đạt yêu cầu. Lý do: ${dto.reason.trim()}.`,
       type: 'PROFILE_REJECTED',
       referenceType: 'technician_profile',
       referenceId: technicianId,
     });
-    return { technicianId, onboardingStatus: OnboardingStatus.REJECTED };
+    return result;
   }
 
-  /** Hồ sơ bị từ chối được mở lại: lượt gặp cũ không còn tính, thợ đặt lịch gặp lại (về giai đoạn `visit_required`). */
-  async reopen(technicianId: string, adminId: string) {
-    const profile = await this.profiles.findOne({ where: { userId: technicianId } });
-    if (!profile) throw new NotFoundException('Technician profile not found');
-    if (profile.onboardingStatus !== OnboardingStatus.REJECTED || !profile.profileReviewRejectionReason) {
-      throw new ConflictException('Chỉ mở lại được hồ sơ đã bị từ chối ở bước duyệt hồ sơ.');
-    }
-    await this.visits.update({ technicianId, status: OfficeVisitStatus.ATTENDED }, { status: OfficeVisitStatus.CANCELLED, note: 'Mở lại hồ sơ để gặp lại' });
-    await this.profiles.update(profile.id, { onboardingStatus: OnboardingStatus.SUBMITTED, profileReviewRejectionReason: null });
-    await this.audit.log({
-      actorUserId: adminId, actorRole: Role.SERVICE_MANAGER, action: 'TECHNICIAN_PROFILE_REOPENED', resourceType: 'technician_profile', resourceId: technicianId,
-      before: { onboardingStatus: profile.onboardingStatus, reason: profile.profileReviewRejectionReason }, after: { onboardingStatus: OnboardingStatus.SUBMITTED },
+  async reopen(technicianId: string, adminId: string, dto: ReopenProfileDto = {}) {
+    const result = await this.profiles.manager.transaction(async (manager) => {
+      const reviewer = await lockActiveReviewer(manager, adminId);
+      await lockActiveTechnician(manager, technicianId);
+      const kyc = await lockLatestKyc(manager, technicianId);
+      const profile = await lockTechnicianProfile(manager, technicianId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      assertReviewToken(profile, kyc?.id ?? null, dto.expectedReviewToken);
+      if (profile.onboardingStatus !== OnboardingStatus.REJECTED || !profile.profileReviewRejectionReason) {
+        throw new ConflictException('Chỉ mở lại được hồ sơ đã bị từ chối ở bước duyệt hồ sơ.');
+      }
+      const visits = await lockReviewVisits(manager, technicianId);
+      if (visits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED)) {
+        throw new ConflictException('Hồ sơ còn lịch hẹn chưa xử lý. Hãy xử lý lịch trước khi mở lượt duyệt mới.');
+      }
+      const before = { onboardingStatus: profile.onboardingStatus, reviewAttemptId: profile.reviewAttemptId ?? null, reviewMode: profile.reviewMode ?? null };
+      profile.onboardingStatus = OnboardingStatus.SUBMITTED;
+      profile.profileReviewRejectionReason = null;
+      profile.reviewAttemptId = newReviewAttemptId();
+      profile.reviewMode = null;
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      await this.audit.logWithManagerStrict(manager, {
+        actorUserId: adminId,
+        actorRole: reviewer.role,
+        action: 'TECHNICIAN_PROFILE_REOPENED',
+        resourceType: 'technician_profile',
+        resourceId: technicianId,
+        before,
+        after: { onboardingStatus: OnboardingStatus.SUBMITTED, reviewAttemptId: profile.reviewAttemptId },
+      });
+      return { technicianId, onboardingStatus: OnboardingStatus.SUBMITTED };
     });
     void this.notifications?.createNotification({
       userId: technicianId,
-      title: 'Hồ sơ được mở lại - Đặt lịch gặp lại',
-      message: 'FixHome đã mở lại hồ sơ của bạn. Vui lòng chọn trụ sở và giờ hẹn để gặp lại, nhớ mang bản công chứng bằng cấp.',
+      title: 'Hồ sơ được mở lại',
+      message: 'FixHome đã mở lại hồ sơ của bạn. Chúng tôi sẽ thông báo bước tiếp theo sau khi chọn phương thức xét duyệt.',
       type: 'OFFICE_VISIT_RESET',
       referenceType: 'technician_profile',
       referenceId: technicianId,
     });
-    return { technicianId, onboardingStatus: OnboardingStatus.SUBMITTED };
+    return result;
   }
 }

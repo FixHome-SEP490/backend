@@ -1,23 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AccountStatus, OnboardingStatus, Role, VerificationStatus } from '../../shared/enums';
 import { TechnicianOnboardingService } from './technician-onboarding.service';
+import { TechnicianProfile } from './entities/technician-profile.entity';
+import { TechnicianSkill } from './entities/technician-skill.entity';
+import { TechnicianServiceArea } from './entities/technician-service-area.entity';
+import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
+import { OfficeVisit } from '../technician-office-visits/entities/office-visit.entity';
+import { User } from '../users/entities/user.entity';
 
 const technicianId = 'tech-1';
 
 function build(notifications: { createManyNotifications: ReturnType<typeof vi.fn> } | undefined) {
-  const profile = { id: 'p1', userId: technicianId, onboardingStatus: OnboardingStatus.IN_PROGRESS };
+  const profile = { id: 'p1', userId: technicianId, onboardingStatus: OnboardingStatus.IN_PROGRESS, verificationStatus: VerificationStatus.PENDING, reviewAttemptId: null, reviewMode: null, reviewRevision: 0, onboardingStep: 4, fullAddress: 'address' };
   const userRepo = {
-    findOne: vi.fn().mockResolvedValue({ id: technicianId, fullName: 'Thợ Thử' }),
+    findOne: vi.fn().mockResolvedValue({ id: technicianId, fullName: 'Thợ Thử', role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, dateOfBirth: new Date('1990-01-01'), gender: 'male', citizenIdNumber: '079203001234' }),
     find: vi.fn().mockResolvedValue([{ id: 'sm-1' }, { id: 'sm-2' }]),
   };
+  const profileRepo = { findOne: vi.fn().mockResolvedValue(profile), save: vi.fn(async (value) => Object.assign(profile, value)) };
+  const skillRepo = { count: vi.fn().mockResolvedValue(1) };
+  const areaRepo = { count: vi.fn().mockResolvedValue(1) };
+  const verificationRepo = { findOne: vi.fn().mockResolvedValue({ id: 'kyc-1', status: VerificationStatus.PENDING }) };
+  const visitRepo = { find: vi.fn().mockResolvedValue([]) };
+  const repositories = new Map<unknown, unknown>([
+    [TechnicianProfile, profileRepo], [User, userRepo], [TechnicianVerification, verificationRepo],
+    [OfficeVisit, visitRepo], [TechnicianSkill, skillRepo], [TechnicianServiceArea, areaRepo],
+  ]);
+  const manager = { transaction: async (callback: (m: unknown) => unknown) => callback(manager), getRepository: (entity: unknown) => repositories.get(entity) };
+  Object.assign(profileRepo, { manager });
   const service = new TechnicianOnboardingService(
-    { findOne: vi.fn().mockResolvedValue(profile), save: vi.fn(async (p) => p) } as never,
-    {} as never,
-    {} as never,
+    profileRepo as never,
+    skillRepo as never,
+    areaRepo as never,
     userRepo as never,
     {} as never,
-    { findOne: vi.fn().mockResolvedValue({ status: VerificationStatus.PENDING }) } as never,
-    undefined,
+    verificationRepo as never,
+    visitRepo as never,
     undefined,
     undefined,
     notifications as never,
@@ -37,6 +54,9 @@ describe('submitting the onboarding tells the service managers', () => {
     await service.submitOnboarding(technicianId);
     await flush();
     expect(profile.onboardingStatus).toBe(OnboardingStatus.SUBMITTED);
+    expect(profile.reviewAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(profile.reviewMode).toBeNull();
+    expect(profile.reviewRevision).toBe(1);
     expect(userRepo.find).toHaveBeenCalledWith(expect.objectContaining({ where: { role: Role.SERVICE_MANAGER, isActive: true, status: AccountStatus.ACTIVE } }));
     expect(createManyNotifications).toHaveBeenCalledWith([
       expect.objectContaining({ userId: 'sm-1', type: 'TECHNICIAN_PROFILE_SUBMITTED', referenceId: technicianId, message: expect.stringContaining('Thợ Thử') }),
@@ -49,6 +69,7 @@ describe('submitting the onboarding tells the service managers', () => {
     await expect(failing.service.submitOnboarding(technicianId)).resolves.toBeDefined();
     await flush();
     expect(failing.profile.onboardingStatus).toBe(OnboardingStatus.SUBMITTED);
+    expect(failing.profile.reviewAttemptId).toBeTruthy();
     const bare = build(undefined);
     await expect(bare.service.submitOnboarding(technicianId)).resolves.toBeDefined();
   });

@@ -15,6 +15,8 @@ import { TechnicianServiceArea } from './technician-service-area.entity';
 import { TechnicianSchedule } from './technician-schedule.entity';
 import { TechnicianTimeOff } from './technician-time-off.entity';
 
+export type ProfileReviewMode = 'online' | 'in_person';
+
 @Entity('technician_profiles')
 @Index('idx_technician_profiles_user_id', ['userId'], { unique: true })
 export class TechnicianProfile extends BaseEntity {
@@ -98,6 +100,18 @@ export class TechnicianProfile extends BaseEntity {
 
   @Column({ name: 'profile_review_rejection_reason', type: 'text', nullable: true })
   profileReviewRejectionReason?: string | null;
+
+  /** Current profile-review attempt; NULL keeps legacy review history in its original bucket. */
+  @Column({ name: 'review_attempt_id', type: 'uuid', nullable: true })
+  reviewAttemptId?: string | null;
+
+  /** Explicit path for the current profile-review attempt. NULL means legacy in-person flow. */
+  @Column({ name: 'review_mode', type: 'varchar', length: 16, nullable: true })
+  reviewMode?: ProfileReviewMode | null;
+
+  /** Changes whenever current review context changes; used with the KYC ID for optimistic freshness. */
+  @Column({ name: 'review_revision', type: 'int', default: 0 })
+  reviewRevision: number;
 
   /** 1-5 representing the current wizard step. */
   @Column({ name: 'onboarding_step', type: 'int', default: 1 })

@@ -232,6 +232,12 @@ export class OnboardingStatusResponseDto {
   })
   reviewStage?: string | null;
 
+  @ApiPropertyOptional({ enum: ['online', 'in_person'], nullable: true, description: 'Phương thức xét duyệt hiện tại; không gồm ghi chú nội bộ hoặc token' })
+  reviewMode?: 'online' | 'in_person' | null;
+
+  @ApiPropertyOptional({ description: 'Hướng dẫn trung tính cho bước tiếp theo, an toàn để hiển thị cho ứng viên' })
+  reviewInstruction?: string;
+
   @ApiPropertyOptional({ description: 'Lúc admin xác nhận danh tính' })
   identityVerifiedAt?: string;
 
