@@ -216,14 +216,14 @@ export async function assertKycDatabasePreflight(runner: QueryRunner): Promise<v
       CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']::text[]) AS column_privilege
       WHERE has_any_column_privilege(role_name, $1::oid, column_privilege)) AS data_api_column_access,
     EXISTS (SELECT 1 FROM pg_class relation
-      CROSS JOIN LATERAL aclexplode(coalesce(relation.relacl, acldefault('r', relation.relowner))) acl
+      CROSS JOIN LATERAL aclexplode(NULLIF(coalesce(relation.relacl, acldefault('r', relation.relowner)), '{}'::aclitem[])) acl
       WHERE relation.oid=$1::oid AND acl.privilege_type IN ('SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER')
         AND acl.grantee<>relation.relowner AND acl.grantee IS DISTINCT FROM to_regrole(current_user)::oid
         AND NOT EXISTS (SELECT 1 FROM pg_roles role WHERE role.oid=acl.grantee
           AND role.rolname IN ('anon','authenticated','service_role'))) AS unexpected_table_acl,
     EXISTS (SELECT 1 FROM pg_class relation
       JOIN pg_attribute column_meta ON column_meta.attrelid=relation.oid AND column_meta.attnum>0 AND NOT column_meta.attisdropped
-      CROSS JOIN LATERAL aclexplode(coalesce(column_meta.attacl, ARRAY[]::aclitem[])) acl
+      CROSS JOIN LATERAL aclexplode(NULLIF(column_meta.attacl, '{}'::aclitem[])) acl
       WHERE relation.oid=$1::oid AND acl.privilege_type IN ('SELECT','INSERT','UPDATE','REFERENCES')
         AND acl.grantee<>relation.relowner AND acl.grantee IS DISTINCT FROM to_regrole(current_user)::oid) AS unexpected_column_acl,
     has_table_privilege(current_user, $1::oid, 'SELECT') AS backend_select,
@@ -258,14 +258,14 @@ async function verifyKycReleaseSchema(runner: QueryRunner): Promise<void> {
       CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']::text[]) AS privilege
       WHERE has_column_privilege(role_name, $1::oid, column_name, privilege)) AS data_api_internal_column_access,
     EXISTS (SELECT 1 FROM pg_class relation
-      CROSS JOIN LATERAL aclexplode(coalesce(relation.relacl, acldefault('r', relation.relowner))) acl
+      CROSS JOIN LATERAL aclexplode(NULLIF(coalesce(relation.relacl, acldefault('r', relation.relowner)), '{}'::aclitem[])) acl
       WHERE relation.oid=$1::oid AND acl.privilege_type IN ('SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER')
         AND acl.grantee<>relation.relowner AND acl.grantee IS DISTINCT FROM to_regrole(current_user)::oid
         AND NOT EXISTS (SELECT 1 FROM pg_roles role WHERE role.oid=acl.grantee
           AND role.rolname IN ('anon','authenticated','service_role'))) AS unexpected_table_acl,
     EXISTS (SELECT 1 FROM pg_class relation
       JOIN pg_attribute column_meta ON column_meta.attrelid=relation.oid AND column_meta.attnum>0 AND NOT column_meta.attisdropped
-      CROSS JOIN LATERAL aclexplode(coalesce(column_meta.attacl, ARRAY[]::aclitem[])) acl
+      CROSS JOIN LATERAL aclexplode(NULLIF(column_meta.attacl, '{}'::aclitem[])) acl
       WHERE relation.oid=$1::oid AND acl.privilege_type IN ('SELECT','INSERT','UPDATE','REFERENCES')
         AND acl.grantee<>relation.relowner AND acl.grantee IS DISTINCT FROM to_regrole(current_user)::oid) AS unexpected_column_acl,
     has_table_privilege(current_user, $1::oid, 'SELECT') AS backend_select,
