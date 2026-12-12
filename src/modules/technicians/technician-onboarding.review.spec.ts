@@ -20,6 +20,7 @@ function build(over: { profile?: Record<string, unknown>; kyc?: Record<string, u
     onboardingStatus: OnboardingStatus.SUBMITTED,
     verificationStatus: VerificationStatus.PENDING,
     onboardingStep: 5,
+    yearsExperience: 3,
     identityVerifiedAt: null,
     profileReviewRejectionReason: null,
     ...over.profile,
@@ -47,7 +48,7 @@ function build(over: { profile?: Record<string, unknown>; kyc?: Record<string, u
   };
   const userRepo = { findOne: vi.fn().mockResolvedValue({ id: userId, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, dateOfBirth: '1990-01-01', gender: 'male', citizenIdNumber: '079203001234' }) };
   const areaRepo = { find: vi.fn().mockResolvedValue([]) };
-  const kycRepo = { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? null : over.kyc) };
+  const kycRepo = { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? { status: VerificationStatus.PENDING, dateOfBirth: '1990-01-01' } : over.kyc) };
   const visitRepo = { find: vi.fn().mockResolvedValue(over.visits ?? []) };
   const repositories = new Map<unknown, unknown>([
     [TechnicianProfile, profileRepo], [TechnicianSkill, skillRepo], [TechnicianServiceArea, areaRepo],

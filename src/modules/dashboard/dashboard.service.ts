@@ -1,3 +1,4 @@
+import { initialRating } from '../technicians/initial-rating';
 // src/modules/dashboard/dashboard.service.ts
 import { completedOrderEarnings, displayRating, startOfVietnamMonth } from '../technicians/technician-earnings';
 import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
@@ -194,7 +195,7 @@ export class DashboardService {
 
     const profile = await this.profileRepo.findOne({
       where: { userId },
-      relations: ['serviceAreas'],
+      relations: ['serviceAreas', 'user'],
     });
 
     // #21: completed orders the technician held, and this month's labour after
@@ -250,6 +251,7 @@ export class DashboardService {
       activeOrdersCount: activeAssignments.length,
       completedOrdersCount,
       rating: displayRating(profile?.averageRating, profile?.ratingCount),
+      initialRating: initialRating(profile, profile?.user),
       ratingCount: profile?.ratingCount || 0,
       reliabilityScore: profile?.reliabilityScore ?? null,
       monthlyEarnings,

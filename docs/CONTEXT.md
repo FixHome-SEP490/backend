@@ -1,6 +1,5 @@
 # Context repo backend — FixHome
-
-> Cập nhật lần cuối: 2026-12-12 11:26 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: fixhome-sm-dashboard-kyc-be
+> Cập nhật lần cuối: 2026-12-12 16:21 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: fixhome-sm-dashboard-kyc-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -93,6 +92,8 @@ Ba điều không đổi giữa các repo:
 Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức của nhóm). Mâu thuẫn giữa code và tài liệu thì ghi vào mục 8 và hỏi PO, không tự quyết.
 
 ## 3. Trạng thái hiện tại
+
+- Đăng ký kỹ thuật viên: giới hạn kinh nghiệm theo tuổi Việt Nam và ngày sinh hồ sơ KYC; nhãn kinh nghiệm tổng thể độc lập tay nghề từng dịch vụ; cam kết chủ động tại bước cá nhân và gửi hồ sơ (phiên bản 2026-12-11). Điểm khởi tạo 5,0 chỉ hiển thị cho thợ được duyệt, đang hoạt động và chưa có đánh giá thật; không thay đổi xếp hạng.
 
 Upload chứng từ KYC của quản lý dịch vụ dừng đọc ngay khi vượt giới hạn và hủy `Busboy` sau khi callback phân tích kết thúc. Khi phải bỏ phần body chưa đọc do quá giới hạn hoặc lỗi khởi tạo parser, backend gửi `Connection: close` trước khi đóng kết nối. Giới hạn là 10 MiB mỗi tệp và 11 MiB mỗi body. Request sai loại nội dung vẫn nhận 415 sau xác thực.
 
@@ -484,6 +485,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 
+- Đăng ký kỹ thuật viên: migration 1797000000000 chưa áp dụng; kiểm thử PostgreSQL thật, duyệt KYC thực tế và giao diện trên thiết bị: NOT VERIFIED. Backend/Web/Mobile cần phát hành đồng bộ hợp đồng declarationAccepted/declarationVersion.
+
 - KYC/profile review release remains blocked until the owned `PartRecords1796200000000` release is applied and its exact ledger row exists; this repo has no dedicated PartRecords release yet, and the cash gate is unchanged. No shared DB/Storage call was made; native PostgreSQL gate NOT RUN locally. Target DB and Storage configuration are checked independently; their project relationship is NOT VERIFIED. Stop if `verification_documents` has policies, views/functions, effective `anon`/`authenticated` access, or unexpected table/column ACLs; the gate never revokes grants. Preserve backend CRUD access and verify the six configured private-bucket MIME types. Online profiles must be switched to `in_person` before turning the flag off; Web/Mobile integration is NOT VERIFIED.
 
 - Hồ sơ linh kiện (11/12/2026): migration `1796200000000-PartRecords` chưa chạy trên PostgreSQL (chỉ có spec chuỗi SQL), runtime và e2e NOT VERIFIED; Web chưa có giao diện, nên SM chưa thấy `partRecord.flags` và gợi ý bảo hành trên console. Sàn tiền công dùng `services.min_price`: nếu catalog dùng cột này làm cận dưới giá ước tính chứ không phải sàn công thật thì phải rà soát dữ liệu trước khi bật. `photoRef` của `partChecks` chỉ kiểm độ dài như `evidenceRefs`, chưa kiểm ảnh thuộc lượt kiểm tra.
@@ -568,11 +571,12 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
-
+- 2026-12-12 16:21 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Đồng bộ cam kết ĐKT, giới hạn kinh nghiệm và snapshot ngày sinh với luồng SM hiện hành. Giữ hai migration rollback lịch sử. Migration phát hành ĐKT và preflight KYC thật còn chờ.
 - 2026-12-12 11:26 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Sửa vòng đời parser khi upload chứng từ KYC quá giới hạn và báo `Connection: close` khi phải bỏ body chưa đọc.
 - 2026-12-12 11:09 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Sửa KYC ACL pre/postflight dùng current_user trên cùng QueryRunner để không resolve login pooler như role; thêm gate PostgreSQL cô lập vào CI, phủ idempotency/concurrent/rollback, NOT RUN locally.
 - 2026-12-12 10:56 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Thêm gate DEV riêng cho hai migration KYC/profile review, cờ online review mặc định tắt và runbook preflight; PartRecords, DB/Storage thực, cross-repo và runtime chưa xác minh.
-- 2026-12-11 00:30 (UTC+7) | Hgnv11 | feat/part-records | Hồ sơ linh kiện: khai báo trong báo giá/phát sinh (không vào tiền), ảnh theo từng linh kiện, chặn bàn giao khi thiếu hồ sơ, sàn tiền công, cờ cho SM, kiểm tem và serial khi bảo hành; migration 1796200000000 chưa chạy, runtime NOT VERIFIED
+- 2026-12-12 00:05 (UTC+7) | truonghoang_11 | hoang_ĐKT | Hoàn thiện giới hạn kinh nghiệm, cam kết thông tin và điểm khởi tạo; thêm kiểm thử hồi quy, chưa chạy migration hay triển khai.
+- 2026-12-11 00:30 (UTC+7) | Hgnv11 | feat/part-records | Hồ sơ linh kiện: khai báo trong báo giá/phát sinh (không vào tiền), ảnh theo từng linh kiện, chặn bàn giao khi thiếu hồ sơ, sàn tiền công, cờ cho SM, kiểm tem và serial khi bảo hành; migration 1796200000000 chưa chạy, runtime NOT VERIFIED.
 - 2026-12-09 14:31 (UTC+7) | ToanAltF4 | fix/sm-cancel-for-customer-boost | SM huỷ đơn chọn Theo yêu cầu của khách: sau check-in hợp lệ lượt huỷ đánh dấu eligible, SM cấp được Priority Boost (một lần, sang granted); danh sách huỷ trả boostEligible
 - 2026-12-08 23:18 (UTC+7) | ToanAltF4 | fix/commission-config-revision-identity | Sửa lỗi admin không lưu được tỷ lệ hoa hồng (commission.rate_bps) trên DEV: cột w3_commission_config_versions.revision mất IDENTITY nên trigger capture chèn version bị NOT NULL; migration 1796000000000 khôi phục identity (bỏ sequence mồ côi, setval sau revision cao nhất, revoke quyền sequence), chạy qua commission-revision-dev-release.ts trước cổng W3
 - 2026-12-08 22:40 (UTC+7) | ToanAltF4 | feat/admin-personal-vouchers | Admin cấp voucher cá nhân cho nhiều khách (POST grants/batch), danh sách voucher đã cấp tìm tên/email/SĐT (GET /vouchers/grants), xoá voucher chưa dùng (DELETE grants/:id, audit REVOKE_GRANT), xoá chiến dịch (DELETE campaigns/:id: lưu trữ + audit DELETE_CAMPAIGN, ẩn khỏi danh sách); voucher cấp tay dùng xong biến khỏi ví; tìm SĐT +84/có cách ở danh sách người dùng admin. Không đổi DB.
@@ -607,6 +611,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-27 01:41 (UTC+7) | Hgnv11 | dev | GET /visit-groups/:id/checkout: thiết bị state interrupted hoặc failed đã đặt lại (có InterruptionRebookSource hoặc RepairFailureRebookSource) trả thêm rebooked: true và rebookedTo {bookingId, visitGroupId} để client ẩn nút đặt lại (bản nháp đã dùng sẽ 403) và dẫn tới lịch mới; CHƯA deploy
 - 2026-11-26 20:04 (UTC+7) | Hgnv11 | feat/sms-friendly-name | SMS OTP gửi kèm CustomFriendlyName=FixHome để tin hiện tên FixHome thay vì tên service mẫu của Twilio trial; CHƯA KIỂM CHỨNG với Twilio thật, nếu trial bỏ qua tham số thì phải nâng cấp tài khoản để đổi tên service
 - 2026-11-26 19:48 (UTC+7) | Hgnv11 | dev | approve kỹ năng từng phiếu không bắt tệp chứng chỉ FixHome cấp nữa (body rỗng được, nếu gửi thì đủ bốn trường); web đổi hộp thoại duyệt thành xác nhận
-- 2026-11-26 18:20 (UTC+7) | Hgnv11 | feat/warranty-same-technician | PO 26/11: bảo hành do chính thợ làm đơn xử lý, UI không còn giao lại hay từ chối; khách đồng ý hoặc khiếu nại bảo hành thì SM nhận thông báo WARRANTY_CUSTOMER_RESPONSE_NEEDED; job quét tự đóng claim khách đã đồng ý nhưng SM chưa đóng sau warranty.customer_response_hours; close chỉ cho kết cục rejected khi kết luận là not_covered; không đổi migration; backend giữ nguyên assign/decline
-- 2026-11-26 17:21 (UTC+7) | ToanAltF4 | fix/part-returns-groups-302 | BUG 302: GET /part-returns/mine nhận status (need_declare, awaiting_manager, completed, all) có phân trang, meta đủ số đếm ba nhóm từ một query; không có status trả như cũ
-

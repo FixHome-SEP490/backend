@@ -91,7 +91,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   // Trusted test fixture: production public registration is customer-only.
   const provisionTechnician = async (): Promise<Session> => {
     const session = await register();
-    await db.query('UPDATE users SET role = $1 WHERE id = $2', ['technician', session.user.id]);
+    await db.query('UPDATE users SET role = $1, date_of_birth = $2 WHERE id = $3', ['technician', '1990-01-01', session.user.id]);
     await db.query('INSERT INTO technician_profiles (user_id) VALUES ($1)', [session.user.id]);
     return freshLogin(session);
   };
@@ -224,19 +224,28 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
       extra: { options: '-c search_path=public' } }).initialize();
     await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
-    // The new migration is exercised in the main private schema above. Keep it
-    // out of this historical public replay database so its rollback baseline stays fixed.
-    replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(m =>
-      db.migrations.some(current => current.name === m.name) &&
-      !['W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
-        'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
-        'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002'].includes(m.name)));
+    // The KYC, review mode and declaration schema changes run in the main
+    // private schema above. Preserve the two-migration historical replay.
+    const privateMigrationNames = new Set(db.migrations.map(migration => migration.name ?? migration.constructor.name));
+    const replayExcludedNames = new Set([
+      'W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
+      'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
+      'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
+      'TechnicianDeclaration1797000000000',
+    ]);
+    replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
+      const name = migration.name ?? migration.constructor.name;
+      return privateMigrationNames.has(name) && !replayExcludedNames.has(name);
+    }));
     expect(await replayDb.runMigrations()).toHaveLength(replayDb.migrations.length);
     expect(await replayDb.query("SELECT convalidated FROM pg_constraint WHERE conrelid='invoices'::regclass AND conname='ck_invoice_shipping_cutover_closed'"))
       .toEqual([{ convalidated: true }]);
     await replayDb.undoLastMigration();
     await replayDb.undoLastMigration();
-    expect(await replayDb.runMigrations()).toHaveLength(2);
+    expect((await replayDb.runMigrations()).map(migration => migration.name)).toEqual([
+      'W3CommissionRevisionIdentity1796000000000',
+      'PartRecords1796200000000',
+    ]);
     // The old private-schema suite omits F4; include its nullable SupportCase field
     // only as a fixture compatibility column, never as a substitute for funding DDL.
     await db.query('ALTER TABLE support_cases ADD COLUMN IF NOT EXISTS voucher_gross_refund_vnd bigint NULL');
@@ -1012,13 +1021,13 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     await submit(customer).expect(403);
   });
   it('accepts a face video instead of a face photo, as the web sends since 25/09/2026', async () => {
-    const tech = await register('technician');
+    const tech = await provisionTechnician();
     const video = uploadedKyc({ documentType: 'face_video', storageObjectPath: `kyc/${tech.user.id}/face.webm`, fileName: 'face-liveness.webm', fileSize: 2_000_000, mimeType: 'video/webm' });
     const created = (await http().post('/api/v1/technicians/me/verification').set('Authorization', bearer(tech))
       .send({ documents: [documentFor(tech.user.id), video] }).expect(201)).body.data;
     const [stored] = await db.query("SELECT document_type, mime_type FROM verification_documents WHERE verification_id = $1 AND document_type = 'face_video'", [created.id]);
     expect(stored).toEqual({ document_type: 'face_video', mime_type: 'video/webm' });
-    const other = await register('technician');
+    const other = await provisionTechnician();
     // The extension must still match the video type.
     await http().post('/api/v1/technicians/me/verification').set('Authorization', bearer(other))
       .send({ documents: [documentFor(other.user.id), { ...video, storageObjectPath: `kyc/${other.user.id}/face.webm`, fileName: 'face.png' }] }).expect(400);

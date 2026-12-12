@@ -39,6 +39,8 @@ import {
 } from './dto';
 import { ageInYearsOnVnToday } from '../../shared/utils/vn-time';
 import { normalizePhone } from '../../shared/validation/input.transforms';
+import { assertDeclaration, assertExperience, birthDate, experienceLevel, maxExperienceYears, TECHNICIAN_DECLARATION_VERSION, TECHNICIAN_DECLARATION_TEXT } from './technician-declaration';
+import { TechnicianDeclarationDto } from './dto/onboarding.dto';
 
 @Injectable()
 export class TechnicianOnboardingService {
@@ -122,7 +124,9 @@ export class TechnicianOnboardingService {
       user.citizenIdNumber
     );
     const kycSubmitted = !!latestKyc;
-    const skillsSelected = skills.length > 0;
+    const experienceLimit = maxExperienceYears(latestKyc && latestKyc.status !== VerificationStatus.REJECTED ? latestKyc.dateOfBirth ?? user.dateOfBirth : user.dateOfBirth);
+    const skillsSelected = skills.length > 0 && (profile.onboardingStatus === OnboardingStatus.APPROVED ||
+      (experienceLimit !== null && Number.isInteger(profile.yearsExperience) && profile.yearsExperience >= 0 && profile.yearsExperience <= experienceLimit));
     const addressSet = !!profile.fullAddress;
 
     let rejectionReason: string | null = null;
@@ -198,6 +202,12 @@ export class TechnicianOnboardingService {
       phoneNumber: user.phoneNumber || undefined,
       phoneVerified: user.isPhoneVerified === true,
       yearsExperience: profile.yearsExperience,
+      experienceLevel: experienceLevel(profile.yearsExperience),
+      maxExperienceYears: maxExperienceYears(latestKyc && latestKyc.status !== VerificationStatus.REJECTED ? latestKyc.dateOfBirth ?? formattedDob : formattedDob),
+      declarationVersion: TECHNICIAN_DECLARATION_VERSION,
+      declarationText: TECHNICIAN_DECLARATION_TEXT,
+      personalDeclarationAt: profile.personalDeclarationAt?.toISOString(),
+      declarationAt: profile.declarationAt?.toISOString(),
       bio: profile.bio || undefined,
       selectedServiceIds: skills.map((s) => s.serviceId),
       skills: skills.map((s) => ({
@@ -285,6 +295,8 @@ export class TechnicianOnboardingService {
         const profile = await lockTechnicianProfile(manager, userId);
         if (!profile) throw new NotFoundException('Technician profile not found');
         this.assertOnboardingAllowed(profile);
+        assertDeclaration(dto);
+        if (!birthDate(dto.dateOfBirth)) throw new BadRequestException('Ngày sinh không hợp lệ.');
 
         // Once identity papers are submitted (pending or confirmed) the personal info must keep matching them.
         const userRepo = manager.getRepository(User);
@@ -324,6 +336,10 @@ export class TechnicianOnboardingService {
         });
         if (profile.onboardingStep < 2) profile.onboardingStep = 2;
         profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
+        profile.personalDeclarationAt = new Date();
+        profile.personalDeclarationVersion = TECHNICIAN_DECLARATION_VERSION;
+        profile.declarationAt = null;
+        profile.declarationVersion = null;
         await manager.getRepository(TechnicianProfile).save(profile);
       });
     } catch (err) {
@@ -342,11 +358,16 @@ export class TechnicianOnboardingService {
 
   async saveSkills(userId: string, dto: SaveSkillsDto): Promise<OnboardingStatusResponseDto> {
     await this.profileRepo.manager.transaction(async (manager) => {
-      await lockActiveTechnician(manager, userId);
-      await lockLatestKyc(manager, userId);
+      const user = await lockActiveTechnician(manager, userId);
+      const latestKyc = await lockLatestKyc(manager, userId);
       const profile = await lockTechnicianProfile(manager, userId);
       if (!profile) throw new NotFoundException('Technician profile not found');
       this.assertOnboardingAllowed(profile);
+
+      if (!latestKyc || latestKyc.status === VerificationStatus.REJECTED) {
+        throw new BadRequestException('Vui lòng nộp hồ sơ xác minh danh tính trước khi khai kinh nghiệm.');
+      }
+      assertExperience(dto.yearsExperience, latestKyc.dateOfBirth ?? user.dateOfBirth);
 
       const skillsRepo = manager.getRepository(TechnicianSkill);
       const serviceRepo = manager.getRepository(Service);
@@ -417,6 +438,8 @@ export class TechnicianOnboardingService {
       }
 
       profile.yearsExperience = dto.yearsExperience;
+      profile.declarationAt = null;
+      profile.declarationVersion = null;
       if (dto.bio !== undefined) profile.bio = dto.bio || null;
       if (profile.onboardingStep < 4) profile.onboardingStep = 4;
       profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
@@ -435,6 +458,8 @@ export class TechnicianOnboardingService {
       if (!profile) throw new NotFoundException('Technician profile not found');
       this.assertOnboardingAllowed(profile);
 
+      profile.declarationAt = null;
+      profile.declarationVersion = null;
       profile.fullAddress = dto.fullAddress;
       if (dto.latitude !== undefined) profile.latitude = dto.latitude;
       if (dto.longitude !== undefined) profile.longitude = dto.longitude;
@@ -475,12 +500,17 @@ export class TechnicianOnboardingService {
 
   // ── Step 5: Submit for Review ──────────────────────────────────────────
 
-  async submitOnboarding(userId: string): Promise<OnboardingStatusResponseDto> {
+  async submitOnboarding(userId: string, declaration?: TechnicianDeclarationDto): Promise<OnboardingStatusResponseDto> {
+    let submitted = false;
     await this.profileRepo.manager.transaction(async (manager) => {
       const user = await lockActiveTechnician(manager, userId);
       const latestKyc = await lockLatestKyc(manager, userId);
       const profile = await lockTechnicianProfile(manager, userId);
       if (!profile) throw new NotFoundException('Technician profile not found');
+      assertDeclaration(declaration);
+      if (profile.onboardingStatus === OnboardingStatus.SUBMITTED && profile.declarationAt && profile.declarationVersion === TECHNICIAN_DECLARATION_VERSION) {
+        return;
+      }
       this.assertOnboardingAllowed(profile);
       const visits = await lockReviewVisits(manager, userId);
       if (visits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED)) {
@@ -505,6 +535,10 @@ export class TechnicianOnboardingService {
         throw new BadRequestException('Vui lòng cập nhật địa chỉ và khu vực phục vụ (Bước 4).');
       }
 
+      assertExperience(profile.yearsExperience, latestKyc.dateOfBirth ?? user.dateOfBirth);
+
+      profile.declarationAt = new Date();
+      profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
       profile.onboardingStatus = OnboardingStatus.SUBMITTED;
       profile.verificationStatus = VerificationStatus.PENDING;
       profile.profileReviewRejectionReason = null;
@@ -513,9 +547,10 @@ export class TechnicianOnboardingService {
       profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
       profile.onboardingStep = 5;
       await manager.getRepository(TechnicianProfile).save(profile);
+      submitted = true;
     });
 
-    void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
+    if (submitted) void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
       this.logger.warn(`profile submission notice failed: ${error instanceof Error ? error.message : String(error)}`));
 
     return this.getOnboardingStatus(userId);

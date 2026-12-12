@@ -107,7 +107,7 @@ describe('TechnicianVerificationsService', () => {
     const users = {
       findOne: vi.fn(async ({ where }) => where.id === 'admin-uuid-1'
         ? { id: 'admin-uuid-1', role: Role.ADMIN, status: AccountStatus.ACTIVE, isActive: true }
-        : { id: where.id, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, fullName: 'Synthetic Technician' }),
+        : { id: where.id, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, fullName: 'Synthetic Technician', dateOfBirth: '1990-01-01' }),
     };
     manager = {
       getRepository: (entity: unknown) =>

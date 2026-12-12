@@ -10,9 +10,12 @@ import { Service } from '../services/entities/service.entity';
 import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
 import { OfficeVisit } from '../technician-office-visits/entities/office-visit.entity';
 import { User } from '../users/entities/user.entity';
+import { TECHNICIAN_DECLARATION_VERSION } from './technician-declaration';
 
 const userId = 'user-1';
 const info = {
+  declarationAccepted: true,
+  declarationVersion: TECHNICIAN_DECLARATION_VERSION,
   fullName: 'Le Quoc Bao',
   dateOfBirth: '1992-03-15',
   gender: 'male',
@@ -35,6 +38,7 @@ function build(over: {
     userId,
     onboardingStatus: over.onboardingStatus ?? OnboardingStatus.IN_PROGRESS,
     verificationStatus: VerificationStatus.PENDING,
+    yearsExperience: 3,
     onboardingStep: over.fullAddress ? 4 : 1,
     fullAddress: over.fullAddress ?? null,
     latitude: null,
@@ -171,7 +175,7 @@ describe('technician onboarding edit guards', () => {
 
     await Promise.all([
       h.service.saveAddress(userId, address as never),
-      h.service.submitOnboarding(userId),
+      h.service.submitOnboarding(userId, { declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION }),
     ]);
 
     expect(h.profile.fullAddress).toBe('New address');
@@ -188,7 +192,7 @@ describe('technician onboarding edit guards', () => {
     });
     const lateAddress = { fullAddress: 'Late overwrite', serviceAreas: [{ provinceCode: '79', districtCode: '760' }] };
 
-    const submission = h.service.submitOnboarding(userId);
+    const submission = h.service.submitOnboarding(userId, { declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION });
     const lateSave = h.service.saveAddress(userId, lateAddress as never);
     await submission;
     await expect(lateSave).rejects.toThrow(BadRequestException);

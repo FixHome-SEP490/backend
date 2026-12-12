@@ -7,11 +7,12 @@ import { TechnicianServiceArea } from './entities/technician-service-area.entity
 import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
 import { OfficeVisit } from '../technician-office-visits/entities/office-visit.entity';
 import { User } from '../users/entities/user.entity';
+import { TECHNICIAN_DECLARATION_VERSION } from './technician-declaration';
 
 const technicianId = 'tech-1';
 
 function build(notifications: { createManyNotifications: ReturnType<typeof vi.fn> } | undefined) {
-  const profile = { id: 'p1', userId: technicianId, onboardingStatus: OnboardingStatus.IN_PROGRESS, verificationStatus: VerificationStatus.PENDING, reviewAttemptId: null, reviewMode: null, reviewRevision: 0, onboardingStep: 4, fullAddress: 'address' };
+  const profile = { id: 'p1', userId: technicianId, onboardingStatus: OnboardingStatus.IN_PROGRESS, verificationStatus: VerificationStatus.PENDING, reviewAttemptId: null, reviewMode: null, reviewRevision: 0, onboardingStep: 4, fullAddress: 'address', yearsExperience: 3 };
   const userRepo = {
     findOne: vi.fn().mockResolvedValue({ id: technicianId, fullName: 'Thợ Thử', role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, dateOfBirth: new Date('1990-01-01'), gender: 'male', citizenIdNumber: '079203001234' }),
     find: vi.fn().mockResolvedValue([{ id: 'sm-1' }, { id: 'sm-2' }]),
@@ -19,7 +20,7 @@ function build(notifications: { createManyNotifications: ReturnType<typeof vi.fn
   const profileRepo = { findOne: vi.fn().mockResolvedValue(profile), save: vi.fn(async (value) => Object.assign(profile, value)) };
   const skillRepo = { count: vi.fn().mockResolvedValue(1) };
   const areaRepo = { count: vi.fn().mockResolvedValue(1) };
-  const verificationRepo = { findOne: vi.fn().mockResolvedValue({ id: 'kyc-1', status: VerificationStatus.PENDING }) };
+  const verificationRepo = { findOne: vi.fn().mockResolvedValue({ id: 'kyc-1', status: VerificationStatus.PENDING, dateOfBirth: '1990-01-01' }) };
   const visitRepo = { find: vi.fn().mockResolvedValue([]) };
   const repositories = new Map<unknown, unknown>([
     [TechnicianProfile, profileRepo], [User, userRepo], [TechnicianVerification, verificationRepo],
@@ -51,7 +52,7 @@ describe('submitting the onboarding tells the service managers', () => {
   it('notifies every active service manager, naming the technician', async () => {
     const createManyNotifications = vi.fn().mockResolvedValue([]);
     const { service, userRepo, profile } = build({ createManyNotifications });
-    await service.submitOnboarding(technicianId);
+    await service.submitOnboarding(technicianId, { declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION });
     await flush();
     expect(profile.onboardingStatus).toBe(OnboardingStatus.SUBMITTED);
     expect(profile.reviewAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
@@ -66,11 +67,11 @@ describe('submitting the onboarding tells the service managers', () => {
 
   it('still submits when the notice cannot be written, or when there is no notification service', async () => {
     const failing = build({ createManyNotifications: vi.fn().mockRejectedValue(new Error('db down')) });
-    await expect(failing.service.submitOnboarding(technicianId)).resolves.toBeDefined();
+    await expect(failing.service.submitOnboarding(technicianId, { declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION })).resolves.toBeDefined();
     await flush();
     expect(failing.profile.onboardingStatus).toBe(OnboardingStatus.SUBMITTED);
     expect(failing.profile.reviewAttemptId).toBeTruthy();
     const bare = build(undefined);
-    await expect(bare.service.submitOnboarding(technicianId)).resolves.toBeDefined();
+    await expect(bare.service.submitOnboarding(technicianId, { declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION })).resolves.toBeDefined();
   });
 });
