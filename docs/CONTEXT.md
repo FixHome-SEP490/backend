@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-11 00:30 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: feat/part-records
+> Cập nhật lần cuối: 2026-12-12 00:05 (UTC+7) · Người cập nhật (git): truonghoang_11 · Nhánh: hoang_ĐKT
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -93,6 +93,8 @@ Ba điều không đổi giữa các repo:
 Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức của nhóm). Mâu thuẫn giữa code và tài liệu thì ghi vào mục 8 và hỏi PO, không tự quyết.
 
 ## 3. Trạng thái hiện tại
+
+- Đăng ký kỹ thuật viên: giới hạn kinh nghiệm theo tuổi Việt Nam và ngày sinh hồ sơ KYC; nhãn kinh nghiệm tổng thể độc lập tay nghề từng dịch vụ; cam kết chủ động tại bước cá nhân và gửi hồ sơ (phiên bản 2026-12-11). Điểm khởi tạo 5,0 chỉ hiển thị cho thợ được duyệt, đang hoạt động và chưa có đánh giá thật; không thay đổi xếp hạng.
 
 W3 DEV gate follow-up 0016: whitelist nhận đúng tail `W3ZeroFeeInvoice1793466000016`; giữ prerequisite, prefix ledger, advisory lock, atomic pending migration/ledger và không chạy down. Gate đối chiếu toàn body sáu function 0016 từ migration trong image cùng language/return type/volatility/SECURITY INVOKER/config và quyền backend; từ chối helper thiếu, body/metadata drift, PUBLIC hoặc effective Data API EXECUTE. Marker chặn replay cả helper hoặc body bridge tồn tại mà thiếu ledger. Fixture default EXECUTE grants phát hiện ACL cũ của `w3_live_invoice_guard` được CREATE OR REPLACE giữ lại; 0016 chưa phát hành đã thêm REVOKE cho cả sáu entry point, không sửa 0015. Gate unit/PostgreSQL Docker 66/66 PASS; kiểm nâng từ prefix 0015 thật, rollback khi lỗi và legacy invoice không đổi. CI giữ full integration và thêm focused `0016` regression trước đó. Chưa commit/push/merge/deploy.
 
@@ -476,6 +478,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 
+- Đăng ký kỹ thuật viên: migration 1797000000000 chưa áp dụng; kiểm thử PostgreSQL thật, duyệt KYC thực tế và giao diện trên thiết bị: NOT VERIFIED. Backend/Web/Mobile cần phát hành đồng bộ hợp đồng declarationAccepted/declarationVersion.
+
 - Hồ sơ linh kiện (11/12/2026): migration `1796200000000-PartRecords` chưa chạy trên PostgreSQL (chỉ có spec chuỗi SQL), runtime và e2e NOT VERIFIED; Web chưa có giao diện, nên SM chưa thấy `partRecord.flags` và gợi ý bảo hành trên console. Sàn tiền công dùng `services.min_price`: nếu catalog dùng cột này làm cận dưới giá ước tính chứ không phải sàn công thật thì phải rà soát dữ liệu trước khi bật. `photoRef` của `partChecks` chỉ kiểm độ dài như `evidenceRefs`, chưa kiểm ảnh thuộc lượt kiểm tra.
 
 - OTP qua SMS (25/11/2026, Twilio Verify): đăng ký chọn `verifyChannel` EMAIL hoặc SMS; `POST /auth/verify-register-otp` và `/auth/resend-register-otp` nhận `channel`; đường SMS không ghi `otp_verifications` (mã nằm ở Twilio), kích hoạt tài khoản và đặt `users.is_phone_verified`. Xác thực trong profile: `POST /auth/verify-email/send|confirm`, `POST /auth/verify-phone/send|confirm` (JWT). Migration `1794912000000-UserPhoneVerified` thêm cột `is_phone_verified` (đã chạy). Tài khoản Twilio trial chỉ gửi được tới số đã verify tester; gửi SMS thật tới số bất kỳ CHƯA KIỂM CHỨNG. Đổi số điện thoại ở `PATCH /me` đặt lại `is_phone_verified=false`. Khoá `system_configs` `auth.require_phone_verified` (int 1/0, mặc định 1, admin sửa được, cache 60 giây): khi bật, khách chưa xác thực SĐT bị `POST /bookings` từ chối (403 `PHONE_NOT_VERIFIED`, mọi đường tạo booking đều qua `BookingsService.create`) và thợ chưa xác thực không nhận được lời mời (`InvitationsService.respond` ACCEPT, kể cả tự nhận việc). Migration `1795700000000-RequirePhoneVerified` thêm khoá và đặt `is_phone_verified=true` cho mọi tài khoản đã có SĐT, đã chạy trên DB dev ngày 07/12/2026.
@@ -559,6 +563,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 9. Nhật ký cập nhật context
 
+- 2026-12-12 00:05 (UTC+7) | truonghoang_11 | hoang_ĐKT | Hoàn thiện giới hạn kinh nghiệm, cam kết thông tin và điểm khởi tạo; thêm kiểm thử hồi quy, chưa chạy migration hay triển khai.
+
 - 2026-12-11 00:30 (UTC+7) | Hgnv11 | feat/part-records | Hồ sơ linh kiện: khai báo trong báo giá/phát sinh (không vào tiền), ảnh theo từng linh kiện, chặn bàn giao khi thiếu hồ sơ, sàn tiền công, cờ cho SM, kiểm tem và serial khi bảo hành; migration 1796200000000 chưa chạy, runtime NOT VERIFIED
 - 2026-12-09 14:31 (UTC+7) | ToanAltF4 | fix/sm-cancel-for-customer-boost | SM huỷ đơn chọn Theo yêu cầu của khách: sau check-in hợp lệ lượt huỷ đánh dấu eligible, SM cấp được Priority Boost (một lần, sang granted); danh sách huỷ trả boostEligible
 - 2026-12-08 23:18 (UTC+7) | ToanAltF4 | fix/commission-config-revision-identity | Sửa lỗi admin không lưu được tỷ lệ hoa hồng (commission.rate_bps) trên DEV: cột w3_commission_config_versions.revision mất IDENTITY nên trigger capture chèn version bị NOT NULL; migration 1796000000000 khôi phục identity (bỏ sequence mồ côi, setval sau revision cao nhất, revoke quyền sequence), chạy qua commission-revision-dev-release.ts trước cổng W3
@@ -598,5 +604,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-26 17:21 (UTC+7) | ToanAltF4 | fix/part-returns-groups-302 | BUG 302: GET /part-returns/mine nhận status (need_declare, awaiting_manager, completed, all) có phân trang, meta đủ số đếm ba nhóm từ một query; không có status trả như cũ
 - 2026-11-26 16:56 (UTC+7) | Hgnv11 | dev | technician-skill-verifications: thêm POST technicians/me/services/:serviceId/verification/documents/reuse (gắn giấy tờ đã nộp sang kỹ năng khác, bỏ qua giấy tờ đã có, không nhận giấy tờ của người khác hoặc hết hạn); attachEvidence và attachEvidenceToCategories chặn giấy tờ trùng trên cùng một kỹ năng (cùng file, hoặc cùng loại và cùng số hiệu): 409 khi theo kỹ năng, bỏ qua kỹ năng đã có khi theo nhóm; GET technicians/me/skill-evidence trả thêm serviceIds. Không migration.
 - 2026-11-26 16:11 (UTC+7) | Hgnv11 | dev | PO 26/11: giấy tờ chỉ Xem/Xóa/Thêm mới: bỏ Đổi ảnh ở PATCH skill-evidence (PATCH sửa chi tiết còn cho app cũ, deprecated); thêm DELETE /technicians/me/services/:serviceId/verification/documents/:documentId gỡ giấy tờ khỏi một kỹ năng; hàng chờ SM chỉ hiện kỹ năng thợ đang bật, duyệt/từ chối kỹ năng đã tắt trả 409; không đổi migration
-- 2026-11-26 15:59 (UTC+7) | Hgnv11 | dev | PO 26/11: thêm giấy tờ cho kỹ năng bị từ chối không còn mở lại phiếu: giấy tờ chờ trên phiếu bị từ chối gần nhất, chỉ Gửi lại (resubmit) mới đưa kỹ năng về chờ duyệt và mang giấy tờ theo; không đổi migration
 

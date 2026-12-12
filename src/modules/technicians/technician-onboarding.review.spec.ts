@@ -43,11 +43,13 @@ function build(over: { profile?: Record<string, unknown>; kyc?: Record<string, u
     { find: vi.fn().mockResolvedValue([]) } as never,
     { findOne: vi.fn().mockResolvedValue({ id: userId, role: Role.TECHNICIAN, dateOfBirth: '1990-01-01', gender: 'male', citizenIdNumber: '079203001234' }) } as never,
     serviceRepo as never,
-    { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? null : over.kyc) } as never,
+    { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? { status: VerificationStatus.PENDING } : over.kyc) } as never,
     { find: vi.fn().mockResolvedValue(over.visits ?? []) } as never,
     { getInt: vi.fn().mockResolvedValue(2), getString: vi.fn().mockResolvedValue('') } as never,
     skillVerificationRepo as never,
   );
+  // These regression cases isolate business logic; transaction/locking is covered separately.
+  vi.spyOn(service as unknown as { writeLocked: (id: string, action: (scoped: TechnicianOnboardingService) => Promise<unknown>) => Promise<unknown> }, 'writeLocked').mockImplementation((_id, action) => action(service));
   return { service, profile, profileRepo, skillRepo, skillVerificationRepo };
 }
 

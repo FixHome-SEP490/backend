@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
+import { TECHNICIAN_DECLARATION_VERSION } from './technician-declaration';
 import { TechnicianOnboardingService } from './technician-onboarding.service';
 import { OnboardingStatus, VerificationStatus } from '../../shared/enums';
 
 const userId = 'user-1';
 const info = {
+  declarationAccepted: true, declarationVersion: TECHNICIAN_DECLARATION_VERSION,
   fullName: 'Le Quoc Bao',
   dateOfBirth: '1992-03-15',
   gender: 'male',
@@ -36,6 +38,8 @@ function build(over: { onboardingStatus?: OnboardingStatus; kyc?: { status: Veri
     { findOne: vi.fn().mockResolvedValue(over.kyc ?? null) } as never,
   );
   vi.spyOn(service, 'getOnboardingStatus').mockResolvedValue({} as never);
+  // These regression cases isolate business logic; transaction/locking is covered separately.
+  vi.spyOn(service as unknown as { writeLocked: (id: string, action: (scoped: TechnicianOnboardingService) => Promise<unknown>) => Promise<unknown> }, 'writeLocked').mockImplementation((_id, action) => action(service));
   return { service, userRepo };
 }
 

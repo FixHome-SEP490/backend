@@ -64,6 +64,7 @@ export function toTechnicianVerificationResponse(
 
   if (verification.technician) {
     response.technician = toVerificationUserSummary(verification.technician);
+    response.technician.dateOfBirth = verification.dateOfBirth ?? response.technician.dateOfBirth;
   }
 
   if (profile) {

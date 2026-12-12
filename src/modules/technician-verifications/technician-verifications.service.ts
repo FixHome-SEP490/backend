@@ -24,6 +24,7 @@ import { TechnicianProfile } from '../technicians/entities/technician-profile.en
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FaceMatchService } from '../face-match/face-match.service';
+import { birthDate, maxExperienceYears } from '../technicians/technician-declaration';
 import {
   KycStorageService,
   KycSignedAccess,
@@ -133,8 +134,11 @@ export class TechnicianVerificationsService {
         throw new ConflictException('Your technician account is already verified.');
       }
 
+      const dateOfBirth = birthDate(technician.dateOfBirth);
+      if (maxExperienceYears(dateOfBirth) === null) throw new BadRequestException('Vui lòng kiểm tra ngày sinh trên CCCD. Kỹ thuật viên phải đủ 18 tuổi.');
       const verification = verifications.create({
         technicianId,
+        dateOfBirth,
         status: VerificationStatus.PENDING,
         submittedAt: new Date(),
         faceMatchScore,
@@ -322,6 +326,9 @@ export class TechnicianVerificationsService {
         !technician.isActive
       )
         throw new ForbiddenException('Technician account is inactive');
+      if (status === VerificationStatus.VERIFIED && verification.dateOfBirth && verification.dateOfBirth !== birthDate(technician.dateOfBirth)) {
+        throw new BadRequestException('Ngày sinh không khớp hồ sơ đã nộp. Vui lòng từ chối để kỹ thuật viên cập nhật giấy tờ.');
+      }
       const result = await verifications.update(
         { id, status: VerificationStatus.PENDING },
         {
@@ -332,7 +339,7 @@ export class TechnicianVerificationsService {
           // Frozen at approval: the profile name can be edited later, the
           // identity that was checked against the ID card cannot.
           ...(status === VerificationStatus.VERIFIED
-            ? { verifiedFullName: technician.fullName }
+            ? { verifiedFullName: technician.fullName, dateOfBirth: verification.dateOfBirth ?? birthDate(technician.dateOfBirth) }
             : {}),
         },
       );
