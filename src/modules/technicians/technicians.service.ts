@@ -33,6 +33,10 @@ import {
   UpdateSkillPricingDto,
 } from './dto';
 import { formatVnDate } from '../../shared/utils/vn-time';
+import { User } from '../users/entities/user.entity';
+import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
+import { assertDeclaration, assertExperience, experienceLevel, maxExperienceYears, TECHNICIAN_DECLARATION_VERSION } from './technician-declaration';
+import { initialRating } from './initial-rating';
 
 export interface ScheduleItemDto {
   dayOfWeek: number;
@@ -154,17 +158,47 @@ export class TechniciansService {
     return profile;
   }
 
+  async getMyProfileView(userId: string) {
+    const profile = await this.getMyProfile(userId);
+    const user = await this.profileRepo.manager.getRepository(User).findOne({ where: { id: userId } });
+    const kyc = await this.profileRepo.manager.getRepository(TechnicianVerification).findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } });
+    return Object.assign(profile, {
+      initialRating: initialRating(profile, user),
+      experienceLevel: experienceLevel(profile.yearsExperience),
+      maxExperienceYears: maxExperienceYears(kyc && kyc.status !== VerificationStatus.REJECTED ? kyc.dateOfBirth ?? user?.dateOfBirth : null),
+    });
+  }
+
   async updateMyProfile(
     userId: string,
-    dto: { bio?: string; isAvailable?: boolean; yearsExperience?: number; serviceRadiusKm?: number; autoAcceptInvitations?: boolean },
+    dto: { bio?: string; isAvailable?: boolean; yearsExperience?: number; serviceRadiusKm?: number; autoAcceptInvitations?: boolean; declarationAccepted?: boolean; declarationVersion?: string },
   ): Promise<TechnicianProfile> {
-    const profile = await this.getMyProfile(userId);
-    if (dto.bio !== undefined) profile.bio = dto.bio;
-    if (dto.isAvailable !== undefined) profile.isAvailable = dto.isAvailable;
-    if (dto.yearsExperience !== undefined) profile.yearsExperience = dto.yearsExperience;
-    if (dto.serviceRadiusKm !== undefined) profile.serviceRadiusKm = dto.serviceRadiusKm;
-    if (dto.autoAcceptInvitations !== undefined) profile.autoAcceptInvitations = dto.autoAcceptInvitations;
-    return this.profileRepo.save(profile);
+    await this.profileRepo.manager.transaction(async (manager) => {
+      const user = await manager.getRepository(User).findOne({ where: { id: userId }, lock: { mode: 'pessimistic_write' } });
+      const profiles = manager.getRepository(TechnicianProfile);
+      const profile = await profiles.findOne({ where: { userId }, lock: { mode: 'pessimistic_write' } });
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      const experienceChanged = dto.yearsExperience !== undefined && dto.yearsExperience !== profile.yearsExperience;
+      const declarationChanged = experienceChanged || (dto.bio !== undefined && dto.bio !== (profile.bio ?? ''));
+      if (declarationChanged) {
+        if (profile.onboardingStatus === OnboardingStatus.SUBMITTED) throw new BadRequestException('Hồ sơ đang chờ duyệt nên không thể thay đổi thông tin nghề nghiệp.');
+        assertDeclaration(dto);
+        if (experienceChanged) {
+          const kyc = await manager.getRepository(TechnicianVerification).findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } });
+          if (!kyc || kyc.status === VerificationStatus.REJECTED) throw new BadRequestException('Vui lòng hoàn tất hồ sơ xác minh danh tính trước khi thay đổi kinh nghiệm.');
+          assertExperience(dto.yearsExperience!, kyc.dateOfBirth ?? user?.dateOfBirth);
+        }
+        profile.declarationAt = new Date();
+        profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
+      }
+      if (dto.bio !== undefined) profile.bio = dto.bio;
+      if (dto.isAvailable !== undefined) profile.isAvailable = dto.isAvailable;
+      if (dto.yearsExperience !== undefined) profile.yearsExperience = dto.yearsExperience;
+      if (dto.serviceRadiusKm !== undefined) profile.serviceRadiusKm = dto.serviceRadiusKm;
+      if (dto.autoAcceptInvitations !== undefined) profile.autoAcceptInvitations = dto.autoAcceptInvitations;
+      await profiles.save(profile);
+    });
+    return this.getMyProfileView(userId);
   }
 
   /**
@@ -483,7 +517,7 @@ export class TechniciansService {
    * Totals cover the whole range; `page`/`pageSize` only cut the list of orders.
    */
   async getMyEarnings(userId: string, query: { from?: string; to?: string; page?: number; pageSize?: number } = {}) {
-    const profile = await this.getMyProfile(userId, []);
+    const profile = await this.getMyProfile(userId, ['user']);
     if (query.from && query.to && query.from > query.to) throw new BadRequestException('Ngày bắt đầu phải trước ngày kết thúc');
     const range = {
       from: query.from ? vietnamDayStart(query.from) : undefined,
@@ -547,6 +581,7 @@ export class TechniciansService {
       pendingDueCount: pendingDues.length,
       pendingDueAmount: pendingDueTotal,
       rating: displayRating(profile.averageRating, profile.ratingCount),
+      initialRating: initialRating(profile, profile.user),
       ratingCount: profile.ratingCount || 0,
       reliability: profile.reliabilityScore ?? null,
       commissionRatePercent: commissionRateBps / 100,

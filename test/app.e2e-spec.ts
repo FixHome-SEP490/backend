@@ -91,7 +91,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
   // Trusted test fixture: production public registration is customer-only.
   const provisionTechnician = async (): Promise<Session> => {
     const session = await register();
-    await db.query('UPDATE users SET role = $1 WHERE id = $2', ['technician', session.user.id]);
+    await db.query('UPDATE users SET role = $1, date_of_birth = $2 WHERE id = $3', ['technician', '1990-01-01', session.user.id]);
     await db.query('INSERT INTO technician_profiles (user_id) VALUES ($1)', [session.user.id]);
     return freshLogin(session);
   };
@@ -983,13 +983,13 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     await submit(customer).expect(403);
   });
   it('accepts a face video instead of a face photo, as the web sends since 25/09/2026', async () => {
-    const tech = await register('technician');
+    const tech = await provisionTechnician();
     const video = uploadedKyc({ documentType: 'face_video', storageObjectPath: `kyc/${tech.user.id}/face.webm`, fileName: 'face-liveness.webm', fileSize: 2_000_000, mimeType: 'video/webm' });
     const created = (await http().post('/api/v1/technicians/me/verification').set('Authorization', bearer(tech))
       .send({ documents: [documentFor(tech.user.id), video] }).expect(201)).body.data;
     const [stored] = await db.query("SELECT document_type, mime_type FROM verification_documents WHERE verification_id = $1 AND document_type = 'face_video'", [created.id]);
     expect(stored).toEqual({ document_type: 'face_video', mime_type: 'video/webm' });
-    const other = await register('technician');
+    const other = await provisionTechnician();
     // The extension must still match the video type.
     await http().post('/api/v1/technicians/me/verification').set('Authorization', bearer(other))
       .send({ documents: [documentFor(other.user.id), { ...video, storageObjectPath: `kyc/${other.user.id}/face.webm`, fileName: 'face.png' }] }).expect(400);

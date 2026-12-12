@@ -36,6 +36,18 @@ export class TechnicianProfile extends BaseEntity {
   @Column({ name: 'years_experience', type: 'int', default: 0 })
   yearsExperience: number;
 
+  @Column({ name: 'personal_declaration_at', type: 'timestamptz', nullable: true })
+  personalDeclarationAt?: Date | null;
+
+  @Column({ name: 'personal_declaration_version', type: 'varchar', length: 32, nullable: true })
+  personalDeclarationVersion?: string | null;
+
+  @Column({ name: 'declaration_at', type: 'timestamptz', nullable: true })
+  declarationAt?: Date | null;
+
+  @Column({ name: 'declaration_version', type: 'varchar', length: 32, nullable: true })
+  declarationVersion?: string | null;
+
   @Column({ type: 'text', nullable: true })
   bio?: string | null;
 

@@ -2,6 +2,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsDateString,
+  IsBoolean,
   IsEnum,
   IsNotEmpty,
   IsNumber,
@@ -26,7 +27,18 @@ import { OnboardingStatus, Gender, VerificationStatus, SkillLevel, SKILL_LEVELS 
 
 // ── Step 1: Personal Info ──────────────────────────────────────────────
 
-export class SavePersonalInfoDto {
+export class TechnicianDeclarationDto {
+  @ApiProperty({ description: 'Explicit acceptance of the current truthfulness declaration' })
+  @IsBoolean()
+  declarationAccepted: boolean;
+
+  @ApiProperty({ example: '2026-12-11' })
+  @IsString()
+  @MaxLength(32)
+  declarationVersion: string;
+}
+
+export class SavePersonalInfoDto extends TechnicianDeclarationDto {
   @ApiProperty({ example: 'Nguyễn Văn An', description: 'Full legal name' })
   @Trim()
   @IsString()
@@ -87,7 +99,6 @@ export class SaveSkillsDto {
   @ApiProperty({ example: 3, description: 'Years of experience' })
   @IsInt()
   @Min(0)
-  @Max(50)
   yearsExperience: number;
 
   @ApiPropertyOptional({ example: 'Chuyên sửa điện lạnh 5 năm kinh nghiệm' })
@@ -158,6 +169,23 @@ export class SaveAddressDto {
 // ── Response ───────────────────────────────────────────────────────────
 
 export class OnboardingStatusResponseDto {
+  @ApiPropertyOptional({ nullable: true })
+  maxExperienceYears?: number | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  experienceLevel?: string | null;
+
+  @ApiPropertyOptional()
+  declarationVersion?: string;
+
+  @ApiPropertyOptional()
+  declarationText?: string;
+
+  @ApiPropertyOptional()
+  personalDeclarationAt?: string;
+
+  @ApiPropertyOptional()
+  declarationAt?: string;
   @ApiProperty({ enum: OnboardingStatus })
   onboardingStatus: OnboardingStatus;
 

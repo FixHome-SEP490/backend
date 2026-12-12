@@ -38,6 +38,8 @@ import {
 } from './dto';
 import { ageInYearsOnVnToday } from '../../shared/utils/vn-time';
 import { normalizePhone } from '../../shared/validation/input.transforms';
+import { assertDeclaration, assertExperience, birthDate, experienceLevel, maxExperienceYears, TECHNICIAN_DECLARATION_VERSION, TECHNICIAN_DECLARATION_TEXT } from './technician-declaration';
+import { TechnicianDeclarationDto } from './dto/onboarding.dto';
 
 @Injectable()
 export class TechnicianOnboardingService {
@@ -68,6 +70,49 @@ export class TechnicianOnboardingService {
   ) {}
 
   private readonly logger = new Logger(TechnicianOnboardingService.name);
+
+  /** Same user lock as KYC submission: identity, experience and consent cannot race. */
+  private async writeLocked(userId: string, action: (service: TechnicianOnboardingService) => Promise<OnboardingStatusResponseDto>) {
+    return this.userRepo.manager.transaction(async (manager) => {
+      await manager.getRepository(User).findOne({ where: { id: userId }, lock: { mode: 'pessimistic_write' } });
+      await manager.getRepository(TechnicianProfile).findOne({ where: { userId }, lock: { mode: 'pessimistic_write' } });
+      const scoped = new TechnicianOnboardingService(
+        manager.getRepository(TechnicianProfile), manager.getRepository(TechnicianSkill),
+        manager.getRepository(TechnicianServiceArea), manager.getRepository(User),
+        manager.getRepository(Service), manager.getRepository(TechnicianVerification),
+        manager.getRepository(OfficeVisit), this.configService,
+        manager.getRepository(TechnicianSkillVerification), this.notifications, manager.getRepository(Address),
+      );
+      return action(scoped);
+    });
+  }
+
+  async savePersonalInfo(userId: string, dto: SavePersonalInfoDto) {
+    return this.writeLocked(userId, (service) => service.persistPersonalInfo(userId, dto));
+  }
+
+  async saveSkills(userId: string, dto: SaveSkillsDto) {
+    return this.writeLocked(userId, (service) => service.persistSkills(userId, dto));
+  }
+
+  async saveAddress(userId: string, dto: SaveAddressDto) {
+    return this.writeLocked(userId, (service) => service.persistAddress(userId, dto));
+  }
+
+  async submitOnboarding(userId: string, dto?: TechnicianDeclarationDto) {
+    let submitted = false;
+    const result = await this.writeLocked(userId, async (service) => {
+      const profile = await service.getProfileOrFail(userId);
+      assertDeclaration(dto);
+      if (profile.onboardingStatus === OnboardingStatus.SUBMITTED && profile.declarationAt && profile.declarationVersion === TECHNICIAN_DECLARATION_VERSION) return service.getOnboardingStatus(userId);
+      const status = await service.persistSubmission(userId);
+      submitted = true;
+      return status;
+    });
+    if (submitted) void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
+      this.logger.warn(`profile submission notice failed: ${error instanceof Error ? error.message : String(error)}`));
+    return result;
+  }
 
   // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -121,7 +166,9 @@ export class TechnicianOnboardingService {
       user.citizenIdNumber
     );
     const kycSubmitted = !!latestKyc;
-    const skillsSelected = skills.length > 0;
+    const experienceLimit = maxExperienceYears(latestKyc && latestKyc.status !== VerificationStatus.REJECTED ? latestKyc.dateOfBirth ?? user.dateOfBirth : user.dateOfBirth);
+    const skillsSelected = skills.length > 0 && (profile.onboardingStatus === OnboardingStatus.APPROVED ||
+      (experienceLimit !== null && Number.isInteger(profile.yearsExperience) && profile.yearsExperience >= 0 && profile.yearsExperience <= experienceLimit));
     const addressSet = !!profile.fullAddress;
 
     let rejectionReason: string | null = null;
@@ -211,6 +258,12 @@ export class TechnicianOnboardingService {
       phoneNumber: user.phoneNumber || undefined,
       phoneVerified: user.isPhoneVerified === true,
       yearsExperience: profile.yearsExperience,
+      experienceLevel: experienceLevel(profile.yearsExperience),
+      maxExperienceYears: maxExperienceYears(latestKyc && latestKyc.status !== VerificationStatus.REJECTED ? latestKyc.dateOfBirth ?? formattedDob : formattedDob),
+      declarationVersion: TECHNICIAN_DECLARATION_VERSION,
+      declarationText: TECHNICIAN_DECLARATION_TEXT,
+      personalDeclarationAt: profile.personalDeclarationAt?.toISOString(),
+      declarationAt: profile.declarationAt?.toISOString(),
       bio: profile.bio || undefined,
       selectedServiceIds: skills.map((s) => s.serviceId),
       skills: skills.map((s) => ({
@@ -273,7 +326,7 @@ export class TechnicianOnboardingService {
 
   // ── Step 1: Personal Info ──────────────────────────────────────────────
 
-  async savePersonalInfo(userId: string, dto: SavePersonalInfoDto): Promise<OnboardingStatusResponseDto> {
+  private async persistPersonalInfo(userId: string, dto: SavePersonalInfoDto): Promise<OnboardingStatusResponseDto> {
     const profile = await this.getProfileOrFail(userId);
     this.assertOnboardingAllowed(profile);
 
@@ -296,6 +349,8 @@ export class TechnicianOnboardingService {
       );
     }
 
+    assertDeclaration(dto);
+    if (!birthDate(dto.dateOfBirth)) throw new BadRequestException('Ngày sinh không hợp lệ.');
     // Validate age >= 18
     const dob = new Date(dto.dateOfBirth);
     // Birth date is a calendar date; "today" is today in Vietnam, not on the server.
@@ -333,6 +388,10 @@ export class TechnicianOnboardingService {
       throw err;
     }
 
+    profile.personalDeclarationAt = new Date();
+    profile.personalDeclarationVersion = TECHNICIAN_DECLARATION_VERSION;
+    profile.declarationAt = null;
+    profile.declarationVersion = null;
     // Advance onboarding step
     if (profile.onboardingStep < 2) {
       profile.onboardingStep = 2;
@@ -345,9 +404,14 @@ export class TechnicianOnboardingService {
 
   // ── Step 3: Skills Selection ───────────────────────────────────────────
 
-  async saveSkills(userId: string, dto: SaveSkillsDto): Promise<OnboardingStatusResponseDto> {
+  private async persistSkills(userId: string, dto: SaveSkillsDto): Promise<OnboardingStatusResponseDto> {
     const profile = await this.getProfileOrFail(userId);
     this.assertOnboardingAllowed(profile);
+
+    const kyc = await this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } });
+    if (!kyc || kyc.status === VerificationStatus.REJECTED) throw new BadRequestException('Vui lòng nộp hồ sơ xác minh danh tính trước khi khai kinh nghiệm.');
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    assertExperience(dto.yearsExperience, kyc.dateOfBirth ?? user?.dateOfBirth);
 
     // Validate all service IDs exist and are active (read together with the current skills)
     const [services, existingSkills] = await Promise.all([
@@ -413,6 +477,8 @@ export class TechnicianOnboardingService {
     }
 
     // Update profile
+    profile.declarationAt = null;
+    profile.declarationVersion = null;
     profile.yearsExperience = dto.yearsExperience;
     if (dto.bio !== undefined) {
       profile.bio = dto.bio || null;
@@ -428,10 +494,12 @@ export class TechnicianOnboardingService {
 
   // ── Step 4: Address & Service Area ─────────────────────────────────────
 
-  async saveAddress(userId: string, dto: SaveAddressDto): Promise<OnboardingStatusResponseDto> {
+  private async persistAddress(userId: string, dto: SaveAddressDto): Promise<OnboardingStatusResponseDto> {
     const profile = await this.getProfileOrFail(userId);
     this.assertOnboardingAllowed(profile);
 
+    profile.declarationAt = null;
+    profile.declarationVersion = null;
     profile.fullAddress = dto.fullAddress;
     if (dto.latitude !== undefined) profile.latitude = dto.latitude;
     if (dto.longitude !== undefined) profile.longitude = dto.longitude;
@@ -474,7 +542,7 @@ export class TechnicianOnboardingService {
 
   // ── Step 5: Submit for Review ──────────────────────────────────────────
 
-  async submitOnboarding(userId: string): Promise<OnboardingStatusResponseDto> {
+  private async persistSubmission(userId: string): Promise<OnboardingStatusResponseDto> {
     const profile = await this.getProfileOrFail(userId);
     this.assertOnboardingAllowed(profile);
 
@@ -507,14 +575,14 @@ export class TechnicianOnboardingService {
       );
     }
 
+    assertExperience(profile.yearsExperience, latestKyc?.dateOfBirth ?? status.dateOfBirth);
+    profile.declarationAt = new Date();
+    profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
     profile.onboardingStatus = OnboardingStatus.SUBMITTED;
     profile.verificationStatus = VerificationStatus.PENDING;
     profile.profileReviewRejectionReason = null;
     profile.onboardingStep = 5;
     await this.profileRepo.save(profile);
-
-    void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
-      this.logger.warn(`profile submission notice failed: ${error instanceof Error ? error.message : String(error)}`));
 
     return this.getOnboardingStatus(userId);
   }

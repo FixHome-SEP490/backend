@@ -107,6 +107,7 @@ describe('TechnicianVerificationsService', () => {
           status: AccountStatus.ACTIVE,
           isActive: true,
           fullName: 'Nguyễn Văn Thọ',
+          dateOfBirth: '1990-01-01',
         }),
     };
     manager = {
