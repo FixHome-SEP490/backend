@@ -13,5 +13,7 @@ describe('KycOrphanSweepService', () => {
     expect(storage.remove).toHaveBeenCalledWith(['kyc/u/1.jpg', 'kyc/u/2.jpg']);
     expect(dataSource.query.mock.calls[0][0]).toContain('verification_documents');
     expect(dataSource.query.mock.calls[0][0]).toContain('customer_verification_documents');
+    expect(dataSource.query.mock.calls[0][0]).toContain("o.name LIKE 'kyc-staff/%'");
+    expect(dataSource.query.mock.calls[0][0]).toContain('LIMIT $3');
   });
 });

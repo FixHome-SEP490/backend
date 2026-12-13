@@ -9,6 +9,7 @@ import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from './entities/technician-profile.entity';
 import { availabilityNow, type WeeklySlot } from './availability-now';
 import { effectivePermissions } from '../rbac/rbac.service';
+import { currentAttemptVisits } from '../technician-office-visits/review-attempt';
 import { deriveReviewStage } from '../technician-office-visits/office-visit-rules';
 import { OfficeVisitStatus } from '../technician-office-visits/entities/office-visit.entity';
 import { displayRating } from './technician-earnings';
@@ -56,6 +57,8 @@ type TechListRow = DbRow & {
   verificationStatus: string | null;
   onboardingStatus: string | null;
   identityVerifiedAt: Date | string | null;
+  reviewMode: string | null;
+  reviewAttemptId: string | null;
   profileRejectionReason: string | null;
   isAvailable: boolean | null;
   workSuspendedUntil: Date | string | null;
@@ -81,6 +84,7 @@ type TimeOffRow = { id: string; profileId: string; startAt: Date | string; endAt
 type OfficeVisitRow = {
   id: string;
   technicianId: string;
+  reviewAttemptId: string | null;
   status: string;
   scheduledAt: Date | string;
   officeName: string;
@@ -388,6 +392,8 @@ export class ServiceManagerDirectoryService {
       .addSelect('tp.verificationStatus', 'verificationStatus')
       .addSelect('tp.onboardingStatus', 'onboardingStatus')
       .addSelect('tp.identityVerifiedAt', 'identityVerifiedAt')
+      .addSelect('tp.reviewMode', 'reviewMode')
+      .addSelect('tp.reviewAttemptId', 'reviewAttemptId')
       .addSelect('tp.profileReviewRejectionReason', 'profileRejectionReason')
       .addSelect('tp.isAvailable', 'isAvailable')
       .addSelect('tp.workSuspendedUntil', 'workSuspendedUntil')
@@ -482,11 +488,11 @@ export class ServiceManagerDirectoryService {
       profileIds.length ? this.query<TimeOffRow>(`SELECT id, technician_id AS "profileId", start_at AS "startAt", end_at AS "endAt"
         FROM technician_time_off WHERE technician_id = ANY($1::uuid[]) AND end_at > $2::timestamptz
           AND start_at < ($2::timestamptz + interval '14 days') ORDER BY technician_id, start_at, id`, [profileIds, now]) : Promise.resolve([]),
-      access.kyc && ids.length ? this.query<OfficeVisitRow>(`SELECT history.id, history."technicianId",
+      access.kyc && ids.length ? this.query<OfficeVisitRow>(`SELECT history.id, history."technicianId", history."reviewAttemptId",
           history.status, history."scheduledAt", history."officeName"
         FROM unnest($1::uuid[]) AS requested(technician_id)
         CROSS JOIN LATERAL (
-          SELECT ov.id, ov.technician_id AS "technicianId",
+          SELECT ov.id, ov.technician_id AS "technicianId", ov.review_attempt_id AS "reviewAttemptId",
               ov.status::text AS status, ov.scheduled_at AS "scheduledAt", vo.name AS "officeName"
           FROM technician_office_visits ov JOIN technician_visit_offices vo ON vo.id = ov.office_id
           WHERE ov.technician_id = requested.technician_id
@@ -498,20 +504,22 @@ export class ServiceManagerDirectoryService {
           COALESCE(facts."hasAttendedVisit", FALSE) AS "hasAttendedVisit",
           next_visit.id AS "nextVisitId", next_visit.status::text AS "nextVisitStatus",
           next_visit.scheduled_at AS "nextVisitAt", next_visit.office_name AS "nextVisitOfficeName"
-        FROM unnest($1::uuid[]) AS selected(user_id)
+        FROM unnest($1::uuid[], $2::uuid[]) AS selected(user_id, review_attempt_id)
         CROSS JOIN LATERAL (
-          SELECT BOOL_OR(ov.status::text = $2::text) AS "hasScheduledVisit",
-              BOOL_OR(ov.status::text = $3::text) AS "hasAttendedVisit"
+          SELECT BOOL_OR(ov.status::text = $3::text) AS "hasScheduledVisit",
+              BOOL_OR(ov.status::text = $4::text) AS "hasAttendedVisit"
           FROM technician_office_visits ov
           WHERE ov.technician_id = selected.user_id
+            AND ov.review_attempt_id IS NOT DISTINCT FROM selected.review_attempt_id
         ) facts
         LEFT JOIN LATERAL (
           SELECT ov.id, ov.status, ov.scheduled_at, vo.name AS office_name
           FROM technician_office_visits ov JOIN technician_visit_offices vo ON vo.id = ov.office_id
           WHERE ov.technician_id = selected.user_id
-            AND ov.status::text = $2::text AND ov.scheduled_at >= $4::timestamptz
+            AND ov.review_attempt_id IS NOT DISTINCT FROM selected.review_attempt_id
+            AND ov.status::text = $3::text AND ov.scheduled_at >= $5::timestamptz
           ORDER BY ov.scheduled_at, ov.id LIMIT 1
-        ) next_visit ON TRUE`, [ids, OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, now]) : Promise.resolve([]),
+        ) next_visit ON TRUE`, [ids, rows.map((row) => row.reviewAttemptId ?? null), OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, now]) : Promise.resolve([]),
       access.kyc && ids.length ? this.query(`SELECT technician_id AS id, COUNT(*) FILTER (WHERE status = 'missed')::int AS "missedVisits"
         FROM technician_office_visits WHERE technician_id = ANY($1::uuid[]) GROUP BY technician_id`, [ids]) : Promise.resolve(empty),
       access.kyc ? this.query(`SELECT value FROM system_configs WHERE key = 'office.max_missed_visits' LIMIT 1`) : Promise.resolve(empty),
@@ -554,6 +562,10 @@ export class ServiceManagerDirectoryService {
     return rows.map((row) => {
       const profileId = row.profileId ?? '';
       const technicianVisits = visitsByTechnician.get(row.id) ?? [];
+      const currentVisits = currentAttemptVisits(
+        { reviewAttemptId: row.reviewAttemptId } as TechnicianProfile,
+        technicianVisits as never[],
+      );
       const visitFacts = visitFactsByTechnician.get(row.id);
       const kycStatus = kycByTechnician.get(row.id)?.status ?? null;
       const weekly = (schedulesByProfile.get(profileId) ?? []).map((item) => ({
@@ -574,13 +586,14 @@ export class ServiceManagerDirectoryService {
       const profileStatus = {
         verificationStatus: row.verificationStatus ?? null,
         onboardingStatus: row.onboardingStatus ?? null,
-        reviewMode: null,
+        reviewMode: row.reviewMode === 'online' || row.reviewMode === 'in_person' ? row.reviewMode : null,
         reviewStage: access.kyc ? deriveReviewStage({
           onboardingStatus: String(row.onboardingStatus ?? ''),
           profileVerified: row.verificationStatus === VerificationStatus.VERIFIED,
           identityVerified: !!row.identityVerifiedAt && kycStatus === VerificationStatus.VERIFIED,
           kycRejected: kycStatus === VerificationStatus.REJECTED,
           profileRejectionReason: row.profileRejectionReason ?? null,
+          reviewMode: row.reviewMode === 'online' || row.reviewMode === 'in_person' ? row.reviewMode : null,
           hasScheduledVisit: visitFacts?.hasScheduledVisit === true,
           hasAttendedVisit: visitFacts?.hasAttendedVisit === true,
           missedVisits: missedByTechnician.get(row.id) ?? 0,
@@ -592,7 +605,7 @@ export class ServiceManagerDirectoryService {
         status: visit.status,
         scheduledAt: iso(visit.scheduledAt) ?? '',
         officeName: visit.officeName,
-        isCurrentAttempt: true,
+        isCurrentAttempt: currentVisits.some((current) => current.id === visit.id),
       });
       const currentOrder = orderByTechnician.get(row.id);
       const ratingCount = numberOr(row.ratingCount);
@@ -659,6 +672,8 @@ export class ServiceManagerDirectoryService {
       .addSelect('tp.verificationStatus', 'verificationStatus')
       .addSelect('tp.onboardingStatus', 'onboardingStatus')
       .addSelect('tp.identityVerifiedAt', 'identityVerifiedAt')
+      .addSelect('tp.reviewMode', 'reviewMode')
+      .addSelect('tp.reviewAttemptId', 'reviewAttemptId')
       .addSelect('tp.profileReviewRejectionReason', 'profileRejectionReason')
       .addSelect('tp.isAvailable', 'isAvailable')
       .addSelect('tp.workSuspendedUntil', 'workSuspendedUntil')
@@ -849,7 +864,7 @@ export class ServiceManagerDirectoryService {
       this.query<TimeOffRow>(`SELECT id, technician_id AS "profileId", start_at AS "startAt", end_at AS "endAt"
         FROM technician_time_off WHERE technician_id = $1 AND end_at > $2::timestamptz
           AND start_at < ($2::timestamptz + interval '14 days') ORDER BY start_at, id`, [profileId, now]),
-      access.kyc ? this.query<OfficeVisitRow>(`SELECT ov.id, ov.technician_id AS "technicianId",
+      access.kyc ? this.query<OfficeVisitRow>(`SELECT ov.id, ov.technician_id AS "technicianId", ov.review_attempt_id AS "reviewAttemptId",
           ov.status::text AS status, ov.scheduled_at AS "scheduledAt", vo.name AS "officeName"
         FROM technician_office_visits ov JOIN technician_visit_offices vo ON vo.id = ov.office_id
         WHERE ov.technician_id = $1 AND ov.scheduled_at >= $2::timestamptz AND ov.scheduled_at < $3::timestamptz
@@ -880,12 +895,16 @@ export class ServiceManagerDirectoryService {
       profile.verificationStatus !== VerificationStatus.VERIFIED ||
       (!!workSuspendedUntil && new Date(workSuspendedUntil).getTime() > now.getTime()) || availability.state === 'no_schedule'
       ? 'unknown' : 'known';
+    const currentVisits = currentAttemptVisits(
+      { reviewAttemptId: profile.reviewAttemptId } as TechnicianProfile,
+      officeRows as never[],
+    );
     const officeVisitRefs = officeRows.map((visit) => ({
       id: visit.id,
       status: visit.status,
       scheduledAt: iso(visit.scheduledAt) ?? '',
       officeName: visit.officeName,
-      isCurrentAttempt: true,
+      isCurrentAttempt: currentVisits.some((current) => current.id === visit.id),
     }));
     const sections = await this.finalAccess(actorId, access);
     return {

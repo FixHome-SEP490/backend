@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-13 20:16 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-partial-dev-be
+> Cập nhật lần cuối: 2026-12-13 21:34 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-restore-kyc-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -105,7 +105,7 @@ Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức c
 
 DEV tạm phát hành Dashboard, danh bạ/lịch, hàng đợi điều phối chỉ đọc, bảng đơn, tài chính/linh kiện và bảo hành trên schema cũ. Hồ sơ KYC, duyệt cuối và lịch hẹn giữ luồng hiện có.
 
-R1 chứng từ bổ sung và R2 xét online theo lượt chờ quyền kiểm tra Storage/ACL đúng project VPS. Bản DEV này giữ hai migration và endpoint mới trên checkpoint đầy đủ để phục hồi sau khi cổng phát hành đạt.
+R1 khôi phục chứng từ KYC bổ sung qua API riêng cho nhân viên, tối đa 10 MiB mỗi tệp và 11 MiB mỗi request. Admin đọc, SM bổ sung theo phiên; tài liệu gốc và phản hồi cho ứng viên giữ theo hợp đồng hiện có. R2 khôi phục lượt xét hồ sơ, lựa chọn hình thức và token chống quyết định cũ. DEV vẫn tắt bắt đầu xét online tới khi các client tương thích.
 
 W3 DEV gate follow-up 0016: whitelist nhận đúng tail `W3ZeroFeeInvoice1793466000016`; giữ prerequisite, prefix ledger, advisory lock, atomic pending migration/ledger và không chạy down. Gate đối chiếu toàn body sáu function 0016 từ migration trong image cùng language/return type/volatility/SECURITY INVOKER/config và quyền backend; từ chối helper thiếu, body/metadata drift, PUBLIC hoặc effective Data API EXECUTE. Marker chặn replay cả helper hoặc body bridge tồn tại mà thiếu ledger. Fixture default EXECUTE grants phát hiện ACL cũ của `w3_live_invoice_guard` được CREATE OR REPLACE giữ lại; 0016 chưa phát hành đã thêm REVOKE cho cả sáu entry point, không sửa 0015. Gate unit/PostgreSQL Docker 66/66 PASS; kiểm nâng từ prefix 0015 thật, rollback khi lỗi và legacy invoice không đổi. CI giữ full integration và thêm focused `0016` regression trước đó. Chưa commit/push/merge/deploy.
 
@@ -417,7 +417,7 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 
 ## 6. Chạy, kiểm thử và cổng chất lượng
 
-- DEV chạy `sm-legacy-kyc-dev-preflight.js` trong giao dịch chỉ đọc trước migration. Cổng xác minh ledger PartRecords và hai migration/cột đang hoãn, rồi workflow giữ các gate cũ.
+- Cổng DEV KYC kiểm ledger PartRecords, RLS và quyền bảng verification_documents trước migration. Lần khôi phục từ bản DEV legacy có thể bỏ MIME video/quicktime không dùng qua Storage API nếu đúng project và không có tệp hay hồ sơ tham chiếu. Sau đó hai migration KYC/hồ sơ chạy theo gate riêng trước cash/reputation. Cờ TECHNICIAN_ONLINE_REVIEW_ENABLED vẫn false.
 
 - Node theo `.nvmrc` (20.19.5). `npm ci`, chép `.env.example` thành `.env` và điền giá trị (hỏi trưởng nhóm, không lấy từ repo).
 - Chạy: `npm run start:dev`. Docker: `docker compose up -d --build` (chỉ chạy backend, database là Supabase dùng chung), xem `docs/DOCKER.md`.
@@ -501,7 +501,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - R5-52 đã kiểm thử tập trung hợp đồng truy vấn và chữ ký ảnh bằng SDK với dữ liệu giả. PostgreSQL E2E, lượt xem ảnh hợp lệ và từ chối URL đã hết hạn trên Cloudinary thật, cùng tích hợp DEV Backend–Web CHƯA KIỂM CHỨNG.
 - Đăng ký kỹ thuật viên: migration 1797000000000 chưa áp dụng; kiểm thử PostgreSQL thật, duyệt KYC thực tế và giao diện trên thiết bị: NOT VERIFIED. Backend/Web/Mobile cần phát hành đồng bộ hợp đồng declarationAccepted/declarationVersion.
 
-- Bản đầy đủ R1/R2 chờ đối chiếu MIME của bucket private và quyền bảng `verification_documents` trên đúng VPS DEV. Không đổi metadata Storage hoặc ACL khi phát hành bản tương thích schema cũ.
+- Bản khôi phục R1/R2 cần CI native và xác minh metadata, ACL, hai migration và health qua luồng deploy DEV. Nghiệm thu phiên đăng nhập SM và tương thích Mobile còn chờ. Chạy cổng Storage trên đúng project Backend dùng.
 
 - Hồ sơ linh kiện (11/12/2026): migration `1796200000000-PartRecords` chưa chạy trên PostgreSQL (chỉ có spec chuỗi SQL), runtime và e2e NOT VERIFIED; Web chưa có giao diện, nên SM chưa thấy `partRecord.flags` và gợi ý bảo hành trên console. Sàn tiền công dùng `services.min_price`: nếu catalog dùng cột này làm cận dưới giá ước tính chứ không phải sàn công thật thì phải rà soát dữ liệu trước khi bật. `photoRef` của `partChecks` chỉ kiểm độ dài như `evidenceRefs`, chưa kiểm ảnh thuộc lượt kiểm tra.
 
@@ -585,6 +585,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-13 21:34 (UTC+7) | Codex | fixhome-sm-restore-kyc-be | Khôi phục chứng từ và schema lượt xét duyệt R1/R2 trên dev hiện tại, giữ online tắt và kiểm lại Storage/ACL trước khi triển khai.
 - 2026-12-13 20:16 (UTC+7) | Codex | fixhome-sm-partial-dev-be | Tách đợt phát hành SM dùng schema cũ và giữ cổng PartRecords, cash cùng kiểm tra chỉ đọc trước deploy.
 - 2026-12-13 17:21 (UTC+7) | Codex | fixhome-sm-r7-kyc-storage-recovery | Phân loại metadata bucket KYC trên VPS, sửa giới hạn và MIME đúng đích qua Storage API khi đủ điều kiện.
 - 2026-12-13 14:48 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Đồng bộ R7 với dev, giữ điều kiện duyệt cuối trong danh bạ và fixture, chạy preflight KYC chỉ đọc trước các bước migration của VPS.
@@ -624,4 +625,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-29 15:29 (UTC+7) | ToanAltF4 | fix/push-updates-channel | Push call_end tắt chuông trên điện thoại khi cuộc gọi hết đổ chuông; người gọi rớt kết nối lúc đổ chuông để lại cuộc gọi nhỡ; push đơn/báo giá gửi kênh fh_updates mức cao
 - 2026-11-29 13:10 (UTC+7) | Hgnv11 | dev | Bỏ cờ WARRANTY_PROOF_ENFORCE: mọi lượt bảo hành mới luôn bắt buộc GPS, khuôn mặt (cùng FACE_CHECKIN_ENFORCE như booking) và ảnh trước/sau; lượt cũ proof_required=false vẫn chạy luồng cũ
 - 2026-11-29 11:20 (UTC+7) | Hgnv11 | dev | PO 29/11: bảo hành do khách chọn buổi hẹn từ lịch rảnh của thợ gốc (migration 1795300000000: preferred_date/slot, GET service-orders/:id/warranty-claims/available-slots, GET warranty-claims/:id, POST warranty-claims/:id/reschedule); buổi được giữ ngay khi gửi và tính vào lịch bận của booking (heldOrders); thợ chỉ xác nhận, không đổi lịch claim mới; realtime bảo hành như booking (migration 1795400000000: trigger cho warranty_visits/evidences/check_ins, event warranty:location, order:updated kèm warrantyClaimIds); migration chưa chạy trên DB thật
-- 2026-11-29 11:14 (UTC+7) | ToanAltF4 | fix/push-call-group | Thông báo cuộc gọi đến tách nhóm Android riêng call-<callId>, không gộp với tin nhắn của cuộc trò chuyện
