@@ -6,4 +6,3 @@ services:
       P1_CUSTODY_ENABLED: "false"
       CASH_FIRST_ENABLED: "true"
       CASH_LEGACY_COMPAT_ENABLED: "true"
-      TECHNICIAN_ONLINE_REVIEW_ENABLED: "false"

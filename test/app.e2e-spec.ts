@@ -189,32 +189,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
         'CashPaymentIntents1793293200000', 'TechnicianResponsibility1793293200001'].includes(m.name)
     ));
     expect(await db.runMigrations()).toHaveLength(db.migrations.length);
-    expect(db.migrations.some(migration => migration.name === 'KycStaffSupplementDocuments1796200000001')).toBe(true);
-    expect(await db.query(
-      `SELECT column_name FROM information_schema.columns
-       WHERE table_schema = $1 AND table_name = 'verification_documents'
-         AND column_name = 'is_staff_supplement'`,
-      [schema],
-    )).toEqual([{ column_name: 'is_staff_supplement' }]);
-    expect(db.migrations.some(migration => migration.name === 'TechnicianProfileReviewMode1796200000002')).toBe(true);
-    expect(await db.query(
-      `SELECT table_name, column_name FROM information_schema.columns
-       WHERE table_schema = $1 AND (
-         (table_name = 'technician_profiles' AND column_name IN ('review_attempt_id', 'review_mode', 'review_revision')) OR
-         (table_name = 'technician_office_visits' AND column_name = 'review_attempt_id')
-       ) ORDER BY table_name, column_name`,
-      [schema],
-    )).toEqual([
-      { table_name: 'technician_office_visits', column_name: 'review_attempt_id' },
-      { table_name: 'technician_profiles', column_name: 'review_attempt_id' },
-      { table_name: 'technician_profiles', column_name: 'review_mode' },
-      { table_name: 'technician_profiles', column_name: 'review_revision' },
-    ]);
-    expect(await db.query(
-      `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'technician_office_visits'
-       AND indexname = 'idx_office_visits_review_attempt'`,
-      [schema],
-    )).toEqual([{ indexname: 'idx_office_visits_review_attempt' }]);
+    expect(db.migrations.some(migration => /^(KycStaffSupplementDocuments|TechnicianProfileReviewMode)/.test(migration.name ?? ''))).toBe(false);
     expect(await db.query(
       `SELECT column_name FROM information_schema.columns
        WHERE table_schema = $1 AND table_name = 'additional_cost_items' AND column_name = 'price_source'`,
@@ -229,13 +204,12 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
       extra: { options: '-c search_path=public' } }).initialize();
     await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
-    // The KYC, review mode, additional-cost and declaration schema changes run in the main
-    // private schema above. Preserve the two-migration historical replay.
+    // Additional-cost and declaration changes run in the main private schema.
+    // Preserve the two-migration historical replay.
     const privateMigrationNames = new Set(db.migrations.map(migration => migration.name ?? migration.constructor.name));
     const replayExcludedNames = new Set([
       'W3PositivePhysicalDelivery1793466000014', 'W3InvoicePaymentEnable1793466000015',
       'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
-      'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
@@ -251,6 +225,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'W3CommissionRevisionIdentity1796000000000',
       'PartRecords1796200000000',
     ]);
+    await runtimeRequire('./dist/database/sm-legacy-kyc-dev-preflight.js').assertLegacyKycSchema(replayDb);
     // The old private-schema suite omits F4; include its nullable SupportCase field
     // only as a fixture compatibility column, never as a substitute for funding DDL.
     await db.query('ALTER TABLE support_cases ADD COLUMN IF NOT EXISTS voucher_gross_refund_vnd bigint NULL');
@@ -330,6 +305,19 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     runtimeRequire('./dist/modules/security/security-monitor.js').securityMonitor.reset();
     runtimeRequire('./dist/modules/security/login-attempts.js').loginAttempts.reset();
   });
+  it('serves the SM directory and schedules on the legacy KYC schema', async () => {
+    const id = technician.user.id;
+    const directory = '/api/v1/service-manager/technicians';
+    const getAsAdmin = (path: string) => http().get(path).set('Authorization', bearer(admin));
+    const list = await getAsAdmin(`${directory}?search=${id}`).expect(200);
+    expect(list.body.data).toEqual([expect.objectContaining({ id, profileStatus: expect.objectContaining({ reviewMode: null }) })]);
+    const detail = await getAsAdmin(`${directory}/${id}`).expect(200);
+    expect(detail.body.data).toMatchObject({ id, profileStatus: { reviewMode: null } });
+    const schedule = await getAsAdmin(`${directory}/${id}/schedule?fromDate=2026-12-13&days=7`).expect(200);
+    expect(schedule.body.data).toMatchObject({ technicianId: id, timeZone: 'Asia/Ho_Chi_Minh' });
+    await http().get(directory).set('Authorization', bearer(customer)).expect(403);
+  });
+
   registerDev1Cases(() => ({ app, db, register, provisionTechnician }));
   registerSecurityCases(() => ({ app, db, register, admin, password }));
   registerBookingDraftCases(() => ({ app, db, register, technician, admin }));

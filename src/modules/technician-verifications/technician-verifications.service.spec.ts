@@ -8,7 +8,8 @@ import {
 } from '@nestjs/common';
 import { TechnicianVerificationsService } from './technician-verifications.service';
 import { TechnicianVerification } from './entities/technician-verification.entity';
-import { VerificationStatus, DocumentType, OnboardingStatus, Role, AccountStatus } from '../../shared/enums';
+import { VerificationStatus, DocumentType, OnboardingStatus } from '../../shared/enums';
+import { Role, AccountStatus } from '../../shared/enums';
 import { User } from '../users/entities/user.entity';
 import { VerificationDocument } from './entities/verification-document.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
@@ -22,9 +23,6 @@ describe('TechnicianVerificationsService', () => {
   let auditLogService: any;
   let storageService: any;
   let manager: any;
-  let notificationsService: any;
-  let profile: any;
-  let transactionClosed: boolean;
 
   const mockVerification: TechnicianVerification = {
     id: 'verif-uuid-1',
@@ -66,10 +64,7 @@ describe('TechnicianVerificationsService', () => {
       create: vi.fn().mockImplementation((d) => ({ id: 'doc-uuid', ...d })),
       save: vi.fn().mockImplementation((d) => Promise.resolve(d)),
     };
-    profile = { id: 'profile-uuid-1', userId: 'tech-uuid-1', reviewMode: null, reviewRevision: 0, onboardingStatus: OnboardingStatus.SUBMITTED, verificationStatus: VerificationStatus.PENDING };
     profileRepository = {
-      findOne: vi.fn().mockResolvedValue(profile),
-      save: vi.fn(async (value) => Object.assign(profile, value)),
       update: vi.fn().mockResolvedValue({ affected: 1 }),
     };
     auditLogService = {
@@ -105,9 +100,15 @@ describe('TechnicianVerificationsService', () => {
       return { affected: 1 };
     });
     const users = {
-      findOne: vi.fn(async ({ where }) => where.id === 'admin-uuid-1'
-        ? { id: 'admin-uuid-1', role: Role.ADMIN, status: AccountStatus.ACTIVE, isActive: true }
-        : { id: where.id, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, fullName: 'Synthetic Technician', dateOfBirth: '1990-01-01' }),
+      findOne: vi
+        .fn()
+        .mockResolvedValue({
+          role: Role.TECHNICIAN,
+          status: AccountStatus.ACTIVE,
+          isActive: true,
+          fullName: 'Nguyễn Văn Thọ',
+          dateOfBirth: '1990-01-01',
+        }),
     };
     manager = {
       getRepository: (entity: unknown) =>
@@ -119,18 +120,8 @@ describe('TechnicianVerificationsService', () => {
               ? profileRepository
             : verificationRepository,
     };
-    transactionClosed = false;
-    notificationsService = {
-      createNotification: vi.fn(async () => {
-        if (!transactionClosed) throw new Error('notification ran before transaction commit');
-      }),
-    };
     verificationRepository.manager = {
-      transaction: async (fn: (m: typeof manager) => unknown) => {
-        const result = await fn(manager);
-        transactionClosed = true;
-        return result;
-      },
+      transaction: (fn: (m: typeof manager) => unknown) => fn(manager),
       getRepository: (entity: unknown) => manager.getRepository(entity),
     };
 
@@ -139,7 +130,6 @@ describe('TechnicianVerificationsService', () => {
       documentRepository,
       auditLogService,
       storageService as KycStorageService,
-      notificationsService,
     );
   });
 
@@ -174,10 +164,6 @@ describe('TechnicianVerificationsService', () => {
       expect(result.status).toBe(VerificationStatus.PENDING);
       expect(result.technicianId).toBe('tech-uuid-1');
       expect(documentRepository.save).toHaveBeenCalled();
-      expect(manager.getRepository(User).findOne).toHaveBeenCalledWith({
-        where: { id: 'tech-uuid-1' },
-        lock: { mode: 'for_no_key_update' },
-      });
       expect(documentRepository.create).toHaveBeenCalledWith(
         expect.objectContaining({
           storageObjectPath: 'kyc/tech-uuid-1/id-front.jpg',
@@ -423,13 +409,14 @@ describe('TechnicianVerificationsService', () => {
       expect(result.reviewedAt).toBeInstanceOf(Date);
       expect(result.rejectionReason).toBeNull();
       // Identity confirmed only invites the technician to the office: not approved, no wallet, not yet matchable.
-      expect(profileRepository.save).toHaveBeenCalledWith(expect.objectContaining({
-        userId: 'tech-uuid-1',
-        identityVerifiedAt: expect.any(Date),
-        verificationStatus: VerificationStatus.PENDING,
-        reviewRevision: 1,
-      }));
-      expect(profileRepository.update).not.toHaveBeenCalled();
+      expect(profileRepository.update).toHaveBeenCalledWith(
+        { userId: 'tech-uuid-1' },
+        {
+          identityVerifiedAt: expect.any(Date),
+          verificationStatus: VerificationStatus.PENDING,
+        },
+      );
+      expect(profileRepository.update.mock.calls[0][1]).not.toHaveProperty('onboardingStatus');
       expect(auditLogService.logWithManagerStrict).toHaveBeenCalledWith(
         manager,
         expect.objectContaining({
@@ -448,21 +435,6 @@ describe('TechnicianVerificationsService', () => {
       );
     });
 
-    it('sends online review instructions only after the KYC transaction commits', async () => {
-      verificationRepository.findOne.mockResolvedValue({ ...mockVerification, status: VerificationStatus.PENDING });
-      profile.reviewMode = 'online';
-
-      await verificationsService.approveVerification('verif-uuid-1', 'admin-uuid-1');
-
-      expect(transactionClosed).toBe(true);
-      expect(notificationsService.createNotification).toHaveBeenCalledWith(expect.objectContaining({
-        userId: 'tech-uuid-1',
-        title: 'Danh tính đã được xác nhận',
-        message: 'Danh tính đã được xác nhận. FixHome đang xét duyệt hồ sơ và sẽ thông báo kết quả.',
-        type: 'KYC_IDENTITY_APPROVED',
-      }));
-    });
-
     it('freezes the verified name so a later profile edit cannot move it', async () => {
       verificationRepository.findOne.mockResolvedValue({
         ...mockVerification,
@@ -476,7 +448,7 @@ describe('TechnicianVerificationsService', () => {
 
       expect(verificationRepository.update).toHaveBeenCalledWith(
         { id: 'verif-uuid-1', status: VerificationStatus.PENDING },
-        expect.objectContaining({ verifiedFullName: 'Synthetic Technician' }),
+        expect.objectContaining({ verifiedFullName: 'Nguyễn Văn Thọ' }),
       );
     });
 
@@ -516,12 +488,13 @@ describe('TechnicianVerificationsService', () => {
       );
       expect(result.rejectionReason).toBe('ID card image is blurry');
       expect(result.reviewedById).toBe('admin-uuid-1');
-      expect(profileRepository.save).toHaveBeenCalledWith(expect.objectContaining({
-        userId: 'tech-uuid-1',
-        verificationStatus: VerificationStatus.REJECTED,
-        onboardingStatus: OnboardingStatus.REJECTED,
-        reviewRevision: 1,
-      }));
+      expect(profileRepository.update).toHaveBeenCalledWith(
+        { userId: 'tech-uuid-1' },
+        {
+          verificationStatus: VerificationStatus.REJECTED,
+          onboardingStatus: OnboardingStatus.REJECTED,
+        },
+      );
       expect(auditLogService.logWithManagerStrict).toHaveBeenCalledWith(
         manager,
         expect.objectContaining({
