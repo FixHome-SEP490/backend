@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnav
 import { DataSource, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { AccountStatus, BookingStatus, Role, ServiceOrderStatus, VerificationStatus } from '../../shared/enums';
+import { AccountStatus, BookingStatus, OnboardingStatus, Role, ServiceOrderStatus, VerificationStatus } from '../../shared/enums';
 import { phoneSearchDigits } from '../../shared/utils/list-search';
 import { VN_FROM, VN_TO, foldVietnamese } from './admin-technicians.service';
 import { User } from '../users/entities/user.entity';
@@ -340,12 +340,17 @@ export class ServiceManagerDirectoryService {
     const state = `CASE
       WHEN EXISTS (SELECT 1 FROM technician_time_off tto WHERE tto.technician_id = tp.id AND tto.start_at <= CAST(:directoryNow AS timestamptz) AND tto.end_at > CAST(:directoryNow AS timestamptz)) THEN 'time_off'
       WHEN NOT EXISTS (SELECT 1 FROM technician_schedules ts WHERE ts.technician_id = tp.id) THEN 'no_schedule'
-      WHEN tp.is_available IS NOT TRUE THEN 'paused'
+      WHEN tp.is_available IS NOT TRUE
+        OR tp.onboarding_status::text IS DISTINCT FROM :availabilityOnboardingApproval THEN 'paused'
       WHEN EXISTS (SELECT 1 FROM technician_schedules ts WHERE ts.technician_id = tp.id
         AND ts.day_of_week = EXTRACT(DOW FROM ${localNow})::int
         AND ts.start_time::time <= ${localNow}::time AND ts.end_time::time > ${localNow}::time) THEN 'receiving'
       ELSE 'off_hours' END`;
-    qb.andWhere(`${state} = :directoryAvailability`, { directoryNow: now, directoryAvailability: availability });
+    qb.andWhere(`${state} = :directoryAvailability`, {
+      directoryNow: now,
+      directoryAvailability: availability,
+      availabilityOnboardingApproval: OnboardingStatus.APPROVED,
+    });
     if (availability === 'receiving') {
       qb.andWhere(`u.status::text = :availabilityAccountStatus
         AND u.is_active IS TRUE
@@ -567,7 +572,12 @@ export class ServiceManagerDirectoryService {
         dayOfWeek: numberOr(item.dayOfWeek), startTime: String(item.startTime), endTime: String(item.endTime),
       }));
       const spans = (timeOffByProfile.get(profileId) ?? []).map((item) => ({ startAt: item.startAt, endAt: item.endAt }));
-      const availability = availabilityNow({ manual: row.isAvailable === true, schedules: weekly, timeOff: spans, now });
+      const availability = availabilityNow({
+        manual: row.isAvailable === true && row.onboardingStatus === OnboardingStatus.APPROVED,
+        schedules: weekly,
+        timeOff: spans,
+        now,
+      });
       const workSuspendedUntil = iso(row.workSuspendedUntil);
       const certainty = row.accountStatus !== AccountStatus.ACTIVE || row.isActive !== true ||
         row.verificationStatus !== VerificationStatus.VERIFIED ||
@@ -875,7 +885,7 @@ export class ServiceManagerDirectoryService {
       dayOfWeek: numberOr(row.dayOfWeek), startTime: String(row.startTime), endTime: String(row.endTime),
     }));
     const availability = availabilityNow({
-      manual: profile.isAvailable === true,
+      manual: profile.isAvailable === true && profile.onboardingStatus === OnboardingStatus.APPROVED,
       schedules: weeklySchedules,
       timeOff: availabilityTimeOffRows.map((row) => ({ startAt: row.startAt, endAt: row.endAt })),
       now,

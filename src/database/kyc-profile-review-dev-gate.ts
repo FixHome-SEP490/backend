@@ -175,7 +175,7 @@ async function assertMigrationSchemaState(runner: QueryRunner, name: string, app
   }
 }
 
-export async function assertKycDatabasePreflight(runner: QueryRunner): Promise<void> {
+export async function assertKycDatabasePreflight(runner: QueryRunner, options?: { readOnly: boolean }): Promise<void> {
   const [base] = await runner.query(`SELECT
     to_regclass('public.verification_documents')::oid::text AS documents_oid,
     to_regclass('public.technician_profiles') IS NOT NULL AS has_profiles,
@@ -201,7 +201,8 @@ export async function assertKycDatabasePreflight(runner: QueryRunner): Promise<v
     throw new Error('KYC release refused: verification_documents has a dependent view or function reference');
   }
 
-  await runner.query('LOCK TABLE "public"."verification_documents" IN ACCESS EXCLUSIVE MODE');
+  const lockMode = options?.readOnly === true ? 'ACCESS SHARE' : 'ACCESS EXCLUSIVE';
+  await runner.query(`LOCK TABLE "public"."verification_documents" IN ${lockMode} MODE`);
   const [lockedRelation] = await runner.query(`SELECT oid::text AS relation_oid
     FROM pg_class WHERE oid=to_regclass('public.verification_documents')`);
   if (lockedRelation?.relation_oid !== String(base.documents_oid)) {
@@ -281,6 +282,7 @@ async function verifyKycReleaseSchema(runner: QueryRunner): Promise<void> {
 }
 
 export async function runKycProfileReviewDevGate(db: DataSource, options: {
+  preflightOnly?: boolean;
   supabaseUrl: string;
   serviceRoleKey: string;
   bucket: string;
@@ -298,15 +300,25 @@ export async function runKycProfileReviewDevGate(db: DataSource, options: {
   const runner = db.createQueryRunner();
   await runner.connect();
   try {
-    await runner.startTransaction();
-    await runner.query("SELECT pg_advisory_xact_lock(hashtext('fixhome-sm-kyc-profile-review-v1'))");
+    if (options.preflightOnly) {
+      await runner.startTransaction('REPEATABLE READ');
+      await runner.query('SET TRANSACTION READ ONLY');
+      await runner.query("SET LOCAL statement_timeout = '10s'");
+    } else {
+      await runner.startTransaction();
+      await runner.query("SELECT pg_advisory_xact_lock(hashtext('fixhome-sm-kyc-profile-review-v1'))");
+    }
     const ledgerRows = await readAndValidateLedger(runner);
     const appliedNames = ledgerRows.map(row => row.name);
     const pending = planKycProfileReviewMigrations(appliedNames, imageNames);
     for (const migration of KYC_PROFILE_REVIEW_MIGRATIONS) {
       await assertMigrationSchemaState(runner, migration.name, appliedNames.includes(migration.name));
     }
-    await assertKycDatabasePreflight(runner);
+    await assertKycDatabasePreflight(runner, { readOnly: options.preflightOnly === true });
+    if (options.preflightOnly) {
+      await runner.commitTransaction();
+      return pending;
+    }
 
     const migrations: MigrationInterface[] = [
       new KycStaffSupplementDocuments1796200000001(),

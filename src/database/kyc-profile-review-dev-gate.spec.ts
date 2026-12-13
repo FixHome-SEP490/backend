@@ -146,6 +146,12 @@ describe('KYC database preflight', () => {
     expect(query.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/^\s*(ALTER|GRANT|REVOKE|INSERT|UPDATE|DELETE)\b/im);
   });
 
+  it('uses an access-share lock during the read-only VPS preflight', async () => {
+    const { query, runner } = queryRunner();
+    await assertKycDatabasePreflight(runner as never, { readOnly: true });
+    expect(query).toHaveBeenCalledWith('LOCK TABLE "public"."verification_documents" IN ACCESS SHARE MODE');
+  });
+
   it.each(['data_api_table_access', 'data_api_column_access', 'unexpected_table_acl', 'unexpected_column_acl'] as const)(
     'fails closed on effective %s without trying to revoke it', async (kind) => {
     const { query, runner } = queryRunner(base, { ...privileges, [kind]: true });

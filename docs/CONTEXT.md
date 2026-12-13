@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-13 07:15 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r7-integration-be
+> Cập nhật lần cuối: 2026-12-13 14:48 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-dashboard-kyc-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -99,6 +99,8 @@ Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức c
 - R5-51 thêm bảng đơn chỉ đọc dùng dữ liệu đơn hiện có cho SM và Admin. Bộ lọc dịch vụ và ngày Việt Nam được áp dụng trước khi tính tổng và phân trang.
 - R4-41 BE bổ sung API chỉ đọc `/api/v1/service-manager/matching` cho hàng đợi, chi tiết và candidate diagnostics; yêu cầu `booking:read_all` được xác minh trước và sau truy vấn. Hàng đợi gom mỗi `VisitGroup` thành một đơn vị theo lead có sequence nhỏ nhất, đếm trước phân trang, và chỉ tìm theo tên có cấu trúc hoặc mã/UUID. Response bỏ ghi chú, địa chỉ, GPS, mô tả tự do và nhãn thiết bị do khách nhập. Candidate diagnostics dùng `BookingsService.getCandidatesWithDiagnostics` trên lead với `asVisit`; số liệu không có từ method hiện tại trả `null`. Web/Mobile parity và môi trường dữ liệu dùng chung CHƯA KIỂM CHỨNG.
 - R3 thêm danh bạ vận hành chỉ đọc cho SM và Admin có `user:read_all`. Kết quả che số điện thoại và email, bỏ CCCD, địa chỉ đầy đủ, GPS, ví và số tiền. Quyền đọc thực tế được kiểm tra trước truy vấn và trước khi trả phản hồi. Các mục liên kết dùng giao của quyền tại hai thời điểm.
+- Bật isAvailable=true yêu cầu hồ sơ approved và verified; hồ sơ thiếu được tạo với isAvailable=false. Availability thực tế chặn hồ sơ chưa duyệt hoặc đang đình chỉ, không ghi đè lựa chọn nhận việc. Matching/Invitation/ServiceOrder không thay đổi. Thiết bị thật và E2E liên thông CHƯA KIỂM CHỨNG.
+
 - Đăng ký kỹ thuật viên: giới hạn kinh nghiệm theo tuổi Việt Nam và ngày sinh hồ sơ KYC; nhãn kinh nghiệm tổng thể độc lập tay nghề từng dịch vụ; cam kết chủ động tại bước cá nhân và gửi hồ sơ (phiên bản 2026-12-11). Điểm khởi tạo 5,0 chỉ hiển thị cho thợ được duyệt, đang hoạt động và chưa có đánh giá thật; không thay đổi xếp hạng.
 
 Upload chứng từ KYC của quản lý dịch vụ dừng đọc ngay khi vượt giới hạn và hủy `Busboy` sau khi callback phân tích kết thúc. Khi phải bỏ phần body chưa đọc do quá giới hạn hoặc lỗi khởi tạo parser, backend gửi `Connection: close` trước khi đóng kết nối. Giới hạn là 10 MiB mỗi tệp và 11 MiB mỗi body. Request sai loại nội dung vẫn nhận 415 sau xác thực.
@@ -583,6 +585,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-13 14:48 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Đồng bộ R7 với dev, giữ điều kiện duyệt cuối trong danh bạ và fixture, chạy preflight KYC chỉ đọc trước các bước migration của VPS.
+- 2026-12-13 11:05 (UTC+7) | hoangtruong01 | hoang_ĐKT | Siết truy cập workspace kỹ thuật viên theo duyệt hồ sơ cuối, giữ nguyên đăng ký và xét duyệt.
 - 2026-12-13 07:15 (UTC+7) | Codex | fixhome-sm-r7-integration-be | Đối chiếu checkpoint SM với nguồn dev, giữ hợp đồng đăng ký kỹ thuật viên và lịch sử thay đổi của hai bên.
 - 2026-12-13 02:18 (UTC+7) | Codex | fixhome-sm-r6-support-be | Thêm tìm kiếm và sắp xếp ổn định cho hàng đợi bảo hành.
 - 2026-12-13 02:12 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r02-reconcile-dec13-be | Đồng bộ danh mục công phát sinh và tên migration ĐKT từ dev. Giữ replay rollback lịch sử và kiểm cột price_source ở schema E2E riêng.
@@ -621,5 +625,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-29 11:14 (UTC+7) | ToanAltF4 | fix/push-call-group | Thông báo cuộc gọi đến tách nhóm Android riêng call-<callId>, không gộp với tin nhắn của cuộc trò chuyện
 - 2026-11-29 10:49 (UTC+7) | Hgnv11 | dev | Bảo hành: `GET /warranty-claims/:id/checkin-face/challenge` chỉ phát thử thách liveness khi `FACE_CHECKIN_ENFORCE` hoặc `FACE_CHECKIN_REVIEW_ENABLED` bật (như check-in đơn thường); cờ tắt thì `challenge: null`, app chụp một ảnh khuôn mặt và không so khớp
 - 2026-11-29 09:34 (UTC+7) | Hgnv11 | dev | PO 28/11: thêm bằng chứng hiện trường bảo hành (env WARRANTY_PROOF_ENFORCE, migration 1795200000000, tracking en-route, geofence GPS, khuôn mặt check-in, ảnh before/after riêng tư, view khách/quản lý); migration trên DB thật và thiết bị thật CHƯA KIỂM CHỨNG
-- 2026-11-29 00:11 (UTC+7) | ToanAltF4 | feat/onesignal-push | Thông báo đẩy OneSignal cho mọi thông báo, tin nhắn chat và cuộc gọi đến (module push, gửi sau commit, không bảng mới); cuộc gọi tới máy đã tắt app đổ chuông qua push; env ONESIGNAL_APP_ID, ONESIGNAL_REST_API_KEY
-- 2026-11-28 18:22 (UTC+7) | ToanAltF4 | fix/strike-stats-318 | BUG 318: thêm GET /reputation/stats (đếm thẻ thống kê và số theo vai trò trên toàn bộ tài khoản, một query) và bộ lọc state cho GET /reputation.

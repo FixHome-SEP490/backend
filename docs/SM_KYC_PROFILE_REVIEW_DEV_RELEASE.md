@@ -4,7 +4,8 @@ This note covers the dedicated DEV release path for `KycStaffSupplementDocuments
 
 ## Release ordering and prerequisites
 
-- Run the existing prerequisite releases first. The dedicated KYC/profile review release runs after the parts/warehouse drop release and before the strict cash/reputation gate.
+- After building the DEV image, the VPS runs the release script with `--preflight-only` using the deployment's Compose configuration. It checks the exact PartRecords ledger, document ACL/RLS and private bucket in advance of every migration one-off. It uses a read-only transaction and bounds catalog statements to ten seconds. A failed check stops the deployment before DDL or restart.
+- The dedicated KYC/profile review release runs after the existing prerequisite releases, including the parts/warehouse drop release, and before the strict cash/reputation gate. It repeats the checks under the existing transaction locks.
 - `PartRecords1796200000000` must already have its exact row in `public.migrations`. It is present in the backend image but is not part of this release. The KYC release stops before DDL if it is pending because the cash gate rejects unexpected pending migrations.
 - The cash gate remains authoritative for the cash/reputation pair and its existing replay states. The KYC gate checks that the final ledger state is accepted by that existing planner.
 - The script first checks the configured Storage bucket with a read-only request, then checks the database catalog and ledger before applying either migration. Existing ledger rows require matching schema, constraints, valid indexes, and effective privileges; a schema marker without a ledger row is rejected rather than replayed.
@@ -63,4 +64,4 @@ The database catalog and configured Storage endpoint are checked independently. 
 
 - Source checks are synthetic. This task does not connect to the shared database or Storage provider, run the deployment, or verify `/health`.
 - The release gate fails closed if `PartRecords1796200000000` is absent from the migration ledger or if effective Data API access remains. It never clears the known grants automatically.
-- The online-review switch defaults to `false`. If online review is activated later, turning it off does not convert existing online profiles; move those profiles to in-person review before disabling the flag. Approval under a persisted online mode is blocked while the flag is off.
+- The online-review switch defaults to `false` and the DEV Compose overlay explicitly keeps it disabled pending client qualification. If online review is activated later, turning it off does not convert existing online profiles; move those profiles to in-person review before disabling the flag. Approval under a persisted online mode is blocked while the flag is off.

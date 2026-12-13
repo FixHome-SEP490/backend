@@ -55,6 +55,7 @@ function fixture(options: {
   selectedVisitFacts?: Record<string, unknown>[];
   officeVisitHistory?: Record<string, unknown>[];
   kycRows?: Record<string, unknown>[];
+  schedules?: Record<string, unknown>[];
 } = {}) {
   const rows = options.rows ?? [];
   const calls = { countConditions: [] as string[][], sql: [] as string[], params: [] as unknown[][], authReads: 0 };
@@ -83,6 +84,7 @@ function fixture(options: {
           : options.currentVisitFacts ?? [];
       }
       if (sql.includes('FROM technician_verifications tv')) return options.kycRows ?? [];
+      if (sql.includes('FROM technician_schedules')) return options.schedules ?? [];
       return [];
     }),
   };
@@ -129,12 +131,30 @@ describe('ServiceManagerDirectoryService', () => {
     expect(qb.limitValue).toBe(20);
     expect(qb.offsetValue).toBe(20);
     expect(calls.countConditions[0].some((condition) => condition.includes("'time_off'") && condition.includes('directoryAvailability'))).toBe(true);
-    expect(qb.conditions.some((condition) => condition.sql.includes('tp.is_available IS NOT TRUE'))).toBe(true);
+    const scheduleState = qb.conditions.find((condition) => condition.sql.includes('tp.is_available IS NOT TRUE'));
+    expect(scheduleState?.sql).toContain('tp.onboarding_status::text IS DISTINCT FROM :availabilityOnboardingApproval');
+    expect(scheduleState?.params?.availabilityOnboardingApproval).toBe('approved');
     const receivingCondition = qb.conditions.find((condition) => condition.params?.availabilityAccountStatus);
     expect(receivingCondition?.sql).toContain('u.status::text');
     expect(receivingCondition?.sql).toContain('u.is_active IS TRUE');
     expect(receivingCondition?.sql).toContain('tp.verification_status::text');
     expect(receivingCondition?.sql).toContain('tp.work_suspended_until');
+  });
+
+  it('keeps a verified identity out of receiving state before final profile approval', async () => {
+    const profileId = uuid(101);
+    const schedules = Array.from({ length: 7 }, (_, dayOfWeek) => ({
+      profileId, dayOfWeek, startTime: '00:00', endTime: '23:59:59',
+    }));
+    const { service } = fixture({
+      rows: [technicianRow(uuid(1), {
+        profileId, isAvailable: true, verificationStatus: VerificationStatus.VERIFIED, onboardingStatus: 'submitted',
+      })],
+      schedules,
+    });
+
+    const result = await service.listTechnicians(ACTOR, {} as never);
+    expect(result.data[0].availability).toMatchObject({ state: 'paused', receiving: false, isManualAvailable: true });
   });
 
   it('uses accent-folded name and normalized phone search without searching identity or address fields', async () => {

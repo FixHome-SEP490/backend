@@ -208,6 +208,18 @@ describe.skipIf(process.env.KYC_PROFILE_REVIEW_ISOLATED_PG !== '1')('KYC/profile
     });
   }, 30000);
 
+  it('checks the deployed catalog without changing its schema or ledger', async () => {
+    await withFixture(async ({ db, logger }) => {
+      logger.queries.length = 0;
+      const pending = await runKycProfileReviewDevGate(db, { ...gateOptions(), preflightOnly: true });
+      expect(pending).toEqual(kycRows.map(row => row.name));
+      expect(logger.queries.join('\n')).toContain('READ ONLY');
+      expect(logger.queries.join('\n')).not.toMatch(/^\s*(ALTER|CREATE|INSERT|UPDATE|DELETE|GRANT|REVOKE)\b/im);
+      expect((await db.query('SELECT name FROM public.migrations ORDER BY id')).map((row: { name: string }) => row.name))
+        .toEqual(prerequisiteRows.map(row => row.name));
+    });
+  }, 30000);
+
   it('serializes concurrent first runs so only one applies each migration', async () => {
     await withFixture(async ({ db }) => {
       const results = await Promise.all([
