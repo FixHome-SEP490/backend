@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { initialRating } from './initial-rating';
 import { DataSource } from 'typeorm';
 
 const UUID_PREFIX = /^[0-9a-f-]{6,36}$/i;
@@ -65,7 +66,7 @@ export class AdminTechniciansService {
     const rows = await this.dataSource.query(
       `SELECT u."id", tp."id" AS "profileId", u."full_name" AS "fullName", u."email", u."phone_number" AS "phoneNumber",
               u."citizen_id_number" AS "citizenIdNumber", u."status", u."reputation_points" AS "reputationPoints",
-              tp."verification_status" AS "verificationStatus", tp."is_available" AS "isAvailable",
+              tp."verification_status" AS "verificationStatus", tp."is_available" AS "isAvailable", tp."onboarding_status" AS "onboardingStatus", u."is_active" AS "isActive",
               tp."average_rating" AS "averageRating", tp."rating_count" AS "ratingCount",
               tp."work_suspended_until" AS "workSuspendedUntil", u."created_at" AS "createdAt"
          ${from}
@@ -79,6 +80,7 @@ export class AdminTechniciansService {
         reputationPoints: Number(r.reputationPoints),
         averageRating: r.ratingCount ? Number(r.averageRating) : null,
         ratingCount: Number(r.ratingCount ?? 0),
+        initialRating: initialRating({ ratingCount: Number(r.ratingCount), verificationStatus: String(r.verificationStatus), onboardingStatus: String(r.onboardingStatus) }, { isActive: r.isActive === true, status: String(r.status) }),
       })),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
@@ -90,7 +92,7 @@ export class AdminTechniciansService {
     const [user] = await q(
       `SELECT u."id", u."full_name" AS "fullName", u."email", u."phone_number" AS "phoneNumber", u."citizen_id_number" AS "citizenIdNumber",
               u."date_of_birth" AS "dateOfBirth", u."gender", u."avatar_url" AS "avatarUrl", u."status", u."is_email_verified" AS "emailVerified",
-              u."auth_provider" AS "authProvider", u."reputation_points" AS "reputationPoints", u."created_at" AS "createdAt"
+              u."auth_provider" AS "authProvider", u."reputation_points" AS "reputationPoints", u."created_at" AS "createdAt", u."is_active" AS "isActive"
          FROM "users" u WHERE u."id" = $1 AND u."role" = 'technician'`,
     );
     if (!user) throw new NotFoundException('Không tìm thấy kỹ thuật viên');
@@ -99,7 +101,7 @@ export class AdminTechniciansService {
               tp."average_rating" AS "averageRating", tp."rating_count" AS "ratingCount", tp."reliability_score" AS "reliabilityScore",
               tp."is_available" AS "isAvailable", tp."service_radius_km" AS "serviceRadiusKm", tp."full_address" AS "fullAddress",
               tp."work_suspended_until" AS "workSuspendedUntil", tp."priority_boost_until" AS "priorityBoostUntil",
-              tp."last_location_at" AS "lastLocationAt", tp."onboarding_step" AS "onboardingStep"
+              tp."last_location_at" AS "lastLocationAt", tp."onboarding_step" AS "onboardingStep", tp."onboarding_status" AS "onboardingStatus"
          FROM "technician_profiles" tp WHERE tp."user_id" = $1`,
     );
     const profileId = profile?.id ?? null;
@@ -123,7 +125,7 @@ export class AdminTechniciansService {
     return {
       user: { ...user, reputationPoints: Number(user.reputationPoints) },
       profile: profile
-        ? { ...profile, averageRating: profile.ratingCount ? Number(profile.averageRating) : null, serviceRadiusKm: Number(profile.serviceRadiusKm) }
+        ? { ...profile, initialRating: initialRating(profile, user), averageRating: profile.ratingCount ? Number(profile.averageRating) : null, serviceRadiusKm: Number(profile.serviceRadiusKm) }
         : null,
       skills: skills.map((s: Record<string, unknown>) => ({ ...s, listedLaborPrice: s.listedLaborPrice == null ? null : Number(s.listedLaborPrice) })),
       serviceAreas: areas,

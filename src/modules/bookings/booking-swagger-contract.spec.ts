@@ -98,9 +98,10 @@ describe('Booking Swagger contract: ordered invitations', () => {
       properties: { items: { type: 'array', minItems: 1, maxItems: 100 } },
     });
     expect(doc.components?.schemas?.CreateCostItemDto).toMatchObject({
-      required: expect.arrayContaining(['type', 'description', 'quantity', 'unitPrice']),
+      required: expect.arrayContaining(['type', 'quantity']),
       properties: {
         type: { enum: ['labor', 'parts_equipment'] },
+        serviceId: { format: 'uuid' },
         quantity: { type: 'number', minimum: 1 },
         unitPrice: { type: 'number', minimum: 0 },
       },

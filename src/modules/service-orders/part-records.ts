@@ -17,7 +17,8 @@ export interface PartDeclarationInput {
   brandModel?: string | null;
   quantity: number;
   source: PartDeclarationSource;
-  referencePriceVnd: number;
+  /** Ignored (stored as 0) for customer_supplied parts: nothing is bought, so there is no price. */
+  referencePriceVnd?: number;
   note?: string | null;
 }
 
@@ -122,7 +123,7 @@ export async function savePartDeclarations(
     quotationId: 'quotationId' in link ? link.quotationId : null,
     additionalCostRequestId: 'additionalCostRequestId' in link ? link.additionalCostRequestId : null,
     name: i.name.trim(), brandModel: i.brandModel?.trim() || null, quantity: i.quantity, source: i.source,
-    referencePriceVnd: i.referencePriceVnd, note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED,
+    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0), note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED,
   })));
 }
 

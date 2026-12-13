@@ -1,3 +1,4 @@
+import { initialRating } from '../technicians/initial-rating';
 // src/modules/bookings/bookings.service.ts
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { createHash } from 'crypto';
@@ -845,6 +846,7 @@ export class BookingsService {
         fullName: tp.user?.fullName || '',
         avatarUrl: tp.user?.avatarUrl || null,
         averageRating: displayRating(tp.averageRating, tp.ratingCount),
+        initialRating: initialRating(tp, tp.user),
         ratingCount: tp.ratingCount,
         reliabilityScore: tp.reliabilityScore,
         yearsExperience: tp.yearsExperience,

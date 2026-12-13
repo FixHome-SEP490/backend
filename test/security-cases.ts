@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import request from 'supertest';
 import { randomUUID } from 'crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 type Session = { accessToken: string; user: { id: string; email: string } };
 type Context = { app: INestApplication; db: DataSource; register: () => Promise<Session>; admin: Session; password: string };
@@ -69,13 +69,16 @@ export function registerSecurityCases(context: () => Context) {
       await http().post('/api/v1/admin/security/blocks/release').query({ subject: `user:${spammer.user.id}` }).set(as(admin)).expect(200);
       expect((await http().get('/api/v1/auth/me').set(as(spammer))).status).toBe(200);
 
-      const audit = await context().db.query(
-        `SELECT action FROM audit_logs WHERE resource_type = 'security' AND resource_id = $1 ORDER BY created_at`,
-        [`user:${spammer.user.id}`],
-      );
-      expect(audit.map((a: { action: string }) => a.action)).toEqual(
-        expect.arrayContaining(['SECURITY_TEMP_BLOCKED', 'SECURITY_ADMIN_UNBLOCK']),
-      );
+      // The security monitor writes its audit rows without waiting (fire and forget), so the last one can land after the response.
+      await vi.waitFor(async () => {
+        const audit = await context().db.query(
+          `SELECT action FROM audit_logs WHERE resource_type = 'security' AND resource_id = $1 ORDER BY created_at`,
+          [`user:${spammer.user.id}`],
+        );
+        expect(audit.map((a: { action: string }) => a.action)).toEqual(
+          expect.arrayContaining(['SECURITY_TEMP_BLOCKED', 'SECURITY_ADMIN_UNBLOCK']),
+        );
+      }, { timeout: 5000, interval: 100 });
     });
 
     it('locks a login after 5 wrong passwords, even with the right one, and only for that account', async () => {

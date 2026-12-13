@@ -131,6 +131,15 @@ export class QuotationsController {
     return { data: request };
   }
 
+  @Get('service-orders/:id/extra-labor-options')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('additional_cost:create')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Technician lists the fixed-price labour (service, price, scope) they may add to an additional cost' })
+  async getExtraLaborOptions(@Param('id', ParseUUIDPipe) orderId: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.quotationsService.listExtraLaborOptions(orderId, req.user) };
+  }
+
   @Post('additional-costs/:id/revise')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('additional_cost:revise')

@@ -1,18 +1,24 @@
 import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { CostItemType, PartDeclarationSource, PartSource, PartWarrantyOption } from '../../shared/enums';
 
 export class CreateCostItemDto {
   @ApiProperty({ enum: CostItemType, example: CostItemType.LABOR, description: 'labor = tiền công; parts_equipment = linh kiện hoặc thiết bị.' })
   @IsEnum(CostItemType) type: CostItemType;
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
-  @ApiProperty({ example: 'Kiểm tra và sửa máy', maxLength: 2000 })
+  @ApiPropertyOptional({ example: 'Kiểm tra và sửa máy', maxLength: 2000, description: 'Bắt buộc với dòng tự ghi; dòng chọn từ danh mục (có serviceId) lấy tên từ danh mục.' })
+  @ValidateIf(o => !o.serviceId)
   @IsString() @IsNotEmpty() @MaxLength(2000) description: string;
   @ApiProperty({ example: 1, minimum: 1, maximum: 1000 })
   @IsInt() @Min(1) @Max(1000) quantity: number;
-  @ApiProperty({ example: 120000, minimum: 0, maximum: 999999999, description: 'Giá một đơn vị, VND; chỉ là số ví dụ trong Swagger.' })
+  @ApiPropertyOptional({ example: 120000, minimum: 0, maximum: 999999999, description: 'Giá một đơn vị, VND. Bắt buộc với dòng tự ghi; dòng chọn từ danh mục bị bỏ qua, máy chủ tự lấy giá.' })
+  @ValidateIf(o => !o.serviceId)
   @IsInt() @Min(0) @Max(999999999) unitPrice: number;
+  @ApiPropertyOptional({ format: 'uuid', description: 'Chi phí phát sinh: dịch vụ chọn từ danh mục (GET /service-orders/:id/extra-labor-options). Có serviceId thì giá do máy chủ quyết định.' })
+  @IsOptional() @IsUUID() serviceId?: string | null;
+  @ApiPropertyOptional({ example: 'AC-02-01', description: 'Mã mức giá của dịch vụ chọn từ danh mục, nếu dịch vụ có nhiều mức.' })
+  @IsOptional() @IsString() @Matches(/^[A-Z]{2}-\d{2}-\d{2}$/) variantCode?: string | null;
   @ApiPropertyOptional({ minimum: 0, maximum: 3650, description: 'Thời hạn bảo hành ngày, nếu áp dụng.' })
   @IsOptional() @IsInt() @Min(0) @Max(3650) warrantyDays?: number;
   @ApiPropertyOptional({ enum: PartSource, description: 'Nguồn linh kiện khi type=parts_equipment; theo quy tắc hiện có của Backend.' })
@@ -44,8 +50,9 @@ export class PartDeclarationInputDto {
   @ApiProperty({ minimum: 1, maximum: 100 }) @IsInt() @Min(1) @Max(100) quantity: number;
   @ApiProperty({ enum: PartDeclarationSource, description: 'technician_bought: kỹ thuật viên mua hộ; customer_supplied: khách có sẵn.' })
   @IsEnum(PartDeclarationSource) source: PartDeclarationSource;
-  @ApiProperty({ minimum: 0, maximum: 999999999, description: 'Tổng giá tham khảo của dòng, VND. Khách trả trực tiếp cho kỹ thuật viên; không vào hóa đơn FixHome.' })
-  @IsInt() @Min(0) @Max(999999999) referencePriceVnd: number;
+  @ApiPropertyOptional({ minimum: 0, maximum: 999999999, description: 'Tổng giá tham khảo của dòng, VND. Bắt buộc với technician_bought; bỏ qua (lưu 0) với customer_supplied. Khách trả trực tiếp cho kỹ thuật viên; không vào hóa đơn FixHome.' })
+  @ValidateIf(o => o.source !== PartDeclarationSource.CUSTOMER_SUPPLIED)
+  @IsInt() @Min(0) @Max(999999999) referencePriceVnd?: number;
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ maxLength: 1000 })
   @IsOptional() @IsString() @MaxLength(1000) note?: string;

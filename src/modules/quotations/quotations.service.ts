@@ -31,9 +31,13 @@ import { recordVisitOutcome } from '../bookings/visit-group-guard';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { Service } from '../services/entities/service.entity';
+import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
+import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
+import { extraLaborOptions } from './extra-labor-options';
 import { approvePartDeclarations, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
 export { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
 type Actor = { id: string; role: string };
+const EVIDENCE_REF = 'cloudinary://evidence/';
 
 interface LaborWarrantyRule { days: number; max: number }
 
@@ -52,6 +56,7 @@ export class QuotationsService {
     private readonly auditLogService: AuditLogService,
     @Optional() private readonly notificationsService?: NotificationsService,
     @Optional() private readonly moduleRef?: ModuleRef,
+    @Optional() private readonly evidenceStorage?: OrderEvidenceStorage,
   ) {}
 
   /** Labor warranty for a new quotation or additional cost: the order's (or technician's) default, and the ceiling. */
@@ -61,9 +66,9 @@ export class QuotationsService {
     return { days, max: await maxLaborWarrantyDays(manager) };
   }
 
-  private async validateItems(manager: EntityManager, items: CreateCostItemDto[], labor: LaborWarrantyRule): Promise<CreateCostItemDto[]> {
+  private async validateItems<T extends CreateCostItemDto>(manager: EntityManager, items: T[], labor: LaborWarrantyRule): Promise<T[]> {
     if (!items?.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'At least one cost item required');
-    const validated: CreateCostItemDto[] = [];
+    const validated: T[] = [];
     for (const input of items) {
       const item = { ...input };
       if (!Object.values(CostItemType).includes(item.type) || !Number.isInteger(item.quantity) || item.quantity < 1 || !item.description?.trim()) {
@@ -100,6 +105,7 @@ export class QuotationsService {
       if (booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED || order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Official quotation requires inspection service in EN_ROUTE');
       if (!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: orderId, technicianId: actor.id, result: CheckInResult.VALID })) throw new BusinessException(ErrorCodes.CHECKIN_OUT_OF_GEOFENCE, 'Verified arrival required before quotation');
       if (await manager.findOneBy(Quotation, { serviceOrderId: orderId, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_IMMUTABLE, 'Approved base quotation is immutable; use additional costs');
+      if (dto.items?.some(i => i.serviceId)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Báo giá không chọn dịch vụ từ danh mục phát sinh');
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
       const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0);
@@ -208,10 +214,59 @@ export class QuotationsService {
     });
   }
 
+  /**
+   * A line with a serviceId is priced from the catalog (what this technician may offer, see extraLaborOptions); the
+   * client's price is ignored. Any other line is the technician's own price (no photo or cap required).
+   */
+  private async resolveExtraItems(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor) {
+    const options = dto.items?.some(i => i.serviceId) ? await extraLaborOptions(manager, actor.id) : [];
+    const items = (dto.items ?? []).map(input => {
+      if (!input.serviceId) return { ...input, priceSource: 'custom' as const, serviceId: null, variantCode: null, scopeSnapshot: null as string | null };
+      const option = options.find(o => o.serviceId === input.serviceId && o.variantCode === (input.variantCode ?? null));
+      if (!option) throw new BusinessException(ErrorCodes.EXTRA_LABOR_OPTION_INVALID, 'Dịch vụ này không có trong danh mục phát sinh của bạn hoặc giá đã thay đổi. Hãy chọn lại.');
+      return {
+        ...input, type: CostItemType.LABOR, priceSource: 'catalog' as const, serviceId: option.serviceId, variantCode: option.variantCode, scopeSnapshot: option.scopeVi,
+        description: option.scopeVi ? `${option.serviceName} - ${option.scopeVi}` : option.serviceName,
+        unitPrice: option.laborPriceVnd, warrantyDays: input.warrantyDays ?? option.warrantyDays,
+      };
+    });
+    return items;
+  }
+
+  /**
+   * The photos attached to an additional cost, kept as the stored reference (`cloudinary://evidence/...`), never as a
+   * signed link that dies after 5 minutes. Each URL must be a photo of this order that this technician uploaded.
+   */
+  private async evidenceRefs(manager: EntityManager, order: ServiceOrder, urls: string[] | undefined, actor: Actor): Promise<string[] | null> {
+    const wanted = [...new Set((urls ?? []).filter(Boolean))];
+    if (!wanted.length) return null;
+    const own = await manager.findBy(RepairEvidence, { serviceOrderId: order.id, uploaderId: actor.id });
+    const refs = new Set<string>();
+    for (const url of wanted) {
+      const hit = own.find(e => e.mediaUrl.startsWith(EVIDENCE_REF) && e.mediaUrl.length > EVIDENCE_REF.length && url.includes(e.mediaUrl.slice(EVIDENCE_REF.length)));
+      if (!hit) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Ảnh đính kèm không thuộc đơn này.');
+      refs.add(hit.mediaUrl);
+    }
+    return [...refs];
+  }
+
+  /** Stored references become fresh signed links for the response; old rows that kept a link are returned as they are. */
+  private async signEvidence(urls: string[] | null | undefined): Promise<string[] | null | undefined> {
+    if (!urls) return urls;
+    const out: string[] = [];
+    for (const url of urls) {
+      if (!url.startsWith(EVIDENCE_REF)) { out.push(url); continue; }
+      try { if (this.evidenceStorage) out.push(await this.evidenceStorage.signedUrl(url)); } catch { /* one unreadable photo must not hide the cost */ }
+    }
+    return out;
+  }
+
   private async saveAdditional(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor, supersedesId?: string): Promise<AdditionalCostRequest> {
     if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await manager.findOneBy(Invoice, { serviceOrderId: order.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
     if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Reason required');
-    const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
+    const picked = await this.resolveExtraItems(manager, order, dto, actor);
+    const items = await this.validateItems(manager, picked, await this.laborWarranty(manager, order, actor.id));
+    const evidenceUrls = await this.evidenceRefs(manager, order, dto.evidenceUrls, actor);
     const labor = items.filter(i=>i.type===CostItemType.LABOR).reduce((v,i)=>v+i.quantity*i.unitPrice,0);
     const parts = items.filter(i=>i.type===CostItemType.PARTS_EQUIPMENT).reduce((v,i)=>v+i.quantity*i.unitPrice,0);
     const ttl = await this.configService.getInt('additional_cost.approval_ttl_minutes',60);
@@ -224,11 +279,11 @@ export class QuotationsService {
       totalPartsDelta: parts,
       expiresAt: new Date(Date.now()+ttl*60000),
       supersedesId,
-      evidenceUrls: dto.evidenceUrls ?? null,
+      evidenceUrls,
     }));
     cost.items = await manager.save(AdditionalCostItem, items.map(item=>manager.create(AdditionalCostItem, { ...item, requestId: cost.id, lineTotal: item.quantity*item.unitPrice, warrantyDays: item.warrantyDays ?? 0 })));
     const declared = await savePartDeclarations(manager, order.id, { additionalCostRequestId: cost.id }, dto.partDeclarations);
-    await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ADDITIONAL_COST_CREATED', resourceType: 'additional_cost_request', resourceId: cost.id, after: { supersedesId, labor, parts } });
+    await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ADDITIONAL_COST_CREATED', resourceType: 'additional_cost_request', resourceId: cost.id, after: { supersedesId, labor, parts, catalogLines: items.filter(i => i.priceSource === 'catalog').length, customLines: items.filter(i => i.priceSource === 'custom').length, customTotal: items.filter(i => i.priceSource === 'custom').reduce((v, i) => v + i.quantity * i.unitPrice, 0) } });
     if (this.notificationsService) {
       void (async () => {
         try {
@@ -249,14 +304,23 @@ export class QuotationsService {
         }
       })();
     }
-    return Object.assign(cost, { partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
+    return Object.assign(cost, { evidenceUrls: await this.signEvidence(cost.evidenceUrls), partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
+  }
+
+  async listExtraLaborOptions(orderId: string, actor: Actor) {
+    return this.dataSource.transaction(async manager => {
+      await authorizeOrder(manager, orderId, actor, 'technician');
+      return extraLaborOptions(manager, actor.id);
+    });
   }
 
   async findAdditionalCostsByOrderId(orderId: string, actor: Actor): Promise<AdditionalCostRequest[]> {
     return this.dataSource.transaction(async manager => {
       await authorizeOrder(manager, orderId, actor, 'read', true);
       await expireAdditionalCosts(manager, orderId);
-      return this.withParts(manager, 'additionalCostRequestId', await manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
+      const rows = await this.withParts(manager, 'additionalCostRequestId', await manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
+      for (const row of rows) row.evidenceUrls = await this.signEvidence(row.evidenceUrls);
+      return rows;
     });
   }
 
@@ -295,7 +359,9 @@ export class QuotationsService {
           referenceType: 'SERVICE_ORDER',
         });
       }
-      return manager.save(cost);
+      const saved = await manager.save(cost);
+      saved.evidenceUrls = await this.signEvidence(saved.evidenceUrls); // after the save: the signed link is never written to the database
+      return saved;
     });
   }
 
