@@ -49,6 +49,17 @@ describe('Technician verification safe response projection', () => {
           createdAt: new Date('2026-09-15T00:00:00.000Z'),
           updatedAt: new Date('2026-09-15T00:00:00.000Z'),
         },
+        {
+          id: 'staff-document-secret',
+          verificationId: 'verification-1',
+          documentType: 'other',
+          isStaffSupplement: true,
+          internalNote: 'staff-only synthetic note',
+          storageObjectPath: 'kyc-staff/technician-1/secret.pdf',
+          fileName: 'supplement-secret.pdf',
+          fileSize: 1024,
+          mimeType: 'application/pdf',
+        },
       ],
     } as never);
 
@@ -57,6 +68,9 @@ describe('Technician verification safe response projection', () => {
     expect(serialized).not.toContain('legacyFileUrl');
     expect(serialized).not.toContain('passwordHash');
     expect(serialized).not.toContain('refreshTokens');
+    expect(serialized).not.toContain('staff-document-secret');
+    expect(serialized).not.toContain('staff-only synthetic note');
+    expect(response.documents).toHaveLength(1);
     expect(serialized).toContain('phoneNumber');
     expect(response.documents[0]).toEqual(
       expect.objectContaining({

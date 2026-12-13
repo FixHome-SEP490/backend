@@ -25,12 +25,12 @@ function setup() {
   const skills = { find: vi.fn(async () => [skill]), save: vi.fn(async (s) => s), create: vi.fn((s) => s), remove: vi.fn() };
   const verifications = { findOne: vi.fn(async () => kyc) };
   const services = { createQueryBuilder: () => ({ where() { return this; }, andWhere() { return this; }, getMany: async () => [{ id: 'svc1' }] }) };
-  const empty = { find: vi.fn().mockResolvedValue([]), save: vi.fn(async (v) => v) };
+  const empty = { find: vi.fn().mockResolvedValue([]), save: vi.fn(async (v) => v), count: vi.fn().mockResolvedValue(1) };
   const manager = { getRepository: vi.fn((entity) => {
     if (entity === User) return users;
     if (entity === TechnicianProfile) return profiles;
-    if (entity === TechnicianSkill) return skills;
-    if (entity === TechnicianVerification) return verifications;
+    if (entity === TechnicianSkill) return Object.assign(skills, { count: vi.fn().mockResolvedValue(1) });
+    if (entity === TechnicianVerification) return Object.assign(verifications, { findOne: vi.fn(async () => kyc) });
     if (entity === Service) return services;
     return empty;
   }) };
@@ -57,7 +57,7 @@ describe('authoritative experience and consent writes', () => {
     await ctx.onboarding.saveSkills('u1', { serviceIds: ['svc1'], yearsExperience: 7, skills: [{ serviceId: 'svc1', level: 'EXPERT' }] });
     expect(ctx.skill.level).toBe('ADVANCED');
     expect(ctx.skill.declaredLevel).toBe('BEGINNER');
-    expect(ctx.users.findOne).toHaveBeenCalledWith(expect.objectContaining({ lock: { mode: 'pessimistic_write' } }));
+    expect(ctx.users.findOne).toHaveBeenCalledWith(expect.objectContaining({ lock: { mode: 'for_no_key_update' } }));
     expect(ctx.transaction).toHaveBeenCalledTimes(1);
   });
   it.each([null, { status: 'rejected' }, { status: 'pending', dateOfBirth: '2004-02-30' }])('refuses unavailable/invalid KYC for experience', async (kyc) => {

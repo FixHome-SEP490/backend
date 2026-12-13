@@ -54,6 +54,10 @@ jobs:
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
           CASH_REPUTATION_ISOLATED_PG: '1'
+      - name: Isolated KYC/profile review PostgreSQL migration gate
+        run: npx vitest run src/database/kyc-profile-review.postgres.spec.ts
+        env:
+          KYC_PROFILE_REVIEW_ISOLATED_PG: '1'
       - name: Integration tests
         run: npm run test:e2e
         env:
@@ -84,6 +88,7 @@ jobs:
             set -e
             cd ~/backend
             git pull --ff-only
+            test "$(git rev-parse HEAD)" = "${{ github.sha }}"
             # The committed DEV overlay is the activation authority. A separate
             # reviewed overlay commit changes both flags after Web and DB QA.
             if grep -Eq '^[[:space:]]*CASH_FIRST_ENABLED:[[:space:]]*"true"[[:space:]]*$' docker-compose.part-returns.dev.yml; then
@@ -125,6 +130,8 @@ jobs:
             # Production.
             # On failure, DO NOT restart the working Backend container.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml build backend
+            # Validate the configured VPS database and Storage before any release one-off.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js --preflight-only
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js
             # BUG DETECTOR 59: visit_groups.address_id nullable + ON DELETE SET NULL (existing column/constraint only).
@@ -139,15 +146,18 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CHECKIN_FACE_REVIEWS_DEV_RELEASE=1 backend node dist/database/checkin-face-reviews-dev-release.js
             # Platform = labor only: drop parts/warehouse/custody/delivery/W3 tables (idempotent, IF EXISTS). Must run before the cash gate.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e PARTS_WAREHOUSE_DROP_DEV_RELEASE=1 backend node dist/database/drop-parts-warehouse-dev-release.js
+            # SM KYC/profile review: read-only Storage/ACL preflight, then only the exact two additive migrations before the strict cash gate.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CASH_REPUTATION_DEV_RELEASE=1 -e CASH_FIRST_DEV_ACTIVATION="$activation" backend node dist/database/cash-reputation-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml up -d --no-build backend
             active="$(docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml ps -q backend)"
             test -n "$active"
-            runtime_flags="$(docker inspect "$active" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(P1_CUSTODY_ENABLED|CASH_FIRST_ENABLED|CASH_LEGACY_COMPAT_ENABLED)=')"
+            runtime_flags="$(docker inspect "$active" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(P1_CUSTODY_ENABLED|CASH_FIRST_ENABLED|CASH_LEGACY_COMPAT_ENABLED|TECHNICIAN_ONLINE_REVIEW_ENABLED)=')"
             printf '%s\n' "$runtime_flags" | grep -Fxq 'P1_CUSTODY_ENABLED=false'
             printf '%s\n' "$runtime_flags" | grep -Fxq "CASH_FIRST_ENABLED=$desired_cash_first"
             if [ "$desired_cash_first" = true ]; then
               printf '%s\n' "$runtime_flags" | grep -Fxq 'CASH_LEGACY_COMPAT_ENABLED=true'
             fi
+            printf '%s\n' "$runtime_flags" | grep -Fxq 'TECHNICIAN_ONLINE_REVIEW_ENABLED=false'
             echo "DEV cash-first overlay verified; finance custody remains disabled"
             docker image prune -f

@@ -51,7 +51,12 @@ export function registerDev1Cases(context: () => Context) {
         // satisfy #42 without calling a top-up/payment provider or weakening eligibility.
         await save('Wallet', { technicianId: actor.user.id, balance: 1000000 });
         const profile = await db.getRepository('TechnicianProfile').findOneByOrFail({ userId: actor.user.id });
-        await db.getRepository('TechnicianProfile').update(profile.id, { verificationStatus: 'verified', isAvailable: true });
+        // This fixture represents a technician eligible for work after final approval.
+        await db.getRepository('TechnicianProfile').update(profile.id, {
+          verificationStatus: 'verified',
+          onboardingStatus: 'approved',
+          isAvailable: true,
+        });
         await save('TechnicianSkill', { technicianId: profile.id, serviceId: service.id, listedLaborPrice: 100000, verificationStatus: 'verified' });
         await save('Address', { userId: actor.user.id, line1: 'Tech shop', district: 'D1', province: 'P1', lat: 10.77, lng: 106.69, isDefault: true });
         for (let dayOfWeek = 0; dayOfWeek < 7; dayOfWeek++) await save('TechnicianSchedule', { technicianId: profile.id, dayOfWeek, startTime: '08:00', endTime: '18:00' });

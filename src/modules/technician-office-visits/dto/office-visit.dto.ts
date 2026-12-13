@@ -112,9 +112,17 @@ export class ReviewSkillDecisionDto {
   @ApiPropertyOptional({ description: 'Lý do chưa xác nhận (bắt buộc khi approved = false), thợ đọc được' })
   @IsOptional() @IsString() @Trim() @MaxLength(500)
   reason?: string;
+
+  @ApiPropertyOptional({ description: 'Phiên bản bằng chứng/kỹ năng đang được xem xét' })
+  @IsOptional() @IsString() @MaxLength(100)
+  expectedSkillReviewVersion?: string;
 }
 
 export class ApproveProfileDto {
+  @ApiPropertyOptional({ description: 'Token lượt duyệt đang mở; legacy request cũ chỉ hợp lệ trong bucket chưa chọn mode' })
+  @IsOptional() @IsString() @MaxLength(100)
+  expectedReviewToken?: string;
+
   @ApiProperty({ type: [ReviewSkillDecisionDto] })
   @IsArray() @ArrayMinSize(1) @ValidateNested({ each: true }) @Type(() => ReviewSkillDecisionDto)
   skills: ReviewSkillDecisionDto[];
@@ -124,4 +132,28 @@ export class RejectProfileDto {
   @ApiProperty({ example: 'Bản công chứng bằng cấp không rõ, vui lòng bổ sung.' })
   @IsString() @Trim() @MaxLength(2000) @MinLength(5)
   reason: string;
+
+  @ApiPropertyOptional({ description: 'Token lượt duyệt đang mở; legacy request cũ chỉ hợp lệ trong bucket chưa chọn mode' })
+  @IsOptional() @IsString() @MaxLength(100)
+  expectedReviewToken?: string;
+}
+
+export class ReopenProfileDto {
+  @ApiPropertyOptional({ description: 'Token lượt duyệt đang mở; legacy request cũ chỉ hợp lệ trong bucket chưa chọn mode' })
+  @IsOptional() @IsString() @MaxLength(100)
+  expectedReviewToken?: string;
+}
+
+export class SetProfileReviewModeDto {
+  @ApiProperty({ enum: ['online', 'in_person'] })
+  @IsIn(['online', 'in_person'])
+  mode: 'online' | 'in_person';
+
+  @ApiPropertyOptional({ minLength: 5, maxLength: 500, description: 'Nội bộ; bắt buộc khi chọn in_person' })
+  @IsOptional() @IsString() @Trim() @MinLength(5) @MaxLength(500)
+  reason?: string;
+
+  @ApiProperty()
+  @IsString() @MinLength(1) @MaxLength(100)
+  expectedReviewToken: string;
 }

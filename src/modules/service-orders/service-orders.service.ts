@@ -100,6 +100,9 @@ import { historicalOrderSummary, type HistoricalOrderSummary } from './historica
 import { repairHistoryStatuses } from './repair-history-filter';
 import { checkOverrunRelease, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES, OVERRUN_RELEASE_WINDOW_KEY, type OverrunReleaseCheck } from './overrun-release';
 import { DELAY_DECISIONS, DELAY_NOTICE_MINUTES, type DelayDecision, type DelayNoticeDto, type DelayReasonCode, type DelayReportDto } from './dto/delay-notice.dto';
+import { ORDER_BOARD_DATE_FIELDS, type OrderBoardDateField, isValidIctCalendarDate } from './dto/order-list-query.dto';
+import { isCanonicalUuid } from '../../shared/validation/uuid.validators';
+import { VN_TIME_ZONE } from '../../shared/utils/vn-time';
 
 /** A cancellation as the review list shows it: who cancelled, and which order. */
 export type CancellationListItem = Cancellation & {
@@ -418,6 +421,50 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     search?: string;
   }): Promise<{ data: ServiceOrder[]; total: number }> {
     await this.cancelOverdueOrders();
+    return this.queryOrderBoard(options);
+  }
+
+  /** Read-only staff board list with server-side service and ICT calendar day filters; never triggers departure sweep. */
+  async findBoard(options: {
+    page?: number;
+    limit?: number;
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    search?: string;
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ data: ServiceOrder[]; total: number }> {
+    if (options.serviceId !== undefined && !isCanonicalUuid(options.serviceId)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'serviceId must be a UUID');
+    }
+    if (options.dateField !== undefined && !ORDER_BOARD_DATE_FIELDS.includes(options.dateField)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateField must be createdAt or scheduledAt');
+    }
+    if (options.dateFrom !== undefined && !isValidIctCalendarDate(options.dateFrom)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateFrom must be a valid YYYY-MM-DD ICT calendar date');
+    }
+    if (options.dateTo !== undefined && !isValidIctCalendarDate(options.dateTo)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateTo must be a valid YYYY-MM-DD ICT calendar date');
+    }
+    if (options.dateFrom && options.dateTo && options.dateFrom > options.dateTo) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateTo must not be before dateFrom');
+    }
+    return this.queryOrderBoard(options);
+  }
+
+  private async queryOrderBoard(options: {
+    page?: number;
+    limit?: number;
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    search?: string;
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ data: ServiceOrder[]; total: number }> {
     const page = options.page || 1;
     const limit = Math.min(options.limit || 20, 100);
 
@@ -425,7 +472,29 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     filterOrderList(qb, options);
 
+    if (options.serviceId) {
+      qb.andWhere(
+        'EXISTS (SELECT 1 FROM bookings bs WHERE bs.id = o.booking_id AND bs.service_id = :serviceId)',
+        { serviceId: options.serviceId },
+      );
+    }
+
+    const dateColumn = options.dateField === 'scheduledAt' ? 'o.scheduledAt' : 'o.createdAt';
+    if (options.dateFrom) {
+      qb.andWhere(
+        `${dateColumn} >= (:dateFrom::date)::timestamp AT TIME ZONE '${VN_TIME_ZONE}'`,
+        { dateFrom: options.dateFrom },
+      );
+    }
+    if (options.dateTo) {
+      qb.andWhere(
+        `${dateColumn} < ((:dateTo::date + 1)::timestamp AT TIME ZONE '${VN_TIME_ZONE}')`,
+        { dateTo: options.dateTo },
+      );
+    }
+
     qb.orderBy('o.createdAt', 'DESC')
+      .addOrderBy('o.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 

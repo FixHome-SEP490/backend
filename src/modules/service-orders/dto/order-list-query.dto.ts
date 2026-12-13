@@ -1,4 +1,4 @@
-import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength, ValidateBy, buildMessage } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { CsvToArray } from '../../../shared/utils/list-search';
 import { ApiPropertyOptional } from '@nestjs/swagger';
@@ -6,6 +6,46 @@ import { PageSizeQueryDto } from '../../../shared/dto/page-size-query.dto';
 import { ServiceOrderStatus } from '../../../shared/enums';
 import { REPAIR_STAGES, type RepairStage } from '../../../shared/utils/customer-activity-stage';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
+
+export const ORDER_BOARD_DATE_FIELDS = ['createdAt', 'scheduledAt'] as const;
+export type OrderBoardDateField = (typeof ORDER_BOARD_DATE_FIELDS)[number];
+
+const ICT_CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Strict Gregorian calendar check for YYYY-MM-DD ICT date inputs (rejects e.g. 2026-02-29, 0000-01-01). */
+export function isValidIctCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ICT_CALENDAR_DATE_RE.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  if (year < 1) return false;
+  const probe = new Date(0);
+  probe.setUTCHours(0, 0, 0, 0);
+  probe.setUTCFullYear(year, month - 1, day);
+  return probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
+
+function IsIctCalendarDate(): PropertyDecorator {
+  return ValidateBy({
+    name: 'isIctCalendarDate',
+    validator: {
+      validate: (value) => isValidIctCalendarDate(value),
+      defaultMessage: buildMessage((prefix) => `${prefix}$property must be a valid YYYY-MM-DD ICT calendar date`),
+    },
+  });
+}
+
+function IsNotBeforeDateFrom(): PropertyDecorator {
+  return ValidateBy({
+    name: 'isNotBeforeDateFrom',
+    validator: {
+      validate: (value, args) => {
+        const from = (args?.object as { dateFrom?: unknown } | undefined)?.dateFrom;
+        if (!isValidIctCalendarDate(from) || !isValidIctCalendarDate(value)) return true;
+        return from <= value;
+      },
+      defaultMessage: buildMessage((prefix) => `${prefix}dateTo must not be before dateFrom`),
+    },
+  });
+}
 
 export class OrderListQueryDto extends PageSizeQueryDto {
   @ApiPropertyOptional({ enum: ServiceOrderStatus })
@@ -42,7 +82,32 @@ export class MyOrderListQueryDto extends OrderListQueryDto {
   excludeVisitGroups?: boolean;
 }
 
-export class OrderBoardQueryDto extends OrderListQueryDto {}
+export class OrderBoardQueryDto extends OrderListQueryDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'Filter by booked service ID (canonical UUID)' })
+  @IsOptional()
+  @IsCanonicalUuid()
+  serviceId?: string;
+
+  @ApiPropertyOptional({
+    enum: ORDER_BOARD_DATE_FIELDS,
+    default: 'createdAt',
+    description: 'Timestamp field used by dateFrom/dateTo. Filtering scheduledAt excludes orders without a scheduledAt value.',
+  })
+  @IsOptional()
+  @IsIn(ORDER_BOARD_DATE_FIELDS)
+  dateField: OrderBoardDateField = 'createdAt';
+
+  @ApiPropertyOptional({ example: '2026-12-10', description: 'Inclusive start calendar day in Asia/Ho_Chi_Minh (YYYY-MM-DD)' })
+  @IsOptional()
+  @IsIctCalendarDate()
+  dateFrom?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-12', description: 'Inclusive end calendar day in Asia/Ho_Chi_Minh (YYYY-MM-DD)' })
+  @IsOptional()
+  @IsIctCalendarDate()
+  @IsNotBeforeDateFrom()
+  dateTo?: string;
+}
 
 /** Only /service-orders/my accepts this opt-in; repair-history keeps its terminal contract. */
 export class MyOrdersQueryDto extends MyOrderListQueryDto {

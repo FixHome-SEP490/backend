@@ -99,4 +99,27 @@ export class VerificationDocument extends BaseEntity {
 
   @Column({ name: 'review_note', type: 'text', nullable: true })
   reviewNote: string | null;
+
+  /** Explicit discriminator; legacy KYC and skill evidence remain false. */
+  @Column({ name: 'is_staff_supplement', type: 'boolean', default: false })
+  isStaffSupplement: boolean;
+
+  @Column({ name: 'supplemented_by_id', type: 'uuid', nullable: true, select: false })
+  supplementedById: string | null;
+
+  @ManyToOne(() => User, { nullable: true, onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'supplemented_by_id' })
+  supplementedBy: User | null;
+
+  @Column({ name: 'supplement_category', type: 'varchar', length: 32, nullable: true, select: false })
+  supplementCategory: string | null;
+
+  @Column({ name: 'internal_note', type: 'varchar', length: 1000, nullable: true, select: false })
+  internalNote: string | null;
+
+  @Column({ name: 'supplement_request_id', type: 'uuid', nullable: true, select: false })
+  supplementRequestId: string | null;
+
+  @Column({ name: 'supplement_content_sha256', type: 'varchar', length: 64, nullable: true, select: false })
+  supplementContentSha256: string | null;
 }
