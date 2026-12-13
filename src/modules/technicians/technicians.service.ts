@@ -3,6 +3,7 @@ import { availabilityNow, type AvailabilityNow } from './availability-now';
 import { completedOrderEarnings, displayRating, vietnamDayStart } from './technician-earnings';
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
@@ -128,7 +129,9 @@ export class TechniciansService {
   async getMyAvailability(userId: string): Promise<AvailabilityNow> {
     const profile = await this.getMyProfile(userId, ['schedules', 'timeOffs']);
     return availabilityNow({
-      manual: profile.isAvailable,
+      manual: profile.isAvailable && profile.onboardingStatus === OnboardingStatus.APPROVED
+        && profile.verificationStatus === VerificationStatus.VERIFIED
+        && !(profile.workSuspendedUntil && profile.workSuspendedUntil > new Date()),
       schedules: profile.schedules ?? [],
       timeOff: (profile.timeOffs ?? []).map((t) => ({ startAt: t.startAt, endAt: t.endAt })),
     });
@@ -151,7 +154,7 @@ export class TechniciansService {
     if (!profile) {
       profile = this.profileRepo.create({
         userId,
-        isAvailable: true,
+        isAvailable: false,
       });
       profile = await this.profileRepo.save(profile);
     }
@@ -192,6 +195,9 @@ export class TechniciansService {
         profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
       }
       if (dto.bio !== undefined) profile.bio = dto.bio;
+      if (dto.isAvailable === true && (profile.onboardingStatus !== OnboardingStatus.APPROVED || profile.verificationStatus !== VerificationStatus.VERIFIED)) {
+        throw new ForbiddenException('Hồ sơ chưa được duyệt cuối cùng, chưa thể bật nhận việc.');
+      }
       if (dto.isAvailable !== undefined) profile.isAvailable = dto.isAvailable;
       if (dto.yearsExperience !== undefined) profile.yearsExperience = dto.yearsExperience;
       if (dto.serviceRadiusKm !== undefined) profile.serviceRadiusKm = dto.serviceRadiusKm;
