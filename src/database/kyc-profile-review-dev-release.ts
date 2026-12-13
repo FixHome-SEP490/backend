@@ -7,7 +7,8 @@ async function main(): Promise<void> {
     throw new Error('SM KYC/profile review DEV migration requires production runtime and explicit release flag');
   }
   const args = process.argv.slice(2);
-  const preflightOnly = args.length === 1 && args[0] === '--preflight-only';
+  const reconcileStorage = args.length === 2 && args[0] === '--preflight-only' && args[1] === '--reconcile-storage';
+  const preflightOnly = reconcileStorage || (args.length === 1 && args[0] === '--preflight-only');
   if (args.length && !preflightOnly) {
     throw new Error('Unknown SM KYC/profile review DEV release argument');
   }
@@ -23,12 +24,13 @@ async function main(): Promise<void> {
   try {
     const pending = await runKycProfileReviewDevGate(db, {
       preflightOnly,
+      reconcileStorage,
       supabaseUrl,
       serviceRoleKey,
       bucket: process.env.SUPABASE_KYC_BUCKET?.trim() || 'kyc-private',
     });
     if (preflightOnly) {
-      console.info('SM KYC DEV read-only preflight verified the PartRecords ledger, document ACL/RLS and private bucket');
+      console.info('SM KYC DEV preflight verified the PartRecords ledger, document ACL/RLS and private bucket');
     } else {
       console.info(pending.length
         ? 'SM KYC/profile review DEV migrations applied and verified'
