@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-13 14:48 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-dashboard-kyc-be
+> Cập nhật lần cuối: 2026-12-13 17:21 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r7-kyc-storage-recovery
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -585,6 +585,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-13 17:21 (UTC+7) | Codex | fixhome-sm-r7-kyc-storage-recovery | Phân loại metadata bucket KYC trên VPS, sửa giới hạn và MIME đúng đích qua Storage API khi đủ điều kiện.
 - 2026-12-13 14:48 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Đồng bộ R7 với dev, giữ điều kiện duyệt cuối trong danh bạ và fixture, chạy preflight KYC chỉ đọc trước các bước migration của VPS.
 - 2026-12-13 11:05 (UTC+7) | hoangtruong01 | hoang_ĐKT | Siết truy cập workspace kỹ thuật viên theo duyệt hồ sơ cuối, giữ nguyên đăng ký và xét duyệt.
 - 2026-12-13 07:15 (UTC+7) | Codex | fixhome-sm-r7-integration-be | Đối chiếu checkpoint SM với nguồn dev, giữ hợp đồng đăng ký kỹ thuật viên và lịch sử thay đổi của hai bên.
@@ -624,4 +625,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-29 11:20 (UTC+7) | Hgnv11 | dev | PO 29/11: bảo hành do khách chọn buổi hẹn từ lịch rảnh của thợ gốc (migration 1795300000000: preferred_date/slot, GET service-orders/:id/warranty-claims/available-slots, GET warranty-claims/:id, POST warranty-claims/:id/reschedule); buổi được giữ ngay khi gửi và tính vào lịch bận của booking (heldOrders); thợ chỉ xác nhận, không đổi lịch claim mới; realtime bảo hành như booking (migration 1795400000000: trigger cho warranty_visits/evidences/check_ins, event warranty:location, order:updated kèm warrantyClaimIds); migration chưa chạy trên DB thật
 - 2026-11-29 11:14 (UTC+7) | ToanAltF4 | fix/push-call-group | Thông báo cuộc gọi đến tách nhóm Android riêng call-<callId>, không gộp với tin nhắn của cuộc trò chuyện
 - 2026-11-29 10:49 (UTC+7) | Hgnv11 | dev | Bảo hành: `GET /warranty-claims/:id/checkin-face/challenge` chỉ phát thử thách liveness khi `FACE_CHECKIN_ENFORCE` hoặc `FACE_CHECKIN_REVIEW_ENABLED` bật (như check-in đơn thường); cờ tắt thì `challenge: null`, app chụp một ảnh khuôn mặt và không so khớp
-- 2026-11-29 09:34 (UTC+7) | Hgnv11 | dev | PO 28/11: thêm bằng chứng hiện trường bảo hành (env WARRANTY_PROOF_ENFORCE, migration 1795200000000, tracking en-route, geofence GPS, khuôn mặt check-in, ảnh before/after riêng tư, view khách/quản lý); migration trên DB thật và thiết bị thật CHƯA KIỂM CHỨNG

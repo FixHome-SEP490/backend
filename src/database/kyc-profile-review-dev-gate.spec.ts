@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   assertKycDatabasePreflight,
   planKycProfileReviewMigrations,
+  runKycProfileReviewDevGate,
   verifyPrivateKycBucket,
 } from './kyc-profile-review-dev-gate';
 
@@ -75,6 +76,34 @@ describe('KYC Storage read-only preflight', () => {
     expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'error' });
   });
 
+  it('accepts the exact byte limit when Storage serializes its integer as text', async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...metadata, file_size_limit: '10485760' })));
+    await expect(verifyPrivateKycBucket({
+      supabaseUrl: 'https://project.supabase.co',
+      serviceRoleKey: 'synthetic-service-role-key',
+      bucket: 'kyc-private',
+      fetcher,
+    })).resolves.toBeUndefined();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('diagnoses metadata drift without returning arbitrary response fields or credentials', async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({
+      ...metadata, id: 'other-bucket', public: true, file_size_limit: null,
+      allowed_mime_types: ['application/pdf', 'image/unexpected'],
+      owner: 'must-not-log',
+    })));
+    const verification = verifyPrivateKycBucket({
+      supabaseUrl: 'https://project.supabase.co',
+      serviceRoleKey: 'must-not-log',
+      bucket: 'kyc-private',
+      fetcher,
+    });
+    await expect(verification).rejects.toThrow(/"idMatches":false.*"public":true.*"fileSizeType":"null".*"missingMimeTypes":.*"extraMimeCount":1/);
+    await expect(verification).rejects.not.toThrow(/must-not-log|other-bucket/);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { ...metadata, public: true },
     { ...metadata, file_size_limit: null },
@@ -127,7 +156,7 @@ describe('KYC database preflight', () => {
   };
 
   const queryRunner = (baseResult = base, privilegeResult = privileges) => {
-    const query = vi.fn(async (sql: string, _parameters?: unknown[]) => {
+    const query = vi.fn(async (sql: string, _parameters?: unknown[]): Promise<Record<string, unknown>[]> => {
       if (sql.includes('relation_oid')) return [{ relation_oid: '42' }];
       return sql.includes('documents_oid') ? [baseResult] : [privilegeResult];
     });
@@ -157,6 +186,51 @@ describe('KYC database preflight', () => {
     const { query, runner } = queryRunner(base, { ...privileges, [kind]: true });
     await expect(assertKycDatabasePreflight(runner as never)).rejects.toThrow(/effective Data API or unexpected verification_documents table\/column privileges remain/);
     expect(query.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/^\s*(ALTER|GRANT|REVOKE|INSERT|UPDATE|DELETE)\b/im);
+  });
+
+  it.each([
+    { name: 'confirmed direct project', host: 'db.project.supabase.co', hasPartRecords: true, methods: ['GET', 'PUT', 'GET'] },
+    { name: 'confirmed pooler project', host: 'aws-1-fixture.pooler.supabase.com', hasPartRecords: true, methods: ['GET', 'PUT', 'GET'] },
+    { name: 'different database project', host: 'db.other.supabase.co', hasPartRecords: true, methods: ['GET'] },
+    { name: 'missing PartRecords ledger', host: 'db.project.supabase.co', hasPartRecords: false, methods: ['GET'] },
+  ])('restricts Storage reconciliation to the $name', async ({ host, hasPartRecords, methods }) => {
+    const { query } = queryRunner();
+    const readCatalog = query.getMockImplementation()!;
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('AS has_ledger')) return [{ active_schema: 'public', has_ledger: true }];
+      if (sql.includes('FROM public.migrations')) {
+        return (hasPartRecords ? baseApplied : prerequisites).map(name => ({ name, timestamp: name.slice(-13) }));
+      }
+      if (sql.includes('AS kyc_columns')) return [{ kyc_columns: 0, review_columns: 0 }];
+      return readCatalog(sql, params);
+    });
+    const runner = { query, connect: vi.fn(), startTransaction: vi.fn(), commitTransaction: vi.fn(), release: vi.fn() };
+    const db = {
+      options: { type: 'postgres', host, username: 'postgres.project' },
+      migrations: images.map(name => ({ name })),
+      createQueryRunner: () => runner,
+    };
+    const expected = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm'];
+    let allowed = expected.slice(0, 3);
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        expect(runner.commitTransaction).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(init.body))).toEqual({ allowed_mime_types: expected });
+        allowed = expected;
+        return new Response(null, { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        id: 'kyc-private', public: false, file_size_limit: 10485760, allowed_mime_types: allowed,
+      }));
+    });
+    const result = runKycProfileReviewDevGate(db as never, {
+      supabaseUrl: 'https://project.supabase.co', serviceRoleKey: 'fixture-role', bucket: 'kyc-private',
+      preflightOnly: true, reconcileStorage: true, fetcher,
+    });
+    if (methods.includes('PUT')) await expect(result).resolves.toHaveLength(2);
+    else await expect(result).rejects.toThrow(/could not be matched|still pending/);
+    expect(fetcher.mock.calls.map(([, request]) => request?.method)).toEqual(methods);
+    expect(query.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/^\s*(ALTER|CREATE|INSERT|UPDATE|DELETE|GRANT|REVOKE)\b/im);
   });
 
   it('fails closed when RLS policies or dependent views/functions are present', async () => {

@@ -130,8 +130,12 @@ jobs:
             # Production.
             # On failure, DO NOT restart the working Backend container.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml build backend
-            # Validate the configured VPS database and Storage before any release one-off.
-            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js --preflight-only
+            # Permit the approved Storage-only correction on the push that replaces the blocked DEV release.
+            set -- --preflight-only
+            if [ "${{ github.event.before }}" = "7b493b79baafaa1ef7851248bd24e0c68e311055" ]; then
+              set -- "$@" --reconcile-storage
+            fi
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js
             # BUG DETECTOR 59: visit_groups.address_id nullable + ON DELETE SET NULL (existing column/constraint only).

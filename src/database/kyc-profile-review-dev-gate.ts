@@ -18,13 +18,6 @@ const KYC_BUCKET_MIME_TYPES = [
   'application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm',
 ];
 
-export type KycBucketMetadata = {
-  id: string;
-  public: boolean;
-  file_size_limit: number | null;
-  allowed_mime_types: string[] | null;
-};
-
 export function planKycProfileReviewMigrations(appliedNames: string[], imageNames: string[]): string[] {
   const applied = new Set(appliedNames);
   const available = new Set(imageNames);
@@ -53,49 +46,131 @@ export function planKycProfileReviewMigrations(appliedNames: string[], imageName
   return KYC_PROFILE_REVIEW_MIGRATIONS.filter(migration => !applied.has(migration.name)).map(migration => migration.name);
 }
 
-export async function verifyPrivateKycBucket(options: {
+type KycStorageOptions = {
   supabaseUrl: string;
   serviceRoleKey: string;
   bucket: string;
   fetcher?: typeof fetch;
-}): Promise<void> {
-  const { supabaseUrl, serviceRoleKey, bucket } = options;
+};
+
+type KycBucketPatch = {
+  public?: false;
+  file_size_limit?: number;
+  allowed_mime_types?: string[];
+};
+
+function bucketEndpoint({ supabaseUrl, serviceRoleKey, bucket }: KycStorageOptions): URL {
   if (!serviceRoleKey.trim()) throw new Error('KYC Storage preflight requires SUPABASE_SERVICE_ROLE_KEY');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$/.test(bucket)) throw new Error('KYC Storage preflight received an invalid bucket name');
-
-  let endpoint: URL;
   try {
     const base = new URL(supabaseUrl);
     if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || base.pathname !== '/' ||
         !/^[a-z0-9][a-z0-9-]*\.supabase\.(?:co|com)$/i.test(base.hostname)) {
       throw new Error();
     }
-    endpoint = new URL(`/storage/v1/bucket/${encodeURIComponent(bucket)}`, base);
+    return new URL(`/storage/v1/bucket/${encodeURIComponent(bucket)}`, base);
   } catch {
     throw new Error('KYC Storage preflight requires a clean HTTPS Supabase project URL');
   }
-  const response = await (options.fetcher ?? fetch)(endpoint, {
-    method: 'GET',
-    headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` },
+}
+
+function bucketRequest(options: KycStorageOptions, endpoint: URL, patch?: KycBucketPatch) {
+  return (options.fetcher ?? fetch)(endpoint, {
+    method: patch ? 'PUT' : 'GET',
+    headers: {
+      apikey: options.serviceRoleKey,
+      Authorization: `Bearer ${options.serviceRoleKey}`,
+      ...(patch ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: patch ? JSON.stringify(patch) : undefined,
     redirect: 'error',
     signal: AbortSignal.timeout(10000),
   });
+}
+
+function metadataType(value: unknown): string {
+  return Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
+}
+
+async function inspectKycBucket(options: KycStorageOptions) {
+  const endpoint = bucketEndpoint(options);
+  const response = await bucketRequest(options, endpoint);
   if (!response.ok) throw new Error(`KYC Storage bucket metadata request failed (HTTP ${response.status})`);
 
-  let metadata: KycBucketMetadata;
+  let metadata: Record<string, unknown>;
   try {
-    metadata = await response.json() as KycBucketMetadata;
+    const value: unknown = await response.json();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+    metadata = value as Record<string, unknown>;
   } catch {
     throw new Error('KYC Storage bucket metadata response is invalid');
   }
-  const actualMimeTypes = Array.isArray(metadata.allowed_mime_types)
-    ? [...metadata.allowed_mime_types].sort()
-    : [];
-  const expectedMimeTypes = [...KYC_BUCKET_MIME_TYPES].sort();
-  if (metadata.id !== bucket || metadata.public !== false || metadata.file_size_limit !== KYC_BUCKET_MAX_BYTES ||
-      actualMimeTypes.length !== expectedMimeTypes.length || actualMimeTypes.some((type, index) => type !== expectedMimeTypes[index])) {
-    throw new Error('KYC Storage bucket must be private with the configured 10 MiB image/PDF/face-video MIME restrictions');
+
+  const rawLimit = metadata.file_size_limit;
+  const numericLimit = typeof rawLimit === 'string' && /^\d+$/.test(rawLimit) ? Number(rawLimit) : rawLimit;
+  const limitBytes = typeof numericLimit === 'number' && Number.isSafeInteger(numericLimit) && numericLimit >= 0
+    ? numericLimit : null;
+  const mimeTypes: unknown[] = Array.isArray(metadata.allowed_mime_types) ? metadata.allowed_mime_types : [];
+  const validMimeTypes = mimeTypes.every(type => typeof type === 'string');
+  const missingMimeTypes = KYC_BUCKET_MIME_TYPES.filter(type => !mimeTypes.includes(type));
+  const extraMimeCount = mimeTypes.filter(type => typeof type === 'string' && !KYC_BUCKET_MIME_TYPES.includes(type)).length;
+  const duplicateMimeCount = mimeTypes.length - new Set(mimeTypes).size;
+  const idMatches = metadata.id === options.bucket;
+  const privateBucket = metadata.public === false;
+  const sizeMatches = limitBytes === KYC_BUCKET_MAX_BYTES;
+  const mimeMatches = validMimeTypes && missingMimeTypes.length === 0 && extraMimeCount === 0 && duplicateMimeCount === 0;
+  const report = {
+    project: endpoint.hostname.split('.')[0],
+    bucket: options.bucket,
+    idMatches,
+    idType: metadataType(metadata.id),
+    public: typeof metadata.public === 'boolean' ? metadata.public : null,
+    publicType: metadataType(metadata.public),
+    fileSizeType: metadataType(rawLimit),
+    limitBytes,
+    mimeType: metadataType(metadata.allowed_mime_types),
+    missingMimeTypes,
+    extraMimeCount,
+    duplicateMimeCount,
+    invalidMimeEntries: !validMimeTypes,
+  };
+
+  const patch: KycBucketPatch = {};
+  if (!privateBucket) patch.public = false;
+  if (!sizeMatches) patch.file_size_limit = KYC_BUCKET_MAX_BYTES;
+  if (!mimeMatches) patch.allowed_mime_types = KYC_BUCKET_MIME_TYPES;
+  return {
+    endpoint,
+    report,
+    patch,
+    matches: idMatches && privateBucket && sizeMatches && mimeMatches,
+    // Preserve configured media formats outside this release's known allowlist.
+    repairable: idMatches && typeof metadata.public === 'boolean' &&
+      (rawLimit === null || limitBytes !== null) &&
+      (metadata.allowed_mime_types === null || Array.isArray(metadata.allowed_mime_types)) &&
+      validMimeTypes && extraMimeCount === 0,
+  };
+}
+
+function bucketMismatch(check: Awaited<ReturnType<typeof inspectKycBucket>>): Error {
+  return new Error(`KYC Storage bucket must be private with the configured 10 MiB image/PDF/face-video MIME restrictions: ${JSON.stringify(check.report)}`);
+}
+
+export async function verifyPrivateKycBucket(options: KycStorageOptions): Promise<void> {
+  const check = await inspectKycBucket(options);
+  if (!check.matches) throw bucketMismatch(check);
+}
+
+function databaseProject(db: DataSource): string | undefined {
+  const options = db.options;
+  if (options.type !== 'postgres') return undefined;
+  const host = options.host ?? '';
+  const direct = /^db\.([a-z0-9-]+)\.supabase\.(?:co|com)$/i.exec(host)?.[1];
+  if (direct) return direct.toLowerCase();
+  if (/^[a-z0-9-]+\.pooler\.supabase\.com$/i.test(host)) {
+    return /^[^.]+\.([a-z0-9-]+)$/i.exec(options.username ?? '')?.[1]?.toLowerCase();
   }
+  return undefined;
 }
 
 type LedgerRow = { name: string; timestamp: string | number };
@@ -281,19 +356,19 @@ async function verifyKycReleaseSchema(runner: QueryRunner): Promise<void> {
   }
 }
 
-export async function runKycProfileReviewDevGate(db: DataSource, options: {
+export async function runKycProfileReviewDevGate(db: DataSource, options: KycStorageOptions & {
   preflightOnly?: boolean;
-  supabaseUrl: string;
-  serviceRoleKey: string;
-  bucket: string;
-  fetcher?: typeof fetch;
+  reconcileStorage?: boolean;
 }): Promise<string[]> {
-  await verifyPrivateKycBucket({
-    supabaseUrl: options.supabaseUrl,
-    serviceRoleKey: options.serviceRoleKey,
-    bucket: options.bucket,
-    fetcher: options.fetcher,
-  });
+  if (options.reconcileStorage && !options.preflightOnly) {
+    throw new Error('KYC Storage reconciliation requires read-only database preflight');
+  }
+  const bucket = await inspectKycBucket(options);
+  const dbProject = databaseProject(db);
+  if (options.preflightOnly) {
+    console.info(`SM KYC DEV bucket metadata: ${JSON.stringify({ ...bucket.report, databaseProject: dbProject ?? 'unresolved' })}`);
+  }
+  if (!bucket.matches && !options.reconcileStorage) throw bucketMismatch(bucket);
 
   const imageMigrations = [...db.migrations].sort((left, right) => Number(left.name.slice(-13)) - Number(right.name.slice(-13)));
   const imageNames = imageMigrations.map(migration => migration.name);
@@ -317,6 +392,19 @@ export async function runKycProfileReviewDevGate(db: DataSource, options: {
     await assertKycDatabasePreflight(runner, { readOnly: options.preflightOnly === true });
     if (options.preflightOnly) {
       await runner.commitTransaction();
+      console.info(`SM KYC DEV catalog verified: exact PartRecords ledger, document ACL/RLS, pending SM migrations=${pending.length}`);
+      if (!bucket.matches) {
+        if (dbProject !== bucket.report.project) {
+          throw new Error('KYC Storage repair refused: the configured database and Storage project could not be matched');
+        }
+        if (!bucket.repairable) {
+          throw new Error('KYC Storage repair refused: verify bucket identity, field types and existing additional media formats');
+        }
+        const updated = await bucketRequest(options, bucket.endpoint, bucket.patch);
+        if (!updated.ok) throw new Error(`KYC Storage bucket update failed (HTTP ${updated.status})`);
+        await verifyPrivateKycBucket(options);
+        console.info(`SM KYC DEV bucket metadata updated and verified: ${Object.keys(bucket.patch).join(',')}`);
+      }
       return pending;
     }
 
