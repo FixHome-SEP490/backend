@@ -29,6 +29,7 @@ import {
 } from '../../shared/enums';
 import { OfficeVisit, OfficeVisitStatus } from '../technician-office-visits/entities/office-visit.entity';
 import { deriveReviewStage } from '../technician-office-visits/office-visit-rules';
+import { currentAttemptVisits, lockActiveTechnician, lockLatestKyc, lockReviewVisits, lockTechnicianProfile, newReviewAttemptId } from '../technician-office-visits/review-attempt';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import {
   SavePersonalInfoDto,
@@ -71,49 +72,6 @@ export class TechnicianOnboardingService {
 
   private readonly logger = new Logger(TechnicianOnboardingService.name);
 
-  /** Same user lock as KYC submission: identity, experience and consent cannot race. */
-  private async writeLocked(userId: string, action: (service: TechnicianOnboardingService) => Promise<OnboardingStatusResponseDto>) {
-    return this.userRepo.manager.transaction(async (manager) => {
-      await manager.getRepository(User).findOne({ where: { id: userId }, lock: { mode: 'pessimistic_write' } });
-      await manager.getRepository(TechnicianProfile).findOne({ where: { userId }, lock: { mode: 'pessimistic_write' } });
-      const scoped = new TechnicianOnboardingService(
-        manager.getRepository(TechnicianProfile), manager.getRepository(TechnicianSkill),
-        manager.getRepository(TechnicianServiceArea), manager.getRepository(User),
-        manager.getRepository(Service), manager.getRepository(TechnicianVerification),
-        manager.getRepository(OfficeVisit), this.configService,
-        manager.getRepository(TechnicianSkillVerification), this.notifications, manager.getRepository(Address),
-      );
-      return action(scoped);
-    });
-  }
-
-  async savePersonalInfo(userId: string, dto: SavePersonalInfoDto) {
-    return this.writeLocked(userId, (service) => service.persistPersonalInfo(userId, dto));
-  }
-
-  async saveSkills(userId: string, dto: SaveSkillsDto) {
-    return this.writeLocked(userId, (service) => service.persistSkills(userId, dto));
-  }
-
-  async saveAddress(userId: string, dto: SaveAddressDto) {
-    return this.writeLocked(userId, (service) => service.persistAddress(userId, dto));
-  }
-
-  async submitOnboarding(userId: string, dto?: TechnicianDeclarationDto) {
-    let submitted = false;
-    const result = await this.writeLocked(userId, async (service) => {
-      const profile = await service.getProfileOrFail(userId);
-      assertDeclaration(dto);
-      if (profile.onboardingStatus === OnboardingStatus.SUBMITTED && profile.declarationAt && profile.declarationVersion === TECHNICIAN_DECLARATION_VERSION) return service.getOnboardingStatus(userId);
-      const status = await service.persistSubmission(userId);
-      submitted = true;
-      return status;
-    });
-    if (submitted) void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
-      this.logger.warn(`profile submission notice failed: ${error instanceof Error ? error.message : String(error)}`));
-    return result;
-  }
-
   // ── Helpers ────────────────────────────────────────────────────────────
 
   private async getProfileOrFail(userId: string): Promise<TechnicianProfile> {
@@ -145,7 +103,7 @@ export class TechnicianOnboardingService {
     const [user, profile, latestKyc, visits, maxMissed] = await Promise.all([
       this.userRepo.findOne({ where: { id: userId } }),
       this.getProfileOrFail(userId).catch((error: unknown) => error as Error),
-      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
+      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC', createdAt: 'DESC', id: 'DESC' } }),
       this.loadReviewVisits(userId),
       this.configService?.getInt('office.max_missed_visits', 2) ?? 2,
     ]);
@@ -172,59 +130,45 @@ export class TechnicianOnboardingService {
     const addressSet = !!profile.fullAddress;
 
     let rejectionReason: string | null = null;
-    let shouldSave = false;
+    let onboardingStatus = profile.onboardingStatus;
+    let verificationStatus = profile.verificationStatus;
+    let identityVerifiedAt = profile.identityVerifiedAt ?? null;
 
-    // Self-heal and sync onboarding status. Only the final profile review makes a technician approved
-    // (profile.verificationStatus); a verified KYC alone is just the identity step (PO 09/11/2026).
+    // Project legacy status from persisted KYC/profile state. GET remains read-only; submit/review
+    // actions own all writes to the onboarding state.
     if (profile.verificationStatus === VerificationStatus.VERIFIED) {
-      if (profile.onboardingStatus !== OnboardingStatus.APPROVED) {
-        profile.onboardingStatus = OnboardingStatus.APPROVED;
-        shouldSave = true;
-      }
+      onboardingStatus = OnboardingStatus.APPROVED;
     } else if (latestKyc?.status === VerificationStatus.VERIFIED) {
       // Identity confirmed, waiting for the office visit and the profile review.
-      if (profile.verificationStatus !== VerificationStatus.PENDING) {
-        profile.verificationStatus = VerificationStatus.PENDING;
-        shouldSave = true;
-      }
-      if (!profile.identityVerifiedAt) {
-        profile.identityVerifiedAt = latestKyc.reviewedAt ?? new Date();
-        shouldSave = true;
-      }
-      if (profile.onboardingStatus === OnboardingStatus.REJECTED) {
+      verificationStatus = VerificationStatus.PENDING;
+      identityVerifiedAt ??= latestKyc.reviewedAt ?? null;
+      if (onboardingStatus === OnboardingStatus.REJECTED) {
         rejectionReason = profile.profileReviewRejectionReason ?? null;
       }
     } else if (latestKyc?.status === VerificationStatus.PENDING) {
-      if (profile.verificationStatus !== VerificationStatus.PENDING) {
-        profile.verificationStatus = VerificationStatus.PENDING;
-        shouldSave = true;
-      }
+      verificationStatus = VerificationStatus.PENDING;
       rejectionReason = null;
     } else if (
       profile.verificationStatus === VerificationStatus.REJECTED ||
       latestKyc?.status === VerificationStatus.REJECTED
     ) {
-      if (profile.onboardingStatus !== OnboardingStatus.SUBMITTED) {
+      if (onboardingStatus !== OnboardingStatus.SUBMITTED) {
         rejectionReason = latestKyc?.rejectionReason || null;
         if (
-          profile.onboardingStatus !== OnboardingStatus.REJECTED &&
-          profile.onboardingStatus !== OnboardingStatus.IN_PROGRESS
+          onboardingStatus !== OnboardingStatus.REJECTED &&
+          onboardingStatus !== OnboardingStatus.IN_PROGRESS
         ) {
-          profile.onboardingStatus = OnboardingStatus.REJECTED;
-          shouldSave = true;
+          onboardingStatus = OnboardingStatus.REJECTED;
         }
       }
     }
 
-    if (profile.onboardingStatus === OnboardingStatus.REJECTED && !rejectionReason) {
+    if (onboardingStatus === OnboardingStatus.REJECTED && !rejectionReason) {
       rejectionReason = latestKyc?.rejectionReason || null;
     }
 
-    if (shouldSave) {
-      await this.profileRepo.save(profile);
-    }
-
-    const review = await this.reviewInfo(profile, latestKyc, visits, maxMissed);
+    const projectedProfile = { ...profile, onboardingStatus, verificationStatus, identityVerifiedAt };
+    const review = await this.reviewInfo(projectedProfile, latestKyc, visits, maxMissed);
 
     let formattedDob: string | undefined;
     if (user.dateOfBirth) {
@@ -235,8 +179,8 @@ export class TechnicianOnboardingService {
     }
 
     return {
-      onboardingStatus: profile.onboardingStatus,
-      verificationStatus: profile.verificationStatus,
+      onboardingStatus,
+      verificationStatus,
       currentStep: profile.onboardingStep,
       rejectionReason,
       personalInfoCompleted,
@@ -282,7 +226,7 @@ export class TechnicianOnboardingService {
       ? this.visitRepo.find({
           where: { technicianId: userId, status: In([OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED, OfficeVisitStatus.MISSED]) },
           relations: ['office'],
-          order: { scheduledAt: 'DESC' },
+          order: { scheduledAt: 'DESC', id: 'DESC' },
         })
       : [];
   }
@@ -293,21 +237,25 @@ export class TechnicianOnboardingService {
     visits: OfficeVisit[],
     maxMissed: number,
   ): Promise<Partial<OnboardingStatusResponseDto>> {
-    const scheduled = visits.find((v) => v.status === OfficeVisitStatus.SCHEDULED) ?? null;
+    const currentVisits = currentAttemptVisits(profile, visits);
+    const scheduled = currentVisits.find((v) => v.status === OfficeVisitStatus.SCHEDULED) ?? null;
     const missedVisits = visits.filter((v) => v.status === OfficeVisitStatus.MISSED).length;
     const reviewStage = deriveReviewStage({
       onboardingStatus: profile.onboardingStatus,
       profileVerified: profile.verificationStatus === VerificationStatus.VERIFIED,
-      identityVerified: !!profile.identityVerifiedAt || latestKyc?.status === VerificationStatus.VERIFIED,
+      identityVerified: !!profile.identityVerifiedAt && latestKyc?.status === VerificationStatus.VERIFIED,
       kycRejected: latestKyc?.status === VerificationStatus.REJECTED,
       profileRejectionReason: profile.profileReviewRejectionReason ?? null,
+      reviewMode: profile.reviewMode ?? null,
       hasScheduledVisit: !!scheduled,
-      hasAttendedVisit: visits.some((v) => v.status === OfficeVisitStatus.ATTENDED),
+      hasAttendedVisit: currentVisits.some((v) => v.status === OfficeVisitStatus.ATTENDED),
       missedVisits,
       maxMissedVisits: maxMissed,
     });
     return {
       reviewStage,
+      reviewMode: profile.reviewMode ?? null,
+      reviewInstruction: this.reviewInstruction(reviewStage, profile.reviewMode ?? null),
       identityVerifiedAt: profile.identityVerifiedAt?.toISOString(),
       profileRejectionReason: profile.profileReviewRejectionReason ?? undefined,
       officeVisit: scheduled
@@ -324,62 +272,78 @@ export class TechnicianOnboardingService {
     };
   }
 
+  private reviewInstruction(stage: string | null, reviewMode: TechnicianProfile['reviewMode']): string {
+    if (stage === 'approved') return 'Hồ sơ của bạn đã được duyệt.';
+    if (stage === 'identity_rejected') return 'Vui lòng bổ sung giấy tờ xác thực theo hướng dẫn trong ứng dụng.';
+    if (stage === 'profile_rejected') return 'Vui lòng cập nhật hồ sơ theo thông báo trong ứng dụng.';
+    if (stage === 'visit_scheduled') return 'Vui lòng đến trụ sở theo lịch hẹn.';
+    if (stage === 'profile_review') return 'FixHome đang xét duyệt hồ sơ.';
+    if (stage === 'visit_blocked') return 'Vui lòng liên hệ quản lý dịch vụ để được hỗ trợ đặt lịch.';
+    if (stage === 'visit_required' && reviewMode === 'in_person') return 'FixHome sẽ hướng dẫn bạn đặt lịch gặp trực tiếp.';
+    if (stage === 'identity_review') return 'FixHome đang xác nhận danh tính và sẽ thông báo bước tiếp theo.';
+    return 'FixHome sẽ thông báo bước tiếp theo trong ứng dụng.';
+  }
+
   // ── Step 1: Personal Info ──────────────────────────────────────────────
 
-  private async persistPersonalInfo(userId: string, dto: SavePersonalInfoDto): Promise<OnboardingStatusResponseDto> {
-    const profile = await this.getProfileOrFail(userId);
-    this.assertOnboardingAllowed(profile);
-
-    // Once identity papers are submitted (pending or confirmed) the personal info must keep matching them.
+  async savePersonalInfo(userId: string, dto: SavePersonalInfoDto): Promise<OnboardingStatusResponseDto> {
     const phone = dto.phoneNumber ? normalizePhone(dto.phoneNumber) : undefined;
-    const [latestKyc, existingCccd, existingPhone, self] = await Promise.all([
-      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
-      this.userRepo.findOne({ where: { citizenIdNumber: dto.citizenIdNumber } }),
-      phone ? this.userRepo.findOne({ where: { phoneNumber: phone } }) : null,
-      this.userRepo.findOne({ where: { id: userId }, select: { id: true, phoneNumber: true, isPhoneVerified: true } }),
-    ]);
-    // A phone confirmed by OTP stays as it is; a different number must be confirmed again.
-    const phoneChanged = !!phone && phone !== (self?.phoneNumber ? normalizePhone(self.phoneNumber) : null);
-    if (phoneChanged && self?.isPhoneVerified) {
-      throw new BadRequestException('Số điện thoại đã xác thực bằng OTP nên không thể đổi ở bước này.');
-    }
-    if (latestKyc && latestKyc.status !== VerificationStatus.REJECTED) {
-      throw new BadRequestException(
-        'Giấy tờ xác minh đã được nộp, thông tin cá nhân không thể thay đổi.',
-      );
-    }
-
-    assertDeclaration(dto);
-    if (!birthDate(dto.dateOfBirth)) throw new BadRequestException('Ngày sinh không hợp lệ.');
-    // Validate age >= 18
-    const dob = new Date(dto.dateOfBirth);
-    // Birth date is a calendar date; "today" is today in Vietnam, not on the server.
-    const effectiveAge = ageInYearsOnVnToday(dto.dateOfBirth);
-    if (!(effectiveAge >= 18)) {
-      throw new BadRequestException('Phải đủ 18 tuổi trở lên để đăng ký làm thợ.');
-    }
-
-    // Check CCCD uniqueness
-    if (existingCccd && existingCccd.id !== userId) {
-      throw new BadRequestException('Số CCCD này đã được sử dụng bởi tài khoản khác.');
-    }
-
-    if (existingPhone && existingPhone.id !== userId) {
-      throw new BadRequestException('Số điện thoại này đã được sử dụng bởi tài khoản khác.');
-    }
-
-    // Update user fields
     try {
-      await this.userRepo.update(userId, {
-        fullName: dto.fullName.trim(),
-        dateOfBirth: dob,
-        gender: dto.gender,
-        citizenIdNumber: dto.citizenIdNumber,
-        ...(phone ? { phoneNumber: phone } : {}),
-        ...(phoneChanged ? { isPhoneVerified: false } : {}),
+      await this.profileRepo.manager.transaction(async (manager) => {
+        const self = await lockActiveTechnician(manager, userId);
+        const latestKyc = await lockLatestKyc(manager, userId);
+        const profile = await lockTechnicianProfile(manager, userId);
+        if (!profile) throw new NotFoundException('Technician profile not found');
+        this.assertOnboardingAllowed(profile);
+        assertDeclaration(dto);
+        if (!birthDate(dto.dateOfBirth)) throw new BadRequestException('Ngày sinh không hợp lệ.');
+
+        // Once identity papers are submitted (pending or confirmed) the personal info must keep matching them.
+        const userRepo = manager.getRepository(User);
+        const existingCccd = await userRepo.findOne({ where: { citizenIdNumber: dto.citizenIdNumber } });
+        const existingPhone = phone ? await userRepo.findOne({ where: { phoneNumber: phone } }) : null;
+        // A phone confirmed by OTP stays as it is; a different number must be confirmed again.
+        const phoneChanged = !!phone && phone !== (self.phoneNumber ? normalizePhone(self.phoneNumber) : null);
+        if (phoneChanged && self.isPhoneVerified) {
+          throw new BadRequestException('Số điện thoại đã xác thực bằng OTP nên không thể đổi ở bước này.');
+        }
+        if (latestKyc && latestKyc.status !== VerificationStatus.REJECTED) {
+          throw new BadRequestException(
+            'Giấy tờ xác minh đã được nộp, thông tin cá nhân không thể thay đổi.',
+          );
+        }
+
+        // Birth date is a calendar date; "today" is today in Vietnam, not on the server.
+        const dob = new Date(dto.dateOfBirth);
+        const effectiveAge = ageInYearsOnVnToday(dto.dateOfBirth);
+        if (!(effectiveAge >= 18)) {
+          throw new BadRequestException('Phải đủ 18 tuổi trở lên để đăng ký làm thợ.');
+        }
+        if (existingCccd && existingCccd.id !== userId) {
+          throw new BadRequestException('Số CCCD này đã được sử dụng bởi tài khoản khác.');
+        }
+        if (existingPhone && existingPhone.id !== userId) {
+          throw new BadRequestException('Số điện thoại này đã được sử dụng bởi tài khoản khác.');
+        }
+
+        await userRepo.update(userId, {
+          fullName: dto.fullName.trim(),
+          dateOfBirth: dob,
+          gender: dto.gender,
+          citizenIdNumber: dto.citizenIdNumber,
+          ...(phone ? { phoneNumber: phone } : {}),
+          ...(phoneChanged ? { isPhoneVerified: false } : {}),
+        });
+        if (profile.onboardingStep < 2) profile.onboardingStep = 2;
+        profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
+        profile.personalDeclarationAt = new Date();
+        profile.personalDeclarationVersion = TECHNICIAN_DECLARATION_VERSION;
+        profile.declarationAt = null;
+        profile.declarationVersion = null;
+        await manager.getRepository(TechnicianProfile).save(profile);
       });
     } catch (err) {
-      // Two requests racing past the checks above hit the unique index.
+      // The unique indexes remain the final guard against another account claiming the same identifier concurrently.
       if ((err as { code?: string })?.code === '23505') {
         throw new BadRequestException(
           'Số CCCD hoặc số điện thoại đã được sử dụng bởi tài khoản khác.',
@@ -387,202 +351,207 @@ export class TechnicianOnboardingService {
       }
       throw err;
     }
-
-    profile.personalDeclarationAt = new Date();
-    profile.personalDeclarationVersion = TECHNICIAN_DECLARATION_VERSION;
-    profile.declarationAt = null;
-    profile.declarationVersion = null;
-    // Advance onboarding step
-    if (profile.onboardingStep < 2) {
-      profile.onboardingStep = 2;
-    }
-    profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
-    await this.profileRepo.save(profile);
-
     return this.getOnboardingStatus(userId);
   }
 
   // ── Step 3: Skills Selection ───────────────────────────────────────────
 
-  private async persistSkills(userId: string, dto: SaveSkillsDto): Promise<OnboardingStatusResponseDto> {
-    const profile = await this.getProfileOrFail(userId);
-    this.assertOnboardingAllowed(profile);
+  async saveSkills(userId: string, dto: SaveSkillsDto): Promise<OnboardingStatusResponseDto> {
+    await this.profileRepo.manager.transaction(async (manager) => {
+      const user = await lockActiveTechnician(manager, userId);
+      const latestKyc = await lockLatestKyc(manager, userId);
+      const profile = await lockTechnicianProfile(manager, userId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      this.assertOnboardingAllowed(profile);
 
-    const kyc = await this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } });
-    if (!kyc || kyc.status === VerificationStatus.REJECTED) throw new BadRequestException('Vui lòng nộp hồ sơ xác minh danh tính trước khi khai kinh nghiệm.');
-    const user = await this.userRepo.findOne({ where: { id: userId } });
-    assertExperience(dto.yearsExperience, kyc.dateOfBirth ?? user?.dateOfBirth);
+      if (!latestKyc || latestKyc.status === VerificationStatus.REJECTED) {
+        throw new BadRequestException('Vui lòng nộp hồ sơ xác minh danh tính trước khi khai kinh nghiệm.');
+      }
+      assertExperience(dto.yearsExperience, latestKyc.dateOfBirth ?? user.dateOfBirth);
 
-    // Validate all service IDs exist and are active (read together with the current skills)
-    const [services, existingSkills] = await Promise.all([
-      this.serviceRepo
+      const skillsRepo = manager.getRepository(TechnicianSkill);
+      const serviceRepo = manager.getRepository(Service);
+      const services = await serviceRepo
         .createQueryBuilder('s')
         .where('s.id IN (:...ids)', { ids: dto.serviceIds })
         .andWhere('s.is_active = true')
-        .getMany(),
-      this.skillRepo.find({ where: { technicianId: profile.id } }),
-    ]);
+        .getMany();
+      if (services.length !== dto.serviceIds.length) {
+        throw new BadRequestException('Một số dịch vụ không tồn tại hoặc đã bị vô hiệu hóa.');
+      }
+      const declared = new Map((dto.skills ?? []).map((item) => [item.serviceId, item.level]));
+      if ([...declared.keys()].some((id) => !dto.serviceIds.includes(id))) {
+        throw new BadRequestException('Cấp độ chỉ được khai cho kỹ năng đã chọn.');
+      }
 
-    if (services.length !== dto.serviceIds.length) {
-      throw new BadRequestException(
-        'Một số dịch vụ không tồn tại hoặc đã bị vô hiệu hóa.',
+      const existingSkillIds = (await skillsRepo.find({
+        where: { technicianId: profile.id }, select: { id: true }, order: { id: 'ASC' },
+      })).map((skill) => skill.id);
+      const skillVerificationsRepo = this.skillVerificationRepo
+        ? manager.getRepository(TechnicianSkillVerification)
+        : null;
+      if (skillVerificationsRepo && existingSkillIds.length > 0) {
+        await skillVerificationsRepo.find({
+          where: { technicianSkillId: In(existingSkillIds) },
+          order: { id: 'ASC' },
+          lock: { mode: 'pessimistic_write' },
+        });
+      }
+      const existingSkills = await skillsRepo.find({
+        where: { technicianId: profile.id }, order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' },
+      });
+
+      const existingServiceIds = new Set(existingSkills.map((s) => s.serviceId));
+      const newServiceIds = new Set(dto.serviceIds);
+      const toRemove = existingSkills.filter((s) => !newServiceIds.has(s.serviceId));
+      const toAdd = dto.serviceIds.filter((id) => !existingServiceIds.has(id));
+      let added: TechnicianSkill[] = [];
+      if (toRemove.length > 0) await skillsRepo.remove(toRemove);
+      if (toAdd.length > 0) {
+        const newSkills = toAdd.map((serviceId) =>
+          skillsRepo.create({
+            technicianId: profile.id,
+            serviceId,
+            level: declared.get(serviceId) ?? 'INTERMEDIATE',
+            declaredLevel: declared.get(serviceId) ?? null,
+            isActive: true,
+          }),
+        );
+        added = await skillsRepo.save(newSkills);
+      }
+
+      const toUpdate = existingSkills.filter(
+        (s) => newServiceIds.has(s.serviceId) && declared.has(s.serviceId) && s.verificationStatus !== VerificationStatus.VERIFIED,
       );
-    }
-    const declared = new Map((dto.skills ?? []).map((item) => [item.serviceId, item.level]));
-    if ([...declared.keys()].some((id) => !dto.serviceIds.includes(id))) {
-      throw new BadRequestException('Cấp độ chỉ được khai cho kỹ năng đã chọn.');
-    }
+      for (const skill of toUpdate) {
+        skill.declaredLevel = declared.get(skill.serviceId) ?? null;
+        skill.level = declared.get(skill.serviceId) ?? skill.level;
+      }
+      if (toUpdate.length > 0) await skillsRepo.save(toUpdate);
 
-    // Upsert skills (delete old ones not in new list, create new ones)
-    const existingServiceIds = new Set(existingSkills.map((s) => s.serviceId));
-    const newServiceIds = new Set(dto.serviceIds);
+      if (skillVerificationsRepo) {
+        const current = [...existingSkills.filter((s) => newServiceIds.has(s.serviceId)), ...added];
+        await ensurePendingSkillVerifications(
+          skillVerificationsRepo,
+          current.filter((s) => s.verificationStatus === VerificationStatus.PENDING),
+        );
+      }
 
-    // Remove skills not in new list
-    const toRemove = existingSkills.filter((s) => !newServiceIds.has(s.serviceId));
-    // Add new skills
-    const toAdd = dto.serviceIds.filter((id) => !existingServiceIds.has(id));
-    let added: TechnicianSkill[] = [];
-    const removing = toRemove.length > 0 ? this.skillRepo.remove(toRemove) : null;
-    if (toAdd.length > 0) {
-      const newSkills = toAdd.map((serviceId) =>
-        this.skillRepo.create({
-          technicianId: profile.id,
-          serviceId,
-          level: declared.get(serviceId) ?? 'INTERMEDIATE',
-          declaredLevel: declared.get(serviceId) ?? null,
-          isActive: true,
-        }),
-      );
-      added = await this.skillRepo.save(newSkills);
-    }
-    await removing;
-
-    // A skill still waiting for review follows the latest self-declared level; a confirmed one keeps the confirmed level.
-    const toUpdate = existingSkills.filter(
-      (s) => newServiceIds.has(s.serviceId) && declared.has(s.serviceId) && s.verificationStatus !== VerificationStatus.VERIFIED,
-    );
-    for (const skill of toUpdate) {
-      skill.declaredLevel = declared.get(skill.serviceId) ?? null;
-      skill.level = declared.get(skill.serviceId) ?? skill.level;
-    }
-    if (toUpdate.length > 0) await this.skillRepo.save(toUpdate);
-
-    // Every skill waiting for review gets a pending request so the technician can attach evidence right after saving.
-    if (this.skillVerificationRepo) {
-      const current = [...existingSkills.filter((s) => newServiceIds.has(s.serviceId)), ...added];
-      await ensurePendingSkillVerifications(
-        this.skillVerificationRepo,
-        current.filter((s) => s.verificationStatus === VerificationStatus.PENDING),
-      );
-    }
-
-    // Update profile
-    profile.declarationAt = null;
-    profile.declarationVersion = null;
-    profile.yearsExperience = dto.yearsExperience;
-    if (dto.bio !== undefined) {
-      profile.bio = dto.bio || null;
-    }
-    if (profile.onboardingStep < 4) {
-      profile.onboardingStep = 4;
-    }
-    profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
-    await this.profileRepo.save(profile);
-
+      profile.yearsExperience = dto.yearsExperience;
+      profile.declarationAt = null;
+      profile.declarationVersion = null;
+      if (dto.bio !== undefined) profile.bio = dto.bio || null;
+      if (profile.onboardingStep < 4) profile.onboardingStep = 4;
+      profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
+      await manager.getRepository(TechnicianProfile).save(profile);
+    });
     return this.getOnboardingStatus(userId);
   }
 
   // ── Step 4: Address & Service Area ─────────────────────────────────────
 
-  private async persistAddress(userId: string, dto: SaveAddressDto): Promise<OnboardingStatusResponseDto> {
-    const profile = await this.getProfileOrFail(userId);
-    this.assertOnboardingAllowed(profile);
+  async saveAddress(userId: string, dto: SaveAddressDto): Promise<OnboardingStatusResponseDto> {
+    await this.profileRepo.manager.transaction(async (manager) => {
+      await lockActiveTechnician(manager, userId);
+      await lockLatestKyc(manager, userId);
+      const profile = await lockTechnicianProfile(manager, userId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      this.assertOnboardingAllowed(profile);
 
-    profile.declarationAt = null;
-    profile.declarationVersion = null;
-    profile.fullAddress = dto.fullAddress;
-    if (dto.latitude !== undefined) profile.latitude = dto.latitude;
-    if (dto.longitude !== undefined) profile.longitude = dto.longitude;
-    if (dto.serviceRadiusKm !== undefined) profile.serviceRadiusKm = dto.serviceRadiusKm;
+      profile.declarationAt = null;
+      profile.declarationVersion = null;
+      profile.fullAddress = dto.fullAddress;
+      if (dto.latitude !== undefined) profile.latitude = dto.latitude;
+      if (dto.longitude !== undefined) profile.longitude = dto.longitude;
+      if (dto.serviceRadiusKm !== undefined) profile.serviceRadiusKm = dto.serviceRadiusKm;
 
-    // Replace service areas
-    await this.areaRepo.delete({ technicianId: profile.id });
-    if (dto.serviceAreas.length > 0) {
-      const areas = dto.serviceAreas.map((a) =>
-        this.areaRepo.create({
-          technicianId: profile.id,
-          provinceCode: a.provinceCode,
-          districtCode: a.districtCode,
-        }),
-      );
-      await this.areaRepo.save(areas);
-    }
+      const areaRepo = manager.getRepository(TechnicianServiceArea);
+      await areaRepo.delete({ technicianId: profile.id });
+      if (dto.serviceAreas.length > 0) {
+        const areas = dto.serviceAreas.map((a) =>
+          areaRepo.create({
+            technicianId: profile.id,
+            provinceCode: a.provinceCode,
+            districtCode: a.districtCode,
+          }),
+        );
+        await areaRepo.save(areas);
+      }
 
-    if (profile.onboardingStep < 5) {
-      profile.onboardingStep = 5;
-    }
-    profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
-    await this.profileRepo.save(profile);
+      if (profile.onboardingStep < 5) profile.onboardingStep = 5;
+      profile.onboardingStatus = OnboardingStatus.IN_PROGRESS;
+      await manager.getRepository(TechnicianProfile).save(profile);
 
-    // Booking search reads the technician's origin from the default `addresses` row, so mirror the registered address there.
-    const first = dto.serviceAreas[0];
-    if (this.addressRepo && first && profile.latitude != null && profile.longitude != null) {
-      const area = resolveServiceArea({ provinceCode: first.provinceCode, districtCode: first.districtCode });
-      const fields = {
-        line1: dto.fullAddress, lat: profile.latitude, lng: profile.longitude,
-        province: area.provinceName, district: area.districtName,
-        provinceCode: area.provinceCode, districtCode: area.districtCode,
-      };
-      const current = await this.addressRepo.findOneBy({ userId, isDefault: true });
-      await this.addressRepo.save(current ? Object.assign(current, fields) : this.addressRepo.create({ ...fields, userId, isDefault: true }));
-    }
-
+      const first = dto.serviceAreas[0];
+      if (this.addressRepo && first && profile.latitude != null && profile.longitude != null) {
+        const addressRepo = manager.getRepository(Address);
+        const area = resolveServiceArea({ provinceCode: first.provinceCode, districtCode: first.districtCode });
+        const fields = {
+          line1: dto.fullAddress, lat: profile.latitude, lng: profile.longitude,
+          province: area.provinceName, district: area.districtName,
+          provinceCode: area.provinceCode, districtCode: area.districtCode,
+        };
+        const current = await addressRepo.findOneBy({ userId, isDefault: true });
+        await addressRepo.save(current ? Object.assign(current, fields) : addressRepo.create({ ...fields, userId, isDefault: true }));
+      }
+    });
     return this.getOnboardingStatus(userId);
   }
 
   // ── Step 5: Submit for Review ──────────────────────────────────────────
 
-  private async persistSubmission(userId: string): Promise<OnboardingStatusResponseDto> {
-    const profile = await this.getProfileOrFail(userId);
-    this.assertOnboardingAllowed(profile);
+  async submitOnboarding(userId: string, declaration?: TechnicianDeclarationDto): Promise<OnboardingStatusResponseDto> {
+    let submitted = false;
+    await this.profileRepo.manager.transaction(async (manager) => {
+      const user = await lockActiveTechnician(manager, userId);
+      const latestKyc = await lockLatestKyc(manager, userId);
+      const profile = await lockTechnicianProfile(manager, userId);
+      if (!profile) throw new NotFoundException('Technician profile not found');
+      assertDeclaration(declaration);
+      if (profile.onboardingStatus === OnboardingStatus.SUBMITTED && profile.declarationAt && profile.declarationVersion === TECHNICIAN_DECLARATION_VERSION) {
+        return;
+      }
+      this.assertOnboardingAllowed(profile);
+      const visits = await lockReviewVisits(manager, userId);
+      if (visits.some((visit) => visit.status === OfficeVisitStatus.SCHEDULED)) {
+        throw new BadRequestException('Hồ sơ còn lịch hẹn chưa xử lý. Vui lòng xử lý lịch hiện tại trước khi gửi lượt xét duyệt mới.');
+      }
 
-    // Validate all steps are completed
-    const [status, latestKyc] = await Promise.all([
-      this.getOnboardingStatus(userId),
-      this.verificationRepo.findOne({ where: { technicianId: userId }, order: { submittedAt: 'DESC' } }),
-    ]);
+      if (!user.dateOfBirth || !user.gender || !user.citizenIdNumber) {
+        throw new BadRequestException('Vui lòng hoàn tất thông tin cá nhân (Bước 1).');
+      }
+      if (!latestKyc) throw new BadRequestException('Vui lòng nộp ảnh xác minh danh tính (Bước 2).');
+      // A rejected KYC stays on record with who rejected it and why. Resubmitting
+      // needs new documents (step 2 creates a new PENDING verification).
+      if (latestKyc.status === VerificationStatus.REJECTED) {
+        throw new BadRequestException(
+          `Hồ sơ xác minh trước đã bị từ chối${latestKyc.rejectionReason ? ` (${latestKyc.rejectionReason})` : ''}. Vui lòng tải lại giấy tờ ở Bước 2 rồi gửi lại.`,
+        );
+      }
+      const activeSkills = await manager.getRepository(TechnicianSkill).count({ where: { technicianId: profile.id, isActive: true } });
+      if (activeSkills === 0) throw new BadRequestException('Vui lòng chọn ít nhất 1 kỹ năng chuyên môn (Bước 3).');
+      const serviceAreas = await manager.getRepository(TechnicianServiceArea).count({ where: { technicianId: profile.id } });
+      if (!profile.fullAddress || serviceAreas === 0) {
+        throw new BadRequestException('Vui lòng cập nhật địa chỉ và khu vực phục vụ (Bước 4).');
+      }
 
-    if (!status.personalInfoCompleted) {
-      throw new BadRequestException('Vui lòng hoàn tất thông tin cá nhân (Bước 1).');
-    }
-    if (!status.kycSubmitted) {
-      throw new BadRequestException('Vui lòng nộp ảnh xác minh danh tính (Bước 2).');
-    }
-    if (!status.skillsSelected) {
-      throw new BadRequestException('Vui lòng chọn ít nhất 1 kỹ năng chuyên môn (Bước 3).');
-    }
-    if (!status.addressSet) {
-      throw new BadRequestException('Vui lòng cập nhật địa chỉ và khu vực phục vụ (Bước 4).');
-    }
+      assertExperience(profile.yearsExperience, latestKyc.dateOfBirth ?? user.dateOfBirth);
 
-    // A rejected KYC stays on record with who rejected it and why. Resubmitting
-    // needs new documents (step 2 creates a new PENDING verification); flipping
-    // the rejected row back to PENDING sent the same papers to review again and
-    // erased the rejection.
-    if (latestKyc && latestKyc.status === VerificationStatus.REJECTED) {
-      throw new BadRequestException(
-        `Hồ sơ xác minh trước đã bị từ chối${latestKyc.rejectionReason ? ` (${latestKyc.rejectionReason})` : ''}. Vui lòng tải lại giấy tờ ở Bước 2 rồi gửi lại.`,
-      );
-    }
+      profile.declarationAt = new Date();
+      profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
+      profile.onboardingStatus = OnboardingStatus.SUBMITTED;
+      profile.verificationStatus = VerificationStatus.PENDING;
+      profile.profileReviewRejectionReason = null;
+      profile.reviewAttemptId = newReviewAttemptId();
+      profile.reviewMode = null;
+      profile.reviewRevision = (profile.reviewRevision ?? 0) + 1;
+      profile.onboardingStep = 5;
+      await manager.getRepository(TechnicianProfile).save(profile);
+      submitted = true;
+    });
 
-    assertExperience(profile.yearsExperience, latestKyc?.dateOfBirth ?? status.dateOfBirth);
-    profile.declarationAt = new Date();
-    profile.declarationVersion = TECHNICIAN_DECLARATION_VERSION;
-    profile.onboardingStatus = OnboardingStatus.SUBMITTED;
-    profile.verificationStatus = VerificationStatus.PENDING;
-    profile.profileReviewRejectionReason = null;
-    profile.onboardingStep = 5;
-    await this.profileRepo.save(profile);
+    if (submitted) void this.notifyManagersOfSubmission(userId).catch((error: unknown) =>
+      this.logger.warn(`profile submission notice failed: ${error instanceof Error ? error.message : String(error)}`));
 
     return this.getOnboardingStatus(userId);
   }

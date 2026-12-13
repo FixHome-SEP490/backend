@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
 import { TechnicianOnboardingService } from './technician-onboarding.service';
-import { OnboardingStatus, Role, VerificationStatus } from '../../shared/enums';
+import { AccountStatus, OnboardingStatus, Role, VerificationStatus } from '../../shared/enums';
+import { TechnicianProfile } from './entities/technician-profile.entity';
+import { TechnicianSkill } from './entities/technician-skill.entity';
+import { TechnicianSkillVerification } from './entities/technician-skill-verification.entity';
+import { TechnicianServiceArea } from './entities/technician-service-area.entity';
+import { Service } from '../services/entities/service.entity';
+import { TechnicianVerification } from '../technician-verifications/entities/technician-verification.entity';
+import { OfficeVisit } from '../technician-office-visits/entities/office-visit.entity';
+import { User } from '../users/entities/user.entity';
 
 const userId = 'user-1';
 
@@ -12,6 +20,7 @@ function build(over: { profile?: Record<string, unknown>; kyc?: Record<string, u
     onboardingStatus: OnboardingStatus.SUBMITTED,
     verificationStatus: VerificationStatus.PENDING,
     onboardingStep: 5,
+    yearsExperience: 3,
     identityVerifiedAt: null,
     profileReviewRejectionReason: null,
     ...over.profile,
@@ -37,31 +46,51 @@ function build(over: { profile?: Record<string, unknown>; kyc?: Record<string, u
     create: vi.fn((v) => v),
     save: vi.fn(async (list: object[]) => list.map((v, i) => ({ id: `req-${i}`, ...v }))),
   };
+  const userRepo = { findOne: vi.fn().mockResolvedValue({ id: userId, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true, dateOfBirth: '1990-01-01', gender: 'male', citizenIdNumber: '079203001234' }) };
+  const areaRepo = { find: vi.fn().mockResolvedValue([]) };
+  const kycRepo = { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? { status: VerificationStatus.PENDING, dateOfBirth: '1990-01-01' } : over.kyc) };
+  const visitRepo = { find: vi.fn().mockResolvedValue(over.visits ?? []) };
+  const repositories = new Map<unknown, unknown>([
+    [TechnicianProfile, profileRepo], [TechnicianSkill, skillRepo], [TechnicianServiceArea, areaRepo],
+    [User, userRepo], [Service, serviceRepo], [TechnicianVerification, kycRepo], [OfficeVisit, visitRepo],
+    [TechnicianSkillVerification, skillVerificationRepo],
+  ]);
+  const manager = { transaction: async (callback: (m: unknown) => unknown) => callback(manager), getRepository: (entity: unknown) => repositories.get(entity) };
+  Object.assign(profileRepo, { manager });
   const service = new TechnicianOnboardingService(
     profileRepo as never,
     skillRepo as never,
-    { find: vi.fn().mockResolvedValue([]) } as never,
-    { findOne: vi.fn().mockResolvedValue({ id: userId, role: Role.TECHNICIAN, dateOfBirth: '1990-01-01', gender: 'male', citizenIdNumber: '079203001234' }) } as never,
+    areaRepo as never,
+    userRepo as never,
     serviceRepo as never,
-    { findOne: vi.fn().mockResolvedValue(over.kyc === undefined ? { status: VerificationStatus.PENDING } : over.kyc) } as never,
-    { find: vi.fn().mockResolvedValue(over.visits ?? []) } as never,
+    kycRepo as never,
+    visitRepo as never,
     { getInt: vi.fn().mockResolvedValue(2), getString: vi.fn().mockResolvedValue('') } as never,
     skillVerificationRepo as never,
   );
-  // These regression cases isolate business logic; transaction/locking is covered separately.
-  vi.spyOn(service as unknown as { writeLocked: (id: string, action: (scoped: TechnicianOnboardingService) => Promise<unknown>) => Promise<unknown> }, 'writeLocked').mockImplementation((_id, action) => action(service));
   return { service, profile, profileRepo, skillRepo, skillVerificationRepo };
 }
 
 describe('technician onboarding review stages', () => {
-  it('a verified KYC alone is the identity step: not approved yet, invited to book the office visit', async () => {
+  it('a verified KYC alone is the identity step and status reads do not mutate the profile', async () => {
     const { service, profile, profileRepo } = build({ kyc: { status: VerificationStatus.VERIFIED, reviewedAt: new Date('2026-11-09T01:00:00Z') } });
     const status = await service.getOnboardingStatus(userId);
     expect(status.onboardingStatus).toBe(OnboardingStatus.SUBMITTED);
     expect(status.verificationStatus).toBe(VerificationStatus.PENDING);
     expect(status.reviewStage).toBe('visit_required');
-    expect(profile.identityVerifiedAt).toBeInstanceOf(Date);
-    expect(profileRepo.save).toHaveBeenCalled();
+    expect(status.reviewMode).toBeNull();
+    expect(status.reviewInstruction).toContain('thông báo bước tiếp theo');
+    expect(profile.identityVerifiedAt).toBeNull();
+    expect(profileRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse an older identity timestamp while the latest KYC is pending', async () => {
+    const { service } = build({
+      profile: { identityVerifiedAt: new Date('2026-11-01T00:00:00.000Z'), onboardingStatus: OnboardingStatus.REJECTED },
+      kyc: { status: VerificationStatus.PENDING },
+    });
+    const status = await service.getOnboardingStatus(userId);
+    expect(status.reviewStage).toBe('identity_review');
   });
 
   it('only the profile review (profile verified) makes the technician approved', async () => {
@@ -85,6 +114,19 @@ describe('technician onboarding review stages', () => {
     const b = await rejected.service.getOnboardingStatus(userId);
     expect(b.reviewStage).toBe('profile_rejected');
     expect(b.rejectionReason).toBe('Bằng không rõ');
+  });
+
+  it('uses only visits linked to the current review attempt', async () => {
+    const oldVisit = { id: 'old', officeId: 'old-office', office: { name: 'Old office', address: 'Old address' }, scheduledAt: new Date('2026-11-08T07:00:00Z'), status: 'attended', reviewAttemptId: 'attempt-old' };
+    const currentVisit = { id: 'current', officeId: 'current-office', office: { name: 'Current office', address: 'Current address' }, scheduledAt: new Date('2026-11-10T07:00:00Z'), status: 'scheduled', reviewAttemptId: 'attempt-current' };
+    const { service } = build({
+      profile: { identityVerifiedAt: new Date(), reviewAttemptId: 'attempt-current', reviewMode: 'in_person' },
+      kyc: { status: VerificationStatus.VERIFIED },
+      visits: [oldVisit, currentVisit],
+    });
+    const status = await service.getOnboardingStatus(userId);
+    expect(status.reviewStage).toBe('visit_scheduled');
+    expect(status.officeVisit).toMatchObject({ id: 'current', officeName: 'Current office' });
   });
 
   it('shows the support phone only once the technician is blocked by missed visits', async () => {

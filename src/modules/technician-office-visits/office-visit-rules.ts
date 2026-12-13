@@ -105,6 +105,7 @@ export function deriveReviewStage(input: {
   identityVerified: boolean;
   kycRejected: boolean;
   profileRejectionReason: string | null;
+  reviewMode?: 'online' | 'in_person' | null;
   hasScheduledVisit: boolean;
   hasAttendedVisit: boolean;
   missedVisits: number;
@@ -115,6 +116,8 @@ export function deriveReviewStage(input: {
   if (input.kycRejected) return 'identity_rejected';
   if (input.profileRejectionReason) return 'profile_rejected';
   if (!input.identityVerified) return 'identity_review';
+  if (input.reviewMode === 'online' && input.hasScheduledVisit) return 'visit_scheduled';
+  if (input.reviewMode === 'online') return 'profile_review';
   if (input.hasAttendedVisit) return 'profile_review';
   if (input.hasScheduledVisit) return 'visit_scheduled';
   return input.missedVisits >= input.maxMissedVisits ? 'visit_blocked' : 'visit_required';

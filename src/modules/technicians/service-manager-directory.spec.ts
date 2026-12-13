@@ -52,6 +52,7 @@ function fixture(options: {
   authFailureOn?: number;
   customerRow?: Record<string, unknown>;
   currentVisitFacts?: Record<string, unknown>[];
+  selectedVisitFacts?: Record<string, unknown>[];
   officeVisitHistory?: Record<string, unknown>[];
   kycRows?: Record<string, unknown>[];
   schedules?: Record<string, unknown>[];
@@ -78,7 +79,9 @@ function fixture(options: {
       if (sql.includes('FROM users WHERE id = $1::uuid')) return options.customerRow ? [options.customerRow] : [];
       if (sql.includes('FROM unnest($1::uuid[]) AS requested(technician_id)')) return options.officeVisitHistory ?? [];
       if (sql.includes('AS "hasScheduledVisit"') && sql.includes('next_visit')) {
-        return options.currentVisitFacts ?? [];
+        return sql.includes('FROM unnest($1::uuid[], $2::uuid[]) AS selected(user_id, review_attempt_id)')
+          ? options.selectedVisitFacts ?? []
+          : options.currentVisitFacts ?? [];
       }
       if (sql.includes('FROM technician_verifications tv')) return options.kycRows ?? [];
       if (sql.includes('FROM technician_schedules')) return options.schedules ?? [];
@@ -102,6 +105,8 @@ function technicianRow(id: string, overrides: Record<string, unknown> = {}) {
     verificationStatus: null,
     onboardingStatus: null,
     identityVerifiedAt: null,
+    reviewMode: null,
+    reviewAttemptId: null,
     profileRejectionReason: null,
     isAvailable: null,
     workSuspendedUntil: null,
@@ -332,21 +337,22 @@ describe('ServiceManagerDirectoryService', () => {
     expect(revoked.calls.authReads).toBe(2);
   });
 
-  it('reads legacy visit facts independently of the bounded appointment history', async () => {
+  it('finds current-attempt legacy visit facts even when bounded history contains only older visits', async () => {
     const techId = uuid(1);
     const olderHistory = Array.from({ length: 10 }, (_, index) => ({
-      id: uuid(200 + index), technicianId: techId, status: 'scheduled',
+      id: uuid(200 + index), technicianId: techId, reviewAttemptId: 'older-attempt', status: 'attended',
       scheduledAt: new Date(`2026-10-${String(index + 1).padStart(2, '0')}T10:00:00.000Z`), officeName: 'Old office',
     }));
     const { service, calls } = fixture({
       rows: [technicianRow(techId, {
-        profileId: uuid(101), onboardingStatus: 'submitted',
+        profileId: uuid(101), reviewAttemptId: null, onboardingStatus: 'submitted',
         verificationStatus: VerificationStatus.PENDING, identityVerifiedAt: new Date('2026-09-01T00:00:00.000Z'),
+        reviewMode: 'in_person',
       })],
       access: staffAccess(['user:read_all', 'technician:verify']),
       kycRows: [{ id: techId, status: VerificationStatus.VERIFIED }],
       officeVisitHistory: olderHistory,
-      currentVisitFacts: [{
+      selectedVisitFacts: [{
         id: techId, hasScheduledVisit: true, hasAttendedVisit: false, nextVisitId: uuid(250),
         nextVisitStatus: 'scheduled', nextVisitAt: new Date('2099-01-01T03:00:00.000Z'), nextVisitOfficeName: 'Current office',
       }],
@@ -355,15 +361,48 @@ describe('ServiceManagerDirectoryService', () => {
     const detail = await service.technicianDetail(ACTOR, techId);
     const factsIndex = calls.sql.findIndex((sql) => sql.includes('AS "hasScheduledVisit"') && sql.includes('next_visit'));
     const factsSql = calls.sql[factsIndex];
-    expect(factsSql).toContain('FROM unnest($1::uuid[]) AS selected(user_id)');
-    expect(calls.params[factsIndex].slice(0, 3)).toEqual([[techId], 'scheduled', 'attended']);
-    expect(calls.sql.join('\n')).not.toMatch(/review_attempt_id|review_mode/);
-    expect(detail.profileStatus).toMatchObject({ reviewMode: null, reviewStage: 'visit_scheduled' });
+    expect(factsSql).toContain('IS NOT DISTINCT FROM selected.review_attempt_id');
+    expect(calls.params[factsIndex][1]).toEqual([null]);
+    expect(detail.profileStatus.reviewStage).toBe('visit_scheduled');
     expect(detail.nextOfficeVisit).toMatchObject({ id: uuid(250), officeName: 'Current office', isCurrentAttempt: true });
     expect(detail.officeVisits).toHaveLength(10);
-    expect(detail.officeVisits.every((visit) => visit.isCurrentAttempt)).toBe(true);
+    expect(detail.officeVisits.every((visit) => visit.isCurrentAttempt === false)).toBe(true);
   });
 
+  it('uses the review-attempt id captured with the technician row when the profile changes during the read', async () => {
+    const techId = uuid(1);
+    const currentVisit = {
+      id: uuid(251), technicianId: techId, reviewAttemptId: 'attempt-new', status: 'scheduled',
+      scheduledAt: new Date('2099-01-01T03:00:00.000Z'), officeName: 'New attempt office',
+    };
+    const { service, calls } = fixture({
+      rows: [technicianRow(techId, {
+        profileId: uuid(101), reviewAttemptId: 'attempt-old', onboardingStatus: 'submitted',
+        verificationStatus: VerificationStatus.PENDING, identityVerifiedAt: new Date('2026-09-01T00:00:00.000Z'),
+        reviewMode: 'in_person',
+      })],
+      access: staffAccess(['user:read_all', 'technician:verify']),
+      kycRows: [{ id: techId, status: VerificationStatus.VERIFIED }],
+      officeVisitHistory: [currentVisit],
+      currentVisitFacts: [{
+        id: techId, hasScheduledVisit: true, hasAttendedVisit: false, nextVisitId: currentVisit.id,
+        nextVisitStatus: 'scheduled', nextVisitAt: currentVisit.scheduledAt, nextVisitOfficeName: currentVisit.officeName,
+      }],
+      selectedVisitFacts: [{ id: techId, hasScheduledVisit: false, hasAttendedVisit: false, nextVisitId: null,
+        nextVisitStatus: null, nextVisitAt: null, nextVisitOfficeName: null }],
+    });
+
+    const detail = await service.technicianDetail(ACTOR, techId);
+    const factsIndex = calls.sql.findIndex((sql) => sql.includes('AS "hasScheduledVisit"') && sql.includes('next_visit'));
+    expect(calls.sql[factsIndex]).toContain('FROM unnest($1::uuid[], $2::uuid[]) AS selected(user_id, review_attempt_id)');
+    expect(calls.sql[factsIndex]).toContain('IS NOT DISTINCT FROM selected.review_attempt_id');
+    expect(calls.sql[factsIndex]).not.toContain('FROM technician_profiles tp');
+    expect(calls.params[factsIndex][0]).toEqual([techId]);
+    expect(calls.params[factsIndex][1]).toEqual(['attempt-old']);
+    expect(detail.profileStatus.reviewStage).toBe('visit_required');
+    expect(detail.nextOfficeVisit).toBeNull();
+    expect(detail.officeVisits[0]).toMatchObject({ id: currentVisit.id, isCurrentAttempt: false });
+  });
 
   it('groups name, phone, UUID and directory display-code search terms under the role predicate', async () => {
     const { service, qb } = fixture({ rows: [technicianRow(uuid(1))] });
