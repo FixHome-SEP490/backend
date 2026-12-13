@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-12 22:06 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r5-orders-be
+> Cập nhật lần cuối: 2026-12-13 02:18 (UTC+7) · Người cập nhật (git): Codex · Nhánh: fixhome-sm-r6-support-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -94,6 +94,7 @@ Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức c
 
 ## 3. Trạng thái hiện tại
 
+- R6 cho SM/Admin tìm hồ sơ bảo hành trong toàn bộ kết quả được phân quyền. Giữ lịch sử hồ sơ cũ và các thao tác bảo hành hiện có.
 - R5-52 bổ sung tra cứu giao dịch theo đơn cho SM/Admin. Hóa đơn, lần thanh toán, tiền mặt, khoản phải thu, hoàn tiền và voucher hiển thị theo nguồn đã lưu, giữ khoản chưa ghi nhận là null.
 - R5-51 thêm bảng đơn chỉ đọc dùng dữ liệu đơn hiện có cho SM và Admin. Bộ lọc dịch vụ và ngày Việt Nam được áp dụng trước khi tính tổng và phân trang.
 - R4-41 BE bổ sung API chỉ đọc `/api/v1/service-manager/matching` cho hàng đợi, chi tiết và candidate diagnostics; yêu cầu `booking:read_all` được xác minh trước và sau truy vấn. Hàng đợi gom mỗi `VisitGroup` thành một đơn vị theo lead có sequence nhỏ nhất, đếm trước phân trang, và chỉ tìm theo tên có cấu trúc hoặc mã/UUID. Response bỏ ghi chú, địa chỉ, GPS, mô tả tự do và nhãn thiết bị do khách nhập. Candidate diagnostics dùng `BookingsService.getCandidatesWithDiagnostics` trên lead với `asVisit`; số liệu không có từ method hiện tại trả `null`. Web/Mobile parity và môi trường dữ liệu dùng chung CHƯA KIỂM CHỨNG.
@@ -297,6 +298,7 @@ Response thành công `{ success, statusCode, message, data, meta? }`; lỗi `{ 
 
 ## 5. Hợp đồng với repo khác
 
+- `GET /service-manager/warranty-claims` nhận thêm tham số `search` tối đa 100 ký tự để tìm theo mã đơn, tiền tố ID hồ sơ, khách của booking, dịch vụ snapshot và thợ đang phụ trách. Kết hợp bộ lọc hiện có trước khi tính tổng và phân trang, sắp xếp `submittedAt DESC, id DESC`. Kiểm QueryBuilder thật trên PGlite đã đạt. PostgreSQL DEV và tích hợp Web CHƯA KIỂM CHỨNG.
 - `GET /service-orders/:id/finance-trace` yêu cầu cả `order:read_related` và `invoice:read_related` trước và sau khi đọc. Chỉ trả phân bổ khớp đơn và hóa đơn, giữ số tiền lượt nhóm riêng. `GET /service-orders/:id/part-declarations?all=true&photoAccess=expiring` cấp URL ảnh ký hết hạn sau 300 giây cho SM/Admin theo MIME đã lưu. Bản ghi thiếu định dạng tin cậy không có URL xem.
 - `GET /service-orders/board` dùng `order:read_related` và vai trò SM/Admin. Thêm `serviceId`, `dateField=createdAt|scheduledAt`, `dateFrom` và `dateTo` theo ngày ICT. Mặc định `createdAt`, biên cuối bao gồm cả ngày đã chọn. Giữ thứ tự `createdAt DESC, id DESC`. Tuyến mới không gọi sweep. Kiểm thử trọng tâm và SQL PGlite đạt. Tích hợp DEV CHƯA KIỂM CHỨNG.
 - R3 nhận GET `/service-manager/technicians`, `/technicians/:id`, `/technicians/:id/schedule`, `/customers` và `/customers/:id` dưới cùng tiền tố. Danh sách lọc trước phân trang và trả `{data,meta}`. Lọc danh tính khách cần `technician:verify`, sắp xếp theo số đơn cần `order:read_related`. Lịch theo `Asia/Ho_Chi_Minh`, từ 1 đến 14 ngày với `toDateExclusive`, giữ lịch sử và đánh dấu `isCurrentAttempt`. Kiểm thử tập trung và SQL lịch trên PGlite đã đạt. Tích hợp runtime Backend–Web và PostgreSQL của DEV CHƯA KIỂM CHỨNG.
@@ -576,6 +578,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-13 02:18 (UTC+7) | Codex | fixhome-sm-r6-support-be | Thêm tìm kiếm và sắp xếp ổn định cho hàng đợi bảo hành.
 - 2026-12-12 22:06 (UTC+7) | Codex | fixhome-sm-r5-orders-be | Bổ sung truy xuất tài chính theo hóa đơn và URL ảnh linh kiện có thời hạn cho staff.
 - 2026-12-12 21:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r5-orders-be | Thêm bảng đơn chỉ đọc, lọc dịch vụ và khoảng ngày ICT trên máy chủ.
 
@@ -615,4 +618,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-28 09:12 (UTC+7) | Hgnv11 | dev | Thông báo ADDITIONAL_COST_APPROVED/REJECTED đổi lời thành "Khách đã đồng ý/từ chối đề xuất của bạn" để mobile hiện thẳng trên màn hình thợ.
 - 2026-11-28 08:41 (UTC+7) | Hgnv11 | dev | Thợ từ chối thì khách có thông báo, khách hủy booking thì thợ đang giữ lời mời có thông báo, hồ sơ hỗ trợ và yêu cầu dừng/đổi thợ báo cho bên còn lại.
 - 2026-11-27 23:47 (UTC+7) | Hgnv11 | dev | PO 27/11: thợ không được từ chối bảo hành (bỏ POST /warranty-claims/:id/decline); thợ im lặng 48h giữ claim và chỉ bị gắn cờ cho SM; claim in_progress quá 168h nhắc SM; không nhận claim sau expires_at; khách đồng ý thì claim tự resolved/rejected, phản đối chỉ chuyển disputed và lưu customer_response_note (migration 1795000000000, CHƯA chạy trên DB chung, phải chạy trước khi deploy), không mở support case; thêm POST /service-orders/:id/warranty-claims/:claimId/cancel; SM duyệt claim vẫn đóng được ca disputed khi không còn SM khác; web/mobile CHƯA kiểm: phải bỏ nút từ chối và nút đóng sau khi khách đồng ý, hiển thị lý do phản đối
-- 2026-11-27 23:15 (UTC+7) | Hgnv11 | dev | Khách chọn "đổi thợ" sau báo trễ thì thợ bị đổi nhận thông báo DELAY_DECISION_SWITCH.

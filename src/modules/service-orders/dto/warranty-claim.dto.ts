@@ -537,6 +537,13 @@ const boolFromQuery = ({ value }: { value: unknown }): unknown =>
   value === 'true' || value === true ? true : value === 'false' || value === false ? false : value;
 
 export class QueryWarrantyClaimsDto extends PaginationDto {
+  @ApiPropertyOptional({ maxLength: 100, description: 'Literal search across the order code, claim ID, customer, service snapshot, and assigned technician' })
+  @IsOptional()
+  @IsString()
+  @Transform(trim)
+  @MaxLength(100)
+  search?: string;
+
   @ApiPropertyOptional({ enum: WarrantyClaimStatus })
   @IsOptional()
   @IsEnum(WarrantyClaimStatus)
