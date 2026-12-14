@@ -66,7 +66,8 @@ describe('Booking Swagger contract: ordered invitations', () => {
     expect(evidenceBody && 'content' in evidenceBody ? evidenceBody.content?.['multipart/form-data']?.schema : undefined).toMatchObject({
       required: ['type', 'file'],
       properties: {
-        type: { enum: ['before', 'after', 'additional', 'checkin_face'] },
+        type: { enum: ['before', 'after', 'additional', 'checkin_face', 'part_old', 'part_new', 'part_installed', 'part_receipt'] },
+        partDeclarationId: { type: 'string', format: 'uuid' },
         file: { type: 'string', format: 'binary' },
       },
     });
@@ -97,9 +98,10 @@ describe('Booking Swagger contract: ordered invitations', () => {
       properties: { items: { type: 'array', minItems: 1, maxItems: 100 } },
     });
     expect(doc.components?.schemas?.CreateCostItemDto).toMatchObject({
-      required: expect.arrayContaining(['type', 'description', 'quantity', 'unitPrice']),
+      required: expect.arrayContaining(['type', 'quantity']),
       properties: {
         type: { enum: ['labor', 'parts_equipment'] },
+        serviceId: { format: 'uuid' },
         quantity: { type: 'number', minimum: 1 },
         unitPrice: { type: 'number', minimum: 0 },
       },

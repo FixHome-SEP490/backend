@@ -49,6 +49,11 @@ export function isCatalogV2Service(code: string): boolean {
   return CATALOG_V2_SERVICES.some(service => service.code === code);
 }
 
+/** A Catalog V2 service that is open for booking (phase M1 or M2). */
+export function isCatalogV2ServiceOpen(code: string): boolean {
+  return CATALOG_V2_SERVICES.some(service => service.code === code && ['M1', 'M2'].includes(service.phase));
+}
+
 export function catalogV2SelectedVariantCode(input: CatalogV2PricingInput): string | null {
   if (input.selectedVariantCode != null && input.variantCode != null && input.selectedVariantCode !== input.variantCode) {
     throw new BadRequestException('Lựa chọn phạm vi dịch vụ không thống nhất.');
@@ -58,6 +63,17 @@ export function catalogV2SelectedVariantCode(input: CatalogV2PricingInput): stri
     throw new BadRequestException('Lựa chọn phạm vi dịch vụ không hợp lệ.');
   }
   return code;
+}
+
+/** The tiers an admin has left exactly as the owner approved them: active, unique row, same price and scope. */
+export function approvedCatalogV2Options(serviceId: string, serviceCode: string, rows: readonly CatalogV2PriceRow[]): CatalogV2PricingOption[] {
+  return CATALOG_V2_APPROVED_FIXED_TIERS.filter(t => t.serviceCode === serviceCode).flatMap(t => {
+    const matches = rows.filter(r => r.service_id === serviceId && r.variant_code === t.variantCode);
+    const row = matches[0];
+    if (matches.length !== 1 || !row.is_active || Number(row.fixed_labor_price_vnd) !== t.laborPriceVnd
+      || row.included_scope !== t.conditionVi || row.excluded_scope !== null) return [];
+    return [{ variantId: row.id, variantCode: t.variantCode, scopeVi: row.included_scope, laborPriceVnd: Number(row.fixed_labor_price_vnd) }];
+  });
 }
 
 /** Both routes use the same approved catalog, fact validation and DB authority. */
@@ -77,13 +93,7 @@ export function resolveCatalogV2PricingFromRows(
   }
   const resolution = deriveCatalogV2VariantResolution(serviceCode, input.deviceAttributes);
   const approved = CATALOG_V2_APPROVED_FIXED_TIERS.filter(t => t.serviceCode === serviceCode);
-  const options = approved.flatMap(t => {
-    const matches = rows.filter(r => r.service_id === serviceId && r.variant_code === t.variantCode);
-    const row = matches[0];
-    if (matches.length !== 1 || !row.is_active || Number(row.fixed_labor_price_vnd) !== t.laborPriceVnd
-      || row.included_scope !== t.conditionVi || row.excluded_scope !== null) return [];
-    return [{ variantId: row.id, variantCode: t.variantCode, scopeVi: row.included_scope, laborPriceVnd: Number(row.fixed_labor_price_vnd) }];
-  });
+  const options = approvedCatalogV2Options(serviceId, serviceCode, rows);
   const candidateCodes = resolution.status === 'RESOLVED' ? [resolution.variantCode]
     : 'availableVariants' in resolution ? resolution.availableVariants.map(v => v.variantCode) : [];
   const possibleVariants = options.filter(o => candidateCodes.includes(o.variantCode));

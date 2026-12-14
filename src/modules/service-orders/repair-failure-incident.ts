@@ -10,7 +10,8 @@ import { REPAIR_FAILURE_REASONS, type RepairFailedDto } from './dto/repair-faile
 export const REPAIR_FAILURE_ACTION = 'VISIT_DEVICE_REPAIR_FAILED';
 
 /** Stable comparison for a retry, independent of photo/part selection order. */
-export function repairFailureRequest(dto: RepairFailedDto) {
+// Receipts written before parts left the platform still carry `parts`; new reports never send them.
+export function repairFailureRequest(dto: RepairFailedDto & { parts?: { partRequestId: string; outcome: 'installed' | 'returned' }[] }) {
   const parts = dto.parts ?? [];
   const photos = dto.photoEvidenceIds ?? [];
   if (!Object.prototype.hasOwnProperty.call(REPAIR_FAILURE_REASONS, dto.reason) ||
@@ -44,7 +45,7 @@ export async function repairFailureIncident(manager: EntityManager, order: Servi
   try {
     // jsonb does not preserve object key order; rebuild a validated canonical
     // request before comparing retries. Malformed receipts grant no authority.
-    const stored = receipt.after.request as RepairFailedDto;
+    const stored = receipt.after.request as Parameters<typeof repairFailureRequest>[0] & { parts?: unknown };
     if (!Array.isArray(stored.parts) || !Array.isArray(stored.photoEvidenceIds) || !Object.prototype.hasOwnProperty.call(stored, 'note')) return null;
     request = repairFailureRequest(stored);
   } catch { return null; }

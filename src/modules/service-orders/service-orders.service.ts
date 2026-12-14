@@ -1,13 +1,7 @@
-import { readInvoiceFinancialSnapshot } from '../finance/invoice-financial-snapshot';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
-import { closeOrderPartRequests, assertPartsResolved, assertApprovedPartsResolved, usedPartQuantities, holderPartRequests, releaseOutgoingTechnicianPartRequests, stampCustodyReturnDueAt } from '../part-requests/part-request-lifecycle';
-import { releaseWarehouseReservations } from '../part-requests/warehouse-fulfillment.service';
-import { custodyUsageForInvoice, p1CustodyEnabled } from '../part-requests/part-custody.policy';
 import { Payment } from '../finance/entities/payment.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartCustody } from '../part-requests/entities/part-custody.entity';
 import { Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { ReputationService } from '../reputation/reputation.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -24,10 +18,11 @@ import { RepairEvidence } from './entities/repair-evidence.entity';
 import { Cancellation } from './entities/cancellation.entity';
 import { CancellationStrike } from './entities/cancellation-strike.entity';
 import { Invoice } from './entities/invoice.entity';
-import { computeInvoiceFinancialComponents } from '../finance/shipping-finance.policy';
 import { InvoiceItem } from './entities/invoice-item.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { applyOrderCompletionEffects } from './order-completion-effects';
+import { assertPartRecordsComplete, loadPartConfig, summarizePartRecords, type PartRecordSummary } from './part-records';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { AdditionalCostRequest } from './entities/additional-cost-request.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { AdditionalCostItem } from './entities/additional-cost-item.entity';
@@ -53,6 +48,8 @@ import {
   InvitationStatus,
   CheckInResult,
   EvidenceType,
+  PART_EVIDENCE_TYPES,
+  PartDeclarationStatus,
   CancelActor,
   CompensationStatus,
   StrikeStatus,
@@ -62,12 +59,8 @@ import {
   Role,
   CostItemType,
   ServicePricingMode,
-  PartSource,
-  PartWarrantyOption,
   PaymentAttemptStatus,
   CashSettlementStatus,
-  PartRequestStatus,
-  PartUsageStatus,
   SupportCaseStatus,
   SupportCaseType,
   AccountStatus,
@@ -107,6 +100,9 @@ import { historicalOrderSummary, type HistoricalOrderSummary } from './historica
 import { repairHistoryStatuses } from './repair-history-filter';
 import { checkOverrunRelease, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES, OVERRUN_RELEASE_WINDOW_KEY, type OverrunReleaseCheck } from './overrun-release';
 import { DELAY_DECISIONS, DELAY_NOTICE_MINUTES, type DelayDecision, type DelayNoticeDto, type DelayReasonCode, type DelayReportDto } from './dto/delay-notice.dto';
+import { ORDER_BOARD_DATE_FIELDS, type OrderBoardDateField, isValidIctCalendarDate } from './dto/order-list-query.dto';
+import { isCanonicalUuid } from '../../shared/validation/uuid.validators';
+import { VN_TIME_ZONE } from '../../shared/utils/vn-time';
 
 /** A cancellation as the review list shows it: who cancelled, and which order. */
 export type CancellationListItem = Cancellation & {
@@ -351,9 +347,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
             AND NOT EXISTS (
                   SELECT 1 FROM wallet_transactions t
                    WHERE t.reference_type = 'SERVICE_ORDER' AND t.reference_id = o.id::text)
-            ${p1CustodyEnabled() ? `AND NOT EXISTS (
-                  SELECT 1 FROM part_custody_payouts cp WHERE cp.service_order_id = o.id
-                  GROUP BY cp.invoice_id HAVING count(DISTINCT cp.component) = 2)` : ''}
             AND CASE WHEN cs.status::text = $3
                      THEN EXISTS (SELECT 1 FROM platform_dues pd WHERE pd.service_order_id = o.id AND pd.status::text = 'pending')
                      ELSE i.grand_total - i.commission_amount - i.fixhome_parts_total - i.shipping_fee > 0 END
@@ -428,6 +421,50 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     search?: string;
   }): Promise<{ data: ServiceOrder[]; total: number }> {
     await this.cancelOverdueOrders();
+    return this.queryOrderBoard(options);
+  }
+
+  /** Read-only staff board list with server-side service and ICT calendar day filters; never triggers departure sweep. */
+  async findBoard(options: {
+    page?: number;
+    limit?: number;
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    search?: string;
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ data: ServiceOrder[]; total: number }> {
+    if (options.serviceId !== undefined && !isCanonicalUuid(options.serviceId)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'serviceId must be a UUID');
+    }
+    if (options.dateField !== undefined && !ORDER_BOARD_DATE_FIELDS.includes(options.dateField)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateField must be createdAt or scheduledAt');
+    }
+    if (options.dateFrom !== undefined && !isValidIctCalendarDate(options.dateFrom)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateFrom must be a valid YYYY-MM-DD ICT calendar date');
+    }
+    if (options.dateTo !== undefined && !isValidIctCalendarDate(options.dateTo)) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateTo must be a valid YYYY-MM-DD ICT calendar date');
+    }
+    if (options.dateFrom && options.dateTo && options.dateFrom > options.dateTo) {
+      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'dateTo must not be before dateFrom');
+    }
+    return this.queryOrderBoard(options);
+  }
+
+  private async queryOrderBoard(options: {
+    page?: number;
+    limit?: number;
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    search?: string;
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ data: ServiceOrder[]; total: number }> {
     const page = options.page || 1;
     const limit = Math.min(options.limit || 20, 100);
 
@@ -435,12 +472,34 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     filterOrderList(qb, options);
 
+    if (options.serviceId) {
+      qb.andWhere(
+        'EXISTS (SELECT 1 FROM bookings bs WHERE bs.id = o.booking_id AND bs.service_id = :serviceId)',
+        { serviceId: options.serviceId },
+      );
+    }
+
+    const dateColumn = options.dateField === 'scheduledAt' ? 'o.scheduledAt' : 'o.createdAt';
+    if (options.dateFrom) {
+      qb.andWhere(
+        `${dateColumn} >= (:dateFrom::date)::timestamp AT TIME ZONE '${VN_TIME_ZONE}'`,
+        { dateFrom: options.dateFrom },
+      );
+    }
+    if (options.dateTo) {
+      qb.andWhere(
+        `${dateColumn} < ((:dateTo::date + 1)::timestamp AT TIME ZONE '${VN_TIME_ZONE}')`,
+        { dateTo: options.dateTo },
+      );
+    }
+
     qb.orderBy('o.createdAt', 'DESC')
+      .addOrderBy('o.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    return { data: await this.presentOrders(data), total };
+    return { data: await this.presentOrders(data, true), total };
   }
 
   async findMyOrders(
@@ -494,7 +553,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data), total };
+    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data, [Role.SERVICE_MANAGER, Role.ADMIN].includes(role as Role)), total };
     // A technician sees the full order only while holding it; one they stepped off is a short summary.
     const mine = data.length
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
@@ -554,7 +613,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException('Order not found or access denied');
     }
     await this.checkOrderAccess(order, actor);
-    return this.presentOrder(order);
+    return this.presentOrder(order, [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role));
   }
 
   async getStoppedWorkFinance(id: string, actor: { id: string; role: string }) {
@@ -600,7 +659,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * Transition to EN_ROUTE.
    */
-  private async presentOrder(order: ServiceOrder): Promise<ServiceOrder> {
+  private async presentOrder(order: ServiceOrder, includePartFlags = false): Promise<ServiceOrder> {
     const manager = this.dataSource.manager;
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
     // Both read models start from an interruption receipt; without one (almost every order) neither reads further.
@@ -628,6 +687,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       checkinFaceReview: assignment ? await latestCheckinFaceReview(manager, order.id, assignment.technicianId) : null,
       beforeEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.BEFORE } }),
       afterEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }),
+      partRecord: (await summarizePartRecords(manager, [order.id], includePartFlags, await loadPartConfig(this.configService))).get(order.id)!,
     });
   }
 
@@ -636,7 +696,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * instead of about 18 queries per order (20 orders were ~360 round trips to the database, 3-6 s).
    * The rare order with an on-site interruption record keeps the per-order proof checks.
    */
-  private async presentOrders(orders: ServiceOrder[]): Promise<ServiceOrder[]> {
+  private async presentOrders(orders: ServiceOrder[], includePartFlags = false): Promise<ServiceOrder[]> {
     if (!orders.length) return [];
     const manager = this.dataSource.manager;
     const orderIds = orders.map(o => o.id);
@@ -694,6 +754,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (!faceReviewBy.has(key)) faceReviewBy.set(key, { status: row.status as 'pending' | 'approved' | 'rejected', note: row.reviewNote ?? null });
     }
     const departEarlyMinutes = bookings.some(b => b.preferredStartAt) ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+    const partRecords = await summarizePartRecords(manager, orderIds, includePartFlags, await loadPartConfig(this.configService));
 
     return Promise.all(orders.map(async order => {
       const booking = bookingById.get(order.bookingId);
@@ -720,6 +781,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         checkinFaceReview: assignment ? faceReviewBy.get(`${order.id}:${assignment.technicianId}`) ?? null : null,
         beforeEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.BEFORE}`) ?? 0,
         afterEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.AFTER}`) ?? 0,
+        partRecord: partRecords.get(order.id)!,
       });
     }));
   }
@@ -1043,7 +1105,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const from = order.status;
     if (actor.role === Role.TECHNICIAN && !selfArrived && [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(from)) {
       await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: body.reason });
-      await releaseOutgoingTechnicianPartRequests(manager, orderId, actor.id);
       const withdrawal = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, reason: body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
       if (secondary) {
         // Another device of the visit: the lead booking's rematch below finds the replacement for all.
@@ -1208,35 +1269,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         !photo.mediaUrl?.startsWith(privatePrefix) || !/^[a-zA-Z0-9-]+$/.test(photo.mediaUrl.slice(privatePrefix.length)))) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Ảnh phải là ảnh riêng tư do bạn tải lên cho đơn này.');
       }
-      const received = await manager.find(PartRequest, { where: { serviceOrderId: orderId, technicianId: actor.id, status: PartRequestStatus.RECEIVED }, relations: ['items'] });
-      const declared = new Map(request.parts.map(part => [part.partRequestId, part.outcome]));
-      if (received.some(part => !declared.has(part.id)) || [...declared.keys()].some(id => !received.some(part => part.id === id))) {
-        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chọn Đã lắp hoặc Trả lại kho cho từng linh kiện đã nhận.');
-      }
-      // After cancellation the usage command is intentionally closed. An
-      // installed claim therefore must already be a complete recorded usage;
-      // a return claim must leave every issued unit owing physical return.
-      for (const part of received) {
-        const installed = declared.get(part.id) === 'installed';
-        if (installed && !part.items?.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Ghi nhận linh kiện đã dùng trước khi báo không sửa được.');
-        for (const item of part.items ?? []) {
-          const custody = await manager.findOneBy(PartCustody, { partRequestItemId: item.id });
-          if ((installed && (item.usageStatus !== PartUsageStatus.USED || (custody && custody.state.usedQty !== item.quantity))) ||
-              (!installed && (item.usageStatus === PartUsageStatus.USED || (custody && custody.state.usedQty !== 0)))) {
-            throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Kết quả linh kiện không khớp số lượng đã dùng; hãy ghi nhận trước khi đóng đơn.');
-          }
-        }
-      }
       const label = REPAIR_FAILURE_REASONS[dto.reason];
       const reason = [label, dto.note?.trim()].filter(Boolean).join('. ');
       await this.commitTransition(manager, order, ServiceOrderStatus.CANCELLED, actor, `Không sửa được: ${reason}`, 'repair_failure');
-      // Release every unreceived request on this failed order, including one
-      // an earlier technician left open. RECEIVED requests retain custody.
-      await releaseWarehouseReservations(manager, { serviceOrderId: orderId });
-      await manager.update(PartRequest, {
-        serviceOrderId: orderId,
-        status: In([PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING]),
-      }, { status: PartRequestStatus.CANCELLED, cancelledAt: new Date(), qrToken: null });
       await manager.update(AdditionalCostRequest, { serviceOrderId: orderId, status: AdditionalCostStatus.PENDING_APPROVAL }, { status: AdditionalCostStatus.CANCELLED, decidedAt: new Date() });
       // A failed child is terminal: close its detailed technician access while
       // leaving the sibling orders and assignments untouched.
@@ -1244,10 +1279,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await manager.update(ServiceOrder, orderId, { laborTotal: 0, partsTotal: 0, grandTotal: 0 });
       await manager.update(Booking, booking.id, { status: BookingStatus.CANCELLED });
       await recordVisitOutcome(manager, booking, 'failed', reason);
-      const partLines = received.map(part => {
-        const names = ((part.items ?? []).map(item => `${item.partNameSnapshot ?? 'Linh kiện'} x${item.quantity}`).join(', ') || 'Linh kiện').slice(0, 100);
-        return `- ${names}: ${declared.get(part.id) === 'installed' ? 'Khai đã lắp' : 'Khai trả kho, chưa xác nhận nhận hàng'}`;
-      });
       const incident = await manager.save(SupportCase, manager.create(SupportCase, {
         caseType: SupportCaseType.MID_JOB_INTERRUPTION,
         status: SupportCaseStatus.OPEN,
@@ -1257,7 +1288,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         technicianId: actor.id,
         createdByUserId: actor.id,
         reason: `Không sửa được thiết bị đơn #${order.code}`,
-        description: [reason, partLines.length ? 'Linh kiện đã nhận:' : 'Không có linh kiện đã nhận.', ...partLines].join('\n'),
+        description: reason,
         evidenceRefs: photoIds,
         isUrgent: false,
       }));
@@ -1267,10 +1298,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await manager.insert(AuditLog, {
         actorUserId: actor.id, actorRole: actor.role, action: REPAIR_FAILURE_ACTION,
         resourceType: 'service_order', resourceId: orderId,
-        after: { version: 1, incidentId: incident.id, request, visitGroupId: booking.visitGroupId ?? null,
-          parts: received.map(part => ({ partRequestId: part.id, declaration: declared.get(part.id),
-            items: (part.items ?? []).map(item => ({ id: item.id, quantity: item.quantity, usageStatus: item.usageStatus })) })),
-        },
+        after: { version: 1, incidentId: incident.id, request, visitGroupId: booking.visitGroupId ?? null },
       });
       const staff = await manager.find(User, { where: { role: In([Role.ADMIN, Role.SERVICE_MANAGER]), status: AccountStatus.ACTIVE, isActive: true }, select: { id: true } });
       // Durable REST notices join the incident transaction. Existing DB change
@@ -1469,7 +1497,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const reason = `Kỹ thuật viên đang làm đơn #${currentOrderCode} chưa xong, không kịp tới buổi hẹn`;
     const from = order.status;
     await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: reason });
-    await releaseOutgoingTechnicianPartRequests(manager, orderId, actor.id);
     await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
     // Khách tự chọn thợ khác: dọn lượt mời còn treo và đóng lượt ghép, để không bị
     // coi là "hết thợ nhận lời mời" (thông báo sai) mà vẫn mở được danh sách mới.
@@ -1492,7 +1519,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
-  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean }, actor: { id: string; role: string }, file?: EvidenceFile, faceReview?: CheckinFaceOutcome): Promise<RepairEvidence> {
+  async uploadEvidence(orderId: string, body: { type: EvidenceType; note?: string; capturedAt?: string; deferAutoStart?: boolean; partDeclarationId?: string }, actor: { id: string; role: string }, file?: EvidenceFile, faceReview?: CheckinFaceOutcome): Promise<RepairEvidence> {
     this.evidenceStorage.validate(file);
     if (body.deferAutoStart === true && body.type !== EvidenceType.BEFORE) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'deferAutoStart is only supported for BEFORE evidence');
     if (body.capturedAt && new Date(body.capturedAt) > new Date()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence timestamp cannot be in the future');
@@ -1517,6 +1544,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chụp ảnh khuôn mặt check-in trước khi chụp ảnh máy');
       }
       if (body.type === EvidenceType.BEFORE) await assertCheckinFaceCleared(manager, orderId, actor.id);
+      if (PART_EVIDENCE_TYPES.includes(body.type)) {
+        // Part photos belong to one declared part, document it only while the technician may still edit its record.
+        if (!body.partDeclarationId) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'partDeclarationId is required for part photos');
+        const decl = await manager.findOneBy(OrderPartDeclaration, { id: body.partDeclarationId, serviceOrderId: orderId });
+        if (!decl || decl.status !== PartDeclarationStatus.APPROVED) throw new BusinessException(ErrorCodes.PART_DECLARATION_LOCKED, 'Hồ sơ linh kiện đã khóa');
+        if (await manager.count(RepairEvidence, { where: { partDeclarationId: decl.id, type: body.type } }) >= 5) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence limit exceeded');
+        return;
+      }
+      if (body.partDeclarationId) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'partDeclarationId is only for part photos');
       const count = await manager.count(RepairEvidence, { where: { serviceOrderId: orderId, type: body.type } });
       if (count >= max) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Evidence limit exceeded');
     };
@@ -1530,7 +1566,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     try {
       const saved = await this.dataSource.transaction(async manager => {
         await checkEligible(manager); // re-validate: state may have changed during the upload
-        const evidence = { uploaderId: actor.id, type: body.type, mediaUrl, mimeType: file.mimetype, fileSize: file.size, note: body.note || null, capturedAt };
+        const evidence = { uploaderId: actor.id, type: body.type, mediaUrl, mimeType: file.mimetype, fileSize: file.size, note: body.note || null, capturedAt, partDeclarationId: body.partDeclarationId ?? null };
         const row = await manager.save(RepairEvidence, manager.create(RepairEvidence, { ...evidence, serviceOrderId: orderId }));
         // The check-in face is shown once for a visit; each device still gets its own photos.
         if (body.type === EvidenceType.CHECKIN_FACE) {
@@ -1605,6 +1641,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       }
       if (found.type === EvidenceType.BEFORE && order.status !== ServiceOrderStatus.EN_ROUTE) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Ảnh trước khi sửa đã dùng để bắt đầu sửa, không xoá được');
+      }
+      if (found.partDeclarationId && (await manager.findOneBy(OrderPartDeclaration, { id: found.partDeclarationId }))?.status !== PartDeclarationStatus.APPROVED) {
+        throw new BusinessException(ErrorCodes.PART_DECLARATION_LOCKED, 'Hồ sơ linh kiện đã khóa');
       }
       await manager.delete(RepairEvidence, { id: evidenceId, serviceOrderId: orderId });
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'EVIDENCE_DELETE', resourceType: 'service_order', resourceId: orderId, before: { evidenceId, type: found.type, mediaUrl: found.mediaUrl } });
@@ -2030,22 +2069,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     await assertNoOnsiteInterruption(manager, order.id);
     if (!ServiceOrderStateMachine.canTransition(order.status, next)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Illegal order transition');
     const previous = order.status;
-    // For W3, close/cancel released cohorts before the database validates order cancellation.
-    // Everything stays in the same transaction, including rollback if any W3 stock is still owed.
-    const [w3Cohort] = next === ServiceOrderStatus.CANCELLED && cause !== 'repair_failure'
-      ? await manager.query('SELECT EXISTS(SELECT 1 FROM warehouse_delivery_cohorts WHERE service_order_id=$1) AS present', [order.id])
-      : [];
-    const precloseW3 = w3Cohort?.present === true;
-    if (precloseW3) await closeOrderPartRequests(manager, order.id, true);
     const now = new Date();
     await manager.update(ServiceOrder, order.id, { status: next, ...(next === ServiceOrderStatus.UNDER_REPAIR ? { startedAt: now } : {}), ...(next === ServiceOrderStatus.COMPLETED ? { completedAt: now } : {}), ...(next === ServiceOrderStatus.CANCELLED ? { cancelledAt: now } : {}) });
     await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: previous, toStatus: next, actorUserId: actor.id, actorRole: actor.role, reason });
     await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_TRANSITION', resourceType: 'service_order', resourceId: order.id, before: { status: previous }, after: { status: next, reason } });
-    // A failed repair ends the work, not physical custody. The caller releases
-    // unreceived outgoing requests separately; every received request stays open
-    // for the warehouse, including stock held by a previous technician.
-    if (!precloseW3 && cause !== 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await closeOrderPartRequests(manager, order.id, next === ServiceOrderStatus.CANCELLED);
-    if (cause === 'repair_failure' && [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(next)) await stampCustodyReturnDueAt(manager, order.id, now);
     if (next === ServiceOrderStatus.CANCELLED && cause !== 'repair_failure') {
       // #27: nothing is paid on a cancelled order; open attempts on its invoice are closed.
       await manager.createQueryBuilder().update(Payment)
@@ -2057,10 +2084,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async assertCompletionReady(manager: EntityManager, order: ServiceOrder): Promise<void> {
-    assertPartsResolved(await holderPartRequests(manager, order.id));
     await expireAdditionalCosts(manager, order.id);
     const required = await this.configService.getInt('evidence.after.min_count', 1);
     if (await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }) < required) throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_AFTER, 'AFTER evidence required');
+    await assertPartRecordsComplete(manager, order.id);
     if (await manager.count(AdditionalCostRequest, { where: { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL } }) || await manager.count(Quotation, { where: { serviceOrderId: order.id, status: QuotationStatus.SENT } })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Pending financial approval');
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
     if (booking.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE && !await manager.findOneBy(Quotation, { serviceOrderId: order.id, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Approved quotation required');
@@ -2120,22 +2147,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         .getMany();
     }
 
-    const requests = await manager.find(PartRequest, { where: { serviceOrderId: orderId }, relations: ['items'] });
-    const heldRequests = await holderPartRequests(manager, orderId, requests);
-    assertPartsResolved(heldRequests);
-    const custodyUsage = await custodyUsageForInvoice(manager, orderId);
-    const approvedPartLines = [
-      ...(quotation?.items ?? []).map(item => ({ ...item, source: 'quotation' })),
-      ...additionalItems.map(item => ({ ...item, source: item.requestId })),
-    ];
-    assertApprovedPartsResolved(approvedPartLines, heldRequests, quotation?.id ?? null, custodyUsage);
-    const billableQuantity = usedPartQuantities(heldRequests, custodyUsage, quotation?.id ?? null, approvedPartLines);
-
     // Calculate totals
     let laborTotal = 0;
-    let fixHomePartsTotal = 0;
-    let technicianPartsTotal = 0;
-    let technicianPartWarrantyFeeTotal = 0;
+    let technicianPartsTotal = 0; // only lines approved before parts left the platform
 
     const invoiceItems: Partial<InvoiceItem>[] = [];
 
@@ -2169,20 +2183,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     if (!isFixedPrice && quotation?.items) {
       // 2. Inspection-based quotation items
       for (const qi of quotation.items) {
-        const quantity = billableQuantity('quotation', qi);
-        if (!quantity) continue;
+        const quantity = qi.quantity;
         const lineTotal = quantity * Number(qi.unitPrice);
         if (qi.type === CostItemType.LABOR) {
           laborTotal += lineTotal;
         } else {
-          if (qi.partSource === PartSource.FIXHOME) {
-            fixHomePartsTotal += lineTotal;
-          } else {
-            technicianPartsTotal += lineTotal;
-          }
-          if (qi.warrantyFee) {
-            technicianPartWarrantyFeeTotal += Number(qi.warrantyFee);
-          }
+          technicianPartsTotal += lineTotal;
         }
 
         invoiceItems.push({
@@ -2193,7 +2199,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
           quantity,
           unitPrice: Number(qi.unitPrice),
           lineTotal,
-          warrantyDaysSnapshot: qi.partSource === PartSource.TECHNICIAN ? (qi.partWarrantyOption === PartWarrantyOption.PAID_WARRANTY ? qi.warrantyTermDays ?? 0 : 0) : qi.warrantyDaysSnapshot,
+          warrantyDaysSnapshot: qi.warrantyDaysSnapshot,
           partSource: qi.partSource || null,
           partWarrantyOption: qi.partWarrantyOption || null,
           warrantyFee: qi.warrantyFee || null,
@@ -2203,20 +2209,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     // 3. Approved Additional cost items
     for (const aci of additionalItems) {
-      const quantity = billableQuantity(aci.requestId, aci);
-      if (!quantity) continue;
+      const quantity = aci.quantity;
       const lineTotal = quantity * Number(aci.unitPrice);
       if (aci.type === CostItemType.LABOR) {
         laborTotal += lineTotal;
       } else {
-        if (aci.partSource === PartSource.FIXHOME) {
-          fixHomePartsTotal += lineTotal;
-        } else {
-          technicianPartsTotal += lineTotal;
-        }
-        if (aci.warrantyFee) {
-          technicianPartWarrantyFeeTotal += Number(aci.warrantyFee);
-        }
+        technicianPartsTotal += lineTotal;
       }
 
       invoiceItems.push({
@@ -2227,56 +2225,36 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         quantity,
         unitPrice: Number(aci.unitPrice),
         lineTotal,
-        warrantyDaysSnapshot: aci.partSource === PartSource.TECHNICIAN ? (aci.partWarrantyOption === PartWarrantyOption.PAID_WARRANTY ? aci.warrantyTermDays ?? 0 : 0) : aci.warrantyDays,
+        warrantyDaysSnapshot: aci.warrantyDays,
         partSource: aci.partSource || null,
         partWarrantyOption: aci.partWarrantyOption || null,
         warrantyFee: aci.warrantyFee || null,
       });
     }
 
-    const partsTotal = fixHomePartsTotal + technicianPartsTotal;
-    const shippingShipments = requests.some(r => r.fulfillmentMethod === 'delivery')
-      ? (await manager.query('SELECT w3_invoice_shipping_source($1) AS shipments', [orderId]))[0]?.shipments ?? null
-      : null;
-    const shippingFee = shippingShipments ? shippingShipments.reduce((sum: number, line: { shippingFee: number }) => sum + line.shippingFee, 0) : additionalCosts.reduce((sum, cost) => sum + (
-      requests.some(r => r.additionalCostId === cost.id && r.receivedAt && r.fulfillmentMethod === 'delivery' && ['received', 'completed'].includes(r.status))
-        ? Number(cost.shippingFee || 0) : 0), 0);
+    const partsTotal = technicianPartsTotal;
 
     // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
     const commissionBase = 'LABOR';
-    const [w3Commission] = shippingShipments
-      ? await manager.query('SELECT labor_total,rate_bps,commission_amount FROM w3_invoice_commission_source($1)', [orderId])
-      : [];
-    if (shippingShipments && (!w3Commission || Number(w3Commission.labor_total) !== laborTotal))
-      throw new BusinessException(ErrorCodes.CONFLICT, 'Tiền công không khớp bản chụp hoa hồng đã xác nhận.');
-    const commissionRateSnapshot = shippingShipments
-      ? Number(w3Commission.rate_bps) / 10000
-      : (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
+    const commissionRateSnapshot = (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
     if (commissionRateSnapshot < 0 || commissionRateSnapshot > 1) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid commission configuration');
-    const commissionAmount = shippingShipments ? Number(w3Commission.commission_amount) : Math.round(laborTotal * commissionRateSnapshot);
+    const commissionAmount = Math.round(laborTotal * commissionRateSnapshot);
 
-    const shippingPolicyVersion = shippingShipments ? 'W3_70_30_V1' as const : 'LEGACY_100_0' as const;
-    const financial = shippingShipments ? null : computeInvoiceFinancialComponents({ policyVersion: shippingPolicyVersion,
-      laborTotal, commissionAmount, fixHomePartsTotal, technicianPartsTotal,
-      technicianPartWarrantyFeeTotal, shippingFee, knownLaborDeductions: 0 });
-    const customerShippingShare = shippingShipments ? shippingShipments.reduce((sum: number, line: { customerShippingShare: number }) => sum + line.customerShippingShare, 0) : financial!.customerShippingShare;
-    const technicianShippingShare = shippingFee - customerShippingShare;
-    if (laborTotal - commissionAmount - technicianShippingShare < 0) throw new BusinessException(ErrorCodes.CONFLICT, 'Tiền công không đủ chi trả phí giao đã chốt.');
-    const grandTotal = laborTotal + partsTotal + technicianPartWarrantyFeeTotal + customerShippingShare;
+    const grandTotal = laborTotal + partsTotal;
 
     // Create invoice
     const invoice = manager.create(Invoice, {
       serviceOrderId: orderId,
       laborTotal,
       partsTotal,
-      fixHomePartsTotal,
+      fixHomePartsTotal: 0,
       technicianPartsTotal,
-      technicianPartWarrantyFeeTotal,
-      shippingFee,
-      shippingPolicyVersion,
-      customerShippingShare,
-      technicianShippingShare,
-      shippingShipments,
+      technicianPartWarrantyFeeTotal: 0,
+      shippingFee: 0,
+      shippingPolicyVersion: 'LEGACY_100_0',
+      customerShippingShare: 0,
+      technicianShippingShare: 0,
+      shippingShipments: null,
       grandTotal,
       commissionBase,
       commissionRateSnapshot,
@@ -2284,7 +2262,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       paymentStatus: PaymentStatus.UNPAID,
       issuedAt: new Date(),
     });
-    if (shippingShipments) readInvoiceFinancialSnapshot(invoice, shippingShipments);
     const savedInvoice = await manager.save(Invoice, invoice);
 
     // Create invoice items
@@ -2332,6 +2309,7 @@ interface OrderViewParts {
   checkinFaceReview: CheckinFaceReviewView;
   beforeEvidenceCount: number;
   afterEvidenceCount: number;
+  partRecord: PartRecordSummary;
 }
 
 /**
@@ -2388,6 +2366,8 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
     checkinFaceReview: parts.checkinFaceReview,
     beforeEvidenceCount: parts.beforeEvidenceCount,
     afterEvidenceCount: parts.afterEvidenceCount,
+    // Only the summary leaves: the raw column would let a technician or customer read what the other reported.
+    partRecord: parts.partRecord, customerReportedPartsPaidVnd: undefined,
     timeline: orderTimeline(order, parts.history),
   });
 }

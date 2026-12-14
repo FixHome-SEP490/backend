@@ -15,7 +15,6 @@ import { distanceToBooking, servesArea, technicianOrigin } from './technician-lo
 import { TechnicianServiceArea } from '../technicians/entities/technician-service-area.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
 import { SystemConfig } from '../system-config/entities/system-config.entity';
-import { hasPartReturnRestriction, PART_RETURN_OVERDUE_SQL, partReturnsTrackingEnabled } from '../part-requests/part-custody.policy';
 import { groupServiceIds } from './visit-group-guard';
 import { InterruptionRebookSource } from './entities/interruption-rebook.entity';
 
@@ -103,8 +102,6 @@ export async function loadEligibilityPreload(
  */
 export interface EligibilityBulk {
   withdrawn: Set<string>; declined: Set<string>; interrupted: Set<string>;
-  /** null when part-return tracking is off: that mode keeps its own per-technician check. */
-  partRestricted: Set<string> | null;
   serviceIds: string[]; skills: Set<string>;
   dues: Set<string>; wallets: Map<string, number>; minBalance: number;
   addresses: Map<string, Address>; areas: Map<string, TechnicianServiceArea[]>; gpsFreshMinutes: number;
@@ -124,17 +121,10 @@ export async function loadEligibilityBulk(
   const windowOk = !!start && !!end && start < end;
   const arrivalStart = start ? new Date(Math.max(start.getTime(), Date.now())) : new Date();
   const serviceIds = await groupServiceIds(manager, booking);
-  const [withdrawn, declined, interrupted, partRestricted, skills, dues, wallets, minConfig, gpsConfig, addresses, areas, schedules, timeOff, held] = await Promise.all([
+  const [withdrawn, declined, interrupted, skills, dues, wallets, minConfig, gpsConfig, addresses, areas, schedules, timeOff, held] = await Promise.all([
     manager.query(`SELECT DISTINCT c.actor_user_id AS id FROM cancellations c JOIN service_orders o ON o.id = c.service_order_id WHERE o.booking_id = $1 AND c.actor = 'technician'`, [booking.id]),
     manager.query(`SELECT DISTINCT technician_id AS id FROM booking_invitations WHERE booking_id = $1 AND status = 'declined'`, [booking.id]),
     manager.find(InterruptionRebookSource, { where: { targetBookingId: booking.id } }),
-    partReturnsTrackingEnabled()
-      ? manager.query(`SELECT DISTINCT technician_id AS id FROM (
-          SELECT v.technician_id FROM part_return_violations v WHERE v.technician_id = ANY($1::uuid[]) AND v.status = 'OPEN'
-          UNION
-          SELECT c.technician_id FROM part_custodies c WHERE c.technician_id = ANY($1::uuid[]) AND ${PART_RETURN_OVERDUE_SQL}
-        ) blocked`, [userIds])
-      : Promise.resolve(null),
     manager.find(TechnicianSkill, { where: { technicianId: In(profileIds), serviceId: In(serviceIds), isActive: true, verificationStatus: VerificationStatus.VERIFIED } }),
     manager.find(CommissionDue, { where: { technicianId: In(userIds), status: CommissionDueStatus.PENDING } }),
     manager.find(Wallet, { where: { technicianId: In(userIds) } }),
@@ -161,7 +151,6 @@ export async function loadEligibilityBulk(
   }
   return {
     withdrawn: ids(withdrawn), declined: ids(declined), interrupted: new Set(interrupted.map((r: InterruptionRebookSource) => r.previousTechnicianId)),
-    partRestricted: partRestricted ? ids(partRestricted) : null,
     serviceIds, skills: new Set(skills.map((s) => `${s.technicianId}:${s.serviceId}`)),
     dues: new Set(dues.map((d) => d.technicianId)), wallets: new Map(wallets.map((w) => [w.technicianId, Number(w.balance)])),
     minBalance: minConfig ? Number(minConfig.value) : 200000,
@@ -229,7 +218,6 @@ export async function technicianEligibility(
   if (!keeping && (bulk ? bulk.interrupted.has(technicianId) : await manager.count(InterruptionRebookSource, { where: { targetBookingId: booking.id, previousTechnicianId: technicianId } }))) {
     return fail('Previous technician is excluded from this interrupted booking');
   }
-  if (!keeping && (bulk?.partRestricted ? bulk.partRestricted.has(technicianId) : await hasPartReturnRestriction(manager, technicianId))) return fail('Cần trả linh kiện FixHome và được quản lý xác nhận đã nhận (quá hạn 1 ngày) trước khi nhận việc mới.');
   const preload = keeping ? options?.preload : bulk?.preloads.get(technicianId);
   const user = preload ? preload.user : await manager.findOneBy(User, { id: technicianId });
   if (!user || user.role !== Role.TECHNICIAN || user.status !== AccountStatus.ACTIVE) return fail('Technician account is not active');

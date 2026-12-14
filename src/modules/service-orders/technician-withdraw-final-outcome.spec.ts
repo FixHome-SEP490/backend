@@ -174,15 +174,9 @@ describe('BUG #43/#46 technician withdrawal outcome and notification', () => {
     expect(s.createNotification).not.toHaveBeenCalled();
   });
 
-  it('never auto-accepts received inventory or changes money during no-replacement closure', async () => {
+  it('does not change money during no-replacement closure', async () => {
     const s = scenario(false);
     await s.cancel(s.booking, s.lead.id);
-    const partUpdates = s.manager.update.mock.calls.filter(([entity]) =>
-      (entity as { name?: string }).name === 'PartRequest');
-    expect(partUpdates).toHaveLength(1);
-    const partWhere = partUpdates[0][1] as { technicianId: string; status: { value: string[] } };
-    expect(partWhere.technicianId).toBe('technician-1');
-    expect(partWhere.status.value).not.toContain('received');
     expect(s.manager.update.mock.calls.some(([entity]) =>
       (entity as { name?: string }).name === 'Payment')).toBe(false);
   });

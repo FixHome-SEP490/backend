@@ -7,6 +7,7 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
+import type { PartDeclarationView } from './part-records';
 
 /** Actor-safe claim view: only id and name of the technician, never contact or account data. */
 export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date | null): WarrantyClaimViewDto {
@@ -48,6 +49,7 @@ export function toCustomerClaimView(
   claim: WarrantyClaim,
   visit?: WarrantyVisit | null,
   proof?: WarrantyCustomerProofDto | null,
+  partRecords?: PartDeclarationView[],
 ): WarrantyClaimViewDto {
   // The lines the technician found faulty are the technician's proposal until a manager has decided: the customer reads them only then.
   const decided = DECIDED.has(claim.status);
@@ -56,7 +58,7 @@ export function toCustomerClaimView(
     coveredCoverageIds: decided ? claim.coveredCoverageIds ?? [] : [],
     visitCheckedInAt: visit?.checkedInAt ?? null,
   };
-  const withProof = proof !== undefined ? { ...view, proof } : view;
+  const withProof = { ...(proof !== undefined ? { ...view, proof } : view), ...(partRecords ? { originalPartRecords: partRecords } : {}) };
   if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return withProof;
   return {
     ...withProof,
@@ -70,6 +72,8 @@ export function toCustomerClaimView(
       checkedInAt: visit.checkedInAt ?? null,
       completedAt: visit.completedAt ?? null,
     },
+    // What the technician saw on the parts, shown once the manager has decided; the suggestion stays with staff.
+    partChecks: visit.partChecks ?? null,
     outcomeCode: claim.outcomeCode ?? null,
     refundAmount: claim.refundAmount ?? null,
   };

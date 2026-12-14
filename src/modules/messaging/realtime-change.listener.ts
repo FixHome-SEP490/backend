@@ -50,7 +50,6 @@ export type OrderChangeKind =
   | 'cash'
   | 'evidence'
   | 'arrival'
-  | 'part'
   | 'warranty'
   | 'assignment';
 
@@ -63,9 +62,6 @@ const ORDER_KIND: Record<string, OrderChangeKind> = {
   cash_settlements: 'cash',
   repair_evidences: 'evidence',
   arrival_check_ins: 'arrival',
-  part_requests: 'part',
-  part_request_items: 'part',
-  part_custodies: 'part',
   warranty_claims: 'warranty',
   warranty_visits: 'warranty',
   warranty_visit_evidences: 'warranty',

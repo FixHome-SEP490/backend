@@ -1,6 +1,6 @@
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min } from 'class-validator';
 import { EvidenceType } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
 
@@ -36,6 +36,8 @@ export class EvidenceDto {
   @ApiPropertyOptional({ type: Boolean, default: false, description: 'BEFORE only: true defers the auto-start attempt for this upload. Upload batch photos sequentially; omit or send false on the final photo to keep automatic repair flow. Does not relax evidence timing or reserve the order state.' })
   @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
   @IsOptional() @IsBoolean() deferAutoStart?: boolean;
+  @ApiPropertyOptional({ format: 'uuid', description: 'Required for part_old / part_new / part_installed / part_receipt: the declared part this photo documents. Rejected for every other type.' })
+  @IsOptional() @IsUUID() partDeclarationId?: string;
 }
 export class CompletionRequestDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã hoàn tất công việc', description: 'Optional technician note. AFTER evidence and required approvals must exist; this does not mark the order paid.' })

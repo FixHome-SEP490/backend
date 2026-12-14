@@ -3,16 +3,12 @@ import { EntityManager, In } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
-  PartRequestType,
-  PartUsageStatus,
   PaymentStatus,
   WalletTransactionType,
   WarrantyStatus,
 } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { ReputationService } from '../reputation/reputation.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { assertNoFundedVoucherRefund } from '../vouchers/voucher-refund-guard';
@@ -40,79 +36,6 @@ export class WarrantyCostService {
     private readonly reputation: ReputationService,
     private readonly config: BusinessConfigService,
   ) {}
-
-  /** The technician took the replacement: they now have a few days to bring the faulty part back. */
-  async startReturnClock(manager: EntityManager, request: PartRequest): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY) return;
-    const days = await this.config.getInt('warranty.faulty_return_days', 7);
-    request.faultyReturnDueAt = new Date(Date.now() + days * 86_400_000);
-    await manager.update(PartRequest, request.id, { faultyReturnDueAt: request.faultyReturnDueAt });
-  }
-
-  /** Units of a faulty line the warehouse has not counted in yet. */
-  private missingValue(items: PartRequestItem[]): number {
-    return items.filter((item) => item.faultyStatus).reduce((sum, item) => sum + Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0), 0);
-  }
-
-  /** The deadline passed with units still not counted in: charge only those, once (the key keeps a retry from charging again). */
-  async chargeUnreturned(manager: EntityManager, request: PartRequest): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY) return;
-    const items = request.items ?? await manager.find(PartRequestItem, { where: { partRequestId: request.id } });
-    const amount = this.missingValue(items);
-    if (amount <= 0) return;
-    const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
-    await this.walletService.mutateBalance({
-      walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount,
-      referenceType: REFERENCE, referenceId: request.warrantyClaimId ?? null,
-      idempotencyKey: `WARRANTY_PART:${request.id}`, description: 'Chưa nộp linh kiện hỏng về kho đúng hạn', allowNegative: true, manager,
-    });
-    request.faultyReturnChargedAt = request.faultyReturnChargedAt ?? new Date();
-    await manager.update(PartRequest, request.id, { faultyReturnChargedAt: request.faultyReturnChargedAt });
-  }
-
-  /** The manager counted units in after the overdue charge took their price: give those back. One refund per count-in. */
-  async refundReceived(manager: EntityManager, request: PartRequest, item: PartRequestItem, quantity: number): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY || !request.faultyReturnChargedAt || quantity <= 0) return;
-    const amount = Number(item.unitPriceSnapshot) * quantity;
-    if (amount <= 0) return;
-    const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
-    await this.walletService.mutateBalance({
-      walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount,
-      referenceType: REFERENCE, referenceId: request.warrantyClaimId ?? null,
-      idempotencyKey: `WARRANTY_PART_RECEIVED:${item.id}:${item.faultyReceivedQty}`,
-      description: 'Hoàn tiền linh kiện bảo hành: kho đã nhận linh kiện hỏng', manager,
-    });
-  }
-
-  /** The manufacturer rejected the claim: the fault came from the installation, so the technician pays the received units. */
-  async chargeRejected(manager: EntityManager, request: PartRequest, item: PartRequestItem): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY) return;
-    const amount = Number(item.unitPriceSnapshot) * (item.faultyReceivedQty ?? 0);
-    if (amount <= 0) return;
-    const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
-    await this.walletService.mutateBalance({
-      walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount,
-      referenceType: REFERENCE, referenceId: request.warrantyClaimId ?? null,
-      idempotencyKey: `WARRANTY_PART_REJECT:${item.id}`,
-      description: 'Linh kiện FixHome cấp lại cho bảo hành do lỗi lắp đặt (hãng từ chối)', allowNegative: true, manager,
-    });
-  }
-
-  /** A part handed over but returned unused is not charged: give back its share, once. */
-  async creditReturned(manager: EntityManager, request: PartRequest, item: PartRequestItem): Promise<void> {
-    if (request.requestType !== PartRequestType.WARRANTY || item.usageStatus !== PartUsageStatus.RETURNED) return;
-    const charged = await manager.findOne(WalletTransaction, { where: { idempotencyKey: `WARRANTY_PART:${request.id}` } });
-    if (!charged) return;
-    const amount = Number(item.unitPriceSnapshot) * Math.max(item.quantity - (item.faultyReceivedQty ?? 0), 0);
-    if (amount <= 0) return;
-    const wallet = await this.walletService.getOrCreateWallet(request.technicianId, manager);
-    await this.walletService.mutateBalance({
-      walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount,
-      referenceType: REFERENCE, referenceId: request.warrantyClaimId ?? null,
-      idempotencyKey: `WARRANTY_PART_RETURN:${item.id}`,
-      description: 'Hoàn tiền linh kiện bảo hành đã trả lại kho', manager,
-    });
-  }
 
   /**
    * The item could not be fixed in time: refund the customer wallet, charge the original

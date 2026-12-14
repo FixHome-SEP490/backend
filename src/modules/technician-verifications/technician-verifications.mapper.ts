@@ -54,7 +54,9 @@ export function toTechnicianVerificationResponse(
     reviewedById: verification.reviewedById,
     rejectionReason: verification.rejectionReason,
     faceMatchScore: verification.faceMatchScore ?? null,
-    documents: (verification.documents ?? []).map(toVerificationDocumentResponse),
+    documents: (verification.documents ?? [])
+      .filter((document) => document.isStaffSupplement !== true)
+      .map(toVerificationDocumentResponse),
     reviewedBy: verification.reviewedBy
       ? toVerificationUserSummary(verification.reviewedBy)
       : null,
@@ -64,6 +66,7 @@ export function toTechnicianVerificationResponse(
 
   if (verification.technician) {
     response.technician = toVerificationUserSummary(verification.technician);
+    response.technician.dateOfBirth = verification.dateOfBirth ?? response.technician.dateOfBirth;
   }
 
   if (profile) {

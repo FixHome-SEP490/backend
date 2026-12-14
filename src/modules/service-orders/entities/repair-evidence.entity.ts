@@ -29,4 +29,8 @@ export class RepairEvidence extends BaseEntity {
 
   @Column({ name: 'captured_at', type: 'timestamptz', nullable: true })
   capturedAt?: Date | null;
+
+  /** Part records: the declared part this photo documents (types part_*). */
+  @Column({ name: 'part_declaration_id', type: 'uuid', nullable: true })
+  partDeclarationId?: string | null;
 }

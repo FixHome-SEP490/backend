@@ -54,9 +54,19 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const visitTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const rows = [...(options.queryRows ?? [])];
+  const queryBuilder = {
+    leftJoin: vi.fn().mockReturnThis(),
+    leftJoinAndSelect: vi.fn().mockReturnThis(),
+    andWhere: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    addOrderBy: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(),
+    take: vi.fn().mockReturnThis(),
+    getManyAndCount: vi.fn().mockResolvedValue([[makeClaim()], 1]),
+  };
   const claimRepo = {
     findOne: vi.fn().mockResolvedValue('claim' in options ? options.claim : makeClaim()),
-    findAndCount: vi.fn().mockResolvedValue([[makeClaim()], 1]),
+    createQueryBuilder: vi.fn().mockReturnValue(queryBuilder),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
     manager: {
       transaction: vi.fn(async (cb: any) =>
@@ -81,7 +91,6 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
   };
   const dataSource = { transaction: vi.fn(async (cb: any) => cb(decisionTx)) };
   const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined) };
-  const partRequests = { createWarrantyRequest: vi.fn().mockResolvedValue({ id: 'pr-1' }), settleWarrantyRequest: vi.fn().mockResolvedValue(undefined) };
   const reader = { toStaffViews: vi.fn().mockImplementation(async (claims: any[]) => claims.map((c) => ({ id: c.id }))) };
   const notifier = { toUser: vi.fn().mockResolvedValue(undefined), toManagers: vi.fn() };
   const auditLog = { log: vi.fn().mockResolvedValue(undefined) };
@@ -94,25 +103,61 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     auditLog as any,
     dataSource as any,
     cost as any,
-    partRequests as any,
   );
-  return { service, claimRepo, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost, partRequests };
+  return { service, claimRepo, queryBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost };
 };
 
 describe('manager warranty queue', () => {
   it('filters by status and by unassigned claims with bounded pages', async () => {
-    const { service, claimRepo } = makeService();
+    const { service, queryBuilder } = makeService();
 
     const result = await service.list(
       Object.assign(new QueryWarrantyClaimsDto(), { page: 2, limit: 10, status: WarrantyClaimStatus.SUBMITTED, unassigned: true }),
     );
 
-    const arg = claimRepo.findAndCount.mock.calls[0][0];
-    expect(arg.where.status).toBe(WarrantyClaimStatus.SUBMITTED);
-    expect(arg.where.technicianId).toBeDefined();
-    expect(arg.skip).toBe(10);
-    expect(arg.take).toBe(10);
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id IS NULL');
+    expect(queryBuilder.skip).toHaveBeenCalledWith(10);
+    expect(queryBuilder.take).toHaveBeenCalledWith(10);
+    expect(queryBuilder.orderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
+    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
     expect(result).toEqual({ data: [{ id: 'claim-1' }], total: 1 });
+  });
+
+  it('combines literal search and filters before count/page, keeps legacy joins optional, and uses a stable tie order', async () => {
+    const { service, queryBuilder, reader } = makeService();
+    queryBuilder.getManyAndCount.mockResolvedValueOnce([[makeClaim({ id: 'a-matching-claim' })], 21]);
+
+    const result = await service.list(Object.assign(new QueryWarrantyClaimsDto(), {
+      page: 2,
+      limit: 10,
+      search: '  FH_100%  ',
+      status: WarrantyClaimStatus.SUBMITTED,
+      technicianId: 'tech-1',
+      declineReview: 'pending' as const,
+    }));
+
+    expect(queryBuilder.leftJoin.mock.calls).toEqual([
+      ['service_orders', 'serviceOrder', 'serviceOrder.id = claim.service_order_id'],
+      ['bookings', 'booking', 'booking.id = serviceOrder.booking_id'],
+      ['users', 'customer', 'customer.id = booking.customer_id'],
+    ]);
+    expect(queryBuilder.leftJoinAndSelect).toHaveBeenCalledWith('claim.technician', 'technician');
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id = :technicianId', { technicianId: 'tech-1' });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(3, 'claim.decline_review = :declineReview', { declineReview: 'pending' });
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('lower(left(claim.id::text, length(:search))) = lower(:search)');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('serviceOrder.code');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('customer.full_name');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('booking.service_name_snapshot');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('technician.full_name');
+    expect(queryBuilder.andWhere.mock.calls[3][1]).toEqual({ search: 'FH_100%' });
+    expect(queryBuilder.skip).toHaveBeenCalledWith(10);
+    expect(queryBuilder.take).toHaveBeenCalledWith(10);
+    expect(queryBuilder.orderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
+    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
+    expect(result).toEqual({ data: [{ id: 'a-matching-claim' }], total: 21 });
+    expect(reader.toStaffViews).toHaveBeenCalledWith([expect.objectContaining({ id: 'a-matching-claim' })]);
   });
 
   it('answers 404 for an unknown claim', async () => {
@@ -286,71 +331,6 @@ describe('manager approve', () => {
   });
 });
 
-describe('manager approve: who pays for the part', () => {
-  const FIXHOME_LINE = { id: 'line-1', partSource: 'fixhome', sourceItemId: 'qi-1', quantity: 2 };
-
-  it('hands the technician exactly the FixHome parts they named as faulty', async () => {
-    const { service, decisionTx, partRequests } = makeService({ visits: [makeVisit({ faultyInvoiceItemIds: ['line-1', 'line-2'] })] });
-    decisionTx.find.mockResolvedValue([FIXHOME_LINE, { id: 'line-2', partSource: 'fixhome', sourceItemId: 'qi-2', quantity: 1 }]);
-    decisionTx.findOneBy
-      .mockResolvedValueOnce({ id: 'qi-1', partCatalogId: 'part-9' })
-      .mockResolvedValueOnce({ id: 'qi-2', partCatalogId: 'part-8' });
-
-    await service.approve('claim-1', {}, SM);
-
-    expect(partRequests.createWarrantyRequest).toHaveBeenCalledWith(
-      decisionTx,
-      expect.objectContaining({ items: [{ partCatalogId: 'part-9', quantity: 2 }, { partCatalogId: 'part-8', quantity: 1 }] }),
-    );
-  });
-
-  it('supplies only the faulty count of a line, not the whole line', async () => {
-    const { service, decisionTx, partRequests } = makeService({ visits: [makeVisit({ faultyInvoiceItemIds: ['line-1'], faultyQuantities: { 'line-1': 1 } })] });
-    decisionTx.find.mockResolvedValue([FIXHOME_LINE]);
-    decisionTx.findOneBy.mockResolvedValueOnce({ id: 'qi-1', partCatalogId: 'part-9' });
-    await service.approve('claim-1', {}, SM);
-    expect(partRequests.createWarrantyRequest).toHaveBeenCalledWith(decisionTx, expect.objectContaining({ items: [{ partCatalogId: 'part-9', quantity: 1 }] }));
-  });
-
-  it('leaves a part the technician bought, or an inspection that named no part line, to the technician', async () => {
-    const own = makeService({ visits: [makeVisit({ faultyInvoiceItemIds: ['line-1'] })] });
-    own.decisionTx.find.mockResolvedValue([{ id: 'line-1', partSource: 'technician', quantity: 1 }]);
-    await own.service.approve('claim-1', {}, SM);
-    expect(own.partRequests.createWarrantyRequest).not.toHaveBeenCalled();
-
-    const none = makeService();
-    await none.service.approve('claim-1', {}, SM);
-    expect(none.partRequests.createWarrantyRequest).not.toHaveBeenCalled();
-  });
-
-  it('lets the manager pick a part for a workmanship fault; who pays is decided by the inspection of the faulty part', async () => {
-    const { service, decisionTx, partRequests } = makeService({
-      visits: [makeVisit({ proposedResult: WarrantyInspectionResult.COVERED_WORKMANSHIP })],
-    });
-
-    await service.approve('claim-1', { replacementParts: [{ partCatalogId: 'part-9', quantity: 1 }] }, SM);
-
-    expect(partRequests.createWarrantyRequest).toHaveBeenCalledWith(
-      decisionTx,
-      expect.objectContaining({ items: [{ partCatalogId: 'part-9', quantity: 1 }] }),
-    );
-  });
-
-  it('does not hand out a part for a workmanship fault unless the manager chooses one', async () => {
-    const { service, partRequests } = makeService({
-      visits: [makeVisit({ proposedResult: WarrantyInspectionResult.COVERED_WORKMANSHIP })],
-    });
-    await service.approve('claim-1', {}, SM);
-    expect(partRequests.createWarrantyRequest).not.toHaveBeenCalled();
-  });
-
-  it('fails the whole approval when the FixHome part cannot be identified', async () => {
-    const { service, decisionTx } = makeService({ visits: [makeVisit({ faultyInvoiceItemIds: ['line-1'] })] });
-    decisionTx.find.mockResolvedValue([{ ...FIXHOME_LINE, sourceItemId: null }]);
-    await expect(service.approve('claim-1', {}, SM)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
-  });
-});
-
 describe('manager review of a decline or missed response', () => {
   it('costs the technician reputation only when the manager says the decline was not justified', async () => {
     const invalid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, technicianId: null, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
@@ -389,8 +369,8 @@ describe('manager review of a decline or missed response', () => {
 describe('manager close: the item could not be fixed', () => {
   const inProgress = () => makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: 'sm-1' });
 
-  it('refunds the customer wallet, charges the original technician, costs reputation and settles the part request in one commit', async () => {
-    const { service, claimRepo, cost, partRequests, decisionTx, notifier } = makeService({ claim: inProgress() });
+  it('refunds the customer wallet, charges the original technician, costs reputation in one commit', async () => {
+    const { service, claimRepo, cost, decisionTx, notifier } = makeService({ claim: inProgress() });
 
     await service.close('claim-1', { outcome: 'unfixed', note: 'Đã thử hai lần nhưng không khắc phục được.', refundAmount: 25000 }, SM);
 
@@ -401,7 +381,6 @@ describe('manager close: the item could not be fixed', () => {
     expect(cost.settleUnfixed).toHaveBeenCalledWith(decisionTx, expect.objectContaining({ id: 'claim-1' }), 25000);
     expect(claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1' }, { refundAmount: 25000 });
     expect(cost.penalize).toHaveBeenCalledWith(decisionTx, expect.objectContaining({ id: 'claim-1' }), 'unfixed', 'sm-1', expect.any(String));
-    expect(partRequests.settleWarrantyRequest).toHaveBeenCalledWith(decisionTx, 'claim-1');
     expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.stringContaining('25.000'), 'WARRANTY_DECISION_MADE', 'order-1');
   });
 

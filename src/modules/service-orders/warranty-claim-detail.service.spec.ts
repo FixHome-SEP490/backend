@@ -58,7 +58,6 @@ describe('manager reads one warranty claim in full', () => {
     expect(result.detail.originalJob.lines[1]).toMatchObject({ unitPrice: 700_000, partSource: 'fixhome', warrantyDays: 90 });
     expect(result.detail.coverage).toMatchObject({ warrantyDays: 90, status: 'active' });
     expect(result.detail.visits).toEqual([expect.objectContaining({ id: 'v1', technician: { id: 'tech-1', fullName: 'Thợ A' } })]);
-    expect(result.detail.partRequest).toBeNull();
     expect(result.detail.otherClaims).toEqual([]);
   });
 
@@ -69,15 +68,6 @@ describe('manager reads one warranty claim in full', () => {
     const fresh = await make({ claim: claim({ warrantyCoverageId: null, coveredCoverageIds: null }) }).service.get('claim-1');
     expect(fresh.detail.originalJob.lines.some((l) => l.covered)).toBe(false);
     expect(fresh.detail.coverage).toBeNull();
-  });
-
-  it('shows the warranty part with the faulty-part inspection, and who pays', async () => {
-    const { service } = make({ request: { id: 'pr-1', status: 'requested', chargeTechnician: true, faultyInspectionResult: 'installation', faultyInspectionNote: 'Đấu sai cực', faultyInspectionEvidence: ['a.jpg'], faultyInspectedAt: new Date() } });
-
-    const { detail } = await service.get('claim-1');
-
-    expect(detail.partRequest).toMatchObject({ id: 'pr-1', chargeTechnician: true, faultyInspectionResult: 'installation', faultyInspectionEvidence: ['a.jpg'], faultyReturnedAt: null });
-    expect(detail.partRequest?.items).toMatchObject([{ id: 'i1', name: 'Board X', quantity: 1, unitPrice: 700_000, usageStatus: 'pending' }]);
   });
 
   it('lists the other claims of the same order with the item each is about', async () => {

@@ -4,11 +4,9 @@ import { closeBookingForCancelledOrder, departureWarningDue } from './close-canc
 import { newOrderCode } from './order-code';
 import { eligibilityErrorCode } from '../bookings/technician-eligibility';
 import { ServiceOrderStateMachine } from './service-order-state-machine';
-import { holderPartRequests, releaseOutgoingTechnicianPartRequests } from '../part-requests/part-request-lifecycle';
 import { technicianEligibility } from '../bookings/technician-eligibility';
 import type { Booking } from '../bookings/entities/booking.entity';
-import type { PartRequest } from '../part-requests/entities/part-request.entity';
-import { AccountStatus, BookingStatus, InvitationStatus, PartRequestStatus, Role, VerificationStatus, ServiceOrderStatus } from '../../shared/enums';
+import { AccountStatus, BookingStatus, InvitationStatus, Role, VerificationStatus, ServiceOrderStatus } from '../../shared/enums';
 
 const at = (iso: string) => new Date(iso);
 
@@ -63,26 +61,6 @@ describe('Cancelling an order closes its booking', () => {
     expect(where.bookingId).toBe('booking-1');
     expect(where.status.value).toEqual([InvitationStatus.PENDING, InvitationStatus.STANDBY]);
     expect(values.status).toBe(InvitationStatus.CANCELLED);
-  });
-});
-
-describe('Part requests when the technician changes', () => {
-  it('releases only what the outgoing technician has not picked up', async () => {
-    const update = vi.fn(async () => ({ affected: 1 }));
-    await releaseOutgoingTechnicianPartRequests({ update, find: vi.fn(async () => []) } as unknown as EntityManager, 'order-1', 'tech-old');
-    const [, where, values] = update.mock.calls[0] as unknown as [unknown, { technicianId: string; status: { value: string[] } }, { status: string }];
-    expect(where.technicianId).toBe('tech-old');
-    expect(where.status.value).toEqual([PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING]);
-    expect(values.status).toBe(PartRequestStatus.CANCELLED);
-  });
-
-  it('gates completion on the current technician\'s requests only', async () => {
-    const requests = [
-      { id: 'mine', technicianId: 'tech-new' },
-      { id: 'left-behind', technicianId: 'tech-old' },
-    ] as PartRequest[];
-    const manager = { findOneBy: vi.fn(async () => ({ technicianId: 'tech-new' })) } as unknown as EntityManager;
-    expect((await holderPartRequests(manager, 'order-1', requests)).map((r) => r.id)).toEqual(['mine']);
   });
 });
 

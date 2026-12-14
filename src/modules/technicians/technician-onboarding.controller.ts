@@ -22,6 +22,7 @@ import { RolesGuard } from '../../common/guards';
 import { Roles } from '../../common/decorators';
 import { Role } from '../../shared/enums';
 import { TechnicianOnboardingService } from './technician-onboarding.service';
+import { TechnicianDeclarationDto } from './dto/onboarding.dto';
 import {
   SavePersonalInfoDto,
   SaveSkillsDto,
@@ -106,7 +107,8 @@ export class TechnicianOnboardingController {
   })
   async submit(
     @Req() req: { user: { id: string } },
+    @Body() dto: TechnicianDeclarationDto,
   ): Promise<OnboardingStatusResponseDto> {
-    return this.onboardingService.submitOnboarding(req.user.id);
+    return this.onboardingService.submitOnboarding(req.user.id, dto);
   }
 }

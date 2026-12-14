@@ -58,15 +58,6 @@ function setup(rows: Record<string, unknown[]> = {}) {
 const ORDER_ROW = { id: ORDER, status: 'en_route', booking_id: BOOKING, customer_id: CUSTOMER, technician_ids: [TECH] };
 
 describe('groupChanges', () => {
-  it('routes item usage and custody receipts to a targeted part refresh, including the original custodian', () => {
-    const batch = groupChanges([
-      { t: 'part_requests', op: 'update', id: 'request', so: ORDER },
-      { t: 'part_request_items', op: 'update', id: 'item', so: ORDER },
-      { t: 'part_custodies', op: 'update', id: 'custody', so: ORDER, tech: OLD_TECH },
-    ]);
-    expect([...batch.orders.get(ORDER)!]).toEqual(['part']);
-    expect([...(batch.orderTechnicians.get(ORDER) ?? [])]).toEqual([OLD_TECH]);
-  });
   it('turns rows into one entry per order with the kinds of change, and keeps a position move apart', () => {
     const batch = groupChanges([
       { t: 'order_status_history', op: 'insert', id: 'h1', so: ORDER },
@@ -157,14 +148,6 @@ describe('RealtimeChangeListener', () => {
     expect(emitToUsers.mock.calls[0][2]).toMatchObject({ kinds: ['evidence'] });
     expect(emitConversationTouched).not.toHaveBeenCalled();
     expect(query.mock.calls.some(([sql]) => String(sql).includes('FROM conversations'))).toBe(false);
-  });
-
-  it('tells console staff about a part change with the same payload (SM part counters follow without reload)', async () => {
-    const { listener, emitToUsers, emitToStaff } = setup({ 'FROM service_orders so': [ORDER_ROW] });
-    await listener.publish(groupChanges([{ t: 'part_requests', op: 'update', id: 'p1', so: ORDER }]));
-    expect(emitToStaff).toHaveBeenCalledTimes(1);
-    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.ORDER_UPDATED, emitToUsers.mock.calls[0][2]);
-    expect(emitToStaff.mock.calls[0][1]).toMatchObject({ serviceOrderId: ORDER, kinds: ['part'] });
   });
 
   it('also tells a technician taken off the order', async () => {

@@ -1,7 +1,7 @@
 // src/modules/service-orders/entities/warranty-visit.entity.ts
 import { Column, Entity, Index, JoinColumn, ManyToOne } from 'typeorm';
 import { BaseEntity } from '../../../database/base.entity';
-import { WarrantyInspectionResult, WarrantyVisitStatus } from '../../../shared/enums';
+import { PartSealStatus, WarrantyInspectionResult, WarrantyVisitStatus } from '../../../shared/enums';
 import { WarrantyClaim } from './warranty-claim.entity';
 
 const nullableNumberTransformer = {
@@ -67,6 +67,10 @@ export class WarrantyVisit extends BaseEntity {
   /** How many of each faulty line are faulty (line id → count); null means the whole line. */
   @Column({ name: 'faulty_quantities', type: 'jsonb', nullable: true })
   faultyQuantities: Record<string, number> | null;
+
+  /** Seal and serial seen at the warranty visit for each part installed on the original job. */
+  @Column({ name: 'part_checks', type: 'jsonb', nullable: true })
+  partChecks: Array<{ declarationId: string; sealStatus: PartSealStatus; observedSerial: string | null; serialMatches: boolean | null; photoRef: string }> | null;
 
   @Column({ name: 're_service_notes', type: 'text', nullable: true })
   reServiceNotes: string | null;

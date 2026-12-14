@@ -78,10 +78,6 @@ describe('WarrantyClaimReadService', () => {
         expiresAt: new Date('2026-10-30T00:00:00.000Z'), status: 'expired', eligible: true,
       }],
     });
-    expect(view.partRequest).toEqual({
-      id: 'pr-1', status: 'received', faultyReturnDueAt: new Date('2026-11-12T00:00:00.000Z'), faultyReturnedAt: null,
-      faultyReturnChargedAt: null, faultyInspectionResult: null, chargeTechnician: false, items: [],
-    });
     expect(view.coverage).toMatchObject({ id: 'cov-1', itemDescription: 'Vòi sen' });
     expect(view.visit?.id).toBe('visit-new');
     expect(view.technician).toEqual({ id: 'tech-1', fullName: 'Kỹ thuật viên A' });

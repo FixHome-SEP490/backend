@@ -63,6 +63,10 @@ export class TechnicianVerification extends BaseEntity {
   @Column({ name: 'verified_full_name', type: 'varchar', length: 255, nullable: true })
   verifiedFullName: string | null;
 
+  /** Identity submitted for manual KYC review; frozen with the documents, not trusted QR/OCR input. */
+  @Column({ name: 'date_of_birth', type: 'date', nullable: true })
+  dateOfBirth?: string | null;
+
   /** Rekognition similarity (0-100) between the CCCD photo and the selfie at submit; null = not compared. */
   @Column({
     name: 'face_match_score',

@@ -1,50 +1,24 @@
 import type { DataSource, EntityManager } from 'typeorm';
 import { CATALOG_V2_APPROVED_FIXED_TIERS } from './catalog-v2-approved-price-tiers';
 import { CATALOG_V2_SERVICES } from './catalog-v2-review';
-import * as partsData from '../seeds/data/parts-catalog-791.json';
 
 /**
  * Catalog V3 (PO 19–20/10/2026): chỉ BỔ SUNG vào catalog V2 đang chạy.
  * - Thêm dịch vụ V3 còn thiếu vào danh mục V2 đã có; dịch vụ M1/M2 bật, LATER/GATE tắt.
  * - Thêm biến thể giá đã duyệt còn thiếu cho dịch vụ đang có trong DB; bật theo dịch vụ.
- * - Thêm linh kiện V3 còn thiếu và cập nhật giá 11 linh kiện đã rà theo thị trường.
  * - Không xoá, không tắt, không đổi giá biến thể đã có. Biến thể lệch giá/phạm vi thì dừng.
  * Chạy lại an toàn: lần hai không đổi gì.
  */
 export const CATALOG_V3_SERVICE_CODES = ['WM-06', 'FR-02', 'WH-03', 'KT-06', 'KT-07', 'KT-08', 'KT-09', 'KT-10'] as const;
-export const CATALOG_V3_PART_PRICE_FIX_SKUS = [
-  'HA001', 'HA007', 'HA012', 'HA015', 'HA036', 'HA037', 'HA038', 'HA043', 'HA049', 'HA056', 'HA060',
-] as const;
-const V3_PART_PREFIXES = ['DWS', 'DRY', 'LCK'];
-const V3_PART_EXTRA_SKUS = ['HA066', 'HA067'];
-
-interface PartItem { sku: string; name: string; description: string; sellingPrice: number; warrantyDays: number; warrantyPolicy: string }
-
 export interface CatalogV3ApplyResult {
   servicesInserted: string[];
   variantsInserted: string[];
-  partsInserted: string[];
-  partPricesUpdated: string[];
 }
 
 type QueryFn = Pick<EntityManager, 'query'>;
 
-function partItems(): PartItem[] {
-  const raw = partsData as unknown as PartItem[] | { default: PartItem[] };
-  return Array.isArray(raw) ? raw : raw.default;
-}
-
-export function catalogV3PartItems(): { newParts: PartItem[]; priceFixes: PartItem[] } {
-  const all = partItems();
-  const isNew = (sku: string) => V3_PART_PREFIXES.some(p => sku.startsWith(p)) || V3_PART_EXTRA_SKUS.includes(sku);
-  return {
-    newParts: all.filter(p => isNew(p.sku)),
-    priceFixes: all.filter(p => (CATALOG_V3_PART_PRICE_FIX_SKUS as readonly string[]).includes(p.sku)),
-  };
-}
-
 export async function applyCatalogV3(db: QueryFn): Promise<CatalogV3ApplyResult> {
-  const result: CatalogV3ApplyResult = { servicesInserted: [], variantsInserted: [], partsInserted: [], partPricesUpdated: [] };
+  const result: CatalogV3ApplyResult = { servicesInserted: [], variantsInserted: [] };
 
   for (const code of CATALOG_V3_SERVICE_CODES) {
     const draft = CATALOG_V2_SERVICES.find(s => s.code === code);
@@ -97,29 +71,6 @@ export async function applyCatalogV3(db: QueryFn): Promise<CatalogV3ApplyResult>
     result.variantsInserted.push(tier.variantCode);
   }
 
-  const { newParts, priceFixes } = catalogV3PartItems();
-  for (const part of newParts) {
-    const inserted = await db.query(`
-      INSERT INTO "fixhome_parts" ("sku", "name", "description", "selling_price", "warranty_days", "warranty_policy", "is_active")
-      SELECT $1::varchar, $2::varchar, $3::text, $4::numeric, $5::int, $6::text, true
-      WHERE NOT EXISTS (SELECT 1 FROM "fixhome_parts" WHERE "sku" = $1::varchar)
-      RETURNING "id"
-    `, [part.sku, part.name, part.description, part.sellingPrice, part.warrantyDays, part.warrantyPolicy]) as { id: string }[];
-    if (inserted.length) result.partsInserted.push(part.sku);
-  }
-  for (const part of priceFixes) {
-    // Đọc trước rồi mới ghi: UPDATE của TypeORM trả [rows, count] nên không đếm được bằng độ dài mảng.
-    const current = await db.query(
-      'SELECT "selling_price", "description" FROM "fixhome_parts" WHERE "sku" = $1', [part.sku],
-    ) as { selling_price: string | number; description: string | null }[];
-    if (!current.length) continue;
-    if (Number(current[0].selling_price) === part.sellingPrice && current[0].description === part.description) continue;
-    await db.query(`
-      UPDATE "fixhome_parts" SET "selling_price" = $2::numeric, "description" = $3::text, "updated_at" = now()
-      WHERE "sku" = $1
-    `, [part.sku, part.sellingPrice, part.description]);
-    result.partPricesUpdated.push(part.sku);
-  }
   return result;
 }
 

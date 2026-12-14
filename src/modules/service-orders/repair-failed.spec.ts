@@ -2,8 +2,7 @@ import 'reflect-metadata';
 import { describe, expect, it, vi } from 'vitest';
 import { FindOperator } from 'typeorm';
 import { ServiceOrdersService } from './service-orders.service';
-import { AccountStatus, AdditionalCostStatus, BookingStatus, EvidenceType, PartRequestStatus, PartRequestType, PartSource, PartUsageStatus, QuotationStatus, Role, ServiceOrderStatus } from '../../shared/enums';
-import { applyCustodyCommand, createPartCustodySnapshot } from '../part-requests/part-custody.rules';
+import { AccountStatus, AdditionalCostStatus, BookingStatus, EvidenceType, QuotationStatus, Role, ServiceOrderStatus } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
@@ -17,14 +16,8 @@ function fixture() {
     Booking: [{ id: 'booking', customerId: 'customer', visitGroupId: 'group', status: BookingStatus.MATCHED }],
     ServiceOrder: [{ id: 'order', bookingId: 'booking', code: 'FH-TEST', status: ServiceOrderStatus.UNDER_REPAIR }],
     TechnicianAssignment: [{ id: 'assignment', serviceOrderId: 'order', technicianId: 'tech', isActive: true }],
-    PartRequest: [
-      ...['tech', 'previous-tech'].map((technicianId, i) => ({ id: `received-${i}`, serviceOrderId: 'order', technicianId, status: PartRequestStatus.RECEIVED, items: [{ id: `item-${i}`, quantity: 1, usageStatus: PartUsageStatus.PENDING }] })),
-      ...[PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING].map(status => ({ id: status, serviceOrderId: 'order', technicianId: 'tech', status })),
-      { id: 'previous-outgoing', serviceOrderId: 'order', technicianId: 'previous-tech', status: PartRequestStatus.READY },
-    ],
     VisitGroupItem: [{ id: 'item', bookingId: 'booking', groupId: 'group', sequence: 1, outcome: 'pending' }],
     Quotation: [{ serviceOrderId: 'order', technicianId: 'tech', status: QuotationStatus.APPROVED }],
-    PartCustody: [{ serviceOrderId: 'order', trackingOnly: true, state: { outstandingQty: 2, managerAcceptedQty: 0 } }],
     User: [{ id: 'admin', role: Role.ADMIN, status: AccountStatus.ACTIVE, isActive: true }, { id: 'manager', role: Role.SERVICE_MANAGER, status: AccountStatus.ACTIVE, isActive: true }],
   };
   const matches = (row: any, where: any): boolean => Object.entries(where ?? {}).every(([key, value]) => {
@@ -65,47 +58,9 @@ function fixture() {
   };
   const service = Object.create(ServiceOrdersService.prototype) as ServiceOrdersService;
   Object.assign(service, { dataSource: { manager, transaction }, auditLogService: new AuditLogService({} as never) });
-  const dto = { reason: 'beyond_repair' as const, parts: [{ partRequestId: 'received-0', outcome: 'returned' as const }] };
+  const dto = { reason: 'beyond_repair' as const };
   return { service, rows, manager, dto, actor: { id: 'tech', role: Role.TECHNICIAN } };
 }
-
-describe('repair failure custody regression', () => {
-  it('still requires a separate physical declaration and manager acceptance after failure', async () => {
-    const { service, rows, dto, actor } = fixture();
-    rows.PartCustody[0].state = createPartCustodySnapshot({ serviceOrderId: 'order', partRequestId: 'received-0', partRequestItemId: 'item-0', requestType: PartRequestType.PRE_REPAIR, additionalCostId: null, partCatalogId: 'catalog', source: PartSource.FIXHOME, originalCustodianTechnicianId: actor.id, issuedQty: 2, usedQty: 0, serviceOrderStatus: ServiceOrderStatus.UNDER_REPAIR, invoiceFrozen: false });
-    await service.reportRepairFailed('order', dto, actor);
-    const snapshot = { ...rows.PartCustody[0].state, serviceOrderStatus: rows.ServiceOrder[0].status };
-    expect(snapshot).toMatchObject({ outstandingQty: 2, managerAcceptedQty: 0, receipts: [], declarations: [] });
-    const command = { partRequestId: 'received-0', partRequestItemId: 'item-0', quantity: 2 };
-    const declared = applyCustodyCommand(snapshot, { ...command, kind: 'declare_return', expectedVersion: 0, idempotencyKey: 'return-failed-01' }, actor, new Date().toISOString());
-    expect(declared.next).toMatchObject({ outstandingQty: 2, managerAcceptedQty: 0 });
-    const accepted = applyCustodyCommand(declared.next, { ...command, kind: 'accept_return', expectedVersion: 1, idempotencyKey: 'accept-failed-01' }, { id: 'manager', role: Role.SERVICE_MANAGER }, new Date().toISOString());
-    expect(accepted.next).toMatchObject({ outstandingQty: 0, managerAcceptedQty: 2 });
-  });
-
-  it('preserves every RECEIVED request and outstanding warehouse acceptance through the actual cancellation transition', async () => {
-    const { service, rows, dto, actor } = fixture();
-    await service.reportRepairFailed('order', dto, actor);
-    expect(rows.ServiceOrder[0].status).toBe(ServiceOrderStatus.CANCELLED);
-    expect(rows.PartRequest.slice(0, 2).map(row => row.status)).toEqual([PartRequestStatus.RECEIVED, PartRequestStatus.RECEIVED]);
-    expect(rows.PartCustody[0].state).toEqual({ outstandingQty: 2, managerAcceptedQty: 0 });
-    expect(rows.PartRequest.slice(0, 2).map(row => row.items[0].usageStatus)).toEqual([PartUsageStatus.PENDING, PartUsageStatus.PENDING]);
-    expect(rows.PartRequest.slice(2).map(row => row.status)).toEqual(Array(4).fill(PartRequestStatus.CANCELLED));
-  });
-
-  it('keeps ordinary cancellation stock behavior', async () => {
-    const { service, manager, rows, actor } = fixture();
-    await (service as any).commitTransition(manager, rows.ServiceOrder[0], ServiceOrderStatus.CANCELLED, actor, 'Ordinary cancellation');
-    expect(rows.PartRequest.every(row => row.status === PartRequestStatus.CANCELLED)).toBe(true);
-  });
-
-  it('does not acquire a booking or order lock for a technician without assignment or an owned replay incident', async () => {
-    const { service, manager, actor, dto } = fixture();
-    await expect(service.reportRepairFailed('order', dto, { ...actor, id: 'outsider' })).rejects.toThrow();
-    expect(manager.findOneOrFail).not.toHaveBeenCalled();
-    expect(manager.findOne.mock.calls.some(([, options]) => options?.lock)).toBe(false);
-  });
-});
 
 describe('repair failure incident', () => {
   it('dispatches the persisted incident after commit without undoing a failed voucher delivery', async () => {
@@ -171,27 +126,6 @@ describe('repair failure incident', () => {
     rows.TechnicianAssignment.push({ id: 'sibling-assignment', serviceOrderId: 'sibling-order', technicianId: 'tech', isActive: true });
     await service.reportRepairFailed('order', dto, actor);
     expect(rows.TechnicianAssignment.map(row => row.isActive)).toEqual([false, true]);
-  });
-
-  it('requires a previously recorded full USED outcome before an installed declaration closes the order', async () => {
-    const { service, rows, dto, actor } = fixture();
-    const installed = { ...dto, parts: [{ partRequestId: 'received-0', outcome: 'installed' as const }] };
-    await expect(service.reportRepairFailed('order', installed, actor)).rejects.toThrow();
-    expect(rows.ServiceOrder[0].status).toBe(ServiceOrderStatus.UNDER_REPAIR);
-    rows.PartRequest[0].items[0].usageStatus = PartUsageStatus.USED;
-    rows.PartCustody[0].partRequestItemId = 'item-0';
-    rows.PartCustody[0].state = { issuedQty: 1, usedQty: 0, outstandingQty: 1 };
-    await expect(service.reportRepairFailed('order', installed, actor)).rejects.toThrow();
-    rows.PartCustody[0].state.usedQty = 1;
-    await service.reportRepairFailed('order', installed, actor);
-    expect(rows.ServiceOrder[0].status).toBe(ServiceOrderStatus.CANCELLED);
-  });
-
-  it('rejects a return declaration for a line already recorded as USED', async () => {
-    const { service, rows, dto, actor } = fixture();
-    rows.PartRequest[0].items[0].usageStatus = PartUsageStatus.USED;
-    await expect(service.reportRepairFailed('order', dto, actor)).rejects.toThrow();
-    expect(rows.ServiceOrder[0].status).toBe(ServiceOrderStatus.UNDER_REPAIR);
   });
 
   it('cancels only pending additions and persists one customer/Admin/SM notice with a stable incident source', async () => {
@@ -272,7 +206,6 @@ describe('repair failure incident', () => {
     });
     await expect(service.reportRepairFailed('order', dto, actor)).rejects.toThrow('persistence failed');
     expect(rows.ServiceOrder[0].status).toBe(ServiceOrderStatus.UNDER_REPAIR);
-    expect(rows.PartRequest[0].status).toBe(PartRequestStatus.RECEIVED);
     expect(rows.SupportCase ?? []).toHaveLength(0);
     expect(rows.Notification ?? []).toHaveLength(0);
   });

@@ -24,11 +24,9 @@ export class EnvironmentVariables {
   @IsIn(['true', 'false'])
   CASH_FIRST_ENABLED: string = 'false';
 
+  // Online technician profile review stays dark until both clients are certified.
   @IsIn(['true', 'false'])
-  P1_CUSTODY_ENABLED: string = 'false';
-
-  @IsIn(['true', 'false'])
-  PART_RETURNS_TRACKING_ENABLED: string = 'false';
+  TECHNICIAN_ONLINE_REVIEW_ENABLED: string = 'false';
 
   // Face match (Amazon Rekognition CompareFaces). Off by default: no AWS call, KYC stays manual review.
   @IsIn(['true', 'false'])

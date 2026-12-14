@@ -3,7 +3,6 @@ import { validate } from 'class-validator';
 import { describe, expect, it } from 'vitest';
 import { QueryAuditLogDto } from '../../modules/audit-log/dto/query-audit-log.dto';
 import { CreateNotificationDto } from '../../modules/notifications/dto/create-notification.dto';
-import { QueryPartRequestsDto } from '../../modules/part-requests/dto';
 import { StrikeListQueryDto } from '../../modules/service-orders/dto/order-list-query.dto';
 import { AssignWarrantyClaimDto, QueryWarrantyClaimsDto } from '../../modules/service-orders/dto/warranty-claim.dto';
 import { QuerySupportCasesDto } from '../../modules/support-cases/dto/query-support-cases.dto';
@@ -42,7 +41,6 @@ describe('user id filters accept the seeded account ids', () => {
   const cases: Array<[string, new () => object, string, object]> = [
     ['audit log actor', QueryAuditLogDto, 'actorUserId', {}],
     ['strike list user', StrikeListQueryDto, 'userId', {}],
-    ['part request technician', QueryPartRequestsDto, 'technicianId', {}],
     ['warranty claim list technician', QueryWarrantyClaimsDto, 'technicianId', {}],
     ['warranty claim assignment', AssignWarrantyClaimDto, 'technicianId', {}],
     ['support case manager', QuerySupportCasesDto, 'assignedManagerId', {}],

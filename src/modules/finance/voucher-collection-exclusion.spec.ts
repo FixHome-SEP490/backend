@@ -11,11 +11,6 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { loadVisitCharge } from './visit-charge';
 
-vi.mock('../part-requests/part-custody.policy', async importOriginal => ({
-  ...(await importOriginal<typeof import('../part-requests/part-custody.policy')>()),
-  lockCustodyTechnician: vi.fn(),
-}));
-
 describe('legacy collection versus a reserved voucher', () => {
   it.each(['SOLO', 'VISIT_GROUP'])('%s rechecks reservation after a concurrent funded cash declaration', async scope => {
     const save = vi.fn(async (value: unknown) => value);

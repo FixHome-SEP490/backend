@@ -5,22 +5,15 @@ import { Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
-  CostItemType,
-  PartRequestStatus,
-  PartUsageStatus,
   WarrantyClaimStatus,
   WarrantyCustomerPrompt,
   WarrantyInspectionResult,
-  WarrantyStatus,
   WarrantyVisitStatus,
 } from '../../shared/enums';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
-import { Invoice } from './entities/invoice.entity';
-import { InvoiceItem } from './entities/invoice-item.entity';
 import { resolveCoveredLines } from './warranty-covered-lines';
-import { ServiceOrder } from './entities/service-order.entity';
-import { WarrantyCoverage } from './entities/warranty-coverage.entity';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
+import { serialMatches, type PartCheck } from './part-records';
+import { PartDeclarationStatus } from '../../shared/enums';
 import {
   AcceptWarrantyClaimDto,
   CheckInWarrantyVisitDto,
@@ -33,7 +26,6 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
-import { hasPartReturnRestriction, lockCustodyTechnician, p1CustodyEnabled, partReturnsTrackingEnabled } from '../part-requests/part-custody.policy';
 import type { OrderActor } from './order-access';
 
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
@@ -83,12 +75,6 @@ export class WarrantyClaimsTechnicianService {
       if (!site) throw conflict('Địa chỉ sửa chữa chưa có tọa độ xác thực.');
     }
     await this.claimRepo.manager.transaction(async (manager) => {
-      if (partReturnsTrackingEnabled() || p1CustodyEnabled()) {
-        await lockCustodyTechnician(manager, technician.id);
-        if (await hasPartReturnRestriction(manager, technician.id)) {
-          throw conflict('Bạn đang có vi phạm hoặc linh kiện FixHome quá hạn chưa hoàn trả. Vui lòng hoàn tất với quản lý trước khi nhận yêu cầu bảo hành mới.');
-        }
-      }
       const updated = await manager
         .getRepository(WarrantyClaim)
         .update(
@@ -178,15 +164,12 @@ export class WarrantyClaimsTechnicianService {
       if (notCovered && !dto.evidenceRefs?.length) {
         throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
       }
-      if (dto.result === WarrantyInspectionResult.COVERED_PART && !dto.evidenceRefs?.length) {
-        throw invalid('Cần ít nhất một ảnh hoặc video của linh kiện hỏng khi kết luận lỗi linh kiện.');
-      }
     }
     // The customer only asked for a warranty; the technician now says which lines are faulty (and so what the claim is worth).
     const lines = await resolveCoveredLines(this.claimRepo.manager, claim, dto);
-    const faulty = dto.result === WarrantyInspectionResult.COVERED_PART ? await this.faultyPartLines(claim.serviceOrderId, lines.faultyInvoiceItemIds ?? [], dto.faultyQuantities) : null;
+    const partChecks = await this.partChecksOf(claim.serviceOrderId, dto);
 
-    // A workmanship fault with no part costs FixHome nothing and runs against the technician's own interest:
+    // A workmanship fault costs FixHome nothing and runs against the technician's own interest:
     // the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
     // (resolveCoveredLines already refused lines that are voided or were out of warranty when the claim was filed.)
     const auto = dto.result === WarrantyInspectionResult.COVERED_WORKMANSHIP && !claim.submittedAfterExpiry;
@@ -221,8 +204,7 @@ export class WarrantyClaimsTechnicianService {
           notCoveredReasonCode: notCovered ? (dto.notCoveredReasonCode ?? null) : null,
           findings: dto.findings,
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
-          faultyInvoiceItemIds: faulty?.ids ?? null,
-          faultyQuantities: faulty?.quantities ?? null,
+          partChecks,
         },
       );
     });
@@ -251,39 +233,10 @@ export class WarrantyClaimsTechnicianService {
     return this.viewOf(claim.id);
   }
 
-  /** The faulty lines must be part lines of the original job's own invoice, so a technician cannot name a stranger's part. */
-  private async faultyPartLines(serviceOrderId: string, ids: string[], quantities?: Record<string, number>): Promise<{ ids: string[]; quantities: Record<string, number> | null }> {
-    const unique = [...new Set(ids)];
-    if (!unique.length) throw invalid('Chọn ít nhất một linh kiện bị hỏng.');
-    const manager = this.claimRepo.manager;
-    const invoice = await manager.findOneBy(Invoice, { serviceOrderId });
-    const lines = invoice ? await manager.find(InvoiceItem, { where: { invoiceId: invoice.id, type: CostItemType.PARTS_EQUIPMENT } }) : [];
-    const bought = new Map(lines.map((line) => [line.id, line.quantity]));
-    if (unique.some((id) => !bought.has(id))) throw invalid('Linh kiện được chọn không thuộc đơn sửa chữa gốc.');
-    if (!quantities) return { ids: unique, quantities: null };
-    const counted: Record<string, number> = {};
-    for (const id of unique) {
-      const n = quantities[id] ?? bought.get(id)!;
-      if (!Number.isInteger(n) || n < 1 || n > bought.get(id)!) throw invalid('Số lượng linh kiện hỏng không hợp lệ.');
-      counted[id] = n;
-    }
-    if (Object.keys(quantities).some((id) => !unique.includes(id))) throw invalid('Số lượng linh kiện hỏng không hợp lệ.');
-    return { ids: unique, quantities: counted };
-  }
-
   async complete(claimId: string, dto: CompleteWarrantyReServiceDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.IN_PROGRESS);
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
     await this.proof.assertReadyForCompletion(visit);
-
-    // The replacement part has to be received and declared fitted (or returned) first; the faulty part can be handed in afterwards.
-    const request = await this.claimRepo.manager.findOneBy(PartRequest, { warrantyClaimId: claim.id });
-    if (request && request.status !== PartRequestStatus.CANCELLED) {
-      const items = await this.claimRepo.manager.find(PartRequestItem, { where: { partRequestId: request.id } });
-      if (![PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED].includes(request.status) || items.some((i) => i.usageStatus === PartUsageStatus.PENDING)) {
-        throw conflict('Cần nhận linh kiện thay thế và khai đã lắp hoặc trả lại trước khi báo hoàn tất.');
-      }
-    }
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager.getRepository(WarrantyClaim).update(
@@ -338,6 +291,24 @@ export class WarrantyClaimsTechnicianService {
     const visit = visits.find((v) => statuses.includes(v.status));
     if (!visit) throw conflict('Lượt kiểm tra chưa ở bước phù hợp. Hãy xác nhận đã đến nơi trước.');
     return visit;
+  }
+
+  /** Every part installed on the original job must be checked: seal and serial are what tells a fault in the work from someone else's hands. */
+  private async partChecksOf(orderId: string, dto: ProposeWarrantyInspectionDto): Promise<PartCheck[] | null> {
+    const installed = await this.claimRepo.manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, status: PartDeclarationStatus.INSTALLED } });
+    const given = dto.partChecks ?? [];
+    const ids = new Set(installed.map((d) => d.id));
+    if (!installed.length) {
+      if (given.length) throw invalid('Đơn này không có linh kiện đã lắp để kiểm tra.');
+      return null;
+    }
+    if (given.length !== ids.size || new Set(given.map((c) => c.declarationId)).size !== ids.size || given.some((c) => !ids.has(c.declarationId))) {
+      throw invalid('Cần kiểm tra tem và serial của tất cả linh kiện đã lắp trong đơn gốc.');
+    }
+    return given.map((c) => {
+      const decl = installed.find((d) => d.id === c.declarationId)!;
+      return { declarationId: c.declarationId, sealStatus: c.sealStatus, observedSerial: c.observedSerial?.trim() || null, serialMatches: serialMatches(decl, c.observedSerial), photoRef: c.photoRef };
+    });
   }
 
   private async viewOf(claimId: string): Promise<StaffWarrantyClaimDto> {

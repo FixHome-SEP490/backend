@@ -3,6 +3,7 @@ export { TechnicianAssignment } from './technician-assignment.entity';
 export { OrderStatusHistory } from './order-status-history.entity';
 export { ArrivalCheckIn } from './arrival-check-in.entity';
 export { RepairEvidence } from './repair-evidence.entity';
+export { OrderPartDeclaration } from './order-part-declaration.entity';
 export { AdditionalCostRequest } from './additional-cost-request.entity';
 export { AdditionalCostItem } from './additional-cost-item.entity';
 export { Cancellation } from './cancellation.entity';

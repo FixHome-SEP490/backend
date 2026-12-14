@@ -3,8 +3,6 @@ import { PaymentStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashPaymentIntent } from '../finance/entities/cash-payment-intent.entity';
 import { Payment } from '../finance/entities/payment.entity';
-import { PartCustody } from '../part-requests/entities/part-custody.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { VoucherClaim, VoucherReservation } from '../vouchers/entities/voucher.entity';
@@ -37,7 +35,6 @@ export async function loadOnsiteStopFinance(manager: EntityManager, order: Servi
     voucherReservations: [] as { id: string; state: string }[],
     voucherClaims: [] as { id: string }[], voucherLinks: [] as { id: string }[],
     voucherFunding: [] as { id: string; kind: string }[],
-    partRequests: [] as { id: string }[], partCustodies: [] as { id: string }[],
   };
   // Allowlist IDs/states only: never provider refs, customer/technician IDs, notes or tokens.
   const ids = (rows: { id: string }[]) => rows.map(row => ({ id: row.id }));
@@ -66,9 +63,6 @@ export async function loadOnsiteStopFinance(manager: EntityManager, order: Servi
         ];
         return fundingWhere.length ? manager.find(VoucherFundingEntry, { where: fundingWhere, order: { id: 'ASC' } }) : [];
       }),
-      // Any parts source remains an internal obligation; do not infer physical receipt/return.
-      partRequests: manager.find(PartRequest, { where: { serviceOrderId: order.id }, order: { id: 'ASC' } }),
-      partCustodies: manager.find(PartCustody, { where: { serviceOrderId: order.id }, order: { id: 'ASC' } }),
     };
   })();
   // A read that fails after an earlier one already failed is never awaited below; keep it from becoming unhandled.
@@ -83,8 +77,6 @@ export async function loadOnsiteStopFinance(manager: EntityManager, order: Servi
     evidence.voucherClaims = ids(await reads.claims);
     evidence.voucherLinks = ids(await reads.links);
     evidence.voucherFunding = (await reads.funding).map(row => ({ id: row.id, kind: row.kind }));
-    evidence.partRequests = ids(await reads.partRequests);
-    evidence.partCustodies = ids(await reads.partCustodies);
   } catch {
     // Missing legacy schema or failed reads never become absence of money/parts.
     reasonCodes.push('EVIDENCE_UNAVAILABLE');

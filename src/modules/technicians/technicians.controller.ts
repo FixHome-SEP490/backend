@@ -34,9 +34,11 @@ import { Type } from 'class-transformer';
 export class UpdateTechnicianProfileDto {
   @IsOptional() @IsString() @MaxLength(2000) bio?: string;
   @IsOptional() @IsBoolean() isAvailable?: boolean;
-  @IsOptional() @IsInt() @Min(0) @Max(80) yearsExperience?: number;
+  @IsOptional() @IsInt() @Min(0) yearsExperience?: number;
   @IsOptional() @IsNumber() @Min(1) @Max(40) serviceRadiusKm?: number;
   @IsOptional() @IsBoolean() autoAcceptInvitations?: boolean;
+  @IsOptional() @IsBoolean() declarationAccepted?: boolean;
+  @IsOptional() @IsString() @MaxLength(32) declarationVersion?: string;
 }
 /** Earnings of a period (PO 12/10/2026): Vietnam calendar dates, inclusive; paging only cuts the list. */
 export class EarningsQueryDto {
@@ -76,7 +78,7 @@ export class TechniciansController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get current technician profile' })
   async getMyProfile(@Req() req: { user: { id: string } }) {
-    const profile = await this.techniciansService.getMyProfile(req.user.id);
+    const profile = await this.techniciansService.getMyProfileView(req.user.id);
     return { data: profile };
   }
 

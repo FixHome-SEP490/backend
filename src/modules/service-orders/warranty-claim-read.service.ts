@@ -3,8 +3,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { CostItemType, WarrantyStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
-import { PartRequestItem } from '../part-requests/entities/part-request-item.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
 import { Invoice } from './entities/invoice.entity';
@@ -16,6 +14,8 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { toClaimView, toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { PartRecordsService } from './part-records.service';
+import { partSuggestion } from './part-records';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -28,6 +28,7 @@ export class WarrantyClaimReadService {
     @InjectRepository(WarrantyVisit) private readonly visitRepo: Repository<WarrantyVisit>,
     @InjectRepository(InvoiceItem) private readonly invoiceItemRepo: Repository<InvoiceItem>,
     @Optional() private readonly proof?: WarrantyVisitProofService,
+    @Optional() private readonly partRecords?: PartRecordsService,
   ) {}
 
   /** `hideFaceSimilarity`: the technician sees whether the face was accepted, not the match score. */
@@ -65,9 +66,6 @@ export class WarrantyClaimReadService {
       ? await this.invoiceItemRepo.find({ where: { invoiceId: In(invoices.map((i) => i.id)), type: CostItemType.PARTS_EQUIPMENT } })
       : [];
     const orderOfInvoice = new Map(invoices.map((i) => [i.id, i.serviceOrderId]));
-    const requests = await manager.find(PartRequest, { where: { warrantyClaimId: In(claims.map((c) => c.id)) } });
-    const requestByClaim = new Map(requests.map((r) => [r.warrantyClaimId as string, r]));
-    const requestItems = requests.length ? await manager.find(PartRequestItem, { where: { partRequestId: In(requests.map((r) => r.id)) } }) : [];
 
     const orderById = new Map(orders.map((o) => [o.id, o]));
     const bookingById = new Map(bookings.map((b) => [b.id, b]));
@@ -81,6 +79,8 @@ export class WarrantyClaimReadService {
     const proofByVisit = this.proof && visitMap.size
       ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
       : new Map();
+
+    const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(unique(claims.map((c) => c.serviceOrderId))) : new Map();
 
     const views = claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
@@ -129,23 +129,15 @@ export class WarrantyClaimReadService {
         coverage: coverage ? describe(coverage) : null,
         coveredCoverages: (claim.coveredCoverageIds ?? []).map((id) => coverageById.get(id)).filter((c): c is WarrantyCoverage => !!c).map(describe),
         visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
+        originalPartRecords: partsByOrder.get(claim.serviceOrderId) ?? [],
+        partChecks: visit?.partChecks ?? null,
+        partSuggestion: partSuggestion(visit?.partChecks),
         declineReview: claim.declineReview ?? null,
         declineReasonCode: claim.declineReasonCode ?? null,
         outcomeCode: claim.outcomeCode ?? null,
         refundAmount: claim.refundAmount ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,
         autoApproved: claim.finalResult === 'covered_workmanship' && !!claim.reviewedAt && !claim.reviewedByManagerId,
-        partRequest: requestByClaim.has(claim.id)
-          ? (() => {
-              const r = requestByClaim.get(claim.id) as PartRequest;
-              return {
-                id: r.id, status: r.status, faultyReturnDueAt: r.faultyReturnDueAt ?? null, faultyReturnedAt: r.faultyReturnedAt ?? null,
-                faultyReturnChargedAt: r.faultyReturnChargedAt ?? null, faultyInspectionResult: r.faultyInspectionResult ?? null,
-                chargeTechnician: r.chargeTechnician,
-                items: requestItems.filter((i) => i.partRequestId === r.id).map((i) => ({ id: i.id, name: i.partNameSnapshot, quantity: i.quantity, usageStatus: i.usageStatus, faultyStatus: i.faultyStatus ?? null, faultyReceivedQty: i.faultyReceivedQty ?? 0 })),
-              };
-            })()
-          : null,
       };
     });
     return options.hideFaceSimilarity

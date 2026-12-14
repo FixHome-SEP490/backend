@@ -126,7 +126,7 @@ describe.skipIf(process.env.WARRANTY_CLAIMS_ISOLATED_PG !== '1')('warranty claim
       await db.initialize();
       writers.push(db);
     }
-    services = writers.map(db => new WarrantyClaimsService(db, db.getRepository(WarrantyClaim), {} as never, notifier));
+    services = writers.map(db => new WarrantyClaimsService(db, db.getRepository(WarrantyClaim), notifier));
   }, 60000);
 
   afterEach(() => { committedBeforeNotice.length = 0; });

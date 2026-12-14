@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TechnicianAssignmentService } from './technician-assignment.service';
-import { BookingStatus, InvitationStatus, PartRequestStatus, Role, ServiceOrderStatus } from '../../shared/enums';
+import { BookingStatus, InvitationStatus, Role, ServiceOrderStatus } from '../../shared/enums';
 
 vi.mock('../bookings/technician-eligibility', () => ({
   technicianEligibility: vi.fn(async () => ({ eligible: true })),
@@ -63,15 +63,6 @@ describe('Staff replacing the technician of an order', () => {
     await s.service.overrideAssign('tech-new', 'order-1', staff, 'Thợ cũ báo ốm');
 
     expect(s.manager.update).toHaveBeenCalledWith(expect.objectContaining({ name: 'ServiceOrder' }), 'order-1', { laborWarrantyDays: 45 });
-  });
-
-  it('retires the previous technician and releases their unpicked parts', async () => {
-    await s.service.overrideAssign('tech-new', 'order-1', staff, 'Thợ cũ báo ốm');
-
-    expect(s.previous.isActive).toBe(false);
-    const partsRelease = (s.manager.update.mock.calls as unknown as unknown[][]).find((call) => (call[0] as { name: string }).name === 'PartRequest') as unknown as [unknown, { technicianId: string }, { status: string }];
-    expect(partsRelease[1].technicianId).toBe('tech-old');
-    expect(partsRelease[2].status).toBe(PartRequestStatus.CANCELLED);
   });
 
   it('refuses to assign the technician who already holds the order', async () => {

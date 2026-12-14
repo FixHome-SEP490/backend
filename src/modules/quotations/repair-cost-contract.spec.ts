@@ -9,7 +9,6 @@ import { ArrivalCheckIn } from '../service-orders/entities/arrival-check-in.enti
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { AdditionalCostItem } from '../service-orders/entities/additional-cost-item.entity';
-import { FixHomePart } from '../parts-catalog/entities/fixhome-part.entity';
 import { CostItemType, PartSource, Role, ServiceOrderStatus, ServicePricingMode } from '../../shared/enums';
 
 const tech = { id: 'tech', role: Role.TECHNICIAN };
@@ -17,7 +16,7 @@ const customer = { id: 'customer', role: Role.CUSTOMER };
 const labor = (unitPrice = 449000) => ({ type: CostItemType.LABOR, description: 'Tiền công', quantity: 1, unitPrice });
 const part = () => ({ type: CostItemType.PARTS_EQUIPMENT, description: 'Linh kiện', quantity: 2, unitPrice: 1, partSource: PartSource.FIXHOME, partCatalogId: 'sku' });
 const technicianPart = () => ({ type: CostItemType.PARTS_EQUIPMENT, description: 'Linh kiện kỹ thuật viên', quantity: 1, unitPrice: 50000, partSource: PartSource.TECHNICIAN });
-const supplement = () => ({ reason: 'Thay linh kiện sau khảo sát', items: [labor(10000), part()] });
+const supplement = () => ({ reason: 'Thay linh kiện sau khảo sát', items: [labor(10000)] });
 
 // Persistence is in memory; the real service performs validation, access and lifecycle decisions.
 function setup() {
@@ -36,7 +35,6 @@ function setup() {
     if (entity === TechnicianAssignment) return where.technicianId === tech.id ? { technicianId: tech.id, isActive: true } : null;
     if (entity === ArrivalCheckIn) return { result: 'valid' };
     if (entity === Invoice) return invoice;
-    if (entity === FixHomePart) return { id: 'sku', name: 'Catalog part', sellingPrice: '200000', warrantyDays: 90 };
     return (entity === Quotation ? quotes : entity === AdditionalCostRequest ? costs : []).find(row => matching(row, where)) ?? null;
   };
   const manager: any = {
@@ -58,12 +56,11 @@ function setup() {
       for (const row of rows) if (typeof criteria === 'string' ? row.id === criteria : matching(row, criteria)) Object.assign(row, changes);
     }),
   };
-  const parts: any = { assertQuotationPartQuantities: vi.fn(), createRequestFromApprovedQuotation: vi.fn(), createAdditionalRequestFromApprovedCost: vi.fn() };
   const audit: any = { logWithManager: vi.fn() };
   const service = new QuotationsService({ findOneBy: where => one(Quotation, { where }) } as any, {} as any,
     { findOneBy: where => one(AdditionalCostRequest, { where }) } as any, {} as any, {} as any, {} as any, {} as any,
-    { transaction: work => work(manager) } as any, { getInt: async (_key, fallback) => fallback } as any, audit, parts);
-  return { service, order, booking, quotes, costs, manager, parts, audit, freezeInvoice: () => { invoice = { id: 'invoice', serviceOrderId: order.id, paymentStatus: 'unpaid' }; } };
+    { transaction: work => work(manager) } as any, { getInt: async (_key, fallback) => fallback } as any, audit);
+  return { service, order, booking, quotes, costs, manager, audit, freezeInvoice: () => { invoice = { id: 'invoice', serviceOrderId: order.id, paymentStatus: 'unpaid' }; } };
 }
 
 describe('E0 repair monetary contract', () => {
@@ -120,13 +117,12 @@ describe('E0 repair monetary contract', () => {
     expect(s.quotes).toHaveLength(0);
   });
 
-  it('allows valid parts in an inspection base and snapshots catalog price', async () => {
+  it('rejects FixHome catalog parts in an inspection base: parts are settled outside FixHome', async () => {
     const s = setup(); s.order.status = ServiceOrderStatus.EN_ROUTE;
     s.booking.pricingModeSnapshot = ServicePricingMode.INSPECTION_REQUIRED;
-    const base = await s.service.createQuotation('order', { items: [labor(100000), part()] }, tech);
-    expect(base).toMatchObject({ laborTotal: 100000, partsTotal: 400000, items: [
-      { type: 'labor', unitPrice: 100000 }, { type: 'parts_equipment', quantity: 2, unitPrice: 200000 },
-    ] });
+    await expect(s.service.createQuotation('order', { items: [labor(100000), part()] }, tech))
+      .rejects.toMatchObject({ status: 422, response: { code: 'VALIDATION_FAILED' } });
+    expect(s.quotes).toHaveLength(0);
   });
 
   it('approves extras 1/2/3 independently, revises pending/rejected versions and preserves the approved base', async () => {
@@ -146,7 +142,7 @@ describe('E0 repair monetary contract', () => {
       }
       if (n === 3) {
         await s.service.decideAdditionalCost(cost.id, 'REJECT', customer);
-        expect(s.order.grandTotal).toBe(1269000);
+        expect(s.order.grandTotal).toBe(469000);
         cost = await s.service.reviseAdditionalCost(cost.id, supplement(), tech);
       }
       expect(cost.status).toBe('pending_approval');
@@ -154,9 +150,8 @@ describe('E0 repair monetary contract', () => {
       await s.service.decideAdditionalCost(cost.id, 'APPROVE', customer);
       await expect(s.service.reviseAdditionalCost(cost.id, supplement(), tech)).rejects.toMatchObject({ response: { code: 'ADDITIONAL_COST_IMMUTABLE' } });
     }
-    expect(s.order).toMatchObject({ laborTotal: 479000, partsTotal: 1200000, grandTotal: 1679000 });
+    expect(s.order).toMatchObject({ laborTotal: 479000, partsTotal: 0, grandTotal: 479000 });
     expect(s.costs.filter(cost => cost.status === 'approved')).toHaveLength(3);
-    expect(s.parts.createAdditionalRequestFromApprovedCost).toHaveBeenCalledTimes(3);
     expect(JSON.stringify(base)).toBe(snapshot);
     await expect(s.service.createQuotation('order', { items: [labor()] }, tech)).rejects.toThrow();
   });
@@ -199,17 +194,8 @@ describe('E0 repair monetary contract', () => {
     s.manager.save.mockClear(); s.manager.update.mockClear();
     await s.service.decideAdditionalCost(cost.id, 'APPROVE', customer);
     expect(JSON.stringify(cost)).toBe(snapshot);
-    expect(s.order.grandTotal).toBe(859000);
-    expect(s.parts.createAdditionalRequestFromApprovedCost).toHaveBeenCalledOnce();
+    expect(s.order.grandTotal).toBe(459000);
     expect(s.manager.save).not.toHaveBeenCalled(); expect(s.manager.update).not.toHaveBeenCalled();
   });
 
-  it('rejects creating an additional cost with DELIVERY fulfillment or positive shippingFee', async () => {
-    const s = setup();
-    await expect(s.service.createAdditionalCost('order', { ...supplement(), fulfillmentMethod: 'delivery' as any }, tech))
-      .rejects.toMatchObject({ status: 422 });
-    await expect(s.service.createAdditionalCost('order', { ...supplement(), shippingFee: 25000 } as any, tech))
-      .rejects.toMatchObject({ status: 422 });
-    expect(s.costs).toHaveLength(0);
-  });
 });

@@ -13,11 +13,10 @@ import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { ServiceOrderStatus, BookingStatus, InvitationStatus, QuotationStatus, Role, SupportCaseStatus, SupportCaseType, PaymentStatus, PartRequestStatus, CancelActor, CompensationStatus, AdditionalCostStatus } from '../../shared/enums';
+import { ServiceOrderStatus, BookingStatus, InvitationStatus, QuotationStatus, Role, SupportCaseStatus, SupportCaseType, PaymentStatus, CancelActor, CompensationStatus, AdditionalCostStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { technicianEligibility } from '../bookings/technician-eligibility';
-import { releaseOutgoingTechnicianPartRequests } from '../part-requests/part-request-lifecycle';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { MessagingService } from '../messaging/messaging.service';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
@@ -27,7 +26,6 @@ import { Quotation } from '../quotations/entities/quotation.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
-import { PartRequest } from '../part-requests/entities/part-request.entity';
 import { VoucherReservation } from '../vouchers/entities/voucher.entity';
 import { VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
@@ -74,10 +72,6 @@ export class TechnicianAssignmentService {
     const cash = !!await manager.findOne(CashSettlement, { where: { serviceOrderId: order.id } });
     const voucher = !!await manager.findOne(VoucherReservation, { where: { scopeId } })
       || !!await manager.findOne(VoucherPaymentLink, { where: { scopeId } });
-    const parts = await manager.count(PartRequest, { where: { serviceOrderId: order.id, status: In([
-      PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING,
-      PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED,
-    ]) } }) > 0;
     const groupPayment = booking.visitGroupId
       ? !!await manager.findOne(VisitGroupPayment, { where: { visitGroupId: booking.visitGroupId } }) : false;
     const payment = cash || groupPayment || order.paymentStatus !== PaymentStatus.UNPAID;
@@ -87,7 +81,7 @@ export class TechnicianAssignmentService {
       { serviceOrderId: order.id, id: Not(supportCase.id), requestIntent: 'stop_or_replace', status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
       { serviceOrderId: order.id, id: Not(supportCase.id), caseType: SupportCaseType.TECHNICIAN_REPLACEMENT, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
     ] }) > 0;
-    const flags = { approvedQuote, openQuote, invoice, payment, voucher, parts, incompleteSiblings, assignmentChanged, conflictingCase };
+    const flags = { approvedQuote, openQuote, invoice, payment, voucher, incompleteSiblings, assignmentChanged, conflictingCase };
     const active = [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(supportCase.status)
       && (supportCase.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT || supportCase.requestIntent === 'stop_or_replace');
     const phaseAllowed = order.status === ServiceOrderStatus.UNDER_REPAIR
@@ -103,7 +97,6 @@ export class TechnicianAssignmentService {
       ...(invoice ? ['INVOICE_EXISTS'] : []),
       ...(payment ? ['PAYMENT_EXPOSURE'] : []),
       ...(voucher ? ['VOUCHER_EXPOSURE'] : []),
-      ...(parts ? ['PARTS_CUSTODY_REVIEW'] : []),
     ];
     // BUG 148 (PO 13/11/2026): a customer can only ask to stop once repair started, i.e. after
     // approving the quote, so an approved quote must not block closing for a new booking. The
@@ -189,7 +182,7 @@ export class TechnicianAssignmentService {
           ASSIGNMENT_CHANGED: 'kỹ thuật viên đang phụ trách đã thay đổi',
           CONFLICTING_CASE: 'còn yêu cầu dừng sửa hoặc đổi thợ khác đang mở',
           PAYMENT_EXPOSURE: 'có trạng thái thanh toán cần đối soát', VOUCHER_EXPOSURE: 'có ưu đãi cần đối soát',
-          PARTS_CUSTODY_REVIEW: 'có linh kiện cần đối soát', VISIT_GROUP_CHILD: 'không đổi thợ riêng một thiết bị trong lượt sửa',
+          VISIT_GROUP_CHILD: 'không đổi thợ riêng một thiết bị trong lượt sửa',
           APPROVED_QUOTE: 'khách đã duyệt báo giá hoặc chi phí phát sinh',
           OPEN_QUOTE: 'còn báo giá đang soạn hoặc chờ khách duyệt',
           VERIFIED_ONSITE_INTERRUPTION: 'gián đoạn tại nhà khách đã được ghi nhận, nghĩa vụ cũ cần đối soát riêng',
@@ -370,7 +363,6 @@ export class TechnicianAssignmentService {
         existingAssignment.unassignedAt = now;
         existingAssignment.unassignReason = reason;
         await manager.save(existingAssignment);
-        await releaseOutgoingTechnicianPartRequests(manager, orderId, existingAssignment.technicianId);
       }
 
       await manager.update(ServiceOrder, orderId, { departureWarnedAt: null });
@@ -460,12 +452,8 @@ export class TechnicianAssignmentService {
       if (order.completionRequestedAt || order.paymentStatus !== PaymentStatus.UNPAID ||
           await manager.count(CashSettlement, { where: { serviceOrderId: orderId } }) ||
           await manager.count(VoucherReservation, { where: { scopeId: orderId } }) ||
-          await manager.count(VoucherPaymentLink, { where: { scopeId: orderId } }) ||
-          await manager.count(PartRequest, { where: { serviceOrderId: orderId, status: In([
-            PartRequestStatus.REQUESTED, PartRequestStatus.READY, PartRequestStatus.DELIVERING,
-            PartRequestStatus.RECEIVED, PartRequestStatus.COMPLETED,
-          ]) } })) {
-        throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn có thanh toán, ưu đãi hoặc linh kiện cần quản lý đối soát trước khi đổi thợ.');
+          await manager.count(VoucherPaymentLink, { where: { scopeId: orderId } })) {
+        throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn có thanh toán hoặc ưu đãi cần quản lý đối soát trước khi đổi thợ.');
       }
       await manager.findOne(User, { where: { id: technicianId }, lock: { mode: 'pessimistic_write' } });
       const current = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: orderId, isActive: true } });
@@ -478,7 +466,6 @@ export class TechnicianAssignmentService {
         current.unassignedAt = now;
         current.unassignReason = `Đổi thợ theo yêu cầu: ${reason.trim()}`;
         await manager.save(current);
-        await releaseOutgoingTechnicianPartRequests(manager, orderId, current.technicianId);
       }
       await manager.update(Quotation, { serviceOrderId: orderId, status: In([QuotationStatus.DRAFT, QuotationStatus.SENT]) }, { status: QuotationStatus.SUPERSEDED });
       if (!ServiceOrderStateMachine.canResetAfterManagerInterruption(order.status)) throw new ConflictException('Order cannot be reset');

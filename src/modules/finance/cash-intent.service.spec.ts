@@ -113,26 +113,6 @@ describe('group cash replay shipping gate', () => {
     expect((f.service as any).auditLogService.logWithManager).not.toHaveBeenCalled();
   });
 
-  it.each([0, 1])('rejects already-received replay with W3 child at position %s', async index => {
-    const f = groupReplaySetup(true, index);
-    await expect(f.service.receiveCashIntent('VISIT_GROUP', f.group.id, f.input, cashTechnician)).rejects.toThrow(shippingClosed);
-    expect(f.save).not.toHaveBeenCalled();
-    expect(f.manager.insert).not.toHaveBeenCalled();
-    expect((f.service as any).applyConfirmedCash).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])('validates the concurrent winner fallback (W3=%s)', async w3 => {
-    const f = groupReplaySetup(true, w3 ? 1 : -1);
-    f.repository.findOneBy.mockResolvedValueOnce({ ...f.intent, status: 'pending' } as never);
-    (f.service as any).dataSource.transaction = vi.fn().mockRejectedValueOnce(new Error('concurrent group receipt winner'))
-      .mockImplementation(async callback => callback(f.manager));
-    const result = f.service.receiveCashIntent('VISIT_GROUP', f.group.id, f.input, cashTechnician);
-    if (w3) await expect(result).rejects.toThrow(shippingClosed);
-    else await expect(result).resolves.toBe(f.intent);
-    expect(f.save).not.toHaveBeenCalled();
-    expect(f.manager.insert).not.toHaveBeenCalled();
-  });
-
   it.each([false, true])('preserves complete LEGACY create replay, including received status=%s', async received => {
     const f = groupReplaySetup(received);
     await expect(f.service.createCashIntent('VISIT_GROUP', f.group.id, { commandId }, cashCustomer)).resolves.toBe(f.intent);
@@ -190,15 +170,6 @@ describe('group cash replay shipping gate', () => {
     expect(f.save).not.toHaveBeenCalled();
   });
 
-  it('does not let an intent hide a W3 child by removing its allocation and reducing every amount', async () => {
-    const f = groupReplaySetup(true, 1);
-    f.intent.allocations.pop(); f.payment.allocations.pop();
-    f.intent.grossVnd = 120_000; f.intent.customerDueVnd = 120_000;
-    f.intent.receivedAmountVnd = 120_000; f.payment.amount = 120_000;
-    await expect(f.service.receiveCashIntent('VISIT_GROUP', f.group.id, { ...f.input, receivedAmountVnd: 120_000 }, cashTechnician)).rejects.toThrow(shippingClosed);
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
   it('does not require allocation for a failed unbilled group child', async () => {
     const f = groupReplaySetup(true);
     f.items.push({ groupId: f.group.id, bookingId: 'failed-booking', sequence: 3, outcome: 'failed' });
@@ -239,28 +210,6 @@ describe('group cash replay shipping gate', () => {
 });
 
 describe('cash-first intent', () => {
-  it('rejects W3 SOLO create before saving an intent, audit or notification', async () => {
-    const { service, manager, save, invoice } = setup(undefined, w3Invoice);
-    const before = structuredClone(invoice);
-    await expect(service.createCashIntent('SOLO', 'order-1', { commandId }, cashCustomer)).rejects.toThrow(shippingClosed);
-    expect(save).not.toHaveBeenCalled();
-    expect(manager.insert).not.toHaveBeenCalled();
-    expect((service as any).auditLogService.logWithManager).not.toHaveBeenCalled();
-    expect(invoice).toEqual(before);
-  });
-
-  it('rejects W3 SOLO receipt before physical cash evidence or final applyConfirmedCash', async () => {
-    const pending = cashIntent({}, 114_000);
-    const { service, manager, save } = setup(pending, w3Invoice);
-    const before = structuredClone(pending);
-    await expect(service.receiveCashIntent('SOLO', 'order-1', { ...receiptInput, receivedAmountVnd: 114_000 }, cashTechnician)).rejects.toThrow(shippingClosed);
-    expect(save).not.toHaveBeenCalled();
-    expect(manager.insert).not.toHaveBeenCalled();
-    expect((service as any).applyConfirmedCash).not.toHaveBeenCalled();
-    expect((service as any).auditLogService.logWithManager).not.toHaveBeenCalled();
-    expect(pending).toEqual(before);
-  });
-
   it('does not leak the W3 shipping policy before SOLO ownership is verified', async () => {
     const { service, manager, save } = setup(undefined, w3Invoice);
     await expect(service.createCashIntent('SOLO', 'order-1', { commandId }, { ...cashCustomer, id: 'other-customer' }))
@@ -269,30 +218,20 @@ describe('cash-first intent', () => {
     expect(manager.insert).not.toHaveBeenCalled();
   });
 
-  it.each([['W3_70_30_V1', w3Invoice], ['LEGACY_100_0', legacyShipping]] as const)(
+  it.each([['LEGACY_100_0', legacyShipping]] as const)(
     'checks SOLO create replay against its owned invoice (%s)', async (policy, shipping) => {
-      const intent = cashIntent({}, policy === 'W3_70_30_V1' ? 114_000 : 120_000);
+      const intent = cashIntent({}, 120_000);
       const { service, manager, save } = setup(intent, shipping);
       (service as any).dataSource.getRepository = () => ({ findOne: async () => intent });
       const result = service.createCashIntent('SOLO', 'order-1', { commandId }, cashCustomer);
-      if (policy === 'W3_70_30_V1') await expect(result).rejects.toThrow(shippingClosed);
-      else await expect(result).resolves.toBe(intent);
+      await expect(result).resolves.toBe(intent);
       expect(save).not.toHaveBeenCalled();
       expect(manager.insert).not.toHaveBeenCalled();
     });
 
-  it('does not acknowledge a disallowed W3 same-command receipt replay', async () => {
-    const received = receivedIntent(114_000);
-    const { service, manager, save } = setup(received, { ...w3Invoice, paymentStatus: PaymentStatus.PAID });
-    await expect(service.receiveCashIntent('SOLO', 'order-1', { ...receiptInput, receivedAmountVnd: 114_000 }, cashTechnician)).rejects.toThrow(shippingClosed);
-    expect(save).not.toHaveBeenCalled();
-    expect(manager.insert).not.toHaveBeenCalled();
-    expect((service as any).applyConfirmedCash).not.toHaveBeenCalled();
-  });
-
-  it.each([['W3_70_30_V1', w3Invoice], ['LEGACY_100_0', legacyShipping]] as const)(
+  it.each([['LEGACY_100_0', legacyShipping]] as const)(
     'checks the received-intent race fallback before returning success (%s)', async (policy, shipping) => {
-      const amount = policy === 'W3_70_30_V1' ? 114_000 : 120_000;
+      const amount = 120_000;
       const received = receivedIntent(amount);
       const { service, manager, save } = setup(received, { ...shipping, paymentStatus: PaymentStatus.PAID });
       // Keep one repository instance so the initial reference is pending, then the winner is received.
@@ -301,8 +240,7 @@ describe('cash-first intent', () => {
       (service as any).dataSource.transaction = vi.fn().mockRejectedValueOnce(new Error('concurrent receipt winner'))
         .mockImplementation(async callback => callback(manager));
       const result = service.receiveCashIntent('SOLO', 'order-1', { ...receiptInput, receivedAmountVnd: amount }, cashTechnician);
-      if (policy === 'W3_70_30_V1') await expect(result).rejects.toThrow(shippingClosed);
-      else await expect(result).resolves.toBe(received);
+      await expect(result).resolves.toBe(received);
       expect(save).not.toHaveBeenCalled();
       expect(manager.insert).not.toHaveBeenCalled();
       expect((service as any).applyConfirmedCash).not.toHaveBeenCalled();

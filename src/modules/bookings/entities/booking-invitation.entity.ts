@@ -49,4 +49,12 @@ export class BookingInvitation extends BaseEntity {
 
   @Column({ name: 'expires_at', type: 'timestamptz', nullable: true })
   expiresAt?: Date | null;
+
+  /**
+   * R442: a proactive invitation sent by a service manager. It is never
+   * accepted by the technician's auto-accept switch; only the technician can
+   * answer it. Customer shortlist rows stay false.
+   */
+  @Column({ name: 'manual_accept_only', type: 'boolean', default: false })
+  manualAcceptOnly: boolean;
 }
