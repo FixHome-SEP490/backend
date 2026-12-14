@@ -18,7 +18,7 @@ import {
 } from 'class-validator';
 
 import { UrgencyLevel } from '../../shared/enums';
-import { BookingDeviceAttributesDto, UUID_REGEX } from '../bookings/booking.dto';
+import { BookingDeviceAttributesDto, InspectionFeeConsentDto, UUID_REGEX } from '../bookings/booking.dto';
 
 /** The self-service limit (PO 04/11/2026); the database caps `sequence` at 5. */
 export const VISIT_GROUP_DEVICE_LIMIT = 5;
@@ -86,6 +86,10 @@ export class CreateVisitGroupDto {
   @ApiPropertyOptional({ maxLength: 128, description: 'Session id returned by the assistant when the visit was suggested there. The first device keeps the summary of that conversation for the technician, as POST /bookings does; an unknown or foreign session is ignored.' })
   @IsOptional() @IsString() @Matches(/^[A-Za-z0-9_-]{1,128}$/, { message: 'aiSessionId must be the session id returned by the assistant' })
   aiSessionId?: string;
+
+  @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Một lần đồng ý cho cả lượt; áp cho mọi thiết bị cần kiểm tra báo giá.' })
+  @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto)
+  inspectionFeeConsent?: InspectionFeeConsentDto;
 
   @ApiProperty({ type: [VisitGroupItemDto], minItems: 1, maxItems: VISIT_GROUP_DEVICE_LIMIT, description: `One entry per physical device. More than ${VISIT_GROUP_DEVICE_LIMIT} is refused with VISIT_GROUP_DEVICE_LIMIT (422); GET /visit-groups/contact gives the hotline.` })
   // Keep the domain cap in the service so oversized requests retain its typed 422 response.

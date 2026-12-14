@@ -17,6 +17,7 @@ import { toBookingResponse } from '../bookings/booking-privacy.dto';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
+import { readInspectionFeePolicy } from '../finance/inspection-fee-terms';
 import { InvitationStatus } from '../../shared/enums';
 import { VisitGroup } from './entities/visit-group.entity';
 import { VisitGroupItem } from './entities/visit-group-item.entity';
@@ -55,7 +56,7 @@ export class VisitGroupsService {
     return { enabled: await this.isEnabled(), deviceLimit: VISIT_GROUP_DEVICE_LIMIT, hotline: await this.hotline() };
   }
 
-  async create(dto: CreateVisitGroupDto, customer: Customer, externalManager?: EntityManager) {
+  async create(dto: CreateVisitGroupDto, customer: Customer, externalManager?: EntityManager, options?: { applyInspectionFee?: boolean }) {
     if (customer.role !== Role.CUSTOMER) throw new ForbiddenException('Customer role required');
     await this.assertEnabled();
     if (dto.items.length > VISIT_GROUP_DEVICE_LIMIT) {
@@ -71,6 +72,8 @@ export class VisitGroupsService {
       if (earlier) return this.detail(earlier.id, customer);
     }
 
+    // Public requests (direct or a submitted draft) freeze fee terms; internal rebooks never do.
+    const inspectionPolicy = externalManager && !options?.applyInspectionFee ? null : await readInspectionFeePolicy(this.config);
     let groupId: string;
     try {
       const createInManager = async (manager: EntityManager) => {
@@ -93,6 +96,9 @@ export class VisitGroupsService {
           idempotencyKey: dto.idempotencyKey ?? null,
         }));
         const children: Booking[] = [];
+        // Public requests only, read once for every device of the visit; internal rebooks carry no fee terms.
+        // With the fee OFF the child call is exactly what it was before the feature.
+        const inspection = inspectionPolicy?.enabled ? { policy: inspectionPolicy, consent: dto.inspectionFeeConsent } : undefined;
         for (const [index, item] of dto.items.entries()) {
           const childDto: CreateBookingDto = {
             serviceId: item.serviceId,
@@ -113,7 +119,7 @@ export class VisitGroupsService {
             // the app puts first; the others carry their own description.
             ...(index === 0 && dto.aiSessionId ? { aiSessionId: dto.aiSessionId } : {}),
           };
-          const child = await this.bookingsService.create(childDto, customer, { manager, visitGroupId: group.id });
+          const child = await this.bookingsService.create(childDto, customer, { manager, visitGroupId: group.id, ...(inspection ? { inspection } : {}) });
           children.push(child);
           await manager.insert(VisitGroupItem, {
             groupId: group.id,
