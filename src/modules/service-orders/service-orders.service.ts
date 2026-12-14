@@ -116,6 +116,11 @@ const ETA_REFRESH_MS = 60_000;
 /** The customer sees the route only this close to home: where the technician started is private. */
 const CUSTOMER_ROUTE_RADIUS_KM = 5;
 
+/** The valid check-in as the apps draw it on the map; one shape for the detail and for every list. */
+function arrivalCheckInView(c?: Pick<ArrivalCheckIn, 'lat' | 'lng' | 'accuracyMeters' | 'distanceMeters' | 'checkedInAt'> | null) {
+  return c ? { lat: Number(c.lat), lng: Number(c.lng), accuracyMeters: Number(c.accuracyMeters), distanceMeters: c.distanceMeters != null ? Number(c.distanceMeters) : null, checkedInAt: c.checkedInAt.toISOString() } : null;
+}
+
 /** A cancellation as the review list shows it: who cancelled, and which order. */
 export type CancellationListItem = Cancellation & {
   actorName: string | null;
@@ -707,7 +712,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       booking, stop, finance, assignment, technician, customer, quotation, history, bookingMedia, departEarlyMinutes,
       customerConfirmed: !!await manager.findOneBy(CustomerServiceConfirmation, { serviceOrderId: order.id }),
       arrivalVerified: !!arrival,
-      arrivalCheckIn: arrival ? { lat: Number(arrival.lat), lng: Number(arrival.lng), accuracyMeters: Number(arrival.accuracyMeters), distanceMeters: arrival.distanceMeters != null ? Number(arrival.distanceMeters) : null, checkedInAt: arrival.checkedInAt.toISOString() } : null,
+      arrivalCheckIn: arrivalCheckInView(arrival),
       geofenceRadiusMeters: await this.configService.getInt('geofence.radius_meters', 5000),
       checkinFaceReview: assignment ? await latestCheckinFaceReview(manager, order.id, assignment.technicianId) : null,
       beforeEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.BEFORE } }),
@@ -736,7 +741,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       this.historyRepo.find({ where: { serviceOrderId: In(orderIds) }, order: { createdAt: 'ASC' } }),
       manager.find(BookingMedia, { where: { bookingId: In(bookingIds) }, order: { createdAt: 'ASC' } }),
       manager.find(CustomerServiceConfirmation, { select: { id: true, serviceOrderId: true }, where: { serviceOrderId: In(orderIds) } }),
-      manager.find(ArrivalCheckIn, { select: { id: true, serviceOrderId: true, technicianId: true }, where: { serviceOrderId: In(orderIds), result: CheckInResult.VALID } }),
+      manager.find(ArrivalCheckIn, { select: { id: true, serviceOrderId: true, technicianId: true, lat: true, lng: true, accuracyMeters: true, distanceMeters: true, checkedInAt: true }, where: { serviceOrderId: In(orderIds), result: CheckInResult.VALID }, order: { checkedInAt: 'DESC' } }),
       manager.createQueryBuilder(RepairEvidence, 'e')
         .select('e.service_order_id', 'orderId').addSelect('e.type', 'type').addSelect('COUNT(*)', 'n')
         .where('e.service_order_id IN (:...orderIds)', { orderIds })
@@ -779,6 +784,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (!faceReviewBy.has(key)) faceReviewBy.set(key, { status: row.status as 'pending' | 'approved' | 'rejected', note: row.reviewNote ?? null });
     }
     const departEarlyMinutes = bookings.some(b => b.preferredStartAt) ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+    const geofenceRadiusMeters = await this.configService.getInt('geofence.radius_meters', 5000);
     const partRecords = await summarizePartRecords(manager, orderIds, includePartFlags, await loadPartConfig(this.configService));
 
     return Promise.all(orders.map(async order => {
@@ -803,6 +809,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         departEarlyMinutes,
         customerConfirmed: confirmed.has(order.id),
         arrivalVerified: assignment ? orderCheckIns.some(c => c.technicianId === assignment.technicianId) : orderCheckIns.length > 0,
+        // Newest first, so the first one met is the check-in the detail read shows.
+        arrivalCheckIn: arrivalCheckInView(assignment ? orderCheckIns.find(c => c.technicianId === assignment.technicianId) : orderCheckIns[0]),
+        geofenceRadiusMeters,
         checkinFaceReview: assignment ? faceReviewBy.get(`${order.id}:${assignment.technicianId}`) ?? null : null,
         beforeEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.BEFORE}`) ?? 0,
         afterEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.AFTER}`) ?? 0,

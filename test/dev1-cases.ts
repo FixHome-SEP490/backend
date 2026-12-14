@@ -175,7 +175,8 @@ export function registerDev1Cases(context: () => Context) {
       const near = await f.create();
       const listed = await get(`/bookings/${near.id}/technician-candidates?diagnostics=1`, f.owner).expect(200);
       expect(listed.body.data.map((c: any) => c.userId).sort()).toEqual([f.tech.user.id, f.spare.user.id].sort());
-      expect(listed.body.meta).toEqual({ emptyReason: null });
+      // The owner's own address rides in meta, for the "technicians near you" map.
+      expect(listed.body.meta).toEqual({ emptyReason: null, customerLocation: { lat: expect.any(Number), lng: expect.any(Number) } });
       // Somebody else's booking is still refused before any technician is read.
       denied(await get(`/bookings/${far.id}/technician-candidates?diagnostics=1`, f.outsider));
     });
