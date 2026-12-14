@@ -100,6 +100,9 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
   'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
   'auth.require_phone_verified':        { type: 'int', min: 0, max: 1 },
+  // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
+  'inspection_fee.enabled':             { type: 'boolean' },
+  'inspection_fee.amount_vnd':          { type: 'int', min: 5000, max: 1000000 },
 };
 
 /**
@@ -123,6 +126,9 @@ const KEY_EFFECT: Record<
   'office.visit_days_ahead': { status: 'ACTIVE', evidence: null },
   'office.min_notice_hours': { status: 'ACTIVE', evidence: null },
   'auth.require_phone_verified': { status: 'ACTIVE', evidence: null },
+  // Read for new bookings only; each booking keeps the terms it agreed to.
+  'inspection_fee.enabled': { status: 'ACTIVE', evidence: null },
+  'inspection_fee.amount_vnd': { status: 'ACTIVE', evidence: null },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,
