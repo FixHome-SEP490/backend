@@ -730,11 +730,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       else if (cancellation?.actor === CancelActor.TECHNICIAN) { summary.cancelledBy = own ? 'technician' : null; summary.cancelReason = own ? cancellation.reason : null; }
       else if (cancellation) summary.cancelledBy = cancellation.actor;
       // The quoting technician of a visit with a due inspection fee needs the visit to collect it.
+      // A failed fee lookup only leaves the hint out: the summary itself must still be readable.
       if (booking?.visitGroupId && booking.inspectionFeeTerms && assignment) {
-        const fee = (await loadVisitCharge(this.dataSource.manager, booking.visitGroupId)).inspectionFee;
-        if (fee?.status === 'due' && fee.serviceOrderId &&
-            (await inspectionFeeBasis(this.dataSource.manager, fee.serviceOrderId))?.technicianId === assignment.technicianId) {
-          summary.inspectionVisitGroupId = booking.visitGroupId;
+        try {
+          const fee = (await loadVisitCharge(this.dataSource.manager, booking.visitGroupId)).inspectionFee;
+          if (fee?.status === 'due' && fee.serviceOrderId &&
+              (await inspectionFeeBasis(this.dataSource.manager, fee.serviceOrderId))?.technicianId === assignment.technicianId) {
+            summary.inspectionVisitGroupId = booking.visitGroupId;
+          }
+        } catch (error) {
+          this.logger.warn(`Inspection fee hint skipped for order ${order.id}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }

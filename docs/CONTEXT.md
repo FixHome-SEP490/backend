@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-13 11:05 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_ĐKT
+> Cập nhật lần cuối: 2026-12-14 23:59 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: feat/inspection-fee
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -276,6 +276,14 @@ Phase A được giữ và bổ sung validation phân biệt command, audit quy�
 **Technician partial parts + stable UI (20/10/2026):** New FixHome PART custody tracking-only workflow now accepts partial usedQty for newly enrolled QR-received rows (e.g., issued 3, used 1, return due 2). A new invoice consumes that ledger quantity without changing older invoices, historic unenrolled parts, P1_CUSTODY_ENABLED, wallet/payment/commission rules; authorization, quote approval, version/idempotency, non-reversal, declaration and manager acceptance remain guarded. Old clients sending whole-line status cannot overwrite a prior recorded partial decision.
 
 - F3 refund-policy after 2026-10-27 owner decision: verified paid Voucher Wallet/VNPay/Cash/Zero customer refunds credit only FixHome wallet; never initiate refund to VNPay or hand back physical cash. Refund gross/net and FixHome subsidy reconciliation remain.
+
+### Phí kiểm tra khi khách từ chối báo giá (nhánh `feat/inspection-fee`, chưa gộp)
+
+- Cấu hình `inspection_fee.enabled` (mặc định tắt) và `inspection_fee.amount_vnd` (5.000–1.000.000 VNĐ/lượt) trong admin config; `GET /inspection-fee/policy` trả `{enabled, amountVnd, policyVersion}`.
+- Tạo booking, lượt nhiều máy và gửi bản nháp nhận `inspectionFeeConsent {policyVersion}`; lệch chính sách trả 409. Booking `INSPECTION_REQUIRED` lưu ảnh chụp bất biến `inspection_fee_terms`; chỉ booking mới chịu phí.
+- Từ chối báo giá của booking có điều khoản phí cần `inspectionFeeAcknowledged: true` (thiếu thì 422 `INSPECTION_FEE_ACK_REQUIRED`). Đơn lẻ: lập hóa đơn `kind: INSPECTION` ngay trong giao dịch từ chối; lượt nhiều máy: lập một hóa đơn phí khi chốt tiền cả lượt (C5).
+- Hóa đơn INSPECTION trên đơn `CANCELLED` vẫn trả được bằng ví, VNPay, tiền mặt; không áp voucher. Thợ báo giá (không cần phân công) báo nhận tiền mặt; hoa hồng như tiền công. Tóm tắt đơn cũ của thợ có `inspectionVisitGroupId` khi phí của lượt còn nợ.
+- Kiểm thử: unit `src/modules/finance/inspection-fee.spec.ts`; PostgreSQL cô lập `inspection-fee.postgres.spec.ts` (bật bằng `INSPECTION_FEE_ISOLATED_PG=1`). e2e đầy đủ CHƯA KIỂM CHỨNG.
 
 ## 4. Kiến trúc và thư mục chính
 
@@ -562,10 +570,13 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - Migration `1790000000037-ChatAttachments` và `1790000000038-RealtimeChangeNotify` phải chạy trên database dùng chung trước khi chạy code của nhánh `feat/po-batch-2026-10-18`: entity `Message` đọc bốn cột `attachment_*`; không có trigger 038 thì không có sự kiện realtime nào. Migration không tự chạy khi deploy (VPS và Render). Listener cần kết nối session (Supabase pooler cổng 5432 là session), mỗi instance giữ thêm một kết nối. Lượt quét `paid order sweep` đầu tiên sẽ hoàn tất hoặc quyết toán các đơn cũ đã trả tiền mà chưa có bút toán ví (có trên database dùng chung từ 23-25/09/2026), tức là cộng tiền vào ví thợ của các đơn đó; PO cần biết trước khi gộp.
 - Video được giữ trong bộ nhớ lúc nhận upload (multer, tối đa 50 MB mỗi file); xem video thì stream, không giữ. Mỗi video chuyển mã tốn khoảng 0,12 credit Cloudinary (gói Free 25 credit/tháng); bản gốc đã là H.264 nhẹ thì không chuyển mã. Video HEVC của iPhone phát được khi bản H.264 làm xong; trước đó trình duyệt không giải mã HEVC sẽ chưa phát được.
 - `mobile` chưa có gửi ảnh/video trong chat khách–thợ, chưa xử lý `closedReason` và các sự kiện realtime mới (đọc `canSend` nên composer vẫn khoá đúng).
+- Migration `1797100000000-InspectionFee` chưa chạy và chỉ chạy khi PO duyệt bằng văn bản; entity `Invoice.kind` và `Booking.inspectionFeeTerms` cần cột của migration này, nên code nhánh `feat/inspection-fee` không chạy được trên database dùng chung trước đó. Gộp vào `dev` sẽ chạy migration qua bước deploy.
+- Phí kiểm tra: booking làm lại (rebook) không mang điều khoản phí; chế độ cash-first chưa hỗ trợ tiền mặt cho hóa đơn INSPECTION (khai báo trả 409); voucher cho cả lượt có phí trả lỗi chung thay vì 422 riêng.
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
 
+- 2026-12-14 23:59 (UTC+7) | hoangtruong01 | feat/inspection-fee | Thêm phí kiểm tra khi từ chối báo giá: cấu hình, đồng ý khi đặt, xác nhận khi từ chối, hóa đơn INSPECTION; migration 1797100000000 chưa chạy.
 - 2026-12-13 11:05 (UTC+7) | hoangtruong01 | hoang_ĐKT | Siết truy cập workspace kỹ thuật viên theo duyệt hồ sơ cuối, giữ nguyên đăng ký và xét duyệt.
 - 2026-12-12 22:50 (UTC+7) | Hgnv11 | dev | Ảnh đính kèm của phát sinh lưu tham chiếu và ký lại khi đọc, kiểm tra thuộc đơn và thuộc thợ; không đổi schema.
 - 2026-12-12 19:33 (UTC+7) | Hgnv11 | dev | Phát sinh chọn từ danh mục: endpoint extra-labor-options, giá do máy chủ quyết định, dòng tự nhập không bắt buộc ảnh; migration 1796300000000 chưa chạy.
@@ -607,5 +618,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-11-27 01:41 (UTC+7) | Hgnv11 | dev | GET /visit-groups/:id/checkout: thiết bị state interrupted hoặc failed đã đặt lại (có InterruptionRebookSource hoặc RepairFailureRebookSource) trả thêm rebooked: true và rebookedTo {bookingId, visitGroupId} để client ẩn nút đặt lại (bản nháp đã dùng sẽ 403) và dẫn tới lịch mới; CHƯA deploy
 - 2026-11-26 20:04 (UTC+7) | Hgnv11 | feat/sms-friendly-name | SMS OTP gửi kèm CustomFriendlyName=FixHome để tin hiện tên FixHome thay vì tên service mẫu của Twilio trial; CHƯA KIỂM CHỨNG với Twilio thật, nếu trial bỏ qua tham số thì phải nâng cấp tài khoản để đổi tên service
 - 2026-11-26 19:48 (UTC+7) | Hgnv11 | dev | approve kỹ năng từng phiếu không bắt tệp chứng chỉ FixHome cấp nữa (body rỗng được, nếu gửi thì đủ bốn trường); web đổi hộp thoại duyệt thành xác nhận
-- 2026-11-26 18:20 (UTC+7) | Hgnv11 | feat/warranty-same-technician | PO 26/11: bảo hành do chính thợ làm đơn xử lý, UI không còn giao lại hay từ chối; khách đồng ý hoặc khiếu nại bảo hành thì SM nhận thông báo WARRANTY_CUSTOMER_RESPONSE_NEEDED; job quét tự đóng claim khách đã đồng ý nhưng SM chưa đóng sau warranty.customer_response_hours; close chỉ cho kết cục rejected khi kết luận là not_covered; không đổi migration; backend giữ nguyên assign/decline
 
