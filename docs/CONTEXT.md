@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-14 10:11 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: Codex/fixhome-sm-r442-proactive-be
+> Cập nhật lần cuối: 2026-12-14 13:02 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: feat/live-tracking
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -78,7 +78,7 @@ mobile ┘                                   │
                                            ├──▶ Supabase PostgreSQL (TypeORM, migration); Supabase Storage (riêng ảnh KYC)
                                            ├──▶ Cloudinary (ảnh đại diện, ảnh booking, ảnh bằng chứng sửa chữa)
                                            ├──▶ VNPay (thanh toán hoá đơn, nạp ví) và payOS (chi tiền rút ví)
-                                           ├──▶ MapTiler (gợi ý địa chỉ, đổi toạ độ ra địa chỉ)
+                                           ├──▶ MapTiler (gợi ý địa chỉ, đổi toạ độ ra địa chỉ, chỉ đường và ETA)
                                            └──▶ Google OAuth (đăng nhập Google), SMTP (gửi OTP)
 ```
 
@@ -93,6 +93,8 @@ Ba điều không đổi giữa các repo:
 Luật nghiệp vụ gốc nằm ở tài liệu dự án (bản chính thức của nhóm). Mâu thuẫn giữa code và tài liệu thì ghi vào mục 8 và hỏi PO, không tự quyết.
 
 ## 3. Trạng thái hiện tại
+
+- Theo dõi thợ trên đường đến, ETA và lộ trình (14/12/2026, nhánh `feat/live-tracking`): mỗi lần `PATCH /service-orders/:id/location` ghi thêm một điểm vào `service_order_location_points` (bỏ điểm sai số trên 100 m), rồi nền (không chặn ping) cập nhật `eta_*` + `route_geometry` tối đa mỗi 60 giây qua `RoutingService` (MapTiler `POST /routing/v1/directions`, cùng `MAPTILER_API_KEY`, `profile: car`; `totalLength` tính bằng km, geometry là polyline độ chính xác 6). MapTiler lỗi/403/hết giờ thì dùng ước tính đường chim bay × 1,3 ÷ 25 km/h, `eta.source = 'estimate'`, không có đường vẽ. Thợ còn dưới 1 km thì khách nhận `TECHNICIAN_NEARBY`; còn dưới 150 m thì thợ nhận `CHECKIN_REMINDER` (mỗi chuyến một lần, cờ `nearby_notified_at`/`checkin_reminded_at`, đặt lại khi thợ bấm di chuyển). Check-in hợp lệ chốt `travel_distance_meters`/`travel_duration_seconds` (tổng haversine, bỏ bước nhảy trên 150 km/h; các thiết bị cùng lượt dùng chung). `order:location` có thêm `etaSeconds`, `remainingMeters`, `etaSource`. Chi tiết đơn có thêm `eta`, `routeGeometry` (chỉ khi EN_ROUTE), `travelSummary`, `arrivalCheckIn`, `geofenceRadiusMeters`. API mới: `GET /service-orders/:id/route` (khách chỉ thấy đoạn trong 5 km quanh địa chỉ), `POST /service-orders/:id/route-preview` (thợ, ACCEPTED/EN_ROUTE), `GET /service-orders/my/travel-stats?from&to` (thợ). Migration `1797200000000` (thêm cột vào mảng `moving` của trigger để ghi ETA không phát `order:updated`). Danh sách thợ gợi ý (`GET /bookings/:id/technician-candidates`) có thêm `approxLocation` (làm tròn 2 số thập phân, khoảng 1 km) và `etaSeconds` (5 thợ gần nhất, qua `RoutingService`). Điểm GPS chưa có hạn giữ: CHƯA CHỐT (đề xuất 90 ngày, cần PO). CHƯA KIỂM CHỨNG với DB thật và trên thiết bị.
 
 - R6 cho SM/Admin tìm hồ sơ bảo hành trong toàn bộ kết quả được phân quyền. Giữ lịch sử hồ sơ cũ và các thao tác bảo hành hiện có.
 - R5-52 bổ sung tra cứu giao dịch theo đơn cho SM/Admin. Hóa đơn, lần thanh toán, tiền mặt, khoản phải thu, hoàn tiền và voucher hiển thị theo nguồn đã lưu, giữ khoản chưa ghi nhận là null.
@@ -586,6 +588,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-14 13:02 (UTC+7) | Hgnv11 | feat/live-tracking | Thêm theo dõi thợ có ETA, lộ trình và push "sắp đến"/"nhắc check-in" (MapTiler Directions), API route/route-preview/travel-stats, migration 1797200000000.
 - 2026-12-14 10:11 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Sửa gate PostgreSQL cách ly `sm-proactive-invitation.postgres.spec.ts` đọc đúng dạng `[rows, affected]` của TypeORM cho `UPDATE ... RETURNING` và kiểm lại hai dòng lịch sử vẫn giữ mặc định an toàn sau vòng RLS anon/authenticated.
 - 2026-12-14 09:45 (UTC+7) | Codex | Codex/fixhome-sm-r442-proactive-be | Đồng bộ `has_group_window_invalid` của `GET /units/:unitId` với bất biến canonical `VisitGroup` của POST và hoãn thông báo `TECHNICIAN_ASSIGNED` của lời mời thủ công tới sau commit, kèm test hồi quy rollback/commit.
 - 2026-12-14 02:13 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Bổ sung điều phối chủ động R4.42 (`POST /service-manager/matching/units/:unitId/invitations`), dấu vết `manual_accept_only`/`exhausted_at`, migration `1797100000000`, DEV gate và test concurrency PostgreSQL 2 kết nối cho CI.
@@ -625,4 +628,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-12-05 11:35 (UTC+7) | ToanAltF4 | sec/proxy-ai-key | Bảo mật P1: bật trust proxy (loopback, uniquelocal) để giới hạn theo IP lấy đúng IP người gọi sau Caddy; gửi X-API-Key sang AI Service qua AI_SERVICE_API_KEY
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
 - 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
-- 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)

@@ -454,10 +454,11 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
     await this.publishWarrantyLocations(batch);
     const ids = [...batch.locations];
     if (!ids.length) return;
-    const rows: Array<{ id: string; customer_id: string; lat: string | null; lng: string | null; updated_at: Date | null }> =
+    const rows: Array<{ id: string; customer_id: string; lat: string | null; lng: string | null; updated_at: Date | null; eta_seconds: number | null; eta_distance_meters: number | null; eta_source: string | null }> =
       await this.dataSource.query(
         `SELECT so.id, b.customer_id, so.technician_last_lat AS lat, so.technician_last_lng AS lng,
-                so.technician_location_updated_at AS updated_at
+                so.technician_location_updated_at AS updated_at,
+                so.eta_seconds, so.eta_distance_meters, so.eta_source
            FROM service_orders so
            JOIN bookings b ON b.id = so.booking_id
           WHERE so.id = ANY($1::uuid[]) AND so.status = 'en_route'`,
@@ -473,6 +474,9 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
         lat,
         lng,
         updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+        etaSeconds: row.eta_seconds,
+        remainingMeters: row.eta_distance_meters,
+        etaSource: row.eta_source,
       });
     }
   }

@@ -41,6 +41,8 @@ import { startBackgroundJob } from '../../common/background-job';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { haversineKm } from '../../shared/utils/geo';
+import { estimateRoute, RoutingService } from '../geo/routing.service';
+import { thinPoints, travelDistanceMeters } from './travel-route';
 import { normalizePhone } from '../../shared/validation/input.transforms';
 import {
   ServiceOrderStatus,
@@ -103,6 +105,16 @@ import { DELAY_DECISIONS, DELAY_NOTICE_MINUTES, type DelayDecision, type DelayNo
 import { ORDER_BOARD_DATE_FIELDS, type OrderBoardDateField, isValidIctCalendarDate } from './dto/order-list-query.dto';
 import { isCanonicalUuid } from '../../shared/validation/uuid.validators';
 import { VN_TIME_ZONE } from '../../shared/utils/vn-time';
+
+/** A fix worse than this is not kept as a point of the trip (PO 14/12/2026). */
+const MAX_KEPT_ACCURACY_METERS = 100;
+/** One push "the technician is nearby" under 1 km, one reminder to check in under 150 m, straight-line. */
+const NEARBY_METERS = 1000;
+const CHECKIN_REMINDER_METERS = 150;
+/** The ETA is asked from MapTiler at most once a minute per order. */
+const ETA_REFRESH_MS = 60_000;
+/** The customer sees the route only this close to home: where the technician started is private. */
+const CUSTOMER_ROUTE_RADIUS_KM = 5;
 
 /** A cancellation as the review list shows it: who cancelled, and which order. */
 export type CancellationListItem = Cancellation & {
@@ -214,6 +226,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly notificationsService?: NotificationsService,
     @Optional() private readonly reputationService?: ReputationService,
     @Optional() private readonly vouchersService?: VouchersService,
+    @Optional() private readonly routingService?: RoutingService,
   ) {}
 
   private async notifyCustomerForOrder(orderId: string, title: string, message: string, type: string): Promise<void> {
@@ -231,6 +244,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         referenceId: order.id,
         referenceType: 'SERVICE_ORDER',
       });
+    } catch {
+      // Non-blocking notification dispatch
+    }
+  }
+
+  private async notifyUser(userId: string, orderId: string, title: string, message: string, type: string): Promise<void> {
+    if (!this.notificationsService) return;
+    try {
+      await this.notificationsService.createNotification({ userId, title, message, type, referenceId: orderId, referenceType: 'SERVICE_ORDER' });
     } catch {
       // Non-blocking notification dispatch
     }
@@ -680,10 +702,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // What the customer attached when booking; bytes are read through /bookings/:id/media, which already admits the technician holding the order.
     const bookingMedia = await manager.find(BookingMedia, { where: { bookingId: booking.id }, order: { createdAt: 'ASC' } });
     const departEarlyMinutes = booking.preferredStartAt ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
+    const arrival = await manager.findOne(ArrivalCheckIn, { where: { serviceOrderId: order.id, technicianId: assignment?.technicianId, result: CheckInResult.VALID }, order: { checkedInAt: 'DESC' } });
     return orderView(order, {
       booking, stop, finance, assignment, technician, customer, quotation, history, bookingMedia, departEarlyMinutes,
       customerConfirmed: !!await manager.findOneBy(CustomerServiceConfirmation, { serviceOrderId: order.id }),
-      arrivalVerified: !!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: order.id, technicianId: assignment?.technicianId, result: CheckInResult.VALID }),
+      arrivalVerified: !!arrival,
+      arrivalCheckIn: arrival ? { lat: Number(arrival.lat), lng: Number(arrival.lng), accuracyMeters: Number(arrival.accuracyMeters), distanceMeters: arrival.distanceMeters != null ? Number(arrival.distanceMeters) : null, checkedInAt: arrival.checkedInAt.toISOString() } : null,
+      geofenceRadiusMeters: await this.configService.getInt('geofence.radius_meters', 5000),
       checkinFaceReview: assignment ? await latestCheckinFaceReview(manager, order.id, assignment.technicianId) : null,
       beforeEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.BEFORE } }),
       afterEvidenceCount: await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }),
@@ -829,6 +854,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     for (const sibling of await this.visitSiblingOrders(this.dataSource.manager, res, actor.id, ServiceOrderStatus.ACCEPTED)) {
       await this.transitionStatus(sibling.id, ServiceOrderStatus.EN_ROUTE, actor, 'Technician en route (cả lượt)');
     }
+    // A replacement technician starts a new trip: the reminders, ETA and route of the last one do not carry over.
+    await this.orderRepo.update(orderId, { nearbyNotifiedAt: null, checkinRemindedAt: null, etaSeconds: null, etaDistanceMeters: null, etaSource: null, etaUpdatedAt: null, routeGeometry: null, travelDistanceMeters: null, travelDurationSeconds: null });
     void this.notifyCustomerForOrder(
       orderId,
       'Kỹ thuật viên đang di chuyển',
@@ -866,10 +893,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const checkIn = { technicianId: actor.id, lat: body.lat, lng: body.lng, accuracyMeters: body.accuracyMeters, distanceMeters, result, checkedInAt: new Date(), deviceInfo: body.deviceInfo || null };
       const saved = await manager.save(ArrivalCheckIn, manager.create(ArrivalCheckIn, { ...checkIn, serviceOrderId: orderId }));
       // Arriving once counts for every device of the visit.
+      const visitOrderIds = [orderId];
       if (result === CheckInResult.VALID) {
         for (const sibling of await this.visitSiblingOrders(manager, order, actor.id, ServiceOrderStatus.EN_ROUTE)) {
           await manager.save(ArrivalCheckIn, manager.create(ArrivalCheckIn, { ...checkIn, serviceOrderId: sibling.id }));
+          visitOrderIds.push(sibling.id);
         }
+        await this.recordTravelSummary(manager, orderId, visitOrderIds, checkIn.checkedInAt);
       }
       return saved;
     });
@@ -894,14 +924,112 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * Live GPS ping while EN_ROUTE, for the customer tracking map. Not a geofence check.
    */
   async updateLocation(orderId: string, body: { lat: number; lng: number; accuracyMeters?: number }, actor: { id: string; role: string }): Promise<{ lat: number; lng: number; updatedAt: string }> {
-    return this.dataSource.transaction(async manager => {
+    const { order, updatedAt } = await this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       if (order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Order must be EN_ROUTE');
       if (![body.lat, body.lng].every(Number.isFinite) || Math.abs(body.lat) > 90 || Math.abs(body.lng) > 180) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid GPS coordinates');
       const updatedAt = new Date();
       await manager.update(ServiceOrder, orderId, { technicianLastLat: body.lat, technicianLastLng: body.lng, technicianLocationUpdatedAt: updatedAt });
-      return { lat: body.lat, lng: body.lng, updatedAt: updatedAt.toISOString() };
+      // PO 14/12/2026: the trip is kept as points, so the distance driven can be summed at check-in.
+      // A fix worse than 100 m is shown on the map but would draw a wrong route, so it is not kept.
+      if ((body.accuracyMeters ?? 0) <= MAX_KEPT_ACCURACY_METERS) {
+        await manager.query(
+          'INSERT INTO service_order_location_points (service_order_id, technician_id, lat, lng, accuracy_meters, recorded_at) VALUES ($1, $2, $3, $4, $5, $6)',
+          [orderId, actor.id, body.lat, body.lng, body.accuracyMeters ?? null, updatedAt],
+        );
+      }
+      return { order, updatedAt };
     });
+    // After the answer is decided: a failing route lookup or push must never fail the ping.
+    void this.followPing(order, body, actor.id).catch(error => this.logger.warn(`Ping follow-up failed: ${(error as Error)?.message}`));
+    return { lat: body.lat, lng: body.lng, updatedAt: updatedAt.toISOString() };
+  }
+
+  /** The ETA for the customer's map (at most once a minute) and the two one-off "nearby" pushes. */
+  private async followPing(order: ServiceOrder, at: { lat: number; lng: number }, technicianId: string): Promise<void> {
+    const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
+    if (booking?.latitudeSnapshot == null || booking.longitudeSnapshot == null) return;
+    const destination = { lat: Number(booking.latitudeSnapshot), lng: Number(booking.longitudeSnapshot) };
+    const straightMeters = haversineKm(at.lat, at.lng, destination.lat, destination.lng) * 1000;
+    if (straightMeters < NEARBY_METERS && await this.claimOnce(order.id, 'nearbyNotifiedAt', 'nearby_notified_at')) {
+      void this.notifyCustomerForOrder(order.id, 'Kỹ thuật viên sắp đến', `Kỹ thuật viên còn cách địa chỉ của bạn dưới 1 km (đơn #${order.code}).`, 'TECHNICIAN_NEARBY');
+    }
+    if (straightMeters < CHECKIN_REMINDER_METERS && await this.claimOnce(order.id, 'checkinRemindedAt', 'checkin_reminded_at')) {
+      void this.notifyUser(technicianId, order.id, 'Bạn đã đến nơi?', `Mở FixHome để check-in cho đơn #${order.code}.`, 'CHECKIN_REMINDER');
+    }
+    if (order.etaUpdatedAt && Date.now() - order.etaUpdatedAt.getTime() < ETA_REFRESH_MS) return;
+    const route = await (this.routingService?.route(at, destination) ?? Promise.resolve(estimateRoute(at, destination)));
+    await this.orderRepo.update(order.id, { etaSeconds: route.durationSeconds, etaDistanceMeters: route.distanceMeters, etaSource: route.source, etaUpdatedAt: new Date(), routeGeometry: route.geometry });
+  }
+
+  /** True for the one caller that sets the flag: each reminder is sent once per trip. */
+  private async claimOnce(orderId: string, property: 'nearbyNotifiedAt' | 'checkinRemindedAt', column: string): Promise<boolean> {
+    const result = await this.orderRepo.createQueryBuilder().update(ServiceOrder)
+      .set({ [property]: () => 'now()' }).where('id = :orderId', { orderId }).andWhere(`${column} IS NULL`).execute();
+    return (result.affected ?? 0) > 0;
+  }
+
+  /** Fixes the distance driven and the time from setting out when the valid check-in lands; every device of a visit shares the trip. */
+  private async recordTravelSummary(manager: EntityManager, orderId: string, orderIds: string[], checkedInAt: Date): Promise<void> {
+    try {
+      const rows: Array<{ lat: string; lng: string; recorded_at: Date }> = await manager.query(
+        'SELECT lat, lng, recorded_at FROM service_order_location_points WHERE service_order_id = $1 ORDER BY recorded_at', [orderId]);
+      const departed = await manager.findOne(OrderStatusHistory, { where: { serviceOrderId: orderId, toStatus: ServiceOrderStatus.EN_ROUTE }, order: { createdAt: 'DESC' } });
+      if (!departed || rows.length < 2) return;
+      await manager.update(ServiceOrder, { id: In(orderIds) }, {
+        travelDistanceMeters: travelDistanceMeters(rows.map(r => ({ lat: Number(r.lat), lng: Number(r.lng), recordedAt: new Date(r.recorded_at) }))),
+        travelDurationSeconds: Math.max(0, Math.round((checkedInAt.getTime() - departed.createdAt.getTime()) / 1000)),
+      });
+    } catch (error) {
+      this.logger.warn(`Travel summary not recorded: ${(error as Error)?.message}`);
+    }
+  }
+
+  /** The route of an order: the points driven (thinned), the planned road and the trip summary. */
+  async getRoute(orderId: string, actor: { id: string; role: string }): Promise<{ points: Array<[number, number]>; plannedGeometry: string | null; travelSummary: { distanceMeters: number; durationSeconds: number } | null }> {
+    const manager = this.dataSource.manager;
+    const order = await authorizeOrder(manager, orderId, actor, 'read');
+    const rows: Array<{ lat: string; lng: string }> = await manager.query(
+      'SELECT lat, lng FROM service_order_location_points WHERE service_order_id = $1 ORDER BY recorded_at', [orderId]);
+    let points = rows.map(r => [Number(r.lng), Number(r.lat)] as [number, number]);
+    if (actor.role === Role.CUSTOMER) {
+      // Where the technician started is their own business: the customer sees the last stretch only.
+      const booking = await manager.findOneBy(Booking, { id: order.bookingId });
+      if (booking?.latitudeSnapshot == null || booking.longitudeSnapshot == null) points = [];
+      else points = points.filter(([lng, lat]) => haversineKm(lat, lng, Number(booking.latitudeSnapshot), Number(booking.longitudeSnapshot)) <= CUSTOMER_ROUTE_RADIUS_KM);
+    }
+    return {
+      points: thinPoints(points, 300),
+      plannedGeometry: order.status === ServiceOrderStatus.EN_ROUTE ? order.routeGeometry ?? null : null,
+      travelSummary: order.travelDistanceMeters != null && order.travelDurationSeconds != null
+        ? { distanceMeters: order.travelDistanceMeters, durationSeconds: order.travelDurationSeconds } : null,
+    };
+  }
+
+  /** Before setting out: the road, distance and time from where the technician stands to the customer's address. */
+  async routePreview(orderId: string, from: { lat: number; lng: number }, actor: { id: string; role: string }) {
+    const manager = this.dataSource.manager;
+    const order = await authorizeOrder(manager, orderId, actor, 'technician');
+    if (![ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(order.status)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Order must be ACCEPTED or EN_ROUTE');
+    const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
+    if (booking.latitudeSnapshot == null || booking.longitudeSnapshot == null) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Repair address has no verified coordinates');
+    const to = { lat: Number(booking.latitudeSnapshot), lng: Number(booking.longitudeSnapshot) };
+    return this.routingService ? this.routingService.route(from, to) : estimateRoute(from, to);
+  }
+
+  /** Trips, distance and time the technician drove in a period, by the day of the valid check-in. */
+  async travelStats(technicianId: string, from: Date, to: Date): Promise<{ trips: number; distanceMeters: number; durationSeconds: number }> {
+    // Only the order that was pinged has points; the other devices of a visit share its numbers and would count twice.
+    const [row] = await this.dataSource.query(
+      `SELECT COUNT(*)::int AS trips, COALESCE(SUM(so.travel_distance_meters), 0)::int AS distance_meters, COALESCE(SUM(so.travel_duration_seconds), 0)::int AS duration_seconds
+         FROM service_orders so
+         JOIN technician_assignments ta ON ta.service_order_id = so.id AND ta.technician_id = $1 AND ta.is_active = true
+        WHERE so.travel_distance_meters IS NOT NULL
+          AND EXISTS (SELECT 1 FROM service_order_location_points p WHERE p.service_order_id = so.id)
+          AND (SELECT MAX(c.checked_in_at) FROM arrival_check_ins c WHERE c.service_order_id = so.id AND c.technician_id = $1) >= $2
+          AND (SELECT MAX(c.checked_in_at) FROM arrival_check_ins c WHERE c.service_order_id = so.id AND c.technician_id = $1) < $3`,
+      [technicianId, from, to]);
+    return { trips: row.trips, distanceMeters: row.distance_meters, durationSeconds: row.duration_seconds };
   }
 
 
@@ -2305,6 +2433,9 @@ interface OrderViewParts {
   departEarlyMinutes: number;
   customerConfirmed: boolean;
   arrivalVerified: boolean;
+  /** Where the technician checked in, for the map; the detail read only. */
+  arrivalCheckIn?: { lat: number; lng: number; accuracyMeters: number; distanceMeters: number | null; checkedInAt: string } | null;
+  geofenceRadiusMeters?: number;
   /** The technician's check-in face outcome, when the review rule recorded one; null for older orders. */
   checkinFaceReview: CheckinFaceReviewView;
   beforeEvidenceCount: number;
@@ -2331,6 +2462,8 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
     order.technicianLastLat = null;
     order.technicianLastLng = null;
     order.technicianLocationUpdatedAt = null;
+    order.etaSeconds = null;
+    order.routeGeometry = null;
   }
   return Object.assign(order, {
     bookingMedia: parts.bookingMedia.map(toBookingMediaResponse),
@@ -2363,6 +2496,15 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
       : null,
     quotation: parts.quotation, customerConfirmed: parts.customerConfirmed,
     arrivalVerified: parts.arrivalVerified,
+    arrivalCheckIn: parts.arrivalCheckIn ?? null,
+    geofenceRadiusMeters: parts.geofenceRadiusMeters ?? null,
+    // PO 14/12/2026: while the technician is on the way the customer gets the ETA and the road; after arrival, the trip summary.
+    eta: order.status === ServiceOrderStatus.EN_ROUTE && order.etaSeconds != null && order.etaUpdatedAt
+      ? { seconds: order.etaSeconds, distanceMeters: order.etaDistanceMeters ?? null, source: order.etaSource ?? 'estimate', updatedAt: order.etaUpdatedAt.toISOString() }
+      : null,
+    routeGeometry: order.status === ServiceOrderStatus.EN_ROUTE ? order.routeGeometry ?? null : null,
+    travelSummary: order.travelDistanceMeters != null && order.travelDurationSeconds != null
+      ? { distanceMeters: order.travelDistanceMeters, durationSeconds: order.travelDurationSeconds } : null,
     checkinFaceReview: parts.checkinFaceReview,
     beforeEvidenceCount: parts.beforeEvidenceCount,
     afterEvidenceCount: parts.afterEvidenceCount,

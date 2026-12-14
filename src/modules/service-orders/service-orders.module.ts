@@ -8,6 +8,7 @@ import { CheckinFaceReviewService } from './checkin-face-review.service';
 import { CheckinFaceReviewsController } from './checkin-face-reviews.controller';
 import { CheckinFaceReview } from './entities/checkin-face-review.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { GeoModule } from '../geo/geo.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ServiceOrdersController } from './service-orders.controller';
 import { ServiceOrdersService } from './service-orders.service';
@@ -66,6 +67,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
     FinanceModule,
     WalletModule,
     NotificationsModule,
+    GeoModule,
     SupportCasesModule,
     ReputationModule,
     VouchersModule,
