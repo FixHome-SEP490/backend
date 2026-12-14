@@ -220,6 +220,18 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
        WHERE table_schema = $1 AND table_name = 'additional_cost_items' AND column_name = 'price_source'`,
       [schema],
     )).toEqual([{ column_name: 'price_source' }]);
+    expect(db.migrations.some(migration => migration.name === 'SmProactiveInvitationMarkers1797100000000')).toBe(true);
+    expect(await db.query(
+      `SELECT table_name, column_name FROM information_schema.columns
+       WHERE table_schema = $1 AND (
+         (table_name = 'booking_invitations' AND column_name = 'manual_accept_only') OR
+         (table_name = 'booking_invitation_groups' AND column_name = 'exhausted_at')
+       ) ORDER BY table_name, column_name`,
+      [schema],
+    )).toEqual([
+      { table_name: 'booking_invitation_groups', column_name: 'exhausted_at' },
+      { table_name: 'booking_invitations', column_name: 'manual_accept_only' },
+    ]);
     await db.query(`UPDATE system_configs SET value = '0' WHERE key = 'auth.require_phone_verified'`); // fixtures are not phone-verified
     // HTTP uses current entities, including 0015's invoice provenance column.
     // Only historical rollback/adoption tests use a separate pre-cutover DB.
@@ -229,7 +241,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     replayDb = await new DataSource({ ...databaseOptions, database: replayDatabase, schema: 'public',
       extra: { options: '-c search_path=public' } }).initialize();
     await replayDb.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public');
-    // The KYC, review mode, additional-cost and declaration schema changes run in the main
+    // The KYC, review mode, additional-cost, declaration and proactive-invitation schema changes run in the main
     // private schema above. Preserve the two-migration historical replay.
     const privateMigrationNames = new Set(db.migrations.map(migration => migration.name ?? migration.constructor.name));
     const replayExcludedNames = new Set([
@@ -237,6 +249,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
       'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
+      'SmProactiveInvitationMarkers1797100000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;

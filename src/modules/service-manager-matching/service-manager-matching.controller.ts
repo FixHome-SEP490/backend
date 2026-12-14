@@ -1,4 +1,4 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -6,6 +6,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { CreateProactiveInvitationDto } from './dto/create-proactive-invitation.dto';
 import { MatchingQueueQueryDto } from './dto/matching-queue.dto';
 import { ServiceManagerMatchingService } from './service-manager-matching.service';
 
@@ -36,5 +37,16 @@ export class ServiceManagerMatchingController {
   @ApiOperation({ summary: 'Read a minimized matching-unit detail' })
   detail(@Req() req: StaffRequest, @Param('unitId', ParseUUIDPipe) unitId: string) {
     return this.matching.detail(req.user.id, unitId);
+  }
+
+  @Post('units/:unitId/invitations')
+  @RequirePermission('assignment:override')
+  @ApiOperation({ summary: 'Send a proactive manual-accept technician invitation for an unassigned matching unit' })
+  createProactiveInvitation(
+    @Req() req: StaffRequest,
+    @Param('unitId', ParseUUIDPipe) unitId: string,
+    @Body() body: CreateProactiveInvitationDto,
+  ) {
+    return this.matching.createProactiveInvitation(req.user.id, unitId, body);
   }
 }

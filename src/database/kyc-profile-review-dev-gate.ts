@@ -2,6 +2,7 @@ import { DataSource, MigrationInterface, QueryRunner } from 'typeorm';
 import { KycStaffSupplementDocuments1796200000001 } from './migrations/1796200000001-KycStaffSupplementDocuments';
 import { TechnicianProfileReviewMode1796200000002 } from './migrations/1796200000002-TechnicianProfileReviewMode';
 import { planCashReputationMigrations } from './cash-reputation-dev-gate';
+import { SM_PROACTIVE_INVITATION_MIGRATION } from './sm-proactive-invitation-dev-gate';
 
 export const PART_RECORDS_MIGRATION = 'PartRecords1796200000000';
 export const KYC_PROFILE_REVIEW_MIGRATIONS = [
@@ -18,7 +19,11 @@ const KYC_BUCKET_MIME_TYPES = [
   'application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm',
 ];
 
-export function planKycProfileReviewMigrations(appliedNames: string[], imageNames: string[]): string[] {
+export function planKycProfileReviewMigrations(
+  appliedNames: string[],
+  imageNames: string[],
+  options: { allowProactiveInvitationPreflight?: boolean } = {},
+): string[] {
   const applied = new Set(appliedNames);
   const available = new Set(imageNames);
   for (const name of [PART_RECORDS_MIGRATION, ...KYC_PROFILE_REVIEW_MIGRATIONS.map(migration => migration.name), ...CASH_REPUTATION_MIGRATIONS]) {
@@ -35,11 +40,18 @@ export function planKycProfileReviewMigrations(appliedNames: string[], imageName
   const allowedPending = new Set<string>([
     ...KYC_PROFILE_REVIEW_MIGRATIONS.map(migration => migration.name),
     ...CASH_REPUTATION_MIGRATIONS,
+    ...(options.allowProactiveInvitationPreflight === true ? [SM_PROACTIVE_INVITATION_MIGRATION.name] : []),
   ]);
   const unexpected = pending.find(name => !allowedPending.has(name));
   if (unexpected) throw new Error(`Unexpected pending migration before KYC/profile review release: ${unexpected}`);
 
-  const afterKyc = new Set([...applied, ...KYC_PROFILE_REVIEW_MIGRATIONS.map(migration => migration.name)]);
+  const afterKyc = new Set([
+    ...applied,
+    ...KYC_PROFILE_REVIEW_MIGRATIONS.map(migration => migration.name),
+    ...(options.allowProactiveInvitationPreflight === true && available.has(SM_PROACTIVE_INVITATION_MIGRATION.name)
+      ? [SM_PROACTIVE_INVITATION_MIGRATION.name]
+      : []),
+  ]);
   // The existing strict planner accepts zero pending migrations, the full pair, or only its second row.
   // Keep those replay states intact instead of imposing a new activation state here.
   planCashReputationMigrations([...afterKyc], imageNames);
@@ -393,7 +405,9 @@ export async function runKycProfileReviewDevGate(db: DataSource, options: KycSto
     }
     const ledgerRows = await readAndValidateLedger(runner);
     const appliedNames = ledgerRows.map(row => row.name);
-    const pending = planKycProfileReviewMigrations(appliedNames, imageNames);
+    const pending = planKycProfileReviewMigrations(appliedNames, imageNames, {
+      allowProactiveInvitationPreflight: options.preflightOnly === true,
+    });
     for (const migration of KYC_PROFILE_REVIEW_MIGRATIONS) {
       await assertMigrationSchemaState(runner, migration.name, appliedNames.includes(migration.name));
     }
