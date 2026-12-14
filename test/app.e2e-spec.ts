@@ -249,7 +249,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'W3ZeroFeeInvoice1793466000016', 'WarehouseNearestGeo1794048000000', 'DropPartsWarehouse1796100000000',
       'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
-      'SmProactiveInvitationMarkers1797100000000',
+      'SmProactiveInvitationMarkers1797100000000', 'ServiceOrderTravelRoute1797200000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;
