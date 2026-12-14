@@ -129,7 +129,7 @@ describe.skipIf(!PG)('inspection fee on isolated PostgreSQL', () => {
 
   it('applies every migration including InspectionFee, with the fee seeded OFF', async () => {
     const [last] = await db.query('SELECT name FROM migrations ORDER BY timestamp DESC LIMIT 1');
-    expect(last.name).toBe('InspectionFee1797100000000');
+    expect(last.name).toBe('InspectionFee1797300000000');
     expect(await db.query("SELECT key, value FROM system_configs WHERE key LIKE 'inspection_fee.%' ORDER BY key"))
       .toEqual([{ key: 'inspection_fee.amount_vnd', value: '50000' }, { key: 'inspection_fee.enabled', value: 'false' }]);
     expect((await db.query(`SELECT count(*)::int AS n FROM invoices WHERE kind <> 'REPAIR'`))[0].n).toBe(0);
@@ -274,7 +274,7 @@ describe.skipIf(!PG)('inspection fee on isolated PostgreSQL', () => {
 
   it('down() refuses while inspection history exists', async () => {
     const runner = db.createQueryRunner();
-    const migration = db.migrations.find((m) => m.name === 'InspectionFee1797100000000' || m.constructor.name === 'InspectionFee1797100000000')!;
+    const migration = db.migrations.find((m) => m.name === 'InspectionFee1797300000000' || m.constructor.name === 'InspectionFee1797300000000')!;
     await expect(migration.down(runner)).rejects.toThrow(/Refusing to discard inspection fee financial history/);
     await runner.release();
   });

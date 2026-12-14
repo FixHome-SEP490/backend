@@ -12,8 +12,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * - One INSPECTION_FEE line per scope (visit group or solo booking).
  * - Seeds the feature OFF; W3 triggers are left untouched.
  */
-export class InspectionFee1797100000000 implements MigrationInterface {
-  name = 'InspectionFee1797100000000';
+export class InspectionFee1797300000000 implements MigrationInterface {
+  name = 'InspectionFee1797300000000';
 
   async up(q: QueryRunner): Promise<void> {
     await q.query(`
