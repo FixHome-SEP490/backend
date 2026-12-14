@@ -12,6 +12,8 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
+import { RbacService } from '../rbac/rbac.service';
+import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, In, Repository } from 'typeorm';
@@ -495,6 +497,21 @@ export class SupportCasesService {
     const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
     const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
 
+    if (query?.stopOrReplace === true) {
+      qb.andWhere(
+        '(supportCase.caseType = :replacementType OR supportCase.requestIntent = :stopIntent)',
+        { replacementType: SupportCaseType.TECHNICIAN_REPLACEMENT, stopIntent: 'stop_or_replace' },
+      );
+    }
+    if (query?.unassigned === true) {
+      qb.andWhere('supportCase.assignedManagerId IS NULL');
+    }
+    if (query?.overdue === true) {
+      qb.andWhere(
+        '(supportCase.respondBy < CURRENT_TIMESTAMP AND supportCase.status IN (:...activeStatuses))',
+        { activeStatuses: [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW] },
+      );
+    }
     if (query?.caseType !== undefined) {
       qb.andWhere('supportCase.caseType = :caseType', {
         caseType: query.caseType,
@@ -543,6 +560,10 @@ export class SupportCasesService {
       data: cases.map((supportCase) => ({ ...this.toSummaryDto(supportCase), groupIncident: correlations.get(supportCase.id) ?? null })),
       total,
     };
+  }
+
+  workbench(id: string, actor: SupportCaseActor) {
+    return readCaseWorkbench(this.supportCaseRepository.manager, id, actor, this.moduleRef.get(RbacService, { strict: false }));
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {
