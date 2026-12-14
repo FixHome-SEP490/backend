@@ -1023,6 +1023,12 @@ export class BookingsService {
         statuses: [InvitationStatus.PENDING, InvitationStatus.STANDBY],
       })
       .execute();
+    if (typeof manager.query === 'function') {
+      await manager.query(
+        'UPDATE booking_invitation_groups SET exhausted_at = NULL WHERE booking_id = $1 AND exhausted_at IS NOT NULL',
+        [bookingId],
+      );
+    }
   }
 
   async cancelBooking(bookingId: string, reason: string, customer: { id: string }): Promise<Booking> {
@@ -1052,6 +1058,12 @@ export class BookingsService {
           statuses: [InvitationStatus.PENDING, InvitationStatus.STANDBY],
         })
         .execute();
+      if (typeof manager.query === 'function') {
+        await manager.query(
+          'UPDATE booking_invitation_groups SET exhausted_at = NULL WHERE booking_id = $1 AND exhausted_at IS NOT NULL',
+          [bookingId],
+        );
+      }
       booking.status = BookingStatus.CANCELLED;
       await this.auditLogService.logWithManager(manager, {
         actorUserId: customer.id,

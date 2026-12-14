@@ -64,7 +64,7 @@ describe('ServiceManagerMatchingService', () => {
       declined_count: 1,
       has_group_order: true,
     };
-    const { service } = makeService([[granted], [group], [], [], [{ id: 'child-order' }], [granted]]);
+    const { service } = makeService([[granted], [group], [], [], [{ id: 'child-order' }], [], [granted]]);
     const result = await service.detail('staff-id', group.unit_id);
     expect(result.matchingState).toBe('closed_unknown');
     expect(result.exhaustionEvidence).toMatchObject({ isVerifiedExhausted: false, reasonCode: 'UNKNOWN_CLOSED' });
