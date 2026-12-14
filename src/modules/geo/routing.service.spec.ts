@@ -9,7 +9,7 @@ const make = (post: ReturnType<typeof vi.fn>, key: string | null = 'k') =>
 
 describe('RoutingService', () => {
   it('turns MapTiler km into metres and keeps the encoded road', async () => {
-    const post = vi.fn(() => of({ data: { route: { summary: { totalLength: 10.811, totalTime: 1858.9 }, legs: [{ geometry: 'abc' }] } } }));
+    const post = vi.fn((..._args: unknown[]) => of({ data: { route: { summary: { totalLength: 10.811, totalTime: 1858.9 }, legs: [{ geometry: 'abc' }] } } }));
     const r = await make(post).route(A, B);
     expect(r).toEqual({ distanceMeters: 10811, durationSeconds: 1859, geometry: 'abc', source: 'maptiler' });
     expect(post.mock.calls[0][1]).toMatchObject({ profile: 'car', locations: [{ lon: A.lng, lat: A.lat }, { lon: B.lng, lat: B.lat }] });
