@@ -54,6 +54,19 @@ class QueryCaptureLogger implements Logger {
   log(_level: 'log' | 'info' | 'warn', _message: any): void {}
 }
 
+/**
+ * Under the real `pg` driver, TypeORM's `PostgresQueryRunner.query` returns
+ * `[rows, affectedRowCount]` for UPDATE/DELETE (see `PostgresQueryRunner.query`),
+ * not a flat rows array. Unpack that tuple strictly so a blocked write is proven
+ * by zero returned rows AND zero affected rows instead of array length.
+ */
+function unpackDmlResult<T>(result: unknown): { rows: T[]; affected: number } {
+  if (!Array.isArray(result) || !Array.isArray(result[0]) || typeof result[1] !== 'number') {
+    throw new Error(`Expected a TypeORM UPDATE/DELETE [rows, affected] result, received ${JSON.stringify(result)}`);
+  }
+  return { rows: result[0] as T[], affected: result[1] };
+}
+
 const connection = {
   type: 'postgres' as const,
   host: '127.0.0.1',
@@ -245,15 +258,28 @@ describe.skipIf(process.env.SM_PROACTIVE_INVITATION_ISOLATED_PG !== '1')('SM pro
           ).rejects.toThrow(/row-level security/i);
           await runner.query('ROLLBACK TO SAVEPOINT rls_insert_invitation');
 
-          const updatedInv = await runner.query(`UPDATE public.booking_invitations SET manual_accept_only = true WHERE id = $1 RETURNING id`, ['55555555-5555-4555-8555-555555555555']);
-          expect(updatedInv).toHaveLength(0);
-          const updatedGrp = await runner.query(`UPDATE public.booking_invitation_groups SET exhausted_at = now() WHERE id = $1 RETURNING id`, ['44444444-4444-4444-8444-444444444444']);
-          expect(updatedGrp).toHaveLength(0);
+          const updatedInv = unpackDmlResult<{ id: string }>(
+            await runner.query(`UPDATE public.booking_invitations SET manual_accept_only = true WHERE id = $1 RETURNING id`, ['55555555-5555-4555-8555-555555555555']),
+          );
+          expect(updatedInv.rows).toEqual([]);
+          expect(updatedInv.affected).toBe(0);
+          const updatedGrp = unpackDmlResult<{ id: string }>(
+            await runner.query(`UPDATE public.booking_invitation_groups SET exhausted_at = now() WHERE id = $1 RETURNING id`, ['44444444-4444-4444-8444-444444444444']),
+          );
+          expect(updatedGrp.rows).toEqual([]);
+          expect(updatedGrp.affected).toBe(0);
         } finally {
           await runner.rollbackTransaction();
           await runner.release();
         }
       }
+
+      // RLS blocked both writes above: read as superuser outside the rolled-back role transaction,
+      // the historical rows still carry the safe defaults (manual_accept_only = false, exhausted_at = NULL).
+      const [unchangedInvite] = await db.query('SELECT manual_accept_only FROM public.booking_invitations WHERE id = $1', ['55555555-5555-4555-8555-555555555555']);
+      const [unchangedGroup] = await db.query('SELECT exhausted_at FROM public.booking_invitation_groups WHERE id = $1', ['44444444-4444-4444-8444-444444444444']);
+      expect(unchangedInvite.manual_accept_only).toBe(false);
+      expect(unchangedGroup.exhausted_at).toBeNull();
 
       // 5. Idempotent replay emits zero DDL.
       logger.queries.length = 0;

@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-14 09:45 (UTC+7) · Người cập nhật (git): Codex · Nhánh: Codex/fixhome-sm-r442-proactive-be
+> Cập nhật lần cuối: 2026-12-14 10:11 (UTC+7) · Người cập nhật (git): Nguyen Hoai Anh · Nhánh: Codex/fixhome-sm-r442-proactive-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -586,6 +586,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-14 10:11 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Sửa gate PostgreSQL cách ly `sm-proactive-invitation.postgres.spec.ts` đọc đúng dạng `[rows, affected]` của TypeORM cho `UPDATE ... RETURNING` và kiểm lại hai dòng lịch sử vẫn giữ mặc định an toàn sau vòng RLS anon/authenticated.
 - 2026-12-14 09:45 (UTC+7) | Codex | Codex/fixhome-sm-r442-proactive-be | Đồng bộ `has_group_window_invalid` của `GET /units/:unitId` với bất biến canonical `VisitGroup` của POST và hoãn thông báo `TECHNICIAN_ASSIGNED` của lời mời thủ công tới sau commit, kèm test hồi quy rollback/commit.
 - 2026-12-14 02:13 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Bổ sung điều phối chủ động R4.42 (`POST /service-manager/matching/units/:unitId/invitations`), dấu vết `manual_accept_only`/`exhausted_at`, migration `1797100000000`, DEV gate và test concurrency PostgreSQL 2 kết nối cho CI.
 - 2026-12-13 21:34 (UTC+7) | Codex | fixhome-sm-restore-kyc-be | Khôi phục chứng từ và schema lượt xét duyệt R1/R2 trên dev hiện tại, giữ online tắt và kiểm lại Storage/ACL trước khi triển khai.
@@ -625,4 +626,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
 - 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified
 - 2026-12-03 23:05 (UTC+7) | Hgnv11 | dev | Tăng tốc API đăng ký thợ: gộp query song song ở trạng thái onboarding, kiểm tra file và so khớp mặt chạy đồng thời, tải ảnh KYC một bước, thêm migration 1795600000000 (2 index); hành vi và response không đổi (CHƯA ĐO trên server)
-- 2026-11-29 15:29 (UTC+7) | ToanAltF4 | fix/push-updates-channel | Push call_end tắt chuông trên điện thoại khi cuộc gọi hết đổ chuông; người gọi rớt kết nối lúc đổ chuông để lại cuộc gọi nhỡ; push đơn/báo giá gửi kênh fh_updates mức cao
