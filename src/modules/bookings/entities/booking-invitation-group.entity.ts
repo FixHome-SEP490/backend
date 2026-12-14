@@ -16,6 +16,15 @@ export class BookingInvitationGroup extends BaseEntity {
   @Column({ name: 'extension_used_at', type: 'timestamptz', nullable: true })
   extensionUsedAt?: Date | null;
 
+  /**
+   * R442: set in the same transaction that closes the booking because every
+   * candidate of this round declined, expired or became ineligible. A CLOSED
+   * booking without this marker is legacy/unknown and never treated as a
+   * verified exhaustion.
+   */
+  @Column({ name: 'exhausted_at', type: 'timestamptz', nullable: true })
+  exhaustedAt?: Date | null;
+
   @OneToMany(() => BookingInvitation, (invitation) => invitation.group)
   invitations: BookingInvitation[];
 }

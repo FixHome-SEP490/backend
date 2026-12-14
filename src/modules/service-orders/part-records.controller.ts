@@ -19,8 +19,13 @@ export class PartRecordsController {
   @Get('service-orders/:id/part-declarations')
   @RequirePermission('order:read_related')
   @ApiOperation({ summary: 'Parts of the order the customer approved, with photos and what is still missing (staff: ?all=true adds declared ones)' })
-  async list(@Param('id', ParseUUIDPipe) id: string, @Query('all') all: string | undefined, @Req() req: Req_) {
-    return { data: await this.parts.list(id, req.user, all === 'true') };
+  async list(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('all') all: string | undefined,
+    @Req() req: Req_,
+    @Query('photoAccess') photoAccess?: string,
+  ) {
+    return { data: await this.parts.list(id, req.user, all === 'true', photoAccess === 'expiring') };
   }
 
   // Declared before ':declId' routes so "customer-paid" is never read as an id.

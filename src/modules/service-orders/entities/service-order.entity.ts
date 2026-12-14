@@ -101,4 +101,35 @@ export class ServiceOrder extends BaseEntity {
 
   @Column({ name: 'technician_location_updated_at', type: 'timestamptz', nullable: true })
   technicianLocationUpdatedAt?: Date | null;
+
+  // PO 14/12/2026: ETA and planned route for the customer's map, refreshed from the technician's pings.
+  @Column({ name: 'eta_seconds', type: 'int', nullable: true })
+  etaSeconds?: number | null;
+
+  @Column({ name: 'eta_distance_meters', type: 'int', nullable: true })
+  etaDistanceMeters?: number | null;
+
+  /** 'maptiler' (MapTiler Directions) or 'estimate' (straight line, used when MapTiler is unavailable). */
+  @Column({ name: 'eta_source', type: 'varchar', length: 16, nullable: true })
+  etaSource?: 'maptiler' | 'estimate' | null;
+
+  @Column({ name: 'eta_updated_at', type: 'timestamptz', nullable: true })
+  etaUpdatedAt?: Date | null;
+
+  /** Planned route as a precision-6 encoded polyline; null when only an estimate exists. */
+  @Column({ name: 'route_geometry', type: 'text', nullable: true })
+  routeGeometry?: string | null;
+
+  /** Fixed at the valid check-in: the distance driven and the time from setting out. */
+  @Column({ name: 'travel_distance_meters', type: 'int', nullable: true })
+  travelDistanceMeters?: number | null;
+
+  @Column({ name: 'travel_duration_seconds', type: 'int', nullable: true })
+  travelDurationSeconds?: number | null;
+
+  @Column({ name: 'nearby_notified_at', type: 'timestamptz', nullable: true })
+  nearbyNotifiedAt?: Date | null;
+
+  @Column({ name: 'checkin_reminded_at', type: 'timestamptz', nullable: true })
+  checkinRemindedAt?: Date | null;
 }

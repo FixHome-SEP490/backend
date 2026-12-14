@@ -2,7 +2,8 @@
 import { ReviewCancellationDto } from './dto/review-cancellation.dto';
 import { RepairFailedDto } from './dto/repair-failed.dto';
 import { DelayDecisionDto, DelayNoticeDto, DelayReportDto } from './dto/delay-notice.dto';
-import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
+import { isValidIctCalendarDate } from './dto/order-list-query.dto';
+import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
 import { PageSizeQueryDto } from '../../shared/dto/page-size-query.dto';
 import {
   Controller,
@@ -20,6 +21,8 @@ import {
   HttpCode,
   HttpStatus,
   Optional,
+  ForbiddenException,
+  BadRequestException,
   UploadedFile,
   UploadedFiles,
   UseInterceptors,
@@ -46,6 +49,7 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role, EvidenceType } from '../../shared/enums';
+import { TravelStatsQueryDto } from './dto/travel-stats-query.dto';
 import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
 import { ServiceOrdersService } from './service-orders.service';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -94,7 +98,7 @@ export class ServiceOrdersController {
   @RequirePermission('order:read_related')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'List all service orders (SM / Admin board)' })
-  async findAll(@Query() query: OrderBoardQueryDto) {
+  async findAll(@Query() query: OrderListQueryDto) {
     const result = await this.serviceOrdersService.findAll({
       page: query.page,
       limit: query.pageSize,
@@ -103,6 +107,40 @@ export class ServiceOrdersController {
       search: query.search,
     });
     return { data: result.data, meta: { total: result.total } };
+  }
+
+  @Get('service-orders/board')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List service orders for the SM / Admin board (read-only, filtered)' })
+  async findBoard(@Query() query: OrderBoardQueryDto) {
+    const result = await this.serviceOrdersService.findBoard({
+      page: query.page,
+      limit: query.pageSize,
+      status: query.status,
+      statuses: query.statuses,
+      search: query.search,
+      serviceId: query.serviceId,
+      dateField: query.dateField,
+      dateFrom: query.dateFrom,
+      dateTo: query.dateTo,
+    });
+    return { data: result.data, meta: { total: result.total } };
+  }
+
+  @Get('service-orders/my/travel-stats')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Technician: trips, distance and time driven in a period (Vietnam dates, both included)' })
+  async travelStats(@Query() query: TravelStatsQueryDto, @Req() req: { user: { id: string; role: string } }) {
+    if (req.user.role !== 'technician') throw new ForbiddenException('Technicians only');
+    if (!isValidIctCalendarDate(query.from) || !isValidIctCalendarDate(query.to) || query.to < query.from) throw new BadRequestException('Invalid period');
+    const from = new Date(`${query.from}T00:00:00+07:00`);
+    const to = new Date(new Date(`${query.to}T00:00:00+07:00`).getTime() + 86_400_000);
+    return { data: await this.serviceOrdersService.travelStats(req.user.id, from, to) };
   }
 
   @Get('service-orders/my')
@@ -211,6 +249,30 @@ export class ServiceOrdersController {
   ) {
     const location = await this.serviceOrdersService.updateLocation(id, body, req.user);
     return { data: location };
+  }
+
+  @Get('service-orders/:id/route')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Route of an order: points driven (thinned), planned road (precision-6 polyline) and trip summary. A customer sees only the stretch near their address.' })
+  async route(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.serviceOrdersService.getRoute(id, req.user) };
+  }
+
+  @RateClassOf('read')
+  @Post('service-orders/:id/route-preview')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:update_status')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Technician: road, distance and time from the given position to the customer address (ACCEPTED or EN_ROUTE)' })
+  async routePreview(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateLocationDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.serviceOrdersService.routePreview(id, { lat: body.lat, lng: body.lng }, req.user) };
   }
 
   @Post('service-orders/:id/evidence')

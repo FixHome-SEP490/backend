@@ -42,8 +42,9 @@ describe('BUG #41 — Booking candidates original API contract and diagnostics',
 
   it('does not invent coverage from an empty pool of verified/available technicians', async () => {
     const { service } = fakeService(10.77);
+    // The owner's own address rides along, so the app can pin "technicians near you" on the map.
     expect(await service.getCandidatesWithDiagnostics('booking-1', customer)).toEqual({
-      candidates: [], emptyReason: 'UNAVAILABLE',
+      candidates: [], emptyReason: 'UNAVAILABLE', customerLocation: { lat: 10.77, lng: expect.any(Number) },
     });
   });
 

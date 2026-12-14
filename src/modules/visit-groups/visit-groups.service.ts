@@ -475,6 +475,12 @@ export class VisitGroupsService {
           .set({ status: InvitationStatus.CANCELLED, respondedAt: new Date() })
           .where('booking_id IN (:...ids) AND status IN (:...open)', { ids, open: [InvitationStatus.PENDING, InvitationStatus.STANDBY] })
           .execute();
+        if (typeof manager.query === 'function') {
+          await manager.query(
+            'UPDATE booking_invitation_groups SET exhausted_at = NULL WHERE booking_id = ANY($1::uuid[]) AND exhausted_at IS NOT NULL',
+            [ids],
+          );
+        }
         await manager.update(Booking, { id: In(ids) }, { status: BookingStatus.CANCELLED });
       }
       await manager.update(VisitGroup, groupId, { status: 'cancelled' });

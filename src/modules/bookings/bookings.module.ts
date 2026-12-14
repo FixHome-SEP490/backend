@@ -18,10 +18,12 @@ import { TechnicianSkill } from '../technicians/entities/technician-skill.entity
 import { MessagingModule } from '../messaging/messaging.module';
 import { MediaModule } from '../media/media.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { GeoModule } from '../geo/geo.module';
 
 @Module({
   imports: [
     NotificationsModule,
+    GeoModule,
     TypeOrmModule.forFeature([
       Booking,
       BookingMedia,

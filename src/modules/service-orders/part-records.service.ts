@@ -38,12 +38,12 @@ export class PartRecordsService {
   ) {}
 
   /** Approved, installed and not-used parts of the order; staff may also ask for the declared ones (?all=true). */
-  async list(orderId: string, actor: Actor, all = false): Promise<PartDeclarationView[]> {
+  async list(orderId: string, actor: Actor, all = false, expiringPhotos = false): Promise<PartDeclarationView[]> {
     await authorizeOrder(this.dataSource.manager, orderId, actor);
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
     const statuses = all && staff ? Object.values(PartDeclarationStatus) : [PartDeclarationStatus.APPROVED, PartDeclarationStatus.INSTALLED, PartDeclarationStatus.NOT_USED];
     const decls = await this.dataSource.manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, status: In(statuses) }, order: { createdAt: 'ASC' } });
-    return this.views(this.dataSource.manager, decls);
+    return this.views(this.dataSource.manager, decls, all && staff && expiringPhotos);
   }
 
   /** Installed parts of the orders, with photos: what a warranty claim is judged against. */
@@ -135,9 +135,11 @@ export class PartRecordsService {
     return { old: n(EvidenceType.PART_OLD), new: n(EvidenceType.PART_NEW), installed: n(EvidenceType.PART_INSTALLED), receipt: n(EvidenceType.PART_RECEIPT) };
   }
 
-  private async views(manager: EntityManager, decls: OrderPartDeclaration[]): Promise<PartDeclarationView[]> {
+  private async views(manager: EntityManager, decls: OrderPartDeclaration[], expiringPhotos = false): Promise<PartDeclarationView[]> {
     if (!decls.length) return [];
     const evidences = await manager.find(RepairEvidence, { where: { partDeclarationId: In(decls.map(d => d.id)), type: In(PART_EVIDENCE_TYPES as EvidenceType[]) } });
-    return toPartDeclarationViews(decls, evidences, await loadPartConfig(this.configService), url => this.evidenceStorage.signedUrl(url));
+    return toPartDeclarationViews(decls, evidences, await loadPartConfig(this.configService), (url, mimeType) =>
+      expiringPhotos ? this.evidenceStorage.expiringPhotoUrl(url, mimeType) : this.evidenceStorage.signedUrl(url),
+    );
   }
 }

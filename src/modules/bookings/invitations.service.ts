@@ -30,6 +30,8 @@ import { technicianDistances } from './technician-distance';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
 
+type ManualNotice = Parameters<NotificationsService['createNotification']>[0];
+
 @Injectable()
 export class InvitationsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(InvitationsService.name);
@@ -85,7 +87,7 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
          FROM booking_invitations i
          JOIN bookings b ON b.id = i.booking_id
          JOIN technician_profiles tp ON tp.user_id = i.technician_id
-        WHERE b.status = $1 AND i.status = $2 AND i.expires_at > now() AND tp.auto_accept_invitations`,
+        WHERE b.status = $1 AND i.status = $2 AND i.expires_at > now() AND i.manual_accept_only IS FALSE AND tp.auto_accept_invitations`,
       [BookingStatus.MATCHING, InvitationStatus.PENDING],
     );
     for (const { bookingId } of waiting) await this.autoAcceptPending(bookingId);
@@ -133,7 +135,7 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       `SELECT i.id, i.technician_id AS "technicianId"
          FROM booking_invitations i
          JOIN technician_profiles tp ON tp.user_id = i.technician_id
-        WHERE i.booking_id = $1 AND i.status = $2 AND i.expires_at > now() AND tp.auto_accept_invitations`,
+        WHERE i.booking_id = $1 AND i.status = $2 AND i.expires_at > now() AND i.manual_accept_only IS FALSE AND tp.auto_accept_invitations`,
       [bookingId, InvitationStatus.PENDING],
     );
     let accepted = false;
@@ -171,7 +173,8 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
   private async openShortlist(bookingId: string, technicianIds: string[], customer: { id: string; role: string }, opts: { asVisit?: boolean } = {}): Promise<BookingInvitation[]> {
     if (customer.role !== Role.CUSTOMER) throw new ForbiddenException('Customer role required');
     if (!Array.isArray(technicianIds) || technicianIds.length < 1 || technicianIds.length > 2 || new Set(technicianIds).size !== technicianIds.length) throw new BusinessException(ErrorCodes.SHORTLIST_LIMIT_EXCEEDED, 'Select 1 or 2 distinct technicians in priority order');
-    return this.dataSource.transaction(async manager => {
+    let notice: ManualNotice | undefined;
+    const result = await this.dataSource.transaction(async manager => {
       await lockPendingVisitCustomer(manager, customer.id);
       const booking = await manager.findOne(Booking, { where: { id: bookingId, customerId: customer.id }, lock: { mode: 'pessimistic_write' } });
       if (!booking) throw new ForbiddenException('Booking not found');
@@ -199,15 +202,17 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       booking.status = BookingStatus.MATCHING;
       await manager.save(booking);
       await mirrorGroupStatus(manager, booking, BookingStatus.MATCHING);
-      await this.activateNext(manager, booking);
+      notice = await this.activateNext(manager, booking);
       await this.auditLogService.logWithManager(manager, { actorUserId: customer.id, actorRole: customer.role, action: 'SHORTLIST_CREATE', resourceType: 'booking', resourceId: bookingId, after: { technicianIds } });
       return manager.find(BookingInvitation, { where: { bookingId }, order: { priorityOrder: 'ASC' } });
     });
+    this.sendManualNotice(notice);
+    return result;
   }
 
   /** Request-time expiration: customer matching poll and technician inbox both advance the queue. */
   async refreshMatching(bookingId: string): Promise<void> {
-    await this.dataSource.transaction(async manager => {
+    const notice = await this.dataSource.transaction(async manager => {
       const booking = await manager.findOne(Booking, { where: { id: bookingId }, lock: { mode: 'pessimistic_write' } });
       if (!booking || booking.status !== BookingStatus.MATCHING) return;
       const pending = await manager.find(BookingInvitation, { where: { bookingId, status: InvitationStatus.PENDING } });
@@ -221,8 +226,9 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
         await manager.update(BookingInvitation, invitation.id, { status: InvitationStatus.EXPIRED, respondedAt: now });
       }
       if (hasActive) return;
-      await this.activateNext(manager, booking);
+      return this.activateNext(manager, booking);
     });
+    this.sendManualNotice(notice);
     await this.autoAcceptPending(bookingId);
   }
 
@@ -262,11 +268,18 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       if (!row?.ok) throw new BusinessException(ErrorCodes.PHONE_NOT_VERIFIED, 'Vui lòng xác thực số điện thoại trong hồ sơ trước khi nhận việc');
     }
     let accepted: { bookingId: string; serviceOrderId: string; orderCode: string } | null = null;
+    let notice: ManualNotice | undefined;
     const outcome = await this.dataSource.transaction(async manager => {
       // All matching commands lock Booking first; User lock serializes Accept across bookings.
       const booking = await manager.findOne(Booking, { where: { id: ref.bookingId }, lock: { mode: 'pessimistic_write' } });
       if (!booking) throw new ForbiddenException('Booking not found');
       const invitation = await manager.findOneByOrFail(BookingInvitation, { id: invitationId, technicianId: technician.id });
+      if (opts?.auto === true && invitation.manualAcceptOnly === true) {
+        throw new BusinessException(
+          ErrorCodes.CONFLICT,
+          'This invitation requires the technician to respond manually',
+        );
+      }
       if (invitation.status === InvitationStatus.ACCEPTED && action === 'ACCEPT') {
         // An ACCEPTED invitation is historical; only the still-assigned winner
         // may replay Accept and receive the order (which carries location data).
@@ -284,14 +297,14 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       if (booking.status !== BookingStatus.MATCHING || invitation.status !== InvitationStatus.PENDING) throw new BusinessException(ErrorCodes.INVITATION_ALREADY_TAKEN, 'Invitation is no longer active');
       if (!invitation.expiresAt || invitation.expiresAt <= new Date()) {
         await manager.update(BookingInvitation, invitation.id, { status: InvitationStatus.EXPIRED, respondedAt: new Date() });
-        await this.activateNext(manager, booking);
+        notice = await this.activateNext(manager, booking);
         return { expired: true as const };
       }
       if (action === 'DECLINE') {
         invitation.status = InvitationStatus.DECLINED;
         invitation.respondedAt = new Date();
         await manager.save(invitation);
-        await this.activateNext(manager, booking);
+        notice = await this.activateNext(manager, booking);
         // Still searching (the exhausted case has its own notice in activateNext): tell the customer the next technician was invited.
         if (this.notificationsService && booking.customerId && (await manager.findOneBy(Booking, { id: booking.id }))?.status === BookingStatus.MATCHING) {
           void this.notificationsService.createNotification({
@@ -308,7 +321,7 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       await manager.findOne(User, { where: { id: technician.id }, lock: { mode: 'pessimistic_write' } });
       if (invitation.expiresAt <= new Date()) {
         await manager.update(BookingInvitation, invitation.id, { status: InvitationStatus.EXPIRED, respondedAt: new Date() });
-        await this.activateNext(manager, booking);
+        notice = await this.activateNext(manager, booking);
         return { expired: true as const };
       }
       // Existing, still-valid PENDING invitation may be accepted after pause; all other guards still apply.
@@ -334,18 +347,23 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       await manager.update(TechnicianProfile, { userId: technician.id }, { priorityBoostUntil: null });
       await this.auditLogService.logWithManager(manager, { actorUserId: technician.id, actorRole: technician.role, action: 'INVITATION_ACCEPT', resourceType: 'booking_invitation', resourceId: invitation.id, after: { serviceOrderId: serviceOrder.id, code, ...(siblingOrders.length ? { visitGroupId: booking.visitGroupId, visitOrderIds: siblingOrders.map(order => order.id) } : {}), ...(opts.auto ? { autoAccepted: true } : {}) } });
       if (this.notificationsService && booking.customerId) {
-        void this.notificationsService.createNotification({
+        const assignedNotice = {
           userId: booking.customerId,
           title: 'Đã có Kỹ thuật viên nhận đơn!',
           message: `Kỹ thuật viên đã đồng ý tiếp nhận đơn hàng #${code}. Kỹ thuật viên sẽ di chuyển và liên hệ với bạn theo đúng lịch hẹn.`,
           type: 'TECHNICIAN_ASSIGNED',
           referenceId: serviceOrder.id,
           referenceType: 'SERVICE_ORDER',
-        });
+        };
+        // R4.42: a staff manual invitation may only notify the customer after the
+        // transaction commits, never inside it (rollback must publish nothing).
+        if (invitation.manualAcceptOnly === true) notice = assignedNotice;
+        else void this.notificationsService.createNotification(assignedNotice);
       }
       accepted = { bookingId: booking.id, serviceOrderId: serviceOrder.id, orderCode: code };
       return { invitation, serviceOrder };
     });
+    this.sendManualNotice(notice);
     // A decline or an expiry handed the booking to the next technician, who may take jobs automatically.
     if (!opts.auto && ('expired' in outcome || action === 'DECLINE')) await this.autoAcceptPending(ref.bookingId);
     if ('expired' in outcome) throw new BusinessException(ErrorCodes.INVITATION_EXPIRED, 'Invitation expired');
@@ -474,9 +492,14 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async activateNext(manager: EntityManager, booking: Booking): Promise<void> {
+  // Only call this after the transaction resolves, including before returning an expiry error.
+  private sendManualNotice(notice?: ManualNotice): void {
+    if (notice) void this.notificationsService?.createNotification(notice).catch(() => undefined);
+  }
+
+  private async activateNext(manager: EntityManager, booking: Booking): Promise<ManualNotice | undefined> {
     const wasMatching = booking.status === BookingStatus.MATCHING;
-    await activateNextInvitation(
+    const result = await activateNextInvitation(
       manager,
       booking,
       await this.configService.getInt('matching.invitation_ttl_minutes', 30),
@@ -485,7 +508,25 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     );
     // Nobody left to invite: tell the customer instead of leaving the booking silent.
     const after = await manager.findOneBy(Booking, { id: booking.id });
-    if (wasMatching && after?.status === BookingStatus.CLOSED && this.notificationsService && booking.customerId) {
+    if (wasMatching && result.manualRound && after?.status === BookingStatus.SUBMITTED && this.notificationsService && booking.customerId) {
+      return {
+        userId: booking.customerId,
+        title: 'Đang tiếp tục tìm kỹ thuật viên',
+        message: 'Kỹ thuật viên được FixHome gợi ý chưa thể nhận yêu cầu lúc này. Yêu cầu của bạn vẫn đang mở để tiếp tục tìm kỹ thuật viên phù hợp.',
+        type: 'BOOKING_MATCHING_UPDATE',
+        referenceId: booking.id,
+        referenceType: 'BOOKING',
+      };
+    } else if (wasMatching && result.manualRound && after?.status === BookingStatus.CLOSED && this.notificationsService && booking.customerId) {
+      return {
+        userId: booking.customerId,
+        title: 'Yêu cầu sửa chữa đã tự đóng',
+        message: `Đã qua khung giờ hẹn mà chưa có kỹ thuật viên nhận${booking.serviceNameSnapshot ? ` yêu cầu ${booking.serviceNameSnapshot}` : ''}. Bạn có thể đặt lại với khung giờ khác.`,
+        type: 'BOOKING_CLOSED',
+        referenceId: booking.id,
+        referenceType: 'BOOKING',
+      };
+    } else if (wasMatching && !result.manualRound && after?.status === BookingStatus.CLOSED && this.notificationsService && booking.customerId) {
       void this.notificationsService.createNotification({
         userId: booking.customerId,
         title: 'Chưa có kỹ thuật viên nhận lời mời',

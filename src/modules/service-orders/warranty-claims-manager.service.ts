@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, In, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -62,18 +62,41 @@ export class WarrantyClaimsManagerService {
   async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number }> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const where: Record<string, unknown> = {};
-    if (query.status) where.status = query.status;
-    if (query.technicianId) where.technicianId = query.technicianId;
-    if (query.unassigned) where.technicianId = IsNull();
-    if (query.declineReview) where.declineReview = query.declineReview;
-    const [claims, total] = await this.claimRepo.findAndCount({
-      where,
-      relations: ['technician'],
-      order: { submittedAt: 'DESC' },
-      skip: (page - 1) * limit,
-      take: limit,
-    });
+    const qb = this.claimRepo
+      .createQueryBuilder('claim')
+      .leftJoinAndSelect('claim.technician', 'technician')
+      // These foreign-key relationships intentionally use LEFT JOINs: older claims may have lost
+      // their display relationships, while the claim itself must remain readable/searchable.
+      .leftJoin('service_orders', 'serviceOrder', 'serviceOrder.id = claim.service_order_id')
+      .leftJoin('bookings', 'booking', 'booking.id = serviceOrder.booking_id')
+      // Match WarrantyClaimReadService: the displayed customer comes from the original booking.
+      .leftJoin('users', 'customer', 'customer.id = booking.customer_id');
+    if (query.status) qb.andWhere('claim.status = :status', { status: query.status });
+    if (query.unassigned) qb.andWhere('claim.technician_id IS NULL');
+    else if (query.technicianId) qb.andWhere('claim.technician_id = :technicianId', { technicianId: query.technicianId });
+    if (query.declineReview) qb.andWhere('claim.decline_review = :declineReview', { declineReview: query.declineReview });
+
+    const search = query.search?.trim();
+    if (search) {
+      // strpos treats the query as literal text (%, _ and backslash are not LIKE wildcards).
+      // Claim IDs use a prefix match so both a full UUID and a typed prefix work.
+      qb.andWhere(
+        `(
+          strpos(lower(coalesce(serviceOrder.code, '')), lower(:search)) > 0
+          OR lower(left(claim.id::text, length(:search))) = lower(:search)
+          OR strpos(lower(coalesce(customer.full_name, '')), lower(:search)) > 0
+          OR strpos(lower(coalesce(booking.service_name_snapshot, '')), lower(:search)) > 0
+          OR strpos(lower(coalesce(technician.full_name, '')), lower(:search)) > 0
+        )`,
+        { search },
+      );
+    }
+    const [claims, total] = await qb
+      .orderBy('claim.submittedAt', 'DESC')
+      .addOrderBy('claim.id', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
     return { data: await this.reader.toStaffViews(claims), total };
   }
 

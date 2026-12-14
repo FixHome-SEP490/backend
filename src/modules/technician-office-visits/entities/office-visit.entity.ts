@@ -13,9 +13,14 @@ export enum OfficeVisitStatus {
 /** Lượt hẹn lên trụ sở của một thợ. Mỗi thợ chỉ có một lượt `scheduled` (index một phần ở migration). */
 @Entity('technician_office_visits')
 @Index('idx_office_visits_office_time', ['officeId', 'scheduledAt'])
+@Index('idx_office_visits_review_attempt', ['technicianId', 'reviewAttemptId', 'status'])
 export class OfficeVisit extends BaseEntity {
   @Column({ name: 'technician_id', type: 'uuid' })
   technicianId: string;
+
+  /** Null is the legacy visit bucket; new profile attempts use their own UUID. */
+  @Column({ name: 'review_attempt_id', type: 'uuid', nullable: true })
+  reviewAttemptId?: string | null;
 
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'technician_id' })

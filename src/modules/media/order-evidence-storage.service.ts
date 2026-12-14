@@ -6,6 +6,14 @@ import type { CloudinaryInstance, UploadApiResponse } from '../../shared/cloudin
 
 export type EvidenceFile = { buffer: Buffer; mimetype: string; size: number };
 
+const CLOUDINARY_EVIDENCE_PREFIX = 'cloudinary://evidence/';
+const STAFF_PHOTO_TTL_SECONDS = 300;
+const IMAGE_DOWNLOAD_FORMATS = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+]);
+
 /** "08/10/2026 23:45 · FH-20261008-6A4F12C3" in Vietnam time. */
 export function evidenceStampText(at: Date, orderCode: string): string {
   const vn = new Date(at.getTime() + 7 * 3600_000);
@@ -75,19 +83,10 @@ export class OrderEvidenceStorage {
 
   async signedUrl(reference: string): Promise<string> {
     const cld = this.getCloudinary();
-    const prefix = 'cloudinary://evidence/';
-
-    // Support legacy Supabase references for backward compatibility
-    if (reference.startsWith('storage://')) {
-      throw new ServiceUnavailableException('Legacy evidence requires private storage migration');
-    }
-
-    if (!reference.startsWith(prefix)) throw new ServiceUnavailableException('Invalid evidence reference');
-    const publicId = reference.slice(prefix.length);
-    if (!publicId || publicId.includes('..')) throw new ServiceUnavailableException('Invalid evidence reference');
+    const publicId = this.evidencePublicId(reference);
 
     try {
-      // Generate a time-limited signed URL (5 minutes)
+      // Preserve the delivery signature used by existing consumers.
       const expiresAt = Math.floor(Date.now() / 1000) + 300;
       const url = cld.url(publicId, {
         type: 'authenticated',
@@ -100,6 +99,40 @@ export class OrderEvidenceStorage {
     } catch {
       throw new ServiceUnavailableException('Evidence access is temporarily unavailable');
     }
+  }
+
+  async expiringPhotoUrl(reference: string, mimeType?: string | null): Promise<string> {
+    const format = IMAGE_DOWNLOAD_FORMATS.get(mimeType ?? '');
+    if (!format || !reference.startsWith(CLOUDINARY_EVIDENCE_PREFIX)) return '';
+
+    const cld = this.getCloudinary();
+    const publicId = this.evidencePublicId(reference);
+    try {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const options = {
+        type: 'authenticated' as const,
+        resource_type: 'image' as const,
+        attachment: false,
+        secure: true,
+        timestamp,
+        expires_at: timestamp + STAFF_PHOTO_TTL_SECONDS,
+      };
+      return cld.utils.private_download_url(publicId, format, options);
+    } catch {
+      throw new ServiceUnavailableException('Evidence access is temporarily unavailable');
+    }
+  }
+
+  private evidencePublicId(reference: string): string {
+    if (reference.startsWith('storage://')) {
+      throw new ServiceUnavailableException('Legacy evidence requires private storage migration');
+    }
+    if (!reference.startsWith(CLOUDINARY_EVIDENCE_PREFIX)) {
+      throw new ServiceUnavailableException('Invalid evidence reference');
+    }
+    const publicId = reference.slice(CLOUDINARY_EVIDENCE_PREFIX.length);
+    if (!publicId || publicId.includes('..')) throw new ServiceUnavailableException('Invalid evidence reference');
+    return publicId;
   }
 
   async delete(reference: string): Promise<void> {

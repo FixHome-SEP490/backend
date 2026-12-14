@@ -54,9 +54,19 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const visitTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const rows = [...(options.queryRows ?? [])];
+  const queryBuilder = {
+    leftJoin: vi.fn().mockReturnThis(),
+    leftJoinAndSelect: vi.fn().mockReturnThis(),
+    andWhere: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    addOrderBy: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(),
+    take: vi.fn().mockReturnThis(),
+    getManyAndCount: vi.fn().mockResolvedValue([[makeClaim()], 1]),
+  };
   const claimRepo = {
     findOne: vi.fn().mockResolvedValue('claim' in options ? options.claim : makeClaim()),
-    findAndCount: vi.fn().mockResolvedValue([[makeClaim()], 1]),
+    createQueryBuilder: vi.fn().mockReturnValue(queryBuilder),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
     manager: {
       transaction: vi.fn(async (cb: any) =>
@@ -94,23 +104,60 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     dataSource as any,
     cost as any,
   );
-  return { service, claimRepo, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost };
+  return { service, claimRepo, queryBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost };
 };
 
 describe('manager warranty queue', () => {
   it('filters by status and by unassigned claims with bounded pages', async () => {
-    const { service, claimRepo } = makeService();
+    const { service, queryBuilder } = makeService();
 
     const result = await service.list(
       Object.assign(new QueryWarrantyClaimsDto(), { page: 2, limit: 10, status: WarrantyClaimStatus.SUBMITTED, unassigned: true }),
     );
 
-    const arg = claimRepo.findAndCount.mock.calls[0][0];
-    expect(arg.where.status).toBe(WarrantyClaimStatus.SUBMITTED);
-    expect(arg.where.technicianId).toBeDefined();
-    expect(arg.skip).toBe(10);
-    expect(arg.take).toBe(10);
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id IS NULL');
+    expect(queryBuilder.skip).toHaveBeenCalledWith(10);
+    expect(queryBuilder.take).toHaveBeenCalledWith(10);
+    expect(queryBuilder.orderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
+    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
     expect(result).toEqual({ data: [{ id: 'claim-1' }], total: 1 });
+  });
+
+  it('combines literal search and filters before count/page, keeps legacy joins optional, and uses a stable tie order', async () => {
+    const { service, queryBuilder, reader } = makeService();
+    queryBuilder.getManyAndCount.mockResolvedValueOnce([[makeClaim({ id: 'a-matching-claim' })], 21]);
+
+    const result = await service.list(Object.assign(new QueryWarrantyClaimsDto(), {
+      page: 2,
+      limit: 10,
+      search: '  FH_100%  ',
+      status: WarrantyClaimStatus.SUBMITTED,
+      technicianId: 'tech-1',
+      declineReview: 'pending' as const,
+    }));
+
+    expect(queryBuilder.leftJoin.mock.calls).toEqual([
+      ['service_orders', 'serviceOrder', 'serviceOrder.id = claim.service_order_id'],
+      ['bookings', 'booking', 'booking.id = serviceOrder.booking_id'],
+      ['users', 'customer', 'customer.id = booking.customer_id'],
+    ]);
+    expect(queryBuilder.leftJoinAndSelect).toHaveBeenCalledWith('claim.technician', 'technician');
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id = :technicianId', { technicianId: 'tech-1' });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(3, 'claim.decline_review = :declineReview', { declineReview: 'pending' });
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('lower(left(claim.id::text, length(:search))) = lower(:search)');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('serviceOrder.code');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('customer.full_name');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('booking.service_name_snapshot');
+    expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('technician.full_name');
+    expect(queryBuilder.andWhere.mock.calls[3][1]).toEqual({ search: 'FH_100%' });
+    expect(queryBuilder.skip).toHaveBeenCalledWith(10);
+    expect(queryBuilder.take).toHaveBeenCalledWith(10);
+    expect(queryBuilder.orderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
+    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
+    expect(result).toEqual({ data: [{ id: 'a-matching-claim' }], total: 21 });
+    expect(reader.toStaffViews).toHaveBeenCalledWith([expect.objectContaining({ id: 'a-matching-claim' })]);
   });
 
   it('answers 404 for an unknown claim', async () => {
