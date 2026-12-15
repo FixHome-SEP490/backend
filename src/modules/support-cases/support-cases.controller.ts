@@ -177,6 +177,14 @@ export class SupportCasesController {
     };
   }
 
+  @Get(':id/workbench')
+  @Roles(Role.SERVICE_MANAGER)
+  @RequirePermission('support:read_all')
+  @ApiOperation({ summary: 'Service manager: read case context and customer-confirmed rebooking progress' })
+  workbench(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: SupportCaseActor) {
+    return this.supportCasesService.workbench(id, actor);
+  }
+
   @Get(':id')
   @ApiOperation({
     summary: 'Get a support case with read-only current context',

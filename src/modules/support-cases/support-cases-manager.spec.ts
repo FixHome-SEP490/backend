@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ValidationPipe } from '@nestjs/common';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
@@ -181,6 +181,110 @@ describe('resolving a case', () => {
       }),
     );
     expect(errors.map((e) => e.property)).toEqual(expect.arrayContaining(['liableParty', 'amount']));
+  });
+});
+
+describe('stop or replace queue', () => {
+  const pipe = new ValidationPipe({
+    whitelist: true,
+    forbidNonWhitelisted: true,
+    transform: true,
+    transformOptions: { enableImplicitConversion: false },
+  });
+  const parse = (query: Record<string, unknown>): Promise<QuerySupportCasesDto> =>
+    pipe.transform(query, { type: 'query', metatype: QuerySupportCasesDto });
+
+  it('groups both sources before pagination and keeps other filters and the filtered total', async () => {
+    const { service, queryBuilder } = makeService();
+    const query = await parse({ stopOrReplace: 'true', status: 'open', page: '2', limit: '1' });
+    expect(query.stopOrReplace).toBe(true);
+    queryBuilder.getManyAndCount.mockResolvedValueOnce([[makeCase({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT })], 3]);
+    const result = await service.findAll(query);
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      '(supportCase.caseType = :replacementType OR supportCase.requestIntent = :stopIntent)',
+      { replacementType: SupportCaseType.TECHNICIAN_REPLACEMENT, stopIntent: 'stop_or_replace' },
+    );
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.status = :status', { status: SupportCaseStatus.OPEN });
+    expect(queryBuilder.andWhere).toHaveBeenCalledBefore(queryBuilder.skip);
+    expect(queryBuilder.skip).toHaveBeenCalledWith(1);
+    expect(queryBuilder.take).toHaveBeenCalledWith(1);
+    expect(result.total).toBe(3);
+    expect(result.data).toHaveLength(1);
+  });
+
+  it.each([{}, { stopOrReplace: 'false' }])('keeps the ordinary case type filter for %j', async input => {
+    const { service, queryBuilder } = makeService();
+    const query = await parse({ ...input, caseType: SupportCaseType.QUALITY });
+    expect(query.stopOrReplace).toBe('stopOrReplace' in input ? false : undefined);
+    await service.findAll(query);
+    expect(queryBuilder.andWhere).toHaveBeenCalledExactlyOnceWith('supportCase.caseType = :caseType', {
+      caseType: SupportCaseType.QUALITY,
+    });
+  });
+
+  it.each([[''], ['2'], ['yes'], [['true', 'false']]])('refuses invalid or repeated values: %j', async value => {
+    await expect(parse({ stopOrReplace: value })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('filters unassigned and overdue on the server including numeric query forms', async () => {
+    const { service, queryBuilder } = makeService();
+    const filters = await parse({ stopOrReplace: '1', unassigned: 'true', overdue: '1', search: ' door ' });
+    await service.findAll(filters);
+    expect(filters).toMatchObject({ stopOrReplace: true, unassigned: true, overdue: true });
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.assignedManagerId IS NULL');
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      '(supportCase.respondBy < CURRENT_TIMESTAMP AND supportCase.status IN (:...activeStatuses))',
+      { activeStatuses: [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW] },
+    );
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(expect.stringContaining('ILIKE'), { search: '%door%' });
+    expect(queryBuilder.andWhere.mock.invocationCallOrder.at(-1)).toBeLessThan(queryBuilder.skip.mock.invocationCallOrder[0]);
+    const off = makeService();
+    await off.service.findAll(await parse({ stopOrReplace: '0', unassigned: 'false', overdue: '0' }));
+    expect(off.queryBuilder.andWhere).not.toHaveBeenCalled();
+    await expect(parse({ unassigned: 'yes' })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(parse({ overdue: 'no' })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('intersects stop sources with case type across two pages without double counting', async () => {
+    const { service, queryBuilder } = makeService();
+    const rows = [
+      makeCase({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT }),
+      makeCase({ id: '2', requestIntent: 'stop_or_replace' }),
+      makeCase({ id: '3', caseType: SupportCaseType.TECHNICIAN_REPLACEMENT, requestIntent: 'stop_or_replace' }),
+      makeCase({ id: '4' }),
+    ];
+    // Repository double simulates only the two query predicates being exercised.
+    queryBuilder.getManyAndCount.mockImplementation(async () => {
+      const matches = rows.filter(row => queryBuilder.andWhere.mock.calls.every(([sql, params]) => {
+        if (sql === 'supportCase.caseType = :caseType') return row.caseType === params.caseType;
+        if (sql === '(supportCase.caseType = :replacementType OR supportCase.requestIntent = :stopIntent)') {
+          return row.caseType === params.replacementType || row.requestIntent === params.stopIntent;
+        }
+        throw new Error('Unexpected filter');
+      }));
+      const offset = queryBuilder.skip.mock.calls[0][0];
+      return [matches.slice(offset, offset + queryBuilder.take.mock.calls[0][0]), matches.length];
+    });
+    const page = async (page: string, extra = {}) => {
+      queryBuilder.andWhere.mockClear();
+      queryBuilder.skip.mockClear();
+      queryBuilder.take.mockClear();
+      return service.findAll(await parse({ page, limit: '2', stopOrReplace: 'true', ...extra }));
+    };
+    const first = await page('1');
+    const second = await page('2');
+    expect([first.total, second.total]).toEqual([3, 3]);
+    expect([...first.data, ...second.data].map(row => row.id)).toEqual(['case-1', '2', '3']);
+    expect((await page('1', { caseType: SupportCaseType.QUALITY })).data.map(row => row.id)).toEqual(['2']);
+  });
+
+  it('guards the workbench as a service manager read', () => {
+    expect(Reflect.getMetadata(ROLES_KEY, SupportCasesController.prototype.workbench)).toEqual([Role.SERVICE_MANAGER]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, SupportCasesController.prototype.workbench)).toEqual(['support:read_all']);
+  });
+
+  it('keeps the query whitelist strict', async () => {
+    await expect(parse({ stopOrReplace: 'true', unknownFilter: 'true' })).rejects.toBeInstanceOf(BadRequestException);
   });
 });
 

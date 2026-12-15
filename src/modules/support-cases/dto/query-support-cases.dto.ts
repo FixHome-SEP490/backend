@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsEnum, IsIn, IsOptional, IsUUID, MaxLength } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsOptional, IsUUID, MaxLength } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import { SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
@@ -9,11 +9,35 @@ import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 const trimString = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
 
+const queryFlag = ({ value }: { value: unknown }): unknown => {
+  if (value === 'true' || value === '1') return true;
+  if (value === 'false' || value === '0') return false;
+  return value;
+};
+
 export class QuerySupportCasesDto extends PaginationDto {
   @ApiPropertyOptional({ enum: SupportCaseType })
   @IsOptional()
   @IsEnum(SupportCaseType)
   caseType?: SupportCaseType;
+
+  @ApiPropertyOptional({ description: 'Include only technician replacement cases or customer stop/replace requests' })
+  @IsOptional()
+  @Transform(queryFlag)
+  @IsBoolean()
+  stopOrReplace?: boolean;
+
+  @ApiPropertyOptional({ description: 'Only cases with no assigned manager' })
+  @IsOptional()
+  @Transform(queryFlag)
+  @IsBoolean()
+  unassigned?: boolean;
+
+  @ApiPropertyOptional({ description: 'Only open or in-review cases past their response deadline' })
+  @IsOptional()
+  @Transform(queryFlag)
+  @IsBoolean()
+  overdue?: boolean;
 
   @ApiPropertyOptional({ enum: SupportCaseStatus })
   @IsOptional()

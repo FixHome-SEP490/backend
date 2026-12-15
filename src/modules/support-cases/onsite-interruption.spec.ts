@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readCaseWorkbench } from './support-case-workbench';
 import { isUUID, validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -105,6 +106,28 @@ function setup() {
 describe('platform-first verified onsite interruption', () => {
   beforeEach(() => vi.spyOn(Date, 'now').mockReturnValue(new Date('2026-10-29T05:00:00Z').getTime()));
   afterEach(() => vi.restoreAllMocks());
+
+  it('keeps a verified stop separate from claiming, ownership, escalation and closure', async () => {
+    const h = setup();
+    Object.assign(h.booking, { quantity: 1, serviceId: randomUUID() });
+    await h.stop();
+    const incident = h.rows.SupportCase[0];
+    const actor = h.rows.User[0];
+    const read = () => readCaseWorkbench(h.manager, incident.id, actor, { hasPermission: async () => true });
+    expect(await read()).toMatchObject({ stopState: 'STOPPED', verifiedStop: true, nextAction: 'CLAIM', canEscalate: false });
+    Object.assign(incident, { assignedManagerId: actor.id, status: 'in_review', workflowVersion: 1 });
+    const before = structuredClone(h.rows);
+    expect(await read()).toMatchObject({ nextAction: 'ESCALATE', canEscalate: true,
+      rebook: { state: 'AWAITING_CUSTOMER', bookingId: null } });
+    expect(h.rows).toEqual(before);
+    incident.resolutionCode = 'escalate_admin';
+    expect(await read()).toMatchObject({ nextAction: 'ADMIN_REVIEW', canEscalate: false });
+    incident.resolutionCode = null;
+    incident.assignedManagerId = randomUUID();
+    expect(await read()).toMatchObject({ nextAction: 'READ_ONLY', canEscalate: false });
+    h.rows.AuditLog = h.rows.AuditLog.filter(row => row.action !== ONSITE_STOP_ACTION);
+    expect(await read()).toMatchObject({ stopState: 'UNVERIFIED', verifiedStop: false, rebook: { state: 'UNAVAILABLE' } });
+  });
 
   it('records one verified interruption and allows independent customer booking while the case is OPEN', async () => {
     const h = setup();
