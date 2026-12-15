@@ -1,6 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { CostItemType, PartDeclarationSource, PartSource, PartWarrantyOption } from '../../shared/enums';
 
 export class CreateCostItemDto {
@@ -75,6 +75,4 @@ export class CreateAdditionalCostDto extends CreateQuotationDto {
 export class FinancialDecisionDto {
   @ApiProperty({ enum: ['APPROVE', 'REJECT'], example: 'APPROVE', description: 'Khách duyệt hoặc từ chối báo giá/chi phí phát sinh.' })
   @IsIn(['APPROVE', 'REJECT']) action: 'APPROVE' | 'REJECT';
-  @ApiPropertyOptional({ description: 'Chỉ dùng khi từ chối báo giá của đơn đã đồng ý phí kiểm tra: khách xác nhận đã biết phí kiểm tra. Bỏ qua với chi phí phát sinh.' })
-  @IsOptional() @IsBoolean() inspectionFeeAcknowledged?: boolean;
 }

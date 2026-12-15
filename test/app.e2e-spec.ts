@@ -250,9 +250,6 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
       'SmProactiveInvitationMarkers1797100000000', 'ServiceOrderTravelRoute1797200000000',
-      // Its CHECK reads invoices.shipping_shipments, added by the excluded W3InvoicePaymentEnable;
-      // covered on a full schema by src/modules/finance/inspection-fee.postgres.spec.ts.
-      'InspectionFee1797300000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;

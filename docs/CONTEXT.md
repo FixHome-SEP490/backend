@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-15 00:28 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: feat/inspection-fee
+> Cập nhật lần cuối: 2026-12-14 13:02 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: feat/live-tracking
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -288,14 +288,6 @@ Phase A được giữ và bổ sung validation phân biệt command, audit quy�
 **Technician partial parts + stable UI (20/10/2026):** New FixHome PART custody tracking-only workflow now accepts partial usedQty for newly enrolled QR-received rows (e.g., issued 3, used 1, return due 2). A new invoice consumes that ledger quantity without changing older invoices, historic unenrolled parts, P1_CUSTODY_ENABLED, wallet/payment/commission rules; authorization, quote approval, version/idempotency, non-reversal, declaration and manager acceptance remain guarded. Old clients sending whole-line status cannot overwrite a prior recorded partial decision.
 
 - F3 refund-policy after 2026-10-27 owner decision: verified paid Voucher Wallet/VNPay/Cash/Zero customer refunds credit only FixHome wallet; never initiate refund to VNPay or hand back physical cash. Refund gross/net and FixHome subsidy reconciliation remain.
-
-### Phí kiểm tra khi khách từ chối báo giá (nhánh `feat/inspection-fee`, chưa gộp)
-
-- Cấu hình `inspection_fee.enabled` (mặc định tắt) và `inspection_fee.amount_vnd` (5.000–1.000.000 VNĐ/lượt) trong admin config; `GET /inspection-fee/policy` trả `{enabled, amountVnd, policyVersion}`.
-- Tạo booking, lượt nhiều máy và gửi bản nháp nhận `inspectionFeeConsent {policyVersion}`; lệch chính sách trả 409. Booking `INSPECTION_REQUIRED` lưu ảnh chụp bất biến `inspection_fee_terms`; chỉ booking mới chịu phí.
-- Từ chối báo giá của booking có điều khoản phí cần `inspectionFeeAcknowledged: true` (thiếu thì 422 `INSPECTION_FEE_ACK_REQUIRED`). Đơn lẻ: lập hóa đơn `kind: INSPECTION` ngay trong giao dịch từ chối; lượt nhiều máy: lập một hóa đơn phí khi chốt tiền cả lượt (C5).
-- Hóa đơn INSPECTION trên đơn `CANCELLED` vẫn trả được bằng ví, VNPay, tiền mặt; không áp voucher. Thợ báo giá (không cần phân công) báo nhận tiền mặt; hoa hồng như tiền công. Tóm tắt đơn cũ của thợ có `inspectionVisitGroupId` khi phí của lượt còn nợ.
-- Kiểm thử: unit `src/modules/finance/inspection-fee.spec.ts`; PostgreSQL cô lập `inspection-fee.postgres.spec.ts` (bật bằng `INSPECTION_FEE_ISOLATED_PG=1`). e2e đầy đủ CHƯA KIỂM CHỨNG.
 
 ## 4. Kiến trúc và thư mục chính
 
@@ -593,12 +585,9 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - Migration `1790000000037-ChatAttachments` và `1790000000038-RealtimeChangeNotify` phải chạy trên database dùng chung trước khi chạy code của nhánh `feat/po-batch-2026-10-18`: entity `Message` đọc bốn cột `attachment_*`; không có trigger 038 thì không có sự kiện realtime nào. Migration không tự chạy khi deploy (VPS và Render). Listener cần kết nối session (Supabase pooler cổng 5432 là session), mỗi instance giữ thêm một kết nối. Lượt quét `paid order sweep` đầu tiên sẽ hoàn tất hoặc quyết toán các đơn cũ đã trả tiền mà chưa có bút toán ví (có trên database dùng chung từ 23-25/09/2026), tức là cộng tiền vào ví thợ của các đơn đó; PO cần biết trước khi gộp.
 - Video được giữ trong bộ nhớ lúc nhận upload (multer, tối đa 50 MB mỗi file); xem video thì stream, không giữ. Mỗi video chuyển mã tốn khoảng 0,12 credit Cloudinary (gói Free 25 credit/tháng); bản gốc đã là H.264 nhẹ thì không chuyển mã. Video HEVC của iPhone phát được khi bản H.264 làm xong; trước đó trình duyệt không giải mã HEVC sẽ chưa phát được.
 - `mobile` chưa có gửi ảnh/video trong chat khách–thợ, chưa xử lý `closedReason` và các sự kiện realtime mới (đọc `canSend` nên composer vẫn khoá đúng).
-- Migration `1797300000000-InspectionFee` chưa chạy và chỉ chạy khi PO duyệt bằng văn bản; entity `Invoice.kind` và `Booking.inspectionFeeTerms` cần cột của migration này, nên code nhánh `feat/inspection-fee` không chạy được trên database dùng chung trước đó. Gộp vào `dev` sẽ chạy migration qua bước deploy.
-- Phí kiểm tra: booking làm lại (rebook) không mang điều khoản phí; chế độ cash-first chưa hỗ trợ tiền mặt cho hóa đơn INSPECTION (khai báo trả 409); voucher cho cả lượt có phí trả lỗi chung thay vì 422 riêng.
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
-- 2026-12-15 00:28 (UTC+7) | hoangtruong01 | feat/inspection-fee | Thêm phí kiểm tra khi từ chối báo giá (cấu hình, đồng ý khi đặt, xác nhận khi từ chối, hóa đơn INSPECTION); đổi migration thành 1797300000000 để không trùng SmProactiveInvitationMarkers, chưa chạy.
 - 2026-12-14 13:02 (UTC+7) | Hgnv11 | feat/live-tracking | Thêm theo dõi thợ có ETA, lộ trình và push "sắp đến"/"nhắc check-in" (MapTiler Directions), API route/route-preview/travel-stats, migration 1797200000000.
 - 2026-12-14 10:11 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Sửa gate PostgreSQL cách ly `sm-proactive-invitation.postgres.spec.ts` đọc đúng dạng `[rows, affected]` của TypeORM cho `UPDATE ... RETURNING` và kiểm lại hai dòng lịch sử vẫn giữ mặc định an toàn sau vòng RLS anon/authenticated.
 - 2026-12-14 09:45 (UTC+7) | Codex | Codex/fixhome-sm-r442-proactive-be | Đồng bộ `has_group_window_invalid` của `GET /units/:unitId` với bất biến canonical `VisitGroup` của POST và hoãn thông báo `TECHNICIAN_ASSIGNED` của lời mời thủ công tới sau commit, kèm test hồi quy rollback/commit.
@@ -638,3 +627,4 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-12-05 13:40 (UTC+7) | ToanAltF4 | sec/abuse-guard | Bảo mật P4 (SEP-184): GlobalAbuseGuard giới hạn mọi route theo tài khoản/IP (đọc 240, ghi 60, nặng 30 mỗi phút), khoá tạm sau 5 strike, khoá đăng nhập sai 5 lần, captcha Turnstile cho web, hạn mức AI theo ngày, API admin/security/* đọc bộ nhớ. Xem log: docker logs fixhome-backend | grep evt.:.security
 - 2026-12-05 11:35 (UTC+7) | ToanAltF4 | sec/proxy-ai-key | Bảo mật P1: bật trust proxy (loopback, uniquelocal) để giới hạn theo IP lấy đúng IP người gọi sau Caddy; gửi X-API-Key sang AI Service qua AI_SERVICE_API_KEY
 - 2026-12-04 17:33 (UTC+7) | Hgnv11 | dev | PO 04/12: thiết bị giá cố định trong lượt nhiều thiết bị không còn báo giá chính thức; createQuotation chỉ nhận INSPECTION_REQUIRED, bắt đầu sửa và báo không sửa được không đòi báo giá đã duyệt cho đơn FIXED_PRICE kể cả đơn nhóm; visit-fixed-quote.ts không còn được gọi
+- 2026-12-04 00:32 (UTC+7) | Hgnv11 | dev | Bước 1 đăng ký thợ: số điện thoại đã xác thực OTP không đổi được (400), đổi số chưa xác thực thì đặt lại isPhoneVerified; onboarding status trả thêm phoneVerified

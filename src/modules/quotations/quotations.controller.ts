@@ -78,7 +78,6 @@ export class QuotationsController {
       id,
       body.action,
       req.user,
-      body.inspectionFeeAcknowledged === true,
     );
     return { data: quotation };
   }
