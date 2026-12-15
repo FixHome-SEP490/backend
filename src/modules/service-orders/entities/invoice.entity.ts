@@ -2,7 +2,7 @@
 // Spec v1.4: Invoice must separate FIXHOME/TECHNICIAN parts and snapshot commission rate
 import { Entity, Column, OneToMany } from 'typeorm';
 import { BaseEntity } from '../../../database/base.entity';
-import { InvoiceKind, PaymentStatus } from '../../../shared/enums';
+import { PaymentStatus } from '../../../shared/enums';
 import { InvoiceItem } from './invoice-item.entity';
 import type { ShippingPolicyVersion } from '../../finance/shipping-finance.policy';
 
@@ -10,10 +10,6 @@ import type { ShippingPolicyVersion } from '../../finance/shipping-finance.polic
 export class Invoice extends BaseEntity {
   @Column({ name: 'service_order_id', type: 'uuid' })
   serviceOrderId: string;
-
-  /** Immutable (DB trigger). INSPECTION: one inspection fee line on a CANCELLED order. */
-  @Column({ type: 'varchar', length: 16, default: InvoiceKind.REPAIR })
-  kind: InvoiceKind;
 
   @Column({ name: 'labor_total', type: 'bigint', default: 0 })
   laborTotal: number;

@@ -9,8 +9,6 @@ import { RepairFailureRebook, RepairFailureRebookSource } from '../bookings/enti
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import type { VisitPaymentAllocation } from '../visit-groups/entities/visit-group-payment.entity';
 import type { VoucherFundingAllocation } from '../vouchers/voucher-funding-allocation';
-import { decideVisitInspection, inspectionFeeBasis, type InspectionFeeBasis, type VisitInspectionCandidate, type VisitInspectionStatus } from './inspection-fee';
-import { readInspectionFeeTerms } from './inspection-fee-terms';
 
 /** Where one device of a visit stands for the visit's single payment. */
 export type VisitDeviceState = 'succeeded' | 'failed' | 'quote_declined' | 'cancelled' | 'open' | 'interrupted';
@@ -26,8 +24,6 @@ export interface VisitDeviceCharge {
   invoiceId: string | null;
   amount: number;
   paid: boolean;
-  /** What this device's amount is: a repair invoice, the visit's one inspection fee, or nothing. */
-  charge: 'repair' | 'inspection' | 'none';
   financialFollowupRequired?: boolean;
   /** A stopped or failed device already booked again; its draft is consumed, so the customer is not offered it twice. */
   rebooked?: boolean;
@@ -35,19 +31,8 @@ export interface VisitDeviceCharge {
   rebookedTo?: { bookingId: string; visitGroupId: string | null };
 }
 
-/** The visit's one inspection fee (C5), or null when no device carries an agreed fee. */
-export interface VisitInspectionFee {
-  status: VisitInspectionStatus;
-  amountVnd: number;
-  serviceOrderId: string | null;
-  invoiceId: string | null;
-}
-
 export interface VisitCharge {
   devices: VisitDeviceCharge[];
-  inspectionFee?: VisitInspectionFee | null;
-  /** Internal: the fee is due but its invoice is not issued yet; readyVisitCharge issues it. Never serialized. */
-  inspectionToIssue?: InspectionFeeBasis;
   /** Unpaid invoices of the devices repaired, the split of the one payment. */
   allocations: VisitPaymentAllocation[];
   total: number;
@@ -62,8 +47,7 @@ export interface VisitCharge {
  * The visit's single payment as the server sees it now (PO 21/10/2026): only
  * devices repaired are charged (their invoice was issued when the technician
  * reported completion); a refused quote, "không sửa được" or a cancelled device
- * costs nothing on its own line. When the customer agreed to the inspection fee,
- * the visit may owe one fee instead (C5, see decideVisitInspection). With `lock`, the invoices are locked in id order, so a payment
+ * costs nothing. With `lock`, the invoices are locked in id order, so a payment
  * applies exactly the amounts it read.
  */
 export async function loadVisitCharge(manager: EntityManager, groupId: string, lock = false): Promise<VisitCharge> {
@@ -116,7 +100,6 @@ export async function loadVisitCharge(manager: EntityManager, groupId: string, l
       invoiceId: state === 'succeeded' || state === 'interrupted' ? invoice?.id ?? null : null,
       amount: charged,
       paid: (state === 'succeeded' || stopped) && invoice?.paymentStatus === PaymentStatus.PAID,
-      charge: charged > 0 ? 'repair' : 'none',
       ...(stopped && invoice ? { financialFollowupRequired: true } : {}),
       ...((stopped || state === 'failed') && rebookedTo.has(item.bookingId) ? { rebooked: true, rebookedTo: rebookedTo.get(item.bookingId) } : {}),
     };
@@ -125,54 +108,15 @@ export async function loadVisitCharge(manager: EntityManager, groupId: string, l
     .filter((device) => historicallyChargeable.has(device.serviceOrderId!) && !device.paid && device.amount > 0)
     .map((device) => ({ invoiceId: device.invoiceId!, serviceOrderId: device.serviceOrderId!, amount: device.amount }));
   const waiting = devices.filter((device) => device.state === 'open').length;
-
-  // The visit's one inspection fee (C5). Untouched when no device carries agreed terms.
-  const agreed = bookings.map((booking) => readInspectionFeeTerms(booking.inspectionFeeTerms)).find(Boolean) ?? null;
-  let inspectionFee: VisitInspectionFee | null = null;
-  let inspectionToIssue: InspectionFeeBasis | undefined;
-  if (agreed) {
-    const anySucceeded = devices.some((device) => device.state === 'succeeded');
-    const anyInterrupted = items.some((item) => item.outcome === 'interrupted');
-    const candidates: VisitInspectionCandidate[] = [];
-    if (waiting === 0 && !anySucceeded && !anyInterrupted) {
-      for (const device of devices) {
-        if (device.state !== 'quote_declined' || !device.serviceOrderId) continue;
-        const basis = await inspectionFeeBasis(manager, device.serviceOrderId);
-        const invoice = invoiceByOrder.get(device.serviceOrderId) ?? null;
-        candidates.push({ serviceOrderId: device.serviceOrderId, basis, invoice });
-        if (basis) break;
-      }
-    }
-    const decided = decideVisitInspection({ waiting, anySucceeded, anyInterrupted, candidates });
-    const host = decided.host;
-    const amountVnd = host?.basis?.amountVnd ?? agreed.amountVnd;
-    inspectionFee = { status: decided.status, amountVnd, serviceOrderId: host?.serviceOrderId ?? null, invoiceId: host?.invoice?.id ?? null };
-    if (host) {
-      const device = devices.find((candidate) => candidate.serviceOrderId === host.serviceOrderId)!;
-      device.charge = 'inspection';
-      device.amount = amountVnd;
-      device.invoiceId = host.invoice?.id ?? null;
-      device.paid = decided.status === 'paid';
-      if (decided.status === 'due' && host.invoice) {
-        allocations.push({ invoiceId: host.invoice.id, serviceOrderId: host.serviceOrderId, amount: amountVnd });
-      } else if (decided.status === 'due') {
-        inspectionToIssue = host.basis!;
-      }
-    }
-  }
-
-  const total = allocations.reduce((sum, allocation) => sum + allocation.amount, 0) + (inspectionToIssue?.amountVnd ?? 0);
+  const total = allocations.reduce((sum, allocation) => sum + allocation.amount, 0);
   const financialFollowupRequired = devices.some(device => device.financialFollowupRequired);
   return {
     devices,
-    ...(inspectionFee ? { inspectionFee } : {}),
-    ...(inspectionToIssue ? { inspectionToIssue } : {}),
     allocations,
     total,
     waiting,
-    ready: !financialFollowupRequired && waiting === 0 && (allocations.length > 0 || !!inspectionToIssue),
-    paid: !financialFollowupRequired && waiting === 0 && allocations.length === 0 && !inspectionToIssue &&
-      (devices.some((device) => device.state === 'succeeded') || inspectionFee?.status === 'paid'),
+    ready: !financialFollowupRequired && waiting === 0 && allocations.length > 0,
+    paid: !financialFollowupRequired && waiting === 0 && allocations.length === 0 && devices.some((device) => device.state === 'succeeded'),
     ...(financialFollowupRequired ? { financialFollowupRequired: true } : {}),
   };
 }

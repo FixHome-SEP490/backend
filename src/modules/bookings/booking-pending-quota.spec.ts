@@ -93,7 +93,7 @@ function fixture() {
     { getInt: async () => 30 } as never, { logWithManager: async () => {} } as never, {} as never);
   vi.spyOn(invitations as any, 'activateNext').mockResolvedValue(undefined);
   const visits = new VisitGroupsService(source, { findOneBy: async (where: any) => groups.find(g => g.idempotencyKey === where.idempotencyKey) ?? null } as never, {} as never, bookings,
-    { getString: async () => 'true', getInt: async (_key: string, fallback: number) => fallback } as never, {} as never, { logWithManager: async () => {} } as never, invitations, {} as never);
+    { getString: async () => 'true' } as never, {} as never, { logWithManager: async () => {} } as never, invitations, {} as never);
   vi.spyOn(visits, 'detail').mockImplementation(async (id: string) => ({ id }) as never);
   const dto = { serviceId: 'service', addressId: 'address', mode: 'scheduled' as const, date: '2030-11-10', slot: 'morning' as const };
   const create = () => bookings.create(dto, customer);
