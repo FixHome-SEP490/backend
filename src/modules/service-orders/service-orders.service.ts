@@ -88,8 +88,6 @@ import { presentCoverages } from './warranty-coverage-status';
 import { authorizeOrder } from './order-access';
 import { assertNoOnsiteInterruption, hasOnsiteInterruption, ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION, validAssignmentCheckIn, verifiedOnsiteInterruption } from './onsite-interruption';
 import { loadOnsiteStopFinance } from './onsite-stop-finance';
-import { loadVisitCharge } from '../finance/visit-charge';
-import { inspectionFeeBasis } from '../finance/inspection-fee';
 import { groupSiblings, mirrorGroupStatus, recordVisitOutcome, refuseLoneGroupedBookingAction } from '../bookings/visit-group-guard';
 import { REPAIR_FAILURE_REASONS, type RepairFailedDto } from './dto/repair-failed.dto';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
@@ -832,19 +830,6 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (cancellation?.reason === NO_DEPARTURE_CANCEL_REASON) { summary.cancelledBy = 'system'; summary.cancelReason = cancellation.reason; }
       else if (cancellation?.actor === CancelActor.TECHNICIAN) { summary.cancelledBy = own ? 'technician' : null; summary.cancelReason = own ? cancellation.reason : null; }
       else if (cancellation) summary.cancelledBy = cancellation.actor;
-      // The quoting technician of a visit with a due inspection fee needs the visit to collect it.
-      // A failed fee lookup only leaves the hint out: the summary itself must still be readable.
-      if (booking?.visitGroupId && booking.inspectionFeeTerms && assignment) {
-        try {
-          const fee = (await loadVisitCharge(this.dataSource.manager, booking.visitGroupId)).inspectionFee;
-          if (fee?.status === 'due' && fee.serviceOrderId &&
-              (await inspectionFeeBasis(this.dataSource.manager, fee.serviceOrderId))?.technicianId === assignment.technicianId) {
-            summary.inspectionVisitGroupId = booking.visitGroupId;
-          }
-        } catch (error) {
-          this.logger.warn(`Inspection fee hint skipped for order ${order.id}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
     }
     if (assignment?.unassignReason !== ONSITE_STOP_ACTION) return summary;
     const proof = booking && await verifiedOnsiteInterruption(this.dataSource.manager, order, booking);

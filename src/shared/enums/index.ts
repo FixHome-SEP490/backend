@@ -38,4 +38,3 @@ export * from './withdrawal-status.enum';
 export * from './onboarding-status.enum';
 export * from './warranty-visit.enum';
 export * from './part-declaration.enum';
-export * from './invoice-kind.enum';

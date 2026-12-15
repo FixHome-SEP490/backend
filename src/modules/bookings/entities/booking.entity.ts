@@ -16,7 +16,6 @@ import { BookingMedia } from './booking-media.entity';
 import { BookingInvitation } from './booking-invitation.entity';
 import type { AiBookingSummary } from '../../ai-diagnosis/ai-chat-summary';
 import type { CatalogV2DeviceAttributes } from '../../../database/catalog-v2/catalog-v2-device-attributes';
-import type { InspectionFeeTerms } from '../../finance/inspection-fee-terms';
 import type { CatalogV2BookingPricingSnapshot } from '../../../database/catalog-v2/catalog-v2-pricing-binding';
 import { tidyAddressText } from '../../../shared/utils/address-text';
 
@@ -134,10 +133,6 @@ export class Booking extends BaseEntity {
   /** Server-resolved variant identity, approved S/scope or nonbinding inspection basis. */
   @Column({ name: 'catalog_v2_pricing_snapshot', type: 'jsonb', nullable: true })
   catalogV2PricingSnapshot?: CatalogV2BookingPricingSnapshot | null;
-
-  /** Inspection fee policy the customer agreed to when booking; immutable (DB trigger). Null: no fee. */
-  @Column({ name: 'inspection_fee_terms', type: 'jsonb', nullable: true })
-  inspectionFeeTerms?: InspectionFeeTerms | null;
 
   /** Set when this booking is one device of a VisitGroup (PO 04/11/2026, up to five devices in one visit). */
   @Column({ name: 'visit_group_id', type: 'uuid', nullable: true })

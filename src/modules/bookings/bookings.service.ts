@@ -53,9 +53,6 @@ import { InvitationStatus, ServiceOrderStatus } from '../../shared/enums';
 import { resolveServiceArea } from '../../shared/utils/administrative-areas';
 import { AiDiagnosis } from '../ai-diagnosis/entities/ai-diagnosis.entity';
 import { BusinessConfigService } from '../system-config/business-config.service';
-import { inspectionFeeTermsForBooking, readInspectionFeePolicy, type InspectionFeeConsentInput, type InspectionFeePolicy } from '../finance/inspection-fee-terms';
-
-type BookingInspectionInput = { policy: InspectionFeePolicy; consent?: InspectionFeeConsentInput | null };
 import {
   isLegacyPublicBookingMediaUrl,
   TechnicianBookingPreviewDto,
@@ -197,14 +194,10 @@ export class BookingsService {
   async create(
     dto: CreateBookingDto,
     customer: { id: string; role: string },
-    group?: { manager: EntityManager; visitGroupId: string | null; inspection?: BookingInspectionInput },
-    options?: { applyInspectionFee?: boolean },
+    group?: { manager: EntityManager; visitGroupId: string | null },
   ): Promise<Booking> {
     if (customer.role !== Role.CUSTOMER) throw new ForbiddenException('Customer role required');
     this.validateCreateMediaInput(dto);
-    // Only the public booking endpoints freeze inspection fee terms; internal rebooks never do.
-    const inspection: BookingInspectionInput | undefined = group?.inspection
-      ?? (options?.applyInspectionFee ? { policy: await readInspectionFeePolicy(this.configService), consent: dto.inspectionFeeConsent } : undefined);
     const urgentMinutes = dto.mode === 'urgent' ? await this.configService.getInt('booking.urgent_window_minutes', 120) : 0;
     const window = resolveBookingWindow(dto, new Date(), urgentMinutes);
     if ('error' in window) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, window.error);
@@ -331,9 +324,6 @@ export class BookingsService {
       }
       const bookingRepository = manager.getRepository(Booking);
       const mediaRepository = manager.getRepository(BookingMedia);
-      const pricingModeSnapshot = catalogV2PricingSnapshot
-        ? selectedVariant ? ServicePricingMode.FIXED_PRICE : ServicePricingMode.INSPECTION_REQUIRED
-        : service.pricingMode;
       const booking = bookingRepository.create({
         customerId: customer.id,
         serviceId: dto.serviceId,
@@ -354,10 +344,9 @@ export class BookingsService {
         customerNote: dto.customerNote?.trim() || null,
         deviceAttributesSnapshot,
         catalogV2PricingSnapshot,
-        pricingModeSnapshot,
-        inspectionFeeTerms: inspection
-          ? inspectionFeeTermsForBooking(inspection.policy, pricingModeSnapshot, inspection.consent, new Date())
-          : null,
+        pricingModeSnapshot: catalogV2PricingSnapshot
+          ? selectedVariant ? ServicePricingMode.FIXED_PRICE : ServicePricingMode.INSPECTION_REQUIRED
+          : service.pricingMode,
         fixedUnitPriceSnapshot: selectedVariant ? selectedVariant.laborPriceVnd : isFixed ? service.fixedPrice : null,
         quantity,
         scopeSnapshot: selectedVariant ? selectedVariant.scopeVi : isFixed ? (service.scopeDescription || service.description || null) : null,

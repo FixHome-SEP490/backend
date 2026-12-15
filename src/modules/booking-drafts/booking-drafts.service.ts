@@ -113,13 +113,13 @@ export class BookingDraftsService {
       let bookingId: string | null = null;
       let visitGroupId: string | null = null;
       if (request.kind === 'booking') {
-        const booking = await this.bookings.create(request.data, customer, { manager, visitGroupId: null }, { applyInspectionFee: true });
+        const booking = await this.bookings.create(request.data, customer, { manager, visitGroupId: null });
         bookingId = booking.id;
       } else {
         // The draft operation is the sole idempotency authority. A client-supplied group key
         // could otherwise select an unrelated old group before fresh validation/quota checks.
         const { idempotencyKey: _key, ...data } = request.data;
-        const group = await this.visitGroups.create(data, customer, manager, { applyInspectionFee: true });
+        const group = await this.visitGroups.create(data, customer, manager);
         visitGroupId = group.id;
       }
       const now = new Date();

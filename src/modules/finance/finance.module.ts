@@ -28,7 +28,6 @@ import {
 import { UnconfiguredPaymentVerificationAdapter } from './unconfigured-payment-verification.adapter';
 import { VouchersModule } from '../vouchers/vouchers.module';
 
-import { InspectionFeeController } from './inspection-fee.controller';
 @Module({
   imports: [
     HttpModule,
@@ -49,7 +48,7 @@ import { InspectionFeeController } from './inspection-fee.controller';
       CashPaymentIntent,
     ]),
   ],
-  controllers: [FinanceController, FundedFinanceController, CashIntentController, VnpayController, CustomerWalletController, AdminPaymentsController, InspectionFeeController],
+  controllers: [FinanceController, FundedFinanceController, CashIntentController, VnpayController, CustomerWalletController, AdminPaymentsController],
   providers: [
     FinanceService,
     AdminPaymentsService,

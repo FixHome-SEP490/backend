@@ -46,8 +46,7 @@ function harness(config: Record<string, string> = { 'visit_group.enabled': 'true
     getCandidatesWithDiagnostics: vi.fn(async () => ({ candidates: [], emptyReason: 'OUTSIDE_COVERAGE' })),
     reschedule: vi.fn(async () => ({})),
   };
-  const businessConfig = { getString: vi.fn(async (key: string, fallback: string) => config[key] ?? fallback),
-    getInt: vi.fn(async (key: string, fallback: number) => (key in config ? Number(config[key]) : fallback)) };
+  const businessConfig = { getString: vi.fn(async (key: string, fallback: string) => config[key] ?? fallback) };
   const supportCases = { openCase: vi.fn(async () => ({ id: 'case-1', status: 'open' })) };
   const audit = { logWithManager: vi.fn(async () => undefined) };
   const invitations = { createShortlist: vi.fn(async () => []), extendPendingInvitationGroup: vi.fn(async () => ({})) };
