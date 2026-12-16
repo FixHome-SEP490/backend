@@ -516,6 +516,20 @@ export function registerDev1Cases(context: () => Context) {
         await db.query(`UPDATE technician_assignments SET is_active = false WHERE service_order_id = ANY($1)`, [split.ids]);
         await db.query(`UPDATE bookings SET status = 'cancelled' WHERE visit_group_id = $1`, [split.group.id]);
 
+        // The technician reported one device late: the customer cancels the whole visit and keeps their points.
+        const late = await visit();
+        const owned = async () => (await db.query('SELECT reputation_points p, (SELECT COUNT(*)::int FROM reputation_events e WHERE e.user_id = u.id) n FROM users u WHERE id = $1', [f.owner.user.id]))[0];
+        const kept = await owned();
+        expect((await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' })).status).toBe(409);
+        expect(await statuses(late.ids)).toEqual(['accepted', 'accepted']);
+        await db.query(`UPDATE service_orders SET delay_notice_minutes = 60, delay_noticed_at = now(), delay_reason_code = 'other' WHERE id = $1`, [late.ids[0]]);
+        await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' }).expect(200);
+        await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' }).expect(200);
+        expect(await statuses(late.ids)).toEqual(['cancelled', 'cancelled']);
+        expect((await db.query('SELECT status FROM visit_groups WHERE id = $1', [late.group.id]))[0].status).toBe('cancelled');
+        expect((await db.query('SELECT COUNT(*)::int n FROM technician_assignments WHERE service_order_id = ANY($1) AND is_active', [late.ids]))[0].n).toBe(0);
+        expect(await owned()).toEqual(kept);
+
         const { ids } = await visit();
         // One device alone can neither be switched nor released.
         await db.query(`UPDATE service_orders SET delay_notice_minutes = 60, delay_noticed_at = now(), delay_reason_code = 'other' WHERE id = $1`, [ids[0]]);

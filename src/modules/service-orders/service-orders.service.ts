@@ -1319,41 +1319,51 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
     if (actor.role !== Role.CUSTOMER && actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Order not found or access denied');
     const notices: OrderNotice[] = [];
-    const cancelled = await this.dataSource.transaction(async manager => {
-      const source = await manager.findOneBy(VisitGroup, { id: groupId });
-      if (!source) throw new ForbiddenException('Order not found or access denied');
-      if (actor.role === Role.CUSTOMER && source.customerId !== actor.id) {
-        throw new ForbiddenException('Order not found or access denied');
-      }
-      await lockPendingVisitCustomer(manager, source.customerId);
-      // The lead booking's row is the visit's lock, taken first like Accept.
-      const leadItem = await manager.findOne(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } });
-      const lead = leadItem && await manager.findOne(Booking, { where: { id: leadItem.bookingId }, lock: { mode: 'pessimistic_write' } });
-      if (!lead) throw new ForbiddenException('Order not found or access denied');
-      await manager.findOne(VisitGroup, { where: { id: groupId }, lock: { mode: 'pessimistic_write' } });
-      // The lead goes last: its rematch moves the other devices back to matching with it.
-      const children = [...await groupSiblings(manager, lead, true), lead];
-      const held: Array<{ booking: Booking; order: ServiceOrder }> = [];
-      for (const booking of children) {
-        const order = await manager.findOneBy(ServiceOrder, { bookingId: booking.id });
-        if (order && order.status !== ServiceOrderStatus.CANCELLED) held.push({ booking, order: await authorizeOrder(manager, order.id, actor, actor.role === Role.TECHNICIAN ? 'technician' : 'customer', true) });
-      }
-      if (!held.length) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chưa có thợ nhận lượt sửa này.');
-      // Refuse before writing anything, so the visit never ends half cancelled.
-      for (const { order } of held) {
-        const own = actor.role === Role.TECHNICIAN ? await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId: actor.id, isActive: true }) : null;
-        if (own && await findArrival(manager, order.id, { ...own, technicianId: actor.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'After arrival, request Service Manager exception handling');
-        if (actor.role === Role.CUSTOMER && order.status === ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'During repair, request Service Manager exception handling');
-      }
-      const results: ServiceOrder[] = [];
-      for (const [index, { booking, order }] of held.entries()) {
-        results.push(await this.cancelLocked(manager, booking, order.id, body, actor, { primary: index === held.length - 1 }, false, notices));
-      }
-      if (actor.role === Role.CUSTOMER) await manager.update(VisitGroup, groupId, { status: 'cancelled' });
-      return results;
-    });
+    const cancelled = await this.dataSource.transaction(manager => this.cancelVisitLocked(manager, groupId, body, actor, notices));
     this.publish(notices);
     return cancelled;
+  }
+
+  /**
+   * The visit's cancellation inside the caller's transaction. `before` runs once every row is locked and nothing is
+   * written yet: it may refuse, and tells whether the customer keeps their points.
+   */
+  private async cancelVisitLocked(
+    manager: EntityManager, groupId: string, body: { reason: string }, actor: { id: string; role: string }, notices: OrderNotice[],
+    before?: (held: Array<{ booking: Booking; order: ServiceOrder }>) => Promise<{ waivePenalty: boolean }>,
+  ): Promise<ServiceOrder[]> {
+    const source = await manager.findOneBy(VisitGroup, { id: groupId });
+    if (!source) throw new ForbiddenException('Order not found or access denied');
+    if (actor.role === Role.CUSTOMER && source.customerId !== actor.id) {
+      throw new ForbiddenException('Order not found or access denied');
+    }
+    await lockPendingVisitCustomer(manager, source.customerId);
+    // The lead booking's row is the visit's lock, taken first like Accept.
+    const leadItem = await manager.findOne(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } });
+    const lead = leadItem && await manager.findOne(Booking, { where: { id: leadItem.bookingId }, lock: { mode: 'pessimistic_write' } });
+    if (!lead) throw new ForbiddenException('Order not found or access denied');
+    await manager.findOne(VisitGroup, { where: { id: groupId }, lock: { mode: 'pessimistic_write' } });
+    // The lead goes last: its rematch moves the other devices back to matching with it.
+    const children = [...await groupSiblings(manager, lead, true), lead];
+    const held: Array<{ booking: Booking; order: ServiceOrder }> = [];
+    for (const booking of children) {
+      const order = await manager.findOneBy(ServiceOrder, { bookingId: booking.id });
+      if (order && order.status !== ServiceOrderStatus.CANCELLED) held.push({ booking, order: await authorizeOrder(manager, order.id, actor, actor.role === Role.TECHNICIAN ? 'technician' : 'customer', true) });
+    }
+    if (!held.length) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chưa có thợ nhận lượt sửa này.');
+    // Refuse before writing anything, so the visit never ends half cancelled.
+    for (const { order } of held) {
+      const own = actor.role === Role.TECHNICIAN ? await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId: actor.id, isActive: true }) : null;
+      if (own && await findArrival(manager, order.id, { ...own, technicianId: actor.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'After arrival, request Service Manager exception handling');
+      if (actor.role === Role.CUSTOMER && order.status === ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'During repair, request Service Manager exception handling');
+    }
+    const { waivePenalty } = before ? await before(held) : { waivePenalty: false };
+    const results: ServiceOrder[] = [];
+    for (const [index, { booking, order }] of held.entries()) {
+      results.push(await this.cancelLocked(manager, booking, order.id, body, actor, { primary: index === held.length - 1 }, waivePenalty, notices));
+    }
+    if (actor.role === Role.CUSTOMER) await manager.update(VisitGroup, groupId, { status: 'cancelled' });
+    return results;
   }
 
   /**
@@ -1595,14 +1605,18 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Thợ xem đơn này có được nhả vì đơn trước chưa xong không (PO 20/10/2026). */
-  async overrunReleaseStatus(orderId: string, actor: { id: string; role: string }): Promise<OverrunReleaseCheck & { delayNotice: (DelayNoticeView & { reason: string | null; evidenceIds: string[] }) | null }> {
+  async overrunReleaseStatus(orderId: string, actor: { id: string; role: string }): Promise<OverrunReleaseCheck & { canRelease: boolean; delayNotice: (DelayNoticeView & { reason: string | null; evidenceIds: string[] }) | null }> {
     const order = await authorizeOrder(this.dataSource.manager, orderId, actor, 'technician');
     const windowMinutes = await this.configService.getInt(OVERRUN_RELEASE_WINDOW_KEY, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES);
     const notice = delayNoticeView(order);
     // The technician who wrote the report reads back what they sent: the description and the photos. The customer's view of the order never carries these.
     const written = notice && order.delaySupportCaseId ? await this.dataSource.manager.findOneBy(SupportCase, { id: order.delaySupportCaseId }) : null;
+    const check = await checkOverrunRelease(this.dataSource.manager, order, actor.id, windowMinutes);
+    const booking = check.eligible ? await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId }) : null;
     return {
-      ...await checkOverrunRelease(this.dataSource.manager, order, actor.id, windowMinutes),
+      ...check,
+      // `eligible` also opens the delay notice, which a visit of several devices may send; releasing one device of it is refused.
+      canRelease: check.eligible && !!booking && !booking.visitGroupId,
       delayNotice: notice ? { ...notice, reason: written?.reason ?? null, evidenceIds: written?.evidenceRefs ?? [] } : null,
     };
   }
@@ -1686,7 +1700,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       void this.notificationsService.createNotification({
         userId: result.customerId,
         title: 'Kỹ thuật viên báo trễ',
-        message: `Kỹ thuật viên chưa xong đơn trước (${DELAY_REASON_LABELS[dto.reasonCode]}) nên có thể tới trễ khoảng ${delayMinutes} phút cho đơn #${result.code}. ${result.grouped ? 'Đơn thuộc lượt sửa nhiều thiết bị: bạn có thể đợi thêm, hoặc liên hệ FixHome nếu muốn đổi kỹ thuật viên cho cả lượt.' : 'Bạn chọn đợi thêm, chọn kỹ thuật viên khác hoặc hủy, không mất phí.'}`,
+        message: `Kỹ thuật viên chưa xong đơn trước (${DELAY_REASON_LABELS[dto.reasonCode]}) nên có thể tới trễ khoảng ${delayMinutes} phút cho đơn #${result.code}. ${result.grouped ? 'Đơn thuộc lượt sửa nhiều thiết bị: bạn chọn đợi thêm hoặc hủy cả lượt, không mất phí. Muốn đổi kỹ thuật viên cho cả lượt, hãy liên hệ FixHome.' : 'Bạn chọn đợi thêm, chọn kỹ thuật viên khác hoặc hủy, không mất phí.'}`,
         type: 'TECHNICIAN_DELAY_NOTICE',
         referenceId: orderId,
         referenceType: 'SERVICE_ORDER',
@@ -1704,6 +1718,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const reference = await authorizeOrder(this.dataSource.manager, orderId, actor, 'customer');
     const windowMinutes = await this.configService.getInt(OVERRUN_RELEASE_WINDOW_KEY, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES);
     const notices: OrderNotice[] = [];
+    const source = decision === 'cancel' ? await this.dataSource.manager.findOneBy(Booking, { id: reference.bookingId }) : null;
+    if (source?.visitGroupId) return this.cancelDelayedVisit(orderId, source.visitGroupId, windowMinutes, actor);
     const result = await this.dataSource.transaction(async manager => {
       const booking = await manager.findOneOrFail(Booking, { where: { id: reference.bookingId }, lock: { mode: 'pessimistic_write' } });
       const order = await authorizeOrder(manager, orderId, actor, 'customer', true);
@@ -1715,7 +1731,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
       if (!assignment) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn không còn kỹ thuật viên phụ trách.');
       if (noticePredates(order, assignment)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Kỹ thuật viên hiện tại chưa báo trễ cho đơn này.');
-      // Switching or cancelling one device would split the visit; waiting does not.
+      // Switching one device would split the visit; waiting does not, and cancelling takes the whole visit (cancelDelayedVisit).
       if (decision !== 'wait') refuseLoneGroupedBookingAction(booking);
       // The order must still be waiting for a technician who has not arrived; whether the technician is still late no longer matters.
       const check = await checkOverrunRelease(manager, order, assignment.technicianId, windowMinutes);
@@ -1748,6 +1764,46 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       });
     }
     return result.order;
+  }
+
+  /**
+   * The customer cancels because the technician reported one device of the visit late: the whole visit is
+   * cancelled together, in cancelVisit's lock order, and costs the customer no points (confirmed 16/12/2026).
+   */
+  private async cancelDelayedVisit(orderId: string, groupId: string, windowMinutes: number, actor: { id: string; role: string }): Promise<ServiceOrder> {
+    const notices: OrderNotice[] = [];
+    const order = await this.dataSource.transaction(async manager => {
+      const current = await authorizeOrder(manager, orderId, actor, 'customer');
+      // The same answer sent again (a retry) returns the finished result.
+      if (current.delayDecision === 'cancel' && current.status === ServiceOrderStatus.CANCELLED) return current;
+      await this.cancelVisitLocked(manager, groupId, { reason: 'Khách hủy cả lượt vì kỹ thuật viên báo trễ' }, actor, notices, async held => {
+        const reported = held.find(member => member.order.id === orderId)?.order;
+        if (!reported?.delayNoticedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Kỹ thuật viên chưa báo trễ cho đơn này.');
+        if (reported.delayDecision) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Bạn đã trả lời thông báo báo trễ này.');
+        const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
+        if (!assignment) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn không còn kỹ thuật viên phụ trách.');
+        if (noticePredates(reported, assignment)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Kỹ thuật viên hiện tại chưa báo trễ cho đơn này.');
+        // No points are waived once the technician is at the door for any device, or a device is already finished.
+        for (const member of held) {
+          const holder = member.order.id === orderId ? assignment : await manager.findOneBy(TechnicianAssignment, { serviceOrderId: member.order.id, isActive: true });
+          const check = holder ? await checkOverrunRelease(manager, member.order, holder.technicianId, windowMinutes) : null;
+          if (!check || check.block === 'NOT_ASSIGNED' || check.block === 'ORDER_NOT_WAITING' || check.block === 'ALREADY_ARRIVED') {
+            throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Lượt sửa không còn ở trạng thái chờ kỹ thuật viên tới.', { block: check?.block ?? 'NOT_ASSIGNED' });
+          }
+        }
+        await manager.update(ServiceOrder, orderId, { delayDecision: 'cancel' });
+        // Every device the technician reported late has its own case; the visit is over for all of them.
+        for (const member of held) {
+          await this.closeDelayCase(manager, member.order.delaySupportCaseId, DELAY_RESOLUTION_CODES.cancel, `Khách chọn: ${DELAY_DECISION_LABELS.cancel}.`);
+        }
+        await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_DELAY_DECISION', resourceType: 'service_order', resourceId: orderId,
+          after: { decision: 'cancel', delayMinutes: reported.delayNoticeMinutes, visitGroupId: groupId } });
+        return { waivePenalty: true };
+      });
+      return manager.findOneByOrFail(ServiceOrder, { id: orderId });
+    });
+    this.publish(notices);
+    return order;
   }
 
   /**
