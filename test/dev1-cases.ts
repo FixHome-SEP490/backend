@@ -435,8 +435,9 @@ export function registerDev1Cases(context: () => Context) {
     it('grants one Boost when two reviewers decide the same cancellation at once', async () => {
       const f = await fixture(), db = context().db;
       const reviewers = [f.outsider, f.spare];
-      await db.query('UPDATE users SET role = $1 WHERE id = ANY($2)', ['service_manager', reviewers.map(r => r.user.id)]);
       const { order } = await accept(f);
+      // Only after the accept: the shortlist needs the spare to still be a technician.
+      await db.query('UPDATE users SET role = $1 WHERE id = ANY($2)', ['service_manager', reviewers.map(r => r.user.id)]);
       await post(`/service-orders/${order.id}/en-route`, f.tech).expect(200);
       await post(`/service-orders/${order.id}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200);
       await post(`/service-orders/${order.id}/cancel`, reviewers[0], { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true, ...await seen(order.id, reviewers[0]) }).expect(200);
