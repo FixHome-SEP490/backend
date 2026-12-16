@@ -172,6 +172,9 @@ export class TechnicianAssignmentService {
         return { case: this.interruptionCaseResult(supportCase), order: { id: order.id, status: order.status },
           nextAction: supportCase.resolutionCode === 'interrupted_for_rebook' ? 'interruption_rebook' as const : 'none' as const };
       }
+      // Another manager's case, or one already handed to an admin, is not taken over by resolving it.
+      if (supportCase.assignedManagerId && supportCase.assignedManagerId !== actor.id) throw new ConflictException('Hồ sơ đang do quản lý khác phụ trách.');
+      if (supportCase.resolutionCode === 'escalate_admin') throw new ConflictException('Hồ sơ đã chuyển quản trị viên xem xét.');
       if (supportCase.workflowVersion !== dto.expectedCaseVersion) throw new ConflictException('Support case version changed');
       const options = await this.interruptionOptions(manager, supportCase, booking, order);
       const decision = options.actions[dto.action];

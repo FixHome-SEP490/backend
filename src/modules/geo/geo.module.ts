@@ -3,6 +3,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { GeoController } from './geo.controller';
 import { GeoService } from './geo.service';
+import { RoutingService } from './routing.service';
 
 @Module({
   imports: [
@@ -10,6 +11,7 @@ import { GeoService } from './geo.service';
     ConfigModule,
   ],
   controllers: [GeoController],
-  providers: [GeoService],
+  providers: [GeoService, RoutingService],
+  exports: [RoutingService],
 })
 export class GeoModule {}

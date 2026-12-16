@@ -39,6 +39,7 @@ import { AttachBookingMediaDto, CreateBookingDto, RebookDto, ScheduleBookingDto 
 import { BOOKING_SLOTS, resolveBookingWindow, vnDate, type BookingSlot } from './booking-slots';
 import { distanceToBooking, servesArea, technicianOrigin } from './technician-location';
 import { technicianDistances } from './technician-distance';
+import { RoutingService } from '../geo/routing.service';
 import { TechnicianServiceArea } from '../technicians/entities/technician-service-area.entity';
 import { loadEligibilityBulk, loadEligibilityPreload, technicianEligibility } from './technician-eligibility';
 import { groupSiblings, refuseLoneGroupedBookingAction } from './visit-group-guard';
@@ -97,9 +98,15 @@ export interface TechnicianCandidate {
   bio?: string | null;
   completedOrdersCount?: number;
   completionRate?: number;
+  /** About 1 km (two decimals), for the map of technicians near the customer; never the exact place. */
+  approxLocation?: { lat: number; lng: number } | null;
+  /** Seconds from where the technician is based to the customer (MapTiler, five nearest only). */
+  etaSeconds?: number | null;
 }
 
 /** At most this many technicians are offered for one booking. */
+/** How many of the nearest candidates get an ETA (one MapTiler call each). */
+const ETA_CANDIDATES = 5;
 const CANDIDATE_LIMIT = 20;
 /** Technicians whose eligibility is checked at once; stays under the database pool. */
 const ELIGIBILITY_BATCH = 8;
@@ -157,6 +164,7 @@ export class BookingsService {
     private readonly privateBookingPhotoClaimService: PrivateBookingPhotoClaimService,
     private readonly configService: BusinessConfigService,
     @Optional() private readonly notificationsService?: NotificationsService,
+    @Optional() private readonly routingService?: RoutingService,
   ) {}
 
   /**
@@ -693,7 +701,7 @@ export class BookingsService {
     bookingId: string,
     actor: { id: string; role?: string },
     opts: { asVisit?: boolean } = {},
-  ): Promise<{ candidates: TechnicianCandidate[]; emptyReason: CandidateEmptyReason | null }> {
+  ): Promise<{ candidates: TechnicianCandidate[]; emptyReason: CandidateEmptyReason | null; customerLocation?: { lat: number; lng: number } }> {
     const isStaff = actor.role === Role.ADMIN || actor.role === Role.SERVICE_MANAGER;
     const booking = await this.bookingRepo.findOne({
       where: isStaff ? { id: bookingId } : { id: bookingId, customerId: actor.id },
@@ -748,6 +756,7 @@ export class BookingsService {
     for (const area of allAreas) areasByProfile.set(area.technicianId, [...(areasByProfile.get(area.technicianId) ?? []), area]);
     const mode = booking.bookingMode === 'urgent' ? 'urgent' : 'scheduled';
     const distanceByProfileId = new Map<string, number | null>();
+    const originByProfileId = new Map<string, { lat: number; lng: number }>();
     let originUnknown = 0;
     let coverageRejected = 0;
     const ranked = withSkill.filter((tp) => {
@@ -760,6 +769,7 @@ export class BookingsService {
       if (distance == null) { originUnknown++; return false; }
       if (distance > Number(tp.serviceRadiusKm)) { coverageRejected++; return false; }
       distanceByProfileId.set(tp.id, distance);
+      originByProfileId.set(tp.id, { lat: origin.lat, lng: origin.lng });
       return true;
     });
 
@@ -831,6 +841,18 @@ export class BookingsService {
       }
     }
 
+    // PO 14/12/2026: the "technicians near you" map. A technician's place is shown to about 1 km (two decimals), never exact,
+    // and the ETA is asked for the five nearest only (MapTiler has no matrix call; a failure just leaves it empty).
+    const toPoint = booking.latitudeSnapshot != null && booking.longitudeSnapshot != null
+      ? { lat: Number(booking.latitudeSnapshot), lng: Number(booking.longitudeSnapshot) } : null;
+    const etaByProfileId = new Map<string, number>();
+    if (toPoint && this.routingService) {
+      await Promise.all(profiles.slice(0, ETA_CANDIDATES).map(async (tp) => {
+        const from = originByProfileId.get(tp.id);
+        if (!from) return;
+        try { etaByProfileId.set(tp.id, (await this.routingService!.route(from, toPoint)).durationSeconds); } catch { /* no ETA for this one */ }
+      }));
+    }
     const candidates = profiles.map((tp) => {
       const matchedSkill = tp.skills?.find((s) => s.serviceId === booking.serviceId);
       const counts = orderCountsByTech.get(tp.userId);
@@ -858,6 +880,9 @@ export class BookingsService {
         // What the technician set for the service, else their default; null when they set none (was shown as 30).
         typicalWarrantyDays: matchedSkill?.typicalWarrantyDays ?? tp.defaultLaborWarrantyDays ?? null,
         distanceKm: distanceByProfileId.get(tp.id) ?? null,
+        approxLocation: originByProfileId.has(tp.id)
+          ? { lat: Math.round(originByProfileId.get(tp.id)!.lat * 100) / 100, lng: Math.round(originByProfileId.get(tp.id)!.lng * 100) / 100 } : null,
+        etaSeconds: etaByProfileId.get(tp.id) ?? null,
         bio: tp.bio || null,
         completedOrdersCount,
         completionRate,
@@ -865,6 +890,8 @@ export class BookingsService {
     });
     return {
       candidates,
+      // The owner's own address, so the app can show "technicians near you" with the customer's pin.
+      ...(toPoint ? { customerLocation: toPoint } : {}),
       emptyReason: explainEmptyCandidates({
         results: candidates.length,
         bookingHasCoordinates: booking.latitudeSnapshot != null && booking.longitudeSnapshot != null,
@@ -961,7 +988,7 @@ export class BookingsService {
         if (assignment) moved = { technicianId: assignment.technicianId, orderId: order.id, code: order.code };
         // Without an active assignment the order waits for a replacement; the
         // new window is the one the next technician is invited for.
-        await manager.update(ServiceOrder, order.id, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null });
+        await manager.update(ServiceOrder, order.id, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null, delayWaitUntil: null, delayWaitAssignmentId: null });
       } else {
         await this.cancelOpenInvitations(manager, bookingId);
         booking.status = BookingStatus.SUBMITTED;
@@ -976,7 +1003,7 @@ export class BookingsService {
           ...(order ? {} : { status: BookingStatus.SUBMITTED }),
         });
         if (siblingOrders.length) {
-          await manager.update(ServiceOrder, { id: In(siblingOrders.map((o) => o.id)) }, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null });
+          await manager.update(ServiceOrder, { id: In(siblingOrders.map((o) => o.id)) }, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null, delayWaitUntil: null, delayWaitAssignmentId: null });
         }
       }
       if (booking.visitGroupId) {

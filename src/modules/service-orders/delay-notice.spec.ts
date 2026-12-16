@@ -5,6 +5,7 @@ import { validateSync } from 'class-validator';
 import { ServiceOrdersService } from './service-orders.service';
 import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
+import { Booking } from '../bookings/entities/booking.entity';
 import { RepairEvidence } from './entities/repair-evidence.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { User } from '../users/entities/user.entity';
@@ -110,6 +111,15 @@ describe('delay notice', () => {
     });
   });
 
+  it('does not read back a report an earlier technician left on the order', async () => {
+    const { service, manager } = build();
+    await service.sendDelayNotice('o-1', notice(60), tech);
+    const base = manager.findOneBy.getMockImplementation()!;
+    manager.findOneBy.mockImplementation(async (entity: unknown, where: any) =>
+      entity === TechnicianAssignment ? { technicianId: 'tech-1', assignedAt: new Date(Date.now() + 60_000) } : base(entity, where));
+    expect((await service.overrunReleaseStatus('o-1', tech)).delayNotice).toBeNull();
+  });
+
   it('a retry of the same report changes nothing and tells nobody twice', async () => {
     const { service, manager, notify, cases } = build();
     await service.sendDelayNotice('o-1', notice(60), tech);
@@ -195,7 +205,7 @@ describe('delay decision', () => {
     await service.decideDelay('o-1', 'switch', customer);
     expect(row.delayDecision).toBe('switch');
     expect(cases[0].resolutionCode).toBe('delay_switch');
-    expect(service['releaseCheckedOrder']).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), { id: 'tech-1', role: Role.TECHNICIAN }, 'SO-1');
+    expect(service['releaseCheckedOrder']).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), { id: 'tech-1', role: Role.TECHNICIAN }, 'SO-1', expect.any(Array));
     expect(notify.mock.calls[0][0]).toMatchObject({ userId: 'tech-1', type: 'DELAY_DECISION_SWITCH' });
   });
 
@@ -223,5 +233,60 @@ describe('delay decision', () => {
     vi.mocked(checkOverrunRelease).mockResolvedValueOnce({ eligible: false, block: 'ALREADY_ARRIVED', currentOrderCode: null, currentOrderId: null, currentOrderStatus: null, windowMinutes: 180 });
     await expect(service.decideDelay('o-1', 'switch', customer)).rejects.toThrow('không còn ở trạng thái chờ');
     expect(row.delayDecision).toBeNull();
+  });
+});
+
+describe('a visit of several devices', () => {
+  const grouped = async (opts: { sibling?: Partial<ServiceOrder>; noticed?: boolean } = {}) => {
+    const ctx = build();
+    const { manager, row } = ctx;
+    const service = ctx.service as any;
+    if (opts.noticed !== false) await service.sendDelayNotice('o-1', notice(60), tech);
+    const base = manager.findOneBy.getMockImplementation()!;
+    manager.findOneBy.mockImplementation(async (entity: unknown, where: any) =>
+      entity === Booking ? { id: 'b-1', visitGroupId: 'g-1' } : base(entity, where));
+    const sibling = { id: 'o-2', status: ServiceOrderStatus.ACCEPTED, ...opts.sibling } as ServiceOrder;
+    let waived: boolean | null = null;
+    service.cancelVisitLocked = vi.fn(async (_m: unknown, _g: string, _b: unknown, _a: unknown, _n: unknown, before: any) => {
+      waived = (await before([{ booking: { id: 'b-2' }, order: sibling }, { booking: { id: 'b-1' }, order: row }])).waivePenalty;
+      row.status = ServiceOrderStatus.CANCELLED;
+      return [sibling, row];
+    });
+    return { ...ctx, service, waived: () => waived };
+  };
+
+  it('cancel takes the whole visit without points, and the same answer again changes nothing', async () => {
+    const { service, row, cases, waived } = await grouped();
+    await service.decideDelay('o-1', 'cancel', customer);
+    expect(service['cancelVisitLocked'].mock.calls[0][1]).toBe('g-1');
+    expect(waived()).toBe(true);
+    expect(row.delayDecision).toBe('cancel');
+    expect(cases[0].resolutionCode).toBe('delay_cancel');
+    expect(service['cancelLocked']).not.toHaveBeenCalled();
+    await service.decideDelay('o-1', 'cancel', customer);
+    expect(service['cancelVisitLocked']).toHaveBeenCalledOnce();
+  });
+
+  it('cancel needs a notice nobody answered yet', async () => {
+    const silent = await grouped({ noticed: false });
+    await expect(silent.service.decideDelay('o-1', 'cancel', customer)).rejects.toThrow('chưa báo trễ');
+    const answered = await grouped();
+    answered.row.delayDecision = 'wait';
+    await expect(answered.service.decideDelay('o-1', 'cancel', customer)).rejects.toThrow('đã trả lời');
+  });
+
+  it('cancel is refused, writing nothing, once the technician arrived for any device', async () => {
+    const { service, row } = await grouped();
+    vi.mocked(checkOverrunRelease).mockResolvedValueOnce({ eligible: false, block: 'ALREADY_ARRIVED', currentOrderCode: null, currentOrderId: null, currentOrderStatus: null, windowMinutes: 180 });
+    await expect(service.decideDelay('o-1', 'cancel', customer)).rejects.toThrow('không còn ở trạng thái chờ');
+    expect(row.delayDecision).toBeNull();
+  });
+
+  it('may be reported late but not released device by device', async () => {
+    const { service, manager } = await grouped();
+    expect(await service.overrunReleaseStatus('o-1', tech)).toMatchObject({ eligible: true, canRelease: false });
+    const base = manager.findOneBy.getMockImplementation()!;
+    manager.findOneBy.mockImplementation(async (entity: unknown, where: any) => (entity === Booking ? { id: 'b-1', visitGroupId: null } : base(entity, where)));
+    expect(await service.overrunReleaseStatus('o-1', tech)).toMatchObject({ eligible: true, canRelease: true });
   });
 });

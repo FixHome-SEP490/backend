@@ -1,7 +1,7 @@
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min } from 'class-validator';
-import { EvidenceType } from '../../shared/enums';
+import { EvidenceType, ServiceOrderStatus } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
 
 export class TrackOrderDto {
@@ -58,6 +58,10 @@ export class ReasonDto {
 /** Cancelling one order. A Service Manager may cancel at the customer's request (they called in). */
 export class CancelOrderDto extends ReasonDto {
   @IsOptional() @IsBoolean() onBehalfOfCustomer?: boolean;
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'Staff only, required: `activeAssignmentId` of the order the user confirmed; null when it showed no technician. Leaving it out is refused, it is not the same as null.' })
+  @IsOptional() @IsUUID() expectedAssignmentId?: string | null;
+  @ApiPropertyOptional({ enum: ServiceOrderStatus, description: 'Staff only, required: the order status the user confirmed.' })
+  @IsOptional() @IsEnum(ServiceOrderStatus) expectedStatus?: ServiceOrderStatus;
 }
 export class CashDeclarationDto {
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(999999999999) declaredAmount: number;

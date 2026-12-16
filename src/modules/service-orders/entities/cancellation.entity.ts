@@ -31,6 +31,10 @@ export class Cancellation extends BaseEntity {
   })
   compensationStatus: CompensationStatus;
 
+  /** The assignment that held the order when it was cancelled; null on rows written before it was recorded. */
+  @Column({ name: 'technician_assignment_id', type: 'uuid', nullable: true })
+  technicianAssignmentId?: string | null;
+
   @Column({ name: 'reviewed_by_user_id', type: 'uuid', nullable: true })
   reviewedByUserId?: string | null;
 }

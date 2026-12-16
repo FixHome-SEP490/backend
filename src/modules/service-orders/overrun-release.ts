@@ -1,9 +1,9 @@
 import { In, Not, type EntityManager } from 'typeorm';
 import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
-import { ArrivalCheckIn } from './entities/arrival-check-in.entity';
+import { findArrival } from './arrival-evidence';
 import { Booking } from '../bookings/entities/booking.entity';
-import { CheckInResult, ServiceOrderStatus } from '../../shared/enums';
+import { ServiceOrderStatus } from '../../shared/enums';
 
 /**
  * PO 20/10/2026: thợ đang ở một đơn (đã check-in hoặc đang sửa) mà đơn kế tiếp
@@ -45,15 +45,20 @@ export async function checkOverrunRelease(
   const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId, isActive: true });
   if (!assignment) return result('NOT_ASSIGNED');
   if (![ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(order.status)) return result('ORDER_NOT_WAITING');
-  if (await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: order.id, technicianId, result: CheckInResult.VALID })) {
+  if (await findArrival(manager, order.id, { ...assignment, technicianId })) {
     return result('ALREADY_ARRIVED');
   }
 
+  // Another device of the same visit is not another job: it must not make this one "the next order" that runs late.
+  const booking = await manager.findOneBy(Booking, { id: order.bookingId });
+  const ownVisit = booking?.visitGroupId
+    ? new Set((await manager.find(Booking, { where: { visitGroupId: booking.visitGroupId }, select: { id: true } })).map(b => b.id)) : null;
+
   // Đơn đang làm: đang sửa, hoặc đã check-in tại nhà khách.
   const others = await manager.find(TechnicianAssignment, { where: { technicianId, isActive: true, serviceOrderId: Not(order.id) } });
-  const candidates = others.length
+  const candidates = (others.length
     ? await manager.find(ServiceOrder, { where: { id: In(others.map(a => a.serviceOrderId)), status: In([ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR]) } })
-    : [];
+    : []).filter(o => !ownVisit?.has(o.bookingId));
   // A technician may hold several orders under repair (a visit's devices, or ones already handed over). The job they are
   // still on is the one not yet handed over, then the one touched last; never an arbitrary row.
   const repairing = candidates.filter(o => o.status === ServiceOrderStatus.UNDER_REPAIR)
@@ -61,7 +66,8 @@ export async function checkOverrunRelease(
   let current: ServiceOrder | null = repairing[0] ?? null;
   if (!current) {
     for (const candidate of candidates) {
-      if (await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: candidate.id, technicianId, result: CheckInResult.VALID })) {
+      const held = others.find(a => a.serviceOrderId === candidate.id);
+      if (held && await findArrival(manager, candidate.id, { ...held, technicianId })) {
         current = candidate;
         break;
       }
@@ -69,7 +75,6 @@ export async function checkOverrunRelease(
   }
   if (!current) return result('NO_CURRENT_JOB');
 
-  const booking = await manager.findOneBy(Booking, { id: order.bookingId });
   const start = booking?.preferredStartAt ? new Date(booking.preferredStartAt).getTime() : null;
   if (start === null || start > now.getTime() + windowMinutes * 60_000) return result('NOT_STARTING_SOON', current);
   return result(null, current);
