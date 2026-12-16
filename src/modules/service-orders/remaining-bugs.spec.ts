@@ -36,23 +36,25 @@ describe('#42 province cache', () => {
 
 describe('#28 violations come from reputation points, not a manual confirmation', () => {
   function setup(actor: CancelActor, activeStrikesAfter: number) {
-    const cancellation = { id: 'cancel-1', serviceOrderId: 'order-1', actor, actorUserId: 'user-1', strikeApplied: false, reviewedByUserId: null };
+    const cancellation = { id: 'cancel-1', serviceOrderId: 'order-1', actor, actorUserId: 'user-1', strikeApplied: false, reviewedByUserId: null, technicianAssignmentId: 'assignment-1' as string | null };
+    const found: Record<string, unknown> = { Cancellation: cancellation, TechnicianAssignment: { id: 'assignment-1', technicianId: 'tech-1' } };
     const saved: unknown[] = [];
     const updates: Array<[string, unknown, Record<string, unknown>]> = [];
     const manager = {
       create: vi.fn((_e: unknown, v: object) => v),
       save: vi.fn(async (_e: unknown, v: object) => { saved.push(v); return v; }),
-      update: vi.fn(async (entity: { name: string }, where: unknown, values: Record<string, unknown>) => { updates.push([entity.name, where, values]); return {}; }),
+      update: vi.fn(async (entity: { name: string }, where: unknown, values: Record<string, unknown>) => { updates.push([entity.name, where, values]); return { affected: 1 }; }),
+      findOne: vi.fn(async (entity: { name: string }) => found[entity.name] ?? null),
+      findOneBy: vi.fn(async (entity: { name: string }) => found[entity.name] ?? null),
       count: vi.fn(async () => activeStrikesAfter),
     };
     const service = Object.assign(Object.create(ServiceOrdersService.prototype), {
-      cancellationRepo: { findOneBy: vi.fn(async () => cancellation), save: vi.fn(async (v: object) => v) },
       dataSource: { transaction: (work: (m: typeof manager) => unknown) => work(manager) },
       configService: { getInt: vi.fn(async (_key: string, fallback: number) => fallback) },
-      auditLogService: { log: vi.fn(async () => undefined) },
+      auditLogService: { logWithManager: vi.fn(async () => undefined) },
       logger: { warn: vi.fn() },
     }) as ServiceOrdersService;
-    return { service, saved, updates, cancellation };
+    return { service, saved, updates, cancellation, found };
   }
   const manager = { id: 'sm-1', role: Role.SERVICE_MANAGER };
 
@@ -71,7 +73,7 @@ describe('#28 violations come from reputation points, not a manual confirmation'
     s.cancellation.strikeApplied = true;
     await expect(s.service.reviewCancellation('cancel-1', { waiveStrike: true, waiveReason: '   ' }, manager)).rejects.toThrow('lý do miễn');
     const strike = { id: 'strike-1', status: StrikeStatus.ACTIVE } as Record<string, unknown>;
-    Object.assign(s.service, { strikeRepo: { findOne: vi.fn(async () => strike), save: vi.fn(async (v: object) => v) } });
+    s.found.CancellationStrike = strike;
     await s.service.reviewCancellation('cancel-1', { waiveStrike: true, waiveReason: 'Khách huỷ vì thợ đến trễ' }, manager);
     expect(strike).toMatchObject({ status: StrikeStatus.WAIVED, waivedByUserId: 'sm-1', waiveReason: 'Khách huỷ vì thợ đến trễ' });
   });
@@ -84,12 +86,18 @@ describe('#28 violations come from reputation points, not a manual confirmation'
     }
     const s = setup(CancelActor.CUSTOMER, 0);
     Object.assign(s.cancellation, { stateAtCancel: 'under_repair' });
-    const update = vi.fn(async () => ({}));
-    Object.assign(s.service, { assignmentRepo: { findOne: vi.fn(async () => ({ technicianId: 'tech-1' })) }, techProfileRepo: { update } });
     await s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager);
-    expect(update).toHaveBeenCalledWith({ userId: 'tech-1' }, expect.objectContaining({ priorityBoostUntil: expect.any(Date) }));
+    expect(s.updates).toEqual([['TechnicianProfile', { userId: 'tech-1' }, { priorityBoostUntil: expect.any(Date) }]]);
     await expect(s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager)).rejects.toThrow('đã được xử lý');
-    expect(update).toHaveBeenCalledTimes(1);
+    expect(s.updates).toHaveLength(1);
+  });
+
+  it('never writes GRANTED when the cancellation names no assignment', async () => {
+    const s = setup(CancelActor.CUSTOMER, 0);
+    Object.assign(s.cancellation, { stateAtCancel: 'under_repair', technicianAssignmentId: null });
+    await expect(s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager)).rejects.toThrow('Không xác định được kỹ thuật viên');
+    expect(s.updates).toHaveLength(0);
+    expect(s.saved).toHaveLength(0);
   });
 
   it('grants the Boost for a manager cancellation made at the customer request after check-in (PO 09/12/2026)', async () => {
@@ -98,10 +106,8 @@ describe('#28 violations come from reputation points, not a manual confirmation'
     expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.GRANTED })).toBe(false);
     const s = setup(CancelActor.SERVICE_MANAGER, 0);
     Object.assign(s.cancellation, { stateAtCancel: 'en_route', compensationStatus: CompensationStatus.ELIGIBLE });
-    const update = vi.fn(async () => ({}));
-    Object.assign(s.service, { assignmentRepo: { findOne: vi.fn(async () => ({ technicianId: 'tech-1' })) }, techProfileRepo: { update } });
     const reviewed = await s.service.reviewCancellation('cancel-1', { grantPriorityBoost: true }, manager);
-    expect(update).toHaveBeenCalledWith({ userId: 'tech-1' }, expect.objectContaining({ priorityBoostUntil: expect.any(Date) }));
+    expect(s.updates).toEqual([['TechnicianProfile', { userId: 'tech-1' }, { priorityBoostUntil: expect.any(Date) }]]);
     expect(reviewed).toMatchObject({ compensationStatus: CompensationStatus.GRANTED, reviewedByUserId: 'sm-1' });
   });
 });

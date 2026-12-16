@@ -66,6 +66,11 @@ export function registerDev1Cases(context: () => Context) {
       const create = async () => { const response = await post('/bookings', owner, body); expect(response.status, JSON.stringify(response.body)).toBe(201); return unwrap(response.body); };
       return { owner, outsider, tech, spare, service, address, body, create };
     }
+    /** What the manager's screen showed when they pressed cancel. */
+    const seen = async (orderId: string, manager: Session) => {
+      const order = unwrap((await get(`/service-orders/${orderId}`, manager).expect(200)).body);
+      return { expectedAssignmentId: order.activeAssignmentId as string | null, expectedStatus: order.status as string };
+    };
     async function accept(f: Awaited<ReturnType<typeof fixture>>, booking?: any) {
       booking ??= await f.create();
       await post(`/bookings/${booking.id}/shortlist`, f.owner, { technicianIds: [f.tech.user.id, f.spare.user.id] }).expect(201);
@@ -342,7 +347,7 @@ export function registerDev1Cases(context: () => Context) {
       const short = await post(`/service-orders/${third.order.id}/cancel`, manager, { reason: '  abc  ' });
       expect(short.status, JSON.stringify(short.body)).toBe(422);
       expect(JSON.stringify(short.body)).toContain('10 ký tự');
-      await post(`/service-orders/${third.order.id}/cancel`, manager, { reason: 'Khách nhờ huỷ hộ' }).expect(200);
+      await post(`/service-orders/${third.order.id}/cancel`, manager, { reason: 'Khách nhờ huỷ hộ', ...await seen(third.order.id, manager) }).expect(200);
       expect(await points(f.owner.user.id)).toBe(90);
       // The review list shows what each cancellation cost; violations are no longer confirmed by hand (PO 09/10/2026).
       const cancellations = unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body);
@@ -368,7 +373,7 @@ export function registerDev1Cases(context: () => Context) {
       const rowOf = async (orderId: string) => unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body).find((c: any) => c.serviceOrderId === orderId);
       // Before the technician arrives: recorded for the customer, but no Boost to grant.
       const early = await accept(f);
-      await post(`/service-orders/${early.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true }).expect(200);
+      await post(`/service-orders/${early.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', ...await seen(early.order.id, manager), onBehalfOfCustomer: true }).expect(200);
       const earlyRow = await rowOf(early.order.id);
       expect(earlyRow).toMatchObject({ actor: 'service_manager', compensationStatus: 'not_eligible', boostEligible: false });
       expect(earlyRow.reason).toBe('Theo yêu cầu của khách: Khách gọi nhờ huỷ đơn');
@@ -376,7 +381,7 @@ export function registerDev1Cases(context: () => Context) {
       // After a valid check-in: the manager may grant the Boost, once.
       const late = await accept(f);
       await atDoor(late.order.id);
-      await post(`/service-orders/${late.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true }).expect(200);
+      await post(`/service-orders/${late.order.id}/cancel`, manager, { reason: 'Khách gọi nhờ huỷ đơn', ...await seen(late.order.id, manager), onBehalfOfCustomer: true }).expect(200);
       const lateRow = await rowOf(late.order.id);
       expect(lateRow).toMatchObject({ actor: 'service_manager', actorUserId: manager.user.id, compensationStatus: 'eligible', boostEligible: true, reputationDelta: null });
       await post(`/cancellations/${lateRow.id}/review`, manager, { grantPriorityBoost: true }).expect(200);
@@ -387,8 +392,159 @@ export function registerDev1Cases(context: () => Context) {
       // A plain staff cancellation after check-in stays without a Boost.
       const plain = await accept(f);
       await atDoor(plain.order.id);
-      await post(`/service-orders/${plain.order.id}/cancel`, manager, { reason: 'Lý do vận hành của FixHome' }).expect(200);
+      await post(`/service-orders/${plain.order.id}/cancel`, manager, { reason: 'Lý do vận hành của FixHome', ...await seen(plain.order.id, manager) }).expect(200);
       expect(await rowOf(plain.order.id)).toMatchObject({ compensationStatus: 'not_eligible', boostEligible: false, reason: 'Lý do vận hành của FixHome' });
+    });
+
+    it('refuses a manager cancellation confirmed on an older assignment, and replays a finished one quietly', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = f.outsider;
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f);
+      const snapshot = await seen(order.id, manager);
+      expect(snapshot.expectedAssignmentId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(unwrap((await get(`/service-orders/${order.id}`, f.owner).expect(200)).body)).not.toHaveProperty('activeAssignmentId');
+      const reason = 'Khách gọi nhờ huỷ đơn';
+      const cancel = (body: object) => post(`/service-orders/${order.id}/cancel`, manager, { reason, ...body });
+      expect((await cancel({})).status).toBe(422);
+      expect((await cancel({ expectedStatus: snapshot.expectedStatus })).status).toBe(422);
+      // The same technician leaves and comes back: another assignment, so the old screen no longer counts.
+      await db.query('UPDATE technician_assignments SET is_active = false, unassigned_at = now() WHERE id = $1', [snapshot.expectedAssignmentId]);
+      await db.query(`INSERT INTO arrival_check_ins (service_order_id, technician_id, lat, lng, accuracy_meters, result, checked_in_at)
+        SELECT service_order_id, technician_id, 10.77, 106.69, 5, 'valid', assigned_at FROM technician_assignments WHERE id = $1`, [snapshot.expectedAssignmentId]);
+      await db.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [order.id, f.tech.user.id]);
+      for (const stale of [snapshot, { ...snapshot, expectedAssignmentId: null }, { ...await seen(order.id, manager), expectedStatus: 'en_route' }]) {
+        const refused = await cancel(stale);
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(JSON.stringify(refused.body)).toContain('CONFLICT');
+      }
+      expect((await db.query('SELECT status FROM service_orders WHERE id = $1', [order.id]))[0].status).toBe('accepted');
+      const told = async () => (await db.query(`SELECT COUNT(*)::int n FROM notifications WHERE reference_id = $1 AND type = 'ORDER_CANCELLED'`, [order.id]))[0].n;
+      expect(await told()).toBe(0);
+      const fresh = await seen(order.id, manager);
+      expect(unwrap((await get(`/service-orders/${order.id}`, manager).expect(200)).body).arrivalVerified).toBe(false);
+      await cancel({ ...fresh, onBehalfOfCustomer: true }).expect(200);
+      await expect.poll(told).toBe(2);
+      await cancel(fresh).expect(200);
+      const rows = await db.query('SELECT technician_assignment_id, compensation_status FROM cancellations WHERE service_order_id = $1', [order.id]);
+      // The check-in of the earlier turn earns the new one nothing.
+      expect(rows).toEqual([{ technician_assignment_id: fresh.expectedAssignmentId, compensation_status: 'not_eligible' }]);
+      expect(await told()).toBe(2);
+    });
+
+    it('grants one Boost when two reviewers decide the same cancellation at once', async () => {
+      const f = await fixture(), db = context().db;
+      const reviewers = [f.outsider, f.spare];
+      await db.query('UPDATE users SET role = $1 WHERE id = ANY($2)', ['service_manager', reviewers.map(r => r.user.id)]);
+      const { order } = await accept(f);
+      await post(`/service-orders/${order.id}/en-route`, f.tech).expect(200);
+      await post(`/service-orders/${order.id}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200);
+      await post(`/service-orders/${order.id}/cancel`, reviewers[0], { reason: 'Khách gọi nhờ huỷ đơn', onBehalfOfCustomer: true, ...await seen(order.id, reviewers[0]) }).expect(200);
+      const [row] = await db.query('SELECT id FROM cancellations WHERE service_order_id = $1', [order.id]);
+      const answers = await Promise.all(reviewers.map(r => post(`/cancellations/${row.id}/review`, r, { grantPriorityBoost: true }).then(res => res.status)));
+      expect(answers.sort()).toEqual([200, 422]);
+      expect((await db.query(`SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'CANCELLATION_REVIEW' AND resource_id = $1`, [row.id]))[0].n).toBe(1);
+    });
+
+    it('keeps an order whose customer agreed to wait until the agreed time, then warns and cancels as usual', async () => {
+      const f = await fixture(), db = context().db;
+      const { ServiceOrdersService } = runtimeRequire('./dist/modules/service-orders/service-orders.service.js');
+      const orders = context().app.get(ServiceOrdersService);
+      const { order, booking } = await accept(f);
+      const at = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+      const state = async () => (await db.query('SELECT status, departure_warned_at, delay_wait_until FROM service_orders WHERE id = $1', [order.id]))[0];
+      const bookingId = booking?.id ?? (await db.query('SELECT booking_id FROM service_orders WHERE id = $1', [order.id]))[0].booking_id;
+      // Forty minutes past the appointment, already warned, with a one-hour delay notice waiting for an answer.
+      await db.query('UPDATE bookings SET preferred_start_at = $2, preferred_end_at = $3 WHERE id = $1', [bookingId, at(-40), at(200)]);
+      await db.query(`UPDATE technician_assignments SET assigned_at = $2 WHERE service_order_id = $1`, [order.id, at(-600)]);
+      await db.query(`UPDATE service_orders SET departure_warned_at = $2, delay_notice_minutes = 60, delay_noticed_at = $3, delay_reason_code = 'repair_longer' WHERE id = $1`, [order.id, at(-30), at(-60)]);
+      // The customer's answer and the sweep race for the same rows; whoever is second sees the other's result.
+      await post(`/service-orders/${order.id}/delay-decision`, f.owner, { decision: 'wait' }).expect(200);
+      const agreed = await state();
+      expect(Math.round((new Date(agreed.delay_wait_until).getTime() - Date.now()) / 60_000)).toBe(20);
+      await Promise.all([orders.sweepDepartures(), orders.sweepDepartures()]);
+      expect(await state()).toMatchObject({ status: 'accepted', departure_warned_at: null });
+      await post(`/service-orders/${order.id}/delay-decision`, f.owner, { decision: 'wait' }).expect(200);
+      expect((await state()).delay_wait_until).toEqual(agreed.delay_wait_until);
+      expect((await post(`/service-orders/${order.id}/delay-decision`, f.owner, { decision: 'cancel' })).status).toBe(409);
+      // The agreed time passes: a fresh warning first, the cancellation only after its own ten minutes.
+      await db.query('UPDATE service_orders SET delay_wait_until = $2 WHERE id = $1', [order.id, at(-1)]);
+      await orders.sweepDepartures();
+      expect((await state()).status).toBe('accepted');
+      expect((await state()).departure_warned_at).not.toBeNull();
+      await db.query('UPDATE service_orders SET departure_warned_at = $2 WHERE id = $1', [order.id, at(-11)]);
+      await orders.sweepDepartures();
+      expect((await state()).status).toBe('cancelled');
+    });
+
+    it('warns and cancels a visit nobody set out for as one, and never splits one whose devices diverged', async () => {
+      const f = await fixture(), db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const { ServiceOrdersService } = runtimeRequire('./dist/modules/service-orders/service-orders.service.js');
+      const orders = context().app.get(ServiceOrdersService);
+      const setGroups = async (on: boolean) => {
+        await db.query(`UPDATE "system_configs" SET "value" = $1 WHERE "key" = 'visit_group.enabled'`, [String(on)]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      const manager = f.outsider;
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const day = new Date(Date.now() + 7 * 3600000 + 2 * 86400000).toISOString().slice(0, 10);
+      const at = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+      const visit = async () => {
+        const group = unwrap((await post('/visit-groups', f.owner, { addressId: f.address.id, mode: 'scheduled', date: day, slot: 'morning',
+          items: [{ serviceId: f.service.id, description: 'Máy kêu to' }, { serviceId: f.service.id, description: 'Không lạnh' }] }).expect(201)).body);
+        await post(`/visit-groups/${group.id}/shortlist`, f.owner, { technicianIds: [f.tech.user.id] }).expect(201);
+        const [invitation] = unwrap((await get('/invitations/my', f.tech).expect(200)).body);
+        await post(`/invitations/${invitation.id}/respond`, f.tech, { action: 'ACCEPT' }).expect(200);
+        const ids: string[] = (await db.query('SELECT o.id FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE b.visit_group_id = $1 ORDER BY o.id', [group.id])).map((o: any) => o.id);
+        await db.query('UPDATE bookings SET preferred_start_at = $2, preferred_end_at = $3 WHERE visit_group_id = $1', [group.id, at(-40), at(200)]);
+        await db.query('UPDATE technician_assignments SET assigned_at = $2 WHERE service_order_id = ANY($1)', [ids, at(-600)]);
+        return { group, ids };
+      };
+      const statuses = async (ids: string[]) => (await db.query('SELECT status FROM service_orders WHERE id = ANY($1) ORDER BY id', [ids])).map((o: any) => o.status);
+      const violations = async () => (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.tech.user.id]))[0].n;
+      try {
+        await setGroups(true);
+        const split = await visit();
+        await db.query(`UPDATE service_orders SET status = 'completed', payment_status = 'paid' WHERE id = $1`, [split.ids[0]]);
+        await db.query('UPDATE service_orders SET departure_warned_at = $2 WHERE id = $1', [split.ids[1], at(-30)]);
+        await orders.sweepDepartures();
+        await orders.sweepDepartures();
+        expect(await statuses(split.ids)).toEqual(['completed', 'accepted']);
+        expect((await db.query(`SELECT COUNT(*)::int n FROM notifications WHERE user_id = $1 AND type = 'VISIT_DEPARTURE_NEEDS_REVIEW'`, [manager.user.id]))[0].n).toBe(1);
+        await db.query(`UPDATE service_orders SET status = 'cancelled' WHERE id = ANY($1)`, [split.ids]);
+        await db.query(`UPDATE technician_assignments SET is_active = false WHERE service_order_id = ANY($1)`, [split.ids]);
+        await db.query(`UPDATE bookings SET status = 'cancelled' WHERE visit_group_id = $1`, [split.group.id]);
+
+        // The technician reported one device late: the customer cancels the whole visit and keeps their points.
+        const late = await visit();
+        const owned = async () => (await db.query('SELECT reputation_points p, (SELECT COUNT(*)::int FROM reputation_events e WHERE e.user_id = u.id) n FROM users u WHERE id = $1', [f.owner.user.id]))[0];
+        const kept = await owned();
+        expect((await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' })).status).toBe(409);
+        expect(await statuses(late.ids)).toEqual(['accepted', 'accepted']);
+        await db.query(`UPDATE service_orders SET delay_notice_minutes = 60, delay_noticed_at = now(), delay_reason_code = 'other' WHERE id = $1`, [late.ids[0]]);
+        await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' }).expect(200);
+        await post(`/service-orders/${late.ids[0]}/delay-decision`, f.owner, { decision: 'cancel' }).expect(200);
+        expect(await statuses(late.ids)).toEqual(['cancelled', 'cancelled']);
+        expect((await db.query('SELECT status FROM visit_groups WHERE id = $1', [late.group.id]))[0].status).toBe('cancelled');
+        expect((await db.query('SELECT COUNT(*)::int n FROM technician_assignments WHERE service_order_id = ANY($1) AND is_active', [late.ids]))[0].n).toBe(0);
+        expect(await owned()).toEqual(kept);
+
+        const { ids } = await visit();
+        // One device alone can neither be switched nor released.
+        await db.query(`UPDATE service_orders SET delay_notice_minutes = 60, delay_noticed_at = now(), delay_reason_code = 'other' WHERE id = $1`, [ids[0]]);
+        expect((await post(`/service-orders/${ids[0]}/delay-decision`, f.owner, { decision: 'switch' })).status).toBe(409);
+        expect((await db.query('SELECT delay_decision FROM service_orders WHERE id = $1', [ids[0]]))[0].delay_decision).toBeNull();
+        await orders.sweepDepartures();
+        await expect.poll(async () => (await db.query(`SELECT COUNT(*)::int n FROM notifications WHERE user_id = $1 AND type = 'ORDER_DEPARTURE_WARNING' AND reference_id = ANY($2)`, [f.owner.user.id, ids]))[0].n).toBe(1);
+        const before = await violations();
+        await db.query('UPDATE service_orders SET departure_warned_at = $2 WHERE id = ANY($1)', [ids, at(-11)]);
+        await Promise.all([orders.sweepDepartures(), orders.sweepDepartures()]);
+        expect(await statuses(ids)).toEqual(['cancelled', 'cancelled']);
+        expect(await violations()).toBe(before + 1);
+      } finally {
+        await setGroups(false);
+      }
     });
 
     it('bans a customer below 70 points and lets only staff read and adjust the score (PO 08/10/2026)', async () => {

@@ -195,20 +195,19 @@ export async function activateNextInvitation(
  * expired before the technician knew it existed.
  */
 export function invitationActivatedHook(
-  notifications?: NotificationsService,
+  /** Collects the notice; the caller sends it after its transaction commits. */
+  onNotice: (notice: Parameters<NotificationsService['createNotification']>[0]) => void,
   openConversation: OnInvitationActivated = async (manager, booking, technicianId) => { await ensureBookingConversation(manager, booking, technicianId); },
 ): OnInvitationActivated {
   return async (manager, booking, technicianId) => {
     await openConversation(manager, booking, technicianId);
-    if (notifications) {
-      void notifications.createNotification({
-        userId: technicianId,
-        title: 'Lời mời nhận việc mới!',
-        message: 'Bạn có một lời mời nhận việc mới từ khách hàng. Vui lòng kiểm tra và phản hồi sớm trước khi hết hạn.',
-        type: 'BOOKING_INVITATION',
-        referenceId: booking.id,
-        referenceType: 'BOOKING',
-      }).catch(() => undefined);
-    }
+    onNotice({
+      userId: technicianId,
+      title: 'Lời mời nhận việc mới!',
+      message: 'Bạn có một lời mời nhận việc mới từ khách hàng. Vui lòng kiểm tra và phản hồi sớm trước khi hết hạn.',
+      type: 'BOOKING_INVITATION',
+      referenceId: booking.id,
+      referenceType: 'BOOKING',
+    });
   };
 }

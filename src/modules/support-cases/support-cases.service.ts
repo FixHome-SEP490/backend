@@ -16,7 +16,7 @@ import { RbacService } from '../rbac/rbac.service';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, Repository } from 'typeorm';
+import { EntityManager, In, IsNull, Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
@@ -968,8 +968,11 @@ export class SupportCasesService {
     ) {
       throw new ConflictException('Support case is already terminal');
     }
+    if (supportCase.assignedManagerId && supportCase.assignedManagerId !== actor.id) {
+      throw new ConflictException('Hồ sơ đang do quản lý khác phụ trách.');
+    }
     const updated = await this.supportCaseRepository.update(
-      { id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+      { id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]), assignedManagerId: supportCase.assignedManagerId ?? IsNull() },
       { holdCompletion: hold, workflowVersion: () => '"workflow_version" + 1' },
     );
     if (updated.affected !== 1) throw new ConflictException('Support case is already terminal');
