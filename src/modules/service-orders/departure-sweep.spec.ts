@@ -4,10 +4,10 @@ import { ServiceOrderStatus } from '../../shared/enums';
 
 const minutes = (n: number) => n * 60_000;
 
-function setup(order: { departureWarnedAt: Date | null; status?: ServiceOrderStatus }, windowStart: Date) {
-  const state = { order: { id: 'order-1', bookingId: 'booking-1', code: 'FH-1', status: order.status ?? ServiceOrderStatus.ACCEPTED, scheduledAt: windowStart, departureWarnedAt: order.departureWarnedAt } };
+function setup(order: { departureWarnedAt: Date | null; status?: ServiceOrderStatus; delayWaitUntil?: Date; delayWaitAssignmentId?: string }, windowStart: Date) {
+  const state = { order: { id: 'order-1', bookingId: 'booking-1', code: 'FH-1', status: order.status ?? ServiceOrderStatus.ACCEPTED, scheduledAt: windowStart, departureWarnedAt: order.departureWarnedAt, delayWaitUntil: order.delayWaitUntil ?? null, delayWaitAssignmentId: order.delayWaitAssignmentId ?? null } };
   const booking = { id: 'booking-1', customerId: 'customer-1', preferredStartAt: windowStart };
-  const assignment = { technicianId: 'tech-1', assignedAt: new Date(windowStart.getTime() - minutes(120)), isActive: true };
+  const assignment = { id: 'assignment-1', technicianId: 'tech-1', assignedAt: new Date(windowStart.getTime() - minutes(120)), isActive: true };
   const updates: Array<[string, unknown, Record<string, unknown>]> = [];
   const manager = {
     query: vi.fn(async (sql: string) => {
@@ -77,5 +77,30 @@ describe('BRX-063 departure sweep', () => {
     const s = setup({ departureWarnedAt: new Date(Date.now() - minutes(30)), status: ServiceOrderStatus.EN_ROUTE }, new Date(Date.now() - minutes(40)));
     await s.service.sweepDepartures();
     expect(s.state.order.status).toBe(ServiceOrderStatus.EN_ROUTE);
+  });
+
+  // The candidate query is stubbed to return the order, so these prove the re-check under the lock.
+  it('does not warn or cancel before the wait the customer agreed to is over', async () => {
+    const wait = { delayWaitUntil: new Date(Date.now() + minutes(20)), delayWaitAssignmentId: 'assignment-1' };
+    const unwarned = setup({ departureWarnedAt: null, ...wait }, new Date(Date.now() - minutes(40)));
+    await unwarned.service.sweepDepartures();
+    expect(unwarned.state.order.departureWarnedAt).toBeNull();
+    const warned = setup({ departureWarnedAt: new Date(Date.now() - minutes(30)), ...wait }, new Date(Date.now() - minutes(40)));
+    await warned.service.sweepDepartures();
+    expect(warned.state.order.status).toBe(ServiceOrderStatus.ACCEPTED);
+    expect(warned.notifications.createNotification).not.toHaveBeenCalled();
+  });
+
+  it('warns at the end of the agreed wait and does not cancel in the same pass', async () => {
+    const s = setup({ departureWarnedAt: null, delayWaitUntil: new Date(Date.now() - 1000), delayWaitAssignmentId: 'assignment-1' }, new Date(Date.now() - minutes(60)));
+    await s.service.sweepDepartures();
+    expect(s.state.order.departureWarnedAt).toBeInstanceOf(Date);
+    expect(s.state.order.status).toBe(ServiceOrderStatus.ACCEPTED);
+  });
+
+  it('does not pass the wait on to another assignment', async () => {
+    const s = setup({ departureWarnedAt: null, delayWaitUntil: new Date(Date.now() + minutes(20)), delayWaitAssignmentId: 'assignment-0' }, new Date(Date.now() - minutes(1)));
+    await s.service.sweepDepartures();
+    expect(s.state.order.departureWarnedAt).toBeInstanceOf(Date);
   });
 });

@@ -1,9 +1,9 @@
 import { In, Not, type EntityManager } from 'typeorm';
 import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
-import { ArrivalCheckIn } from './entities/arrival-check-in.entity';
+import { findArrival } from './arrival-evidence';
 import { Booking } from '../bookings/entities/booking.entity';
-import { CheckInResult, ServiceOrderStatus } from '../../shared/enums';
+import { ServiceOrderStatus } from '../../shared/enums';
 
 /**
  * PO 20/10/2026: thợ đang ở một đơn (đã check-in hoặc đang sửa) mà đơn kế tiếp
@@ -45,7 +45,7 @@ export async function checkOverrunRelease(
   const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId, isActive: true });
   if (!assignment) return result('NOT_ASSIGNED');
   if (![ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(order.status)) return result('ORDER_NOT_WAITING');
-  if (await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: order.id, technicianId, result: CheckInResult.VALID })) {
+  if (await findArrival(manager, order.id, { ...assignment, technicianId })) {
     return result('ALREADY_ARRIVED');
   }
 
@@ -61,7 +61,8 @@ export async function checkOverrunRelease(
   let current: ServiceOrder | null = repairing[0] ?? null;
   if (!current) {
     for (const candidate of candidates) {
-      if (await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: candidate.id, technicianId, result: CheckInResult.VALID })) {
+      const held = others.find(a => a.serviceOrderId === candidate.id);
+      if (held && await findArrival(manager, candidate.id, { ...held, technicianId })) {
         current = candidate;
         break;
       }

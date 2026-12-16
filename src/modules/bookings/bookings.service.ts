@@ -988,7 +988,7 @@ export class BookingsService {
         if (assignment) moved = { technicianId: assignment.technicianId, orderId: order.id, code: order.code };
         // Without an active assignment the order waits for a replacement; the
         // new window is the one the next technician is invited for.
-        await manager.update(ServiceOrder, order.id, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null });
+        await manager.update(ServiceOrder, order.id, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null, delayWaitUntil: null, delayWaitAssignmentId: null });
       } else {
         await this.cancelOpenInvitations(manager, bookingId);
         booking.status = BookingStatus.SUBMITTED;
@@ -1003,7 +1003,7 @@ export class BookingsService {
           ...(order ? {} : { status: BookingStatus.SUBMITTED }),
         });
         if (siblingOrders.length) {
-          await manager.update(ServiceOrder, { id: In(siblingOrders.map((o) => o.id)) }, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null });
+          await manager.update(ServiceOrder, { id: In(siblingOrders.map((o) => o.id)) }, { scheduledAt: booking.preferredStartAt, departureWarnedAt: null, delayWaitUntil: null, delayWaitAssignmentId: null });
         }
       }
       if (booking.visitGroupId) {

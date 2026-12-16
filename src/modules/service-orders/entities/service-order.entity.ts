@@ -42,6 +42,13 @@ export class ServiceOrder extends BaseEntity {
   @Column({ name: 'delay_decision', type: 'varchar', length: 8, nullable: true })
   delayDecision?: 'wait' | 'switch' | 'cancel' | null;
 
+  /** The customer agreed to wait until this time, for this assignment only; another technician does not inherit it. */
+  @Column({ name: 'delay_wait_until', type: 'timestamptz', nullable: true })
+  delayWaitUntil?: Date | null;
+
+  @Column({ name: 'delay_wait_assignment_id', type: 'uuid', nullable: true })
+  delayWaitAssignmentId?: string | null;
+
   /** Why the technician reported (one of DELAY_REASON_CODES), the job they are still on, and the support case the manager reads. */
   @Column({ name: 'delay_reason_code', type: 'varchar', length: 32, nullable: true })
   delayReasonCode?: string | null;

@@ -195,7 +195,7 @@ describe('delay decision', () => {
     await service.decideDelay('o-1', 'switch', customer);
     expect(row.delayDecision).toBe('switch');
     expect(cases[0].resolutionCode).toBe('delay_switch');
-    expect(service['releaseCheckedOrder']).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), { id: 'tech-1', role: Role.TECHNICIAN }, 'SO-1');
+    expect(service['releaseCheckedOrder']).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), { id: 'tech-1', role: Role.TECHNICIAN }, 'SO-1', expect.any(Array));
     expect(notify.mock.calls[0][0]).toMatchObject({ userId: 'tech-1', type: 'DELAY_DECISION_SWITCH' });
   });
 
