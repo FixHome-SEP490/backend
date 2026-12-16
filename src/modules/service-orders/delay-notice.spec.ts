@@ -111,6 +111,15 @@ describe('delay notice', () => {
     });
   });
 
+  it('does not read back a report an earlier technician left on the order', async () => {
+    const { service, manager } = build();
+    await service.sendDelayNotice('o-1', notice(60), tech);
+    const base = manager.findOneBy.getMockImplementation()!;
+    manager.findOneBy.mockImplementation(async (entity: unknown, where: any) =>
+      entity === TechnicianAssignment ? { technicianId: 'tech-1', assignedAt: new Date(Date.now() + 60_000) } : base(entity, where));
+    expect((await service.overrunReleaseStatus('o-1', tech)).delayNotice).toBeNull();
+  });
+
   it('a retry of the same report changes nothing and tells nobody twice', async () => {
     const { service, manager, notify, cases } = build();
     await service.sendDelayNotice('o-1', notice(60), tech);

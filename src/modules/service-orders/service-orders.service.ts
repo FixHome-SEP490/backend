@@ -1608,7 +1608,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   async overrunReleaseStatus(orderId: string, actor: { id: string; role: string }): Promise<OverrunReleaseCheck & { canRelease: boolean; delayNotice: (DelayNoticeView & { reason: string | null; evidenceIds: string[] }) | null }> {
     const order = await authorizeOrder(this.dataSource.manager, orderId, actor, 'technician');
     const windowMinutes = await this.configService.getInt(OVERRUN_RELEASE_WINDOW_KEY, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES);
-    const notice = delayNoticeView(order);
+    const assignment = await this.dataSource.manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, technicianId: actor.id, isActive: true });
+    // A report left by an earlier technician is not this one's to read back.
+    const notice = noticePredates(order, assignment) ? null : delayNoticeView(order);
     // The technician who wrote the report reads back what they sent: the description and the photos. The customer's view of the order never carries these.
     const written = notice && order.delaySupportCaseId ? await this.dataSource.manager.findOneBy(SupportCase, { id: order.delaySupportCaseId }) : null;
     const check = await checkOverrunRelease(this.dataSource.manager, order, actor.id, windowMinutes);
