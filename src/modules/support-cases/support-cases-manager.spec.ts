@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ValidationPipe } from '@nestjs/common';
+import { Equal, IsNull, Or } from 'typeorm';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
@@ -99,7 +100,7 @@ describe('manager takes and holds a case', () => {
     await service.startReview('case-1', SM);
 
     expect(supportRepository.update).toHaveBeenCalledWith(
-      { id: 'case-1', status: SupportCaseStatus.OPEN },
+      { id: 'case-1', status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(SM.id)) },
       expect.objectContaining({ status: SupportCaseStatus.IN_REVIEW, assignedManagerId: 'sm-1', workflowVersion: expect.any(Function) }),
     );
     expect(auditLogService.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_REVIEW_STARTED' }));
@@ -116,6 +117,17 @@ describe('manager takes and holds a case', () => {
     await expect(missing.service.startReview('nope', SM)).rejects.toBeInstanceOf(NotFoundException);
 
     await expect(makeService().service.startReview('case-1', { id: 'a', role: Role.ADMIN })).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('updates a hold against the version read and never audits a lost update', async () => {
+    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW }));
+    f.supportRepository.update.mockResolvedValueOnce({ affected: 0 });
+    await expect(f.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.supportRepository.update).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'case-1', assignedManagerId: SM.id, workflowVersion: 4 }),
+      expect.objectContaining({ holdCompletion: true }),
+    );
+    expect(f.auditLogService.log).not.toHaveBeenCalled();
   });
 
   it('holds and releases completion only for an unresolved case linked to an order', async () => {

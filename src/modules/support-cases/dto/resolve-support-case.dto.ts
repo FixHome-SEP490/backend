@@ -43,7 +43,7 @@ export class ResolveSupportCaseDto {
   @IsUUID('4')
   commandId?: string;
 
-  @ApiPropertyOptional({ minimum: 0, description: 'Required current workflowVersion for escalate_admin' })
+  @ApiPropertyOptional({ minimum: 0, description: 'Current workflowVersion: required for escalate_admin, checked when supplied for other decisions' })
   @IsOptional()
   @IsInt()
   @Min(0)

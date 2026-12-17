@@ -16,7 +16,7 @@ import { RbacService } from '../rbac/rbac.service';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, IsNull, Repository } from 'typeorm';
+import { EntityManager, Equal, In, IsNull, Or, Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
@@ -631,6 +631,10 @@ export class SupportCasesService {
         ) {
           throw new ConflictException('Support case is already terminal');
         }
+        this.assertReviewOwner(supportCase, actor);
+        if (dto.expectedVersion !== undefined && supportCase.workflowVersion !== dto.expectedVersion) {
+          throw new ConflictException('Hồ sơ đã thay đổi. Vui lòng tải lại trước khi kết luận.');
+        }
         if ((supportCase.requestIntent === 'stop_or_replace' || supportCase.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT)
           && ['worker_reassigned', 'order_cancelled_no_fee'].includes(resolutionCode)) {
           throw new ConflictException('Dùng lệnh resolve-interruption để cập nhật đơn và hồ sơ hỗ trợ cùng lúc.');
@@ -773,6 +777,7 @@ export class SupportCasesService {
         replay = true;
         return supportCase; // A replay never restores an older workflow state.
       }
+      this.assertReviewOwner(supportCase, actor);
       if (![SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(supportCase.status)
         || supportCase.workflowVersion !== dto.expectedVersion) {
         throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại phiên bản mới.');
@@ -935,7 +940,7 @@ export class SupportCasesService {
   async startReview(id: string, actor: SupportCaseActor): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
     const updated = await this.supportCaseRepository.update(
-      { id, status: SupportCaseStatus.OPEN },
+      { id, status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(actor.id)) },
       { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: actor.id, workflowVersion: () => '"workflow_version" + 1' },
     );
     if (updated.affected !== 1) {
@@ -968,14 +973,16 @@ export class SupportCasesService {
     ) {
       throw new ConflictException('Support case is already terminal');
     }
-    if (supportCase.assignedManagerId && supportCase.assignedManagerId !== actor.id) {
-      throw new ConflictException('Hồ sơ đang do quản lý khác phụ trách.');
-    }
+    this.assertReviewOwner(supportCase, actor);
     const updated = await this.supportCaseRepository.update(
-      { id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]), assignedManagerId: supportCase.assignedManagerId ?? IsNull() },
+      {
+        id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
+        assignedManagerId: supportCase.assignedManagerId ?? IsNull(),
+        workflowVersion: supportCase.workflowVersion,
+      },
       { holdCompletion: hold, workflowVersion: () => '"workflow_version" + 1' },
     );
-    if (updated.affected !== 1) throw new ConflictException('Support case is already terminal');
+    if (updated.affected !== 1) throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
     await this.auditLogService.log({
       actorUserId: actor.id,
       actorRole: actor.role,
@@ -986,6 +993,12 @@ export class SupportCasesService {
       after: { holdCompletion: hold },
     });
     return this.findById(id);
+  }
+
+  private assertReviewOwner(supportCase: SupportCase, actor: SupportCaseActor): void {
+    if (supportCase.assignedManagerId && supportCase.assignedManagerId !== actor.id) {
+      throw new ConflictException('Hồ sơ đang do quản lý khác phụ trách.');
+    }
   }
 
   private requireManager(actor: SupportCaseActor): void {

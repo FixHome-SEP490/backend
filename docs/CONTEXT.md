@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-17 12:20 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-17 16:47 (UTC+7) · Người cập nhật (git): Codex · Nhánh: foxonworld/fixhome-sm-v2-1712-be
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -503,6 +503,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
+Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa được giao hoặc do mình phụ trách; lệnh kết luận kiểm tra workflowVersion khi client gửi, còn thao tác giữ hồ sơ luôn kiểm tra phiên bản hiện tại để tránh ghi đè.
 
 - Service Manager đợt 1 (nhánh `hoang_help`): migration `1797400000000-AssignmentScopedDecisions` (3 cột nullable, không backfill) phải chạy trước khi chạy code mới, chưa áp dụng trên DB dùng chung. Job deploy trong `ci.yml` chạy `assignment-scoped-decisions-dev-release.js` (`ASSIGNMENT_SCOPED_DECISIONS_DEV_RELEASE=1`) trước preflight KYC, nên merge vào `dev` sẽ tự áp dụng; script này CHƯA KIỂM CHỨNG trên PostgreSQL. Rủi ro trước khi merge: `1797200000000-ServiceOrderTravelRoute` không có script hay bước phát hành trong repo; nếu nó chưa được áp dụng trên DB DEV thì preflight KYC từ chối và deploy dừng, cần người phụ trách migration đó xác nhận. Backend và Web phải phát hành cùng nhau: Web cũ huỷ đơn bằng tài khoản SM sẽ nhận 422, Web mới ẩn nút huỷ khi API chưa trả `activeAssignmentId`. Hạn chờ (giờ hẹn + số phút đã báo) và huỷ cả lượt miễn trừ điểm khi thợ báo trễ được người giao việc xác nhận ngày 16/12/2026. Ca PostgreSQL của huỷ cả lượt và UAT ba vai NOT VERIFIED.
 - R5-52 đã kiểm thử tập trung hợp đồng truy vấn và chữ ký ảnh bằng SDK với dữ liệu giả. PostgreSQL E2E, lượt xem ảnh hợp lệ và từ chối URL đã hết hạn trên Cloudinary thật, cùng tích hợp DEV Backend–Web CHƯA KIỂM CHỨNG.
@@ -592,6 +593,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-17 16:47 (UTC+7) | Codex | foxonworld/fixhome-sm-v2-1712-be | Quản lý hồ sơ hỗ trợ chỉ được kết luận hồ sơ do mình phụ trách và phát hiện phiên bản đã đổi khi client gửi workflowVersion.
 - 2026-12-17 12:20 (UTC+7) | Hgnv11 | dev | Bảo hành ngoại lệ giai đoạn 1 và 2: nhắc thợ 12 giờ, cờ 24 giờ, thợ báo không đến được, quản lý duyệt lý do, khách chọn lại buổi hẹn, giao lại thợ kèm trừ ví, trả công thợ mới.
 - 2026-12-16 18:46 (UTC+7) | hoangtruong01 | hoang_help | Báo trễ không tính thiết bị cùng lượt là đơn đang làm, không trả báo cáo của thợ trước; ghi rủi ro phát hành migration 1797200000000.
 - 2026-12-16 18:43 (UTC+7) | hoangtruong01 | hoang_help | Khách hủy cả lượt nhiều thiết bị miễn trừ điểm khi thợ báo trễ, `canRelease` trong `overrun-release`, bước phát hành DEV cho migration 1797400000000.
@@ -631,4 +633,3 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - 2026-12-06 21:20 (UTC+7) | Hgnv11 | dev | Mọi khai trả linh kiện của thợ là một yêu cầu SM duyệt (PO 06/12): declare-return chuyển sang POST /part-returns/requests; bản ghi thêm pendingRequestQty và returnStatus declared khi có yêu cầu chờ; SM duyệt xong cộng lại tồn kho kho cấp trừ phần hư hỏng.
 - 2026-12-06 13:25 (UTC+7) | Hgnv11 | dev | Bản tóm tắt đơn cũ thêm serviceName, cancelledBy, cancelReason; thông báo tự hủy gọi đúng nút "Bắt đầu di chuyển".
 - 2026-12-05 19:52 (UTC+7) | ToanAltF4 | sec/gentle-strikes | Bảo mật nhẹ tay (PO 05/12): chỉ thao tác lặp mới tính strike; đọc/polling, ping vị trí, đánh dấu đã đọc (RateClassOf read), route đăng nhập/refresh/OTP và hạn mức 10 phút/giờ không tính; khoá tái phạm 30 phút; login 20 lần/phút/IP; mọi 429 chung trả câu tiếng Việt
-- 2026-12-05 18:30 (UTC+7) | ToanAltF4 | sec/ws-origin | Sửa lỗi 500 danh sách trả linh kiện và vi phạm (tech.phone -> tech.phone_number, phát hiện qua trang Giám sát bảo mật), thêm e2e; 429 của throttler trả câu tiếng Việt, mã giữ TOO_MANY_REQUESTS
