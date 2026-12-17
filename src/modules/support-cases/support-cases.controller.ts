@@ -230,13 +230,14 @@ export class SupportCasesController {
   @ApiParam({ name: 'id', format: 'uuid', description: 'Support case UUID' })
   @ApiOkResponse({ type: SupportCaseDetailDto })
   @ApiNotFoundResponse({ description: 'Support case not found' })
-  @ApiConflictResponse({ description: 'Support case is already terminal' })
+  @ApiBadRequestResponse({ description: 'A non-negative integer expectedVersion and a boolean hold are required' })
+  @ApiConflictResponse({ description: 'Support case changed, is assigned to another manager, or is terminal' })
   async setHold(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SetSupportCaseHoldDto,
     @CurrentUser() actor: SupportCaseActor,
   ): Promise<SupportCaseDetailDto> {
-    return this.supportCasesService.setHold(id, dto.hold, actor);
+    return this.supportCasesService.setHold(id, dto.hold, actor, dto.expectedVersion);
   }
 
   @Post(':id/resolve')

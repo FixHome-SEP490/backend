@@ -75,6 +75,35 @@ function fixture(caseType = SupportCaseType.QUALITY) {
 }
 
 describe('T12 support case truth', () => {
+  it.each(['warning_issued', 'escalate_admin', 'refund_to_wallet'])(
+    'leaves another manager’s review untouched for %s',
+    async resolutionCode => {
+      const f = fixture();
+      Object.assign(f.state().row, { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: 'sm-2' });
+      const before = structuredClone(f.state());
+      const input = { ...command, resolutionCode, ...(resolutionCode === 'refund_to_wallet' ? { amount: 10000 } : {}) };
+      await expect(f.service.resolveCase('case-1', input, SM)).rejects.toBeInstanceOf(ConflictException);
+      expect(f.state()).toEqual(before);
+      expect(f.notifications.createManyNotifications).not.toHaveBeenCalled();
+      expect(f.notifications.createNotification).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks the supplied version on final decisions and lets the owner submit a fresh decision', async () => {
+    const f = fixture();
+    Object.assign(f.state().row, { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: SM.id, workflowVersion: 1 });
+    const input = { ...command, resolutionCode: 'warning_issued' };
+    await expect(f.service.resolveCase('case-1', input, SM)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.state().row).toMatchObject({ status: SupportCaseStatus.IN_REVIEW, workflowVersion: 1, holdCompletion: true });
+    expect(f.state().audits).toHaveLength(0);
+    expect(f.notifications.createManyNotifications).not.toHaveBeenCalled();
+
+    const result = await f.service.resolveCase('case-1', { ...input, expectedVersion: 1 }, SM);
+    expect(result).toMatchObject({ status: SupportCaseStatus.RESOLVED, workflowVersion: 2, assignedManagerId: SM.id });
+    expect(f.state().audits).toHaveLength(1);
+    expect(f.notifications.createManyNotifications).toHaveBeenCalledTimes(1);
+  });
+
   it('records pseudo outcomes without claiming price, refund, warranty or sanction execution', async () => {
     for (const code of ['warning_issued', 'price_adjusted', 'refund_recorded', 'warranty_overturned']) {
       const f = fixture();
