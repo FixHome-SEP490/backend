@@ -100,15 +100,33 @@ export class WarrantyClaimsManagerService {
     return { data: await this.reader.toStaffViews(claims), total };
   }
 
-  /** Technicians a manager may hand a claim to. */
-  async eligibleTechnicians(): Promise<{ id: string; fullName: string }[]> {
-    const users = await this.userRepo.find({
-      where: { role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true },
-      select: ['id', 'fullName'],
-      order: { fullName: 'ASC' },
-      take: 200,
-    });
-    return users.map((user) => ({ id: user.id, fullName: user.fullName }));
+  /**
+   * Technicians a manager may hand a claim to: active, verified and taking jobs, offering the service, above the wallet
+   * minimum, not the one holding it and not one who already declined it. Calendar clashes are checked when the customer
+   * picks the new session.
+   */
+  async eligibleTechnicians(claimId?: string): Promise<{ id: string; fullName: string; reason?: string }[]> {
+    const claim = claimId ? await this.claimRepo.findOne({ where: { id: claimId } }) : null;
+    const booking = claim
+      ? await this.claimRepo.manager.query(
+        `SELECT b.service_id AS "serviceId" FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1`, [claim.serviceOrderId],
+      ) as Array<{ serviceId: string }>
+      : [];
+    const minimum = await this.claimRepo.manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
+    const rows = await this.claimRepo.manager.query(
+      `SELECT u.id, u.full_name AS "fullName"
+         FROM users u
+         JOIN technician_profiles p ON p.user_id = u.id AND p.verification_status = 'verified' AND p.is_available
+              AND (p.work_suspended_until IS NULL OR p.work_suspended_until < now())
+         JOIN wallets w ON w.technician_id = u.id AND w.balance >= $1
+        WHERE u.role = 'technician' AND u.status = 'active' AND u.is_active
+          AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM technician_skills s WHERE s.technician_id = p.id AND s.service_id = $2::uuid AND s.is_active AND s.verification_status = 'verified'))
+          AND ($3::uuid IS NULL OR u.id <> $3::uuid)
+          AND ($4::uuid IS NULL OR u.id <> $4::uuid)
+        ORDER BY u.full_name ASC LIMIT 200`,
+      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null],
+    ) as Array<{ id: string; fullName: string }>;
+    return rows;
   }
 
   async get(claimId: string): Promise<StaffWarrantyClaimDto> {
@@ -127,18 +145,29 @@ export class WarrantyClaimsManagerService {
     });
     if (!technician) throw invalid('Không tìm thấy kỹ thuật viên được chọn.');
     const previousTechnicianId = claim.technicianId;
+    if (previousTechnicianId === technician.id) throw invalid('Yêu cầu đang do kỹ thuật viên này phụ trách.');
+    const previous = previousTechnicianId ? await this.userRepo.findOne({ where: { id: previousTechnicianId } }) : null;
+    // A locked technician, or one whose reason a manager accepted, is not charged the advance.
+    const justified = !!previous && (previous.status !== AccountStatus.ACTIVE || !previous.isActive)
+      || (claim.declineReview === 'valid' && claim.declinedByTechnicianId === previousTechnicianId);
+    let advance = 0;
 
     await this.claimRepo.manager.transaction(async (tx) => {
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
-        { technicianId: technician.id, status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null },
+        {
+          technicianId: technician.id, status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null,
+          // The session was chosen from the previous technician's calendar: the customer chooses again from the new one.
+          customerSlotRequired: !!claim.preferredSlot,
+        },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       await tx
         .getRepository(WarrantyVisit)
         .update({ warrantyClaimId: claim.id, status: In(OPEN_VISIT_STATUSES) }, { status: WarrantyVisitStatus.CANCELLED });
+      advance = await this.cost.handover(tx, claim, technician, manager.id, { justified, reasonCode: claim.declineReasonCode ?? null });
     });
-    await this.audit(manager, 'WARRANTY_CLAIM_ASSIGNED', claim, { technicianId: previousTechnicianId }, { technicianId: technician.id });
+    await this.audit(manager, 'WARRANTY_CLAIM_ASSIGNED', claim, { technicianId: previousTechnicianId }, { technicianId: technician.id, advance, justified });
     await this.notifier.toUser(
       technician.id,
       'Bạn được giao một yêu cầu bảo hành',
@@ -146,6 +175,13 @@ export class WarrantyClaimsManagerService {
       'WARRANTY_INSPECTION_ASSIGNED',
       claim.serviceOrderId,
     );
+    if (previousTechnicianId) {
+      await this.notifier.toUser(previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác', 'Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+      await this.notifier.toUser(
+        claim.customerId, 'Đã đổi kỹ thuật viên bảo hành',
+        'Yêu cầu bảo hành của bạn được giao cho kỹ thuật viên khác. Bạn vui lòng chọn lại buổi hẹn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId,
+      );
+    }
     return this.view(await this.mustFind(claim.id));
   }
 
@@ -189,6 +225,8 @@ export class WarrantyClaimsManagerService {
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+      // A replacement technician who came and found nothing covered is paid the fixed visit fee; the customer pays nothing.
+      if (!covered) await this.cost.payReplacement(tx, claim, 'visit');
     });
 
     await this.audit(manager, 'WARRANTY_PROPOSAL_APPROVED', claim, { proposed }, { final, reasonCode, overridden: final !== proposed, overrideReason: dto.overrideReason ?? null });
@@ -209,17 +247,46 @@ export class WarrantyClaimsManagerService {
     const claim = await this.mustFind(claimId);
     if (claim.declineReview !== 'pending') throw conflict('Không có từ chối hoặc vắng mặt nào đang chờ xét.');
     const cause = claim.declineReasonCode === 'no_show' ? 'no_show' : 'decline';
+    // A justified reason sends the customer back to pick a new session with the same technician (no penalty, not counted
+    // as the customer's reschedule). A silent technician who is excused simply keeps the claim.
+    const newSlot = dto.valid && claim.declineReasonCode !== 'no_response' && claim.technicianId === claim.declinedByTechnicianId
+      && (claim.status === WarrantyClaimStatus.SUBMITTED || claim.status === WarrantyClaimStatus.ACCEPTED);
     await this.dataSource.transaction(async (tx) => {
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, declineReview: 'pending' },
-        { declineReview: dto.valid ? 'valid' : 'invalid' },
+        {
+          declineReview: dto.valid ? 'valid' : 'invalid',
+          ...(newSlot ? { customerSlotRequired: true, status: WarrantyClaimStatus.SUBMITTED, techRemindedAt: null, lastReminderAt: null, noShowFlaggedAt: null } : {}),
+        },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+      if (newSlot) {
+        await tx.getRepository(WarrantyVisit).update({ warrantyClaimId: claim.id, status: WarrantyVisitStatus.SCHEDULED }, { status: WarrantyVisitStatus.CANCELLED });
+      }
+      if (dto.valid) await this.cost.refundHandover(tx, claim.id, claim.declinedByTechnicianId);
       if (!dto.valid) {
         await this.cost.penalize(tx, claim, cause, manager.id, cause === 'no_show' ? 'không đến kiểm tra bảo hành' : 'từ chối bảo hành không chính đáng');
       }
     });
-    await this.audit(manager, 'WARRANTY_DECLINE_REVIEWED', claim, { declineReview: 'pending' }, { valid: dto.valid, cause, note: dto.note });
+    await this.audit(manager, 'WARRANTY_DECLINE_REVIEWED', claim, { declineReview: 'pending' }, { valid: dto.valid, cause, note: dto.note, customerSlotRequired: newSlot });
+    await this.notifier.toUser(
+      claim.declinedByTechnicianId ?? claim.technicianId,
+      dto.valid ? 'Lý do của bạn đã được chấp nhận' : 'Lý do của bạn chưa được chấp nhận',
+      dto.valid
+        ? 'Quản lý đã chấp nhận lý do. Khách hàng sẽ chọn buổi hẹn mới với bạn.'
+        : 'Quản lý chưa chấp nhận lý do. Yêu cầu bảo hành có thể được giao cho kỹ thuật viên khác.',
+      'WARRANTY_DECISION_MADE',
+      claim.serviceOrderId,
+    );
+    if (newSlot) {
+      await this.notifier.toUser(
+        claim.customerId,
+        'Vui lòng chọn buổi hẹn bảo hành mới',
+        'Kỹ thuật viên chưa thể đến buổi hẹn bảo hành. Bạn vui lòng chọn buổi hẹn mới, không tính vào lượt đổi lịch của bạn.',
+        'WARRANTY_SLOT_REQUIRED',
+        claim.serviceOrderId,
+      );
+    }
     return this.view(await this.mustFind(claim.id));
   }
 

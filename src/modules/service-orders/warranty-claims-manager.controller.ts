@@ -75,8 +75,8 @@ export class WarrantyClaimsManagerController {
   @RateClassOf('heavy')
   @Get('eligible-technicians')
   @ApiOperation({ summary: 'Manager: active technicians a claim can be assigned to' })
-  async eligibleTechnicians() {
-    return { data: await this.service.eligibleTechnicians() };
+  async eligibleTechnicians(@Query('claimId') claimId?: string) {
+    return { data: await this.service.eligibleTechnicians(claimId && /^[0-9a-f-]{36}$/i.test(claimId) ? claimId : undefined) };
   }
 
   @Get(':claimId/evidence')

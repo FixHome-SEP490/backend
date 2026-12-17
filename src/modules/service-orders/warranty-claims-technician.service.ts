@@ -1,5 +1,5 @@
 import { slotWindow } from '../bookings/booking-slots';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -19,11 +19,14 @@ import {
   CheckInWarrantyVisitDto,
   CompleteWarrantyReServiceDto,
   ProposeWarrantyInspectionDto,
+  ReportWarrantyUnavailableDto,
   StaffWarrantyClaimDto,
 } from './dto/warranty-claim.dto';
+import { SYSTEM_FLAGS } from './warranty-claim.mapper';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
+import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import type { OrderActor } from './order-access';
@@ -43,6 +46,7 @@ export class WarrantyClaimsTechnicianService {
     private readonly reader: WarrantyClaimReadService,
     private readonly notifier: WarrantyNotifier,
     private readonly proof: WarrantyVisitProofService,
+    @Optional() private readonly cost?: WarrantyCostService,
   ) {}
 
   /** Newest first; without paging the first 100 as before (the app reads it that way). */
@@ -67,6 +71,7 @@ export class WarrantyClaimsTechnicianService {
 
   async accept(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
+    if (claim.customerSlotRequired) throw conflict('Đang chờ khách hàng chọn buổi hẹn mới.');
     // The customer chose the session from the technician's free calendar; the technician only confirms it.
     const scheduledAt = claim.preferredSlot ? chosenSession(claim) : futureTime(dto.scheduledAt ?? '');
     const proofRequired = this.proof.enforced;
@@ -98,6 +103,42 @@ export class WarrantyClaimsTechnicianService {
       'Kỹ thuật viên đã nhận yêu cầu bảo hành',
       `Kỹ thuật viên hẹn kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
       'WARRANTY_CLAIM_ACCEPTED',
+      claim.serviceOrderId,
+    );
+    return this.viewOf(claim.id);
+  }
+
+  /**
+   * The technician cannot come (busy, sick, on leave): say why. A manager judges the reason; nothing
+   * changes for the customer until then. Possible before the technician sets out for the visit.
+   */
+  async reportUnavailable(claimId: string, dto: ReportWarrantyUnavailableDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId } });
+    if (!claim || claim.technicianId !== technician.id) {
+      throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    }
+    if (claim.status !== WarrantyClaimStatus.SUBMITTED && claim.status !== WarrantyClaimStatus.ACCEPTED) {
+      throw conflict('Yêu cầu bảo hành không ở bước phù hợp để thực hiện thao tác này.');
+    }
+    if (claim.customerSlotRequired) throw conflict('Đang chờ khách hàng chọn buổi hẹn mới.');
+    if (claim.declineReview === 'pending' && claim.declineReasonCode && !SYSTEM_FLAGS.has(claim.declineReasonCode)) {
+      throw conflict('Bạn đã báo lý do, đang chờ quản lý xem xét.');
+    }
+    const note = dto.note.trim();
+    if (note.length < 10 || !dto.evidenceRefs.length) throw invalid('Cần mô tả lý do và đính kèm ít nhất một ảnh hoặc giấy tờ làm bằng chứng.');
+    if (claim.status === WarrantyClaimStatus.ACCEPTED) {
+      const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.SCHEDULED]);
+      if (visit.enRouteAt) throw conflict('Bạn đã xuất phát, không thể báo không đến được.');
+    }
+    const updated = await this.claimRepo.update(
+      { id: claim.id, status: claim.status, technicianId: technician.id },
+      { declinedByTechnicianId: technician.id, declineReasonCode: dto.reason, declineNote: note, declineEvidenceRefs: dto.evidenceRefs, declinedAt: new Date(), declineReview: 'pending', lastReminderAt: null },
+    );
+    if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+    await this.notifier.toManagers(
+      'Kỹ thuật viên báo không đến được',
+      'Kỹ thuật viên báo chưa thể thực hiện yêu cầu bảo hành. Vui lòng xem lý do và quyết định.',
+      'WARRANTY_TECHNICIAN_UNAVAILABLE',
       claim.serviceOrderId,
     );
     return this.viewOf(claim.id);
@@ -250,6 +291,8 @@ export class WarrantyClaimsTechnicianService {
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+      // A claim handed over to this technician: FixHome pays the labour (the original technician was charged the advance).
+      await this.cost?.payReplacement(manager, claim, 'work');
       await manager.getRepository(WarrantyVisit).update(
         { id: visit.id, status: WarrantyVisitStatus.INSPECTED },
         {

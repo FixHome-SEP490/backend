@@ -1,3 +1,4 @@
+import { AccountStatus } from '../../shared/enums';
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
@@ -134,6 +135,10 @@ export class WarrantyClaimReadService {
         partSuggestion: partSuggestion(visit?.partChecks),
         declineReview: claim.declineReview ?? null,
         declineReasonCode: claim.declineReasonCode ?? null,
+        declineNote: claim.declineNote ?? null,
+        declineEvidenceRefs: claim.declineEvidenceRefs ?? null,
+        technicianLocked: !!claim.technician && (claim.technician.status !== AccountStatus.ACTIVE || !claim.technician.isActive),
+        handoverCount: claim.handoverCount ?? 0,
         outcomeCode: claim.outcomeCode ?? null,
         refundAmount: claim.refundAmount ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,

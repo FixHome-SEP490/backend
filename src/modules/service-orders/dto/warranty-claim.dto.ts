@@ -273,6 +273,12 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'Customer-facing views only: the customer may still move the visit' })
   canReschedule?: boolean;
 
+  @ApiPropertyOptional({ description: 'A manager accepted the technician\'s reason: the customer must pick a new session (not counted as a reschedule)' })
+  customerSlotRequired?: boolean;
+
+  @ApiPropertyOptional({ description: 'The technician reported they cannot come and a manager has not judged it yet' })
+  unavailableReview?: boolean;
+
   @ApiPropertyOptional({ nullable: true, description: 'Customer-facing single-claim view only: the order the claim is about' })
   order?: { id: string; code: string; serviceName: string } | null;
 
@@ -291,6 +297,30 @@ export class AcceptWarrantyClaimDto {
   @IsOptional()
   @IsDateString()
   scheduledAt?: string;
+}
+
+export const WARRANTY_UNAVAILABLE_REASONS = ['busy', 'sick', 'on_leave', 'other'] as const;
+
+export class ReportWarrantyUnavailableDto {
+  @ApiProperty({ enum: WARRANTY_UNAVAILABLE_REASONS })
+  @IsIn(WARRANTY_UNAVAILABLE_REASONS)
+  reason: (typeof WARRANTY_UNAVAILABLE_REASONS)[number];
+
+  @ApiProperty({ description: 'What happened, at least 10 characters' })
+  @IsString()
+  @Transform(trim)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  note: string;
+
+  @ApiProperty({ type: [String], description: 'One to three photos or documents backing the reason (medical note, leave request, the other job...)' })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(3)
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
 }
 
 export class CheckInWarrantyVisitDto {
@@ -518,6 +548,18 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true })
   declineReasonCode?: string | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'What the technician wrote when reporting they cannot come' })
+  declineNote?: string | null;
+
+  @ApiPropertyOptional({ type: [String], nullable: true, description: 'Photos or documents attached to that reason' })
+  declineEvidenceRefs?: string[] | null;
+
+  @ApiPropertyOptional({ description: 'Staff only: the technician holding the claim has a locked or inactive account, so a manager should hand it over' })
+  technicianLocked?: boolean;
+
+  @ApiPropertyOptional({ description: 'How many times the claim was handed to another technician' })
+  handoverCount?: number;
 
   @ApiPropertyOptional({ enum: ['fixed', 'unfixed', 'rejected'], nullable: true })
   outcomeCode?: 'fixed' | 'unfixed' | 'rejected' | null;

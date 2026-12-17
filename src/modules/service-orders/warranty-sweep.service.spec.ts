@@ -47,11 +47,21 @@ describe('technician who never answers', () => {
     expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1');
   });
 
-  it('uses the configured window', async () => {
-    const { service, claimRepo } = make({ config: { 'warranty.tech_response_hours': 24 } });
+  it('uses the configured window, counting from the reminder when there was one', async () => {
+    const { service, claimRepo } = make({ config: { 'warranty.tech_response_hours': 36, 'warranty.tech_remind_hours': 12 } });
     await service.sweepUnresponded(NOW);
-    const cutoff = (claimRepo.find.mock.calls as any)[0][0].where.updatedAt.value as Date;
-    expect(cutoff.getTime()).toBe(ago(24).getTime());
+    const [reminded, never] = (claimRepo.find.mock.calls as any)[0][0].where;
+    expect(reminded.techRemindedAt.value.getTime()).toBe(ago(24).getTime());
+    expect(never.updatedAt.value.getTime()).toBe(ago(36).getTime());
+  });
+
+  it('waits the rest of the window after the reminder before flagging', async () => {
+    const { service, tx } = make({ locked: claim({ techRemindedAt: ago(5) }) });
+    await service.sweepUnresponded(NOW);
+    expect(tx.update).not.toHaveBeenCalled();
+    const due = make({ locked: claim({ techRemindedAt: ago(13) }) });
+    await due.service.sweepUnresponded(NOW);
+    expect(due.tx.update).toHaveBeenCalled();
   });
 
   it('leaves a claim that was accepted, reassigned or touched while it waited for the lock', async () => {
@@ -60,10 +70,53 @@ describe('technician who never answers', () => {
       claim({ technicianId: null }),
       claim({ declineReview: 'pending' }),
       claim({ updatedAt: ago(1) }),
+      claim({ customerSlotRequired: true }),
       null,
     ]) {
       const { service, tx, notifier } = make({ locked });
       await service.sweepUnresponded(NOW);
+      expect(tx.update).not.toHaveBeenCalled();
+      expect(notifier.toManagers).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('technician reminder', () => {
+  it('reminds the technician once and records it', async () => {
+    const { service, tx, notifier } = make({ locked: claim({ updatedAt: ago(13) }) });
+    await service.sweepRemind(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { techRemindedAt: NOW });
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1');
+    expect(notifier.toManagers).not.toHaveBeenCalled();
+  });
+
+  it('skips a claim already reminded, being judged, waiting for the customer, moved on or touched meanwhile', async () => {
+    for (const locked of [
+      claim({ techRemindedAt: ago(1) }), claim({ declineReview: 'pending' }), claim({ customerSlotRequired: true }),
+      claim({ status: WarrantyClaimStatus.ACCEPTED }), claim({ updatedAt: ago(1) }), null,
+    ]) {
+      const { service, tx, notifier } = make({ locked });
+      await service.sweepRemind(NOW);
+      expect(tx.update).not.toHaveBeenCalled();
+      expect(notifier.toUser).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('report waiting too long for a manager', () => {
+  const pending = (overrides: Record<string, unknown> = {}) => claim({ declineReview: 'pending', declinedAt: ago(20), ...overrides });
+
+  it('reminds the managers once', async () => {
+    const { service, tx, notifier } = make({ found: [pending()], locked: pending() });
+    await service.sweepReviewOverdue(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { lastReminderAt: NOW });
+    expect(notifier.toManagers).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips one already reminded or judged while it waited for the lock', async () => {
+    for (const locked of [pending({ lastReminderAt: ago(1) }), claim({ declineReview: 'valid' }), null]) {
+      const { service, tx, notifier } = make({ locked });
+      await service.sweepReviewOverdue(NOW);
       expect(tx.update).not.toHaveBeenCalled();
       expect(notifier.toManagers).not.toHaveBeenCalled();
     }

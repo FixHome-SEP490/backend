@@ -142,3 +142,61 @@ describe('penalize', () => {
     expect(reputation.penalizeWarranty).not.toHaveBeenCalled();
   });
 });
+
+describe('handover money', () => {
+  const claim = { ...CLAIM, technicianId: 'tech-1', handoverCount: 0, coveredCoverageIds: null } as any;
+  const withLabor = (labor: number) => {
+    const m = make();
+    const find = m.manager.findOne;
+    m.manager.findOne = vi.fn(async (entity: { name: string }) => (entity.name === 'Invoice' ? { id: 'inv-1', laborTotal: String(labor) } : find(entity)));
+    return m;
+  };
+
+  it('charges the original technician the labour, capped, on the first handover only', async () => {
+    const { service, manager, walletService } = withLabor(800_000);
+
+    expect(await service.handover(manager, claim, { id: 'tech-2' }, 'sm-1', { justified: false, reasonCode: 'busy' })).toBe(500_000);
+    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
+      walletId: 'wallet-of-tech-1', debit: true, amount: 500_000, allowNegative: true, idempotencyKey: 'WARRANTY_HANDOVER:claim-1:1',
+    }));
+    expect(manager.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { handoverCount: 1 });
+
+    const again = withLabor(800_000);
+    expect(await again.service.handover(again.manager, { ...claim, handoverCount: 1 }, { id: 'tech-3' }, 'sm-1', { justified: false, reasonCode: null })).toBe(0);
+    expect(again.walletService.mutateBalance).not.toHaveBeenCalled();
+  });
+
+  it('does not charge when the reason is justified', async () => {
+    const { service, manager, walletService } = withLabor(300_000);
+    expect(await service.handover(manager, claim, { id: 'tech-2' }, 'sm-1', { justified: true, reasonCode: 'sick' })).toBe(0);
+    expect(walletService.mutateBalance).not.toHaveBeenCalled();
+  });
+
+  it('gives the charge back once', async () => {
+    const { service, manager, walletService } = make();
+    manager.query.mockResolvedValueOnce([{ sequence: 1, advance_amount: '500000' }]).mockResolvedValueOnce([]);
+    await service.refundHandover(manager, 'claim-1', 'tech-1');
+    expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
+      walletId: 'wallet-of-tech-1', amount: 500_000, idempotencyKey: 'WARRANTY_HANDOVER_REFUND:claim-1:1',
+    }));
+    await service.refundHandover(manager, 'claim-1', 'tech-1');
+    expect(walletService.mutateBalance).toHaveBeenCalledTimes(1);
+  });
+
+  it('pays the replacement technician the faulty labour, or the visit fee, and nobody on a claim never handed over', async () => {
+    const handed = { ...claim, technicianId: 'tech-2', handoverCount: 1, coveredCoverageIds: ['cov-1'] };
+    const work = make();
+    work.manager.find.mockImplementation(async (e: { name: string }) => (e.name === 'WarrantyCoverage' ? [{ id: 'cov-1', invoiceItemId: 'line-1' }] : e.name === 'InvoiceItem' ? [{ id: 'line-1', type: 'labor', lineTotal: '120000' }] : []));
+    work.manager.findOne = vi.fn(async (e: { name: string }) => (e.name === 'Invoice' ? { id: 'inv-1', laborTotal: '900000' } : null));
+    expect(await work.service.payReplacement(work.manager, handed, 'work')).toBe(120_000);
+    expect(work.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ walletId: 'wallet-of-tech-2', amount: 120_000, idempotencyKey: 'WARRANTY_PAYOUT:claim-1' }));
+
+    const visit = make();
+    expect(await visit.service.payReplacement(visit.manager, handed, 'visit')).toBe(100_000);
+    expect(visit.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey: 'WARRANTY_VISIT:claim-1' }));
+
+    const none = make();
+    expect(await none.service.payReplacement(none.manager, { ...handed, handoverCount: 0 }, 'work')).toBe(0);
+    expect(none.walletService.mutateBalance).not.toHaveBeenCalled();
+  });
+});

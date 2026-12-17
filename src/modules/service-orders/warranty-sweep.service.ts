@@ -45,7 +45,9 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
   /** One step failing never stops the others. */
   async sweep(now = new Date()): Promise<void> {
     const steps: Array<[string, (at: Date) => Promise<void>]> = [
+      ['remind', (at) => this.sweepRemind(at)],
       ['unresponded', (at) => this.sweepUnresponded(at)],
+      ['review overdue', (at) => this.sweepReviewOverdue(at)],
       ['unassigned', (at) => this.sweepUnassigned(at)],
       ['stalled re-service', (at) => this.sweepStalled(at)],
       ['no-show', (at) => this.sweepNoShow(at)],
@@ -63,17 +65,54 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
     return this.config.getInt(key, fallback);
   }
 
-  /** Accepted nothing within the window: the technician keeps the claim (no second technician); a manager judges the silence once. */
-  async sweepUnresponded(now: Date): Promise<void> {
-    const cutoff = new Date(now.getTime() - (await this.hours('warranty.tech_response_hours', 48)) * HOUR_MS);
+  /** First nudge: the technician has not accepted after tech_remind_hours. Once per round. */
+  async sweepRemind(now: Date): Promise<void> {
+    const cutoff = new Date(now.getTime() - (await this.hours('warranty.tech_remind_hours', 12)) * HOUR_MS);
     const due = await this.dataSource.getRepository(WarrantyClaim).find({
-      where: { status: WarrantyClaimStatus.SUBMITTED, technicianId: Not(IsNull()), declineReview: IsNull(), updatedAt: LessThan(cutoff) },
+      where: {
+        status: WarrantyClaimStatus.SUBMITTED, technicianId: Not(IsNull()), declineReview: IsNull(),
+        customerSlotRequired: false, techRemindedAt: IsNull(), updatedAt: LessThan(cutoff),
+      },
+      take: BATCH,
+    });
+    for (const { id } of due) {
+      const claim = await this.dataSource.transaction(async (tx) => {
+        const row = await tx.findOne(WarrantyClaim, { where: { id }, lock: { mode: 'pessimistic_write' } });
+        if (!row || row.status !== WarrantyClaimStatus.SUBMITTED || !row.technicianId || row.declineReview
+            || row.customerSlotRequired || row.techRemindedAt || row.updatedAt >= cutoff) return null;
+        await tx.update(WarrantyClaim, row.id, { techRemindedAt: now });
+        return row;
+      });
+      if (claim) {
+        await this.notifier.toUser(
+          claim.technicianId, 'Nhắc nhận yêu cầu bảo hành',
+          'Bạn có yêu cầu bảo hành chưa nhận. Vui lòng nhận và xác nhận buổi hẹn, hoặc báo lý do nếu chưa thể thực hiện.',
+          'WARRANTY_CLAIM_SUBMITTED', claim.serviceOrderId,
+        );
+      }
+    }
+  }
+
+  /** Still silent after tech_response_hours: a manager judges the silence once and may hand the claim over. */
+  async sweepUnresponded(now: Date): Promise<void> {
+    const response = await this.hours('warranty.tech_response_hours', 24);
+    const remind = await this.hours('warranty.tech_remind_hours', 12);
+    const cutoff = new Date(now.getTime() - response * HOUR_MS);
+    // Counted from the reminder (which bumps updated_at); claims never reminded count from their last change.
+    const sinceReminder = new Date(now.getTime() - Math.max(0, response - remind) * HOUR_MS);
+    const base = { status: WarrantyClaimStatus.SUBMITTED, technicianId: Not(IsNull()), declineReview: IsNull(), customerSlotRequired: false };
+    const due = await this.dataSource.getRepository(WarrantyClaim).find({
+      where: [
+        { ...base, techRemindedAt: LessThan(sinceReminder) },
+        { ...base, techRemindedAt: IsNull(), updatedAt: LessThan(cutoff) },
+      ],
       take: BATCH,
     });
     for (const { id } of due) {
       const flagged = await this.dataSource.transaction(async (tx) => {
         const claim = await tx.findOne(WarrantyClaim, { where: { id }, lock: { mode: 'pessimistic_write' } });
-        if (!claim || claim.status !== WarrantyClaimStatus.SUBMITTED || !claim.technicianId || claim.declineReview || claim.updatedAt >= cutoff) return null;
+        if (!claim || claim.status !== WarrantyClaimStatus.SUBMITTED || !claim.technicianId || claim.declineReview || claim.customerSlotRequired) return null;
+        if (claim.techRemindedAt ? claim.techRemindedAt >= sinceReminder : claim.updatedAt >= cutoff) return null;
         await tx.update(WarrantyClaim, claim.id, {
           declinedByTechnicianId: claim.technicianId, declineReasonCode: 'no_response',
           declinedAt: now, declineReview: 'pending',
@@ -97,7 +136,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
 
   /** A claim waiting for a technician is a customer waiting: remind managers once per round. */
   async sweepUnassigned(now: Date): Promise<void> {
-    const cutoff = new Date(now.getTime() - (await this.hours('warranty.tech_response_hours', 48)) * HOUR_MS);
+    const cutoff = new Date(now.getTime() - (await this.hours('warranty.tech_response_hours', 24)) * HOUR_MS);
     const due = await this.dataSource.getRepository(WarrantyClaim).find({
       where: { status: WarrantyClaimStatus.SUBMITTED, technicianId: IsNull(), lastReminderAt: IsNull(), updatedAt: LessThan(cutoff) },
       take: BATCH,
@@ -113,6 +152,30 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
         await this.notifier.toManagers(
           'Yêu cầu bảo hành chưa có kỹ thuật viên',
           'Một yêu cầu bảo hành đang chờ phân công kỹ thuật viên quá hạn.',
+          'WARRANTY_REASSIGN_NEEDED', claim.serviceOrderId,
+        );
+      }
+    }
+  }
+
+  /** A reason or flag waits for a manager past unavailable_review_hours: remind the managers once. */
+  async sweepReviewOverdue(now: Date): Promise<void> {
+    const cutoff = new Date(now.getTime() - (await this.hours('warranty.unavailable_review_hours', 12)) * HOUR_MS);
+    const due = await this.dataSource.getRepository(WarrantyClaim).find({
+      where: { declineReview: 'pending', lastReminderAt: IsNull(), declinedAt: LessThan(cutoff) },
+      take: BATCH,
+    });
+    for (const { id } of due) {
+      const claim = await this.dataSource.transaction(async (tx) => {
+        const row = await tx.findOne(WarrantyClaim, { where: { id }, lock: { mode: 'pessimistic_write' } });
+        if (!row || row.declineReview !== 'pending' || row.lastReminderAt) return null;
+        await tx.update(WarrantyClaim, row.id, { lastReminderAt: now });
+        return row;
+      });
+      if (claim) {
+        await this.notifier.toManagers(
+          'Có yêu cầu bảo hành chờ xem xét quá hạn',
+          'Một trường hợp kỹ thuật viên không đến được hoặc không phản hồi đang chờ bạn xem xét. Khách hàng đang chờ.',
           'WARRANTY_REASSIGN_NEEDED', claim.serviceOrderId,
         );
       }

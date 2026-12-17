@@ -85,6 +85,10 @@ export class WarrantyClaim extends BaseEntity {
   @Column({ name: 'decline_note', type: 'text', nullable: true })
   declineNote: string | null;
 
+  /** Photos or documents the technician attached to the reason for not coming (a manager reads them). */
+  @Column({ name: 'decline_evidence_refs', type: 'jsonb', nullable: true })
+  declineEvidenceRefs: string[] | null;
+
   @Column({ name: 'declined_at', type: 'timestamptz', nullable: true })
   declinedAt: Date | null;
 
@@ -112,6 +116,18 @@ export class WarrantyClaim extends BaseEntity {
 
   @Column({ name: 'no_show_flagged_at', type: 'timestamptz', nullable: true })
   noShowFlaggedAt: Date | null;
+
+  /** When the technician was reminded to accept; the manager flag follows tech_response_hours after the claim was given. */
+  @Column({ name: 'tech_reminded_at', type: 'timestamptz', nullable: true })
+  techRemindedAt: Date | null;
+
+  /** How many times a manager handed the claim to another technician. */
+  @Column({ name: 'handover_count', type: 'int', default: 0 })
+  handoverCount: number;
+
+  /** A manager accepted the technician's reason: the customer picks a new session with the same technician. */
+  @Column({ name: 'customer_slot_required', type: 'boolean', default: false })
+  customerSlotRequired: boolean;
 
   /** A decline the manager still has to judge (pending), or has judged valid or invalid. */
   @Column({ name: 'decline_review', type: 'varchar', length: 12, nullable: true })
