@@ -7,7 +7,7 @@ import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { isCompletionHeld } from './completion-hold';
-import { QuerySupportCasesDto, ResolveSupportCaseDto } from './dto';
+import { QuerySupportCasesDto, ResolveSupportCaseDto, SetSupportCaseHoldDto } from './dto';
 import { SupportCase } from './entities/support-case.entity';
 import { SupportCasesController } from './support-cases.controller';
 import { SupportCasesService } from './support-cases.service';
@@ -36,6 +36,7 @@ const makeCase = (overrides: Partial<SupportCase> = {}): SupportCase =>
     isUrgent: false,
     respondBy: null,
     holdCompletion: false,
+    workflowVersion: 0,
     liableParty: null,
     amount: null,
     ...overrides,
@@ -119,10 +120,25 @@ describe('manager takes and holds a case', () => {
     await expect(makeService().service.startReview('case-1', { id: 'a', role: Role.ADMIN })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  it('rejects a stale hold version before any write or audit', async () => {
+    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 1 }));
+    await expect(f.service.setHold('case-1', false, SM, 0)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.supportRepository.update).not.toHaveBeenCalled();
+    expect(f.auditLogService.log).not.toHaveBeenCalled();
+  });
+
+  it('requires an integer hold version at the API boundary and accepts zero', async () => {
+    for (const version of [undefined, null, -1, 0.5]) {
+      const dto = Object.assign(new SetSupportCaseHoldDto(), { hold: true, expectedVersion: version });
+      expect(await validate(dto)).toEqual(expect.arrayContaining([expect.objectContaining({ property: 'expectedVersion' })]));
+    }
+    expect(await validate(Object.assign(new SetSupportCaseHoldDto(), { hold: true, expectedVersion: 0 }))).toEqual([]);
+  });
+
   it('updates a hold against the version read and never audits a lost update', async () => {
     const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW }));
     f.supportRepository.update.mockResolvedValueOnce({ affected: 0 });
-    await expect(f.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(ConflictException);
+    await expect(f.service.setHold('case-1', true, SM, 4)).rejects.toBeInstanceOf(ConflictException);
     expect(f.supportRepository.update).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'case-1', assignedManagerId: SM.id, workflowVersion: 4 }),
       expect.objectContaining({ holdCompletion: true }),
@@ -132,21 +148,21 @@ describe('manager takes and holds a case', () => {
 
   it('holds and releases completion only for an unresolved case linked to an order', async () => {
     const ok = makeService();
-    await ok.service.setHold('case-1', true, SM);
+    await ok.service.setHold('case-1', true, SM, 0);
     expect(ok.supportRepository.update).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'case-1' }),
+      expect.objectContaining({ id: 'case-1', workflowVersion: 0 }),
       expect.objectContaining({ holdCompletion: true, workflowVersion: expect.any(Function) }),
     );
     expect(ok.auditLogService.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_HOLD_COMPLETION' }));
 
-    await ok.service.setHold('case-1', false, SM);
+    await ok.service.setHold('case-1', false, SM, 0);
     expect(ok.auditLogService.log).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_RELEASE_COMPLETION' }));
 
     const noOrder = makeService(makeCase({ serviceOrderId: null }));
-    await expect(noOrder.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(noOrder.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(BadRequestException);
 
     const closed = makeService(makeCase({ status: SupportCaseStatus.RESOLVED }));
-    await expect(closed.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(ConflictException);
+    await expect(closed.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(ConflictException);
   });
 });
 

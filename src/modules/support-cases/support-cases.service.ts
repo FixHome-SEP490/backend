@@ -960,7 +960,12 @@ export class SupportCasesService {
   }
 
   /** Hold (or release) automatic completion of the order while the case is unresolved. */
-  async setHold(id: string, hold: boolean, actor: SupportCaseActor): Promise<SupportCaseDetailDto> {
+  async setHold(
+    id: string,
+    hold: boolean,
+    actor: SupportCaseActor,
+    expectedVersion: number,
+  ): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
     const supportCase = await this.supportCaseRepository.findOneBy({ id });
     if (!supportCase) throw new NotFoundException(`Support case ${id} not found`);
@@ -974,11 +979,14 @@ export class SupportCasesService {
       throw new ConflictException('Support case is already terminal');
     }
     this.assertReviewOwner(supportCase, actor);
+    if (supportCase.workflowVersion !== expectedVersion) {
+      throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
+    }
     const updated = await this.supportCaseRepository.update(
       {
         id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
         assignedManagerId: supportCase.assignedManagerId ?? IsNull(),
-        workflowVersion: supportCase.workflowVersion,
+        workflowVersion: expectedVersion,
       },
       { holdCompletion: hold, workflowVersion: () => '"workflow_version" + 1' },
     );
