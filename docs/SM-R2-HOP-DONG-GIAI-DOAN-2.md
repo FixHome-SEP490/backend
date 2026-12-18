@@ -63,9 +63,15 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 - `waitingOn`: thêm `technician`.
 - `nextStep`: thêm `CONFIRM_PROPOSAL`, `WAIT_FOR_TECHNICIAN`, `VIEW_NEW_ORDER`.
 - `readOnlyReason` của chat: thêm `technician_replaced`.
-- Client cũ an toàn:
-  - Mobile `normalizeMine` đổi giá trị lạ thành null.
-  - Web `mineProgress` rơi về suy theo `status`.
+- Workbench `nextAction`: thêm `WAIT_CUSTOMER_DECISION`, `CONTACT_AFTER_DECLINE`, `FOLLOW_UP_REBOOK`, `CONFIRM_AND_CLOSE`.
+- Client cũ (đã kiểm lại 18/12):
+  - Mobile dev 826beef: an toàn, không ném lỗi.
+    - `normalizeMine` đổi `waitingOn`/`nextStep` lạ thành null (`src/api/support-cases.api.ts:159-160`); chữ "đang chờ ai" rơi về suy theo `status` (`support-case-copy.ts:15-19`).
+    - Chat: `readOnlyReason` lạ thành null (`src/api/support-chat.api.ts:60,94`). `canSend` false nên ẩn ô nhắn, nhưng dòng chữ là "Yêu cầu đã đóng…" (`SupportChatScreen.tsx:231`): sai chữ với `technician_replaced`, không vỡ.
+    - Mobile cũ không có nút đồng ý/từ chối phương án: khách chỉ thấy "FixHome đang xử lý". Mobile native ngoài phạm vi lát này.
+  - Web DEV 51eb041: **VỠ**. Một `readOnlyReason` hoặc `nextAction` lạ làm hỏng cả khối chat hoặc workbench. Web đã sửa ở `3af0ac3` (hoang_sm_ux).
+
+**Thứ tự release (bắt buộc).** Web có `3af0ac3` hoặc mới hơn phải lên DEV **trước** khi Backend giai đoạn 2 lên DEV. Chỉ từ lúc đó Backend mới được phát các giá trị mới: `CONFIRM_PROPOSAL`, `WAIT_FOR_TECHNICIAN`, `VIEW_NEW_ORDER`, `waitingOn: technician`, `technician_replaced` và các `nextAction` mới. Merge PR Backend giai đoạn 2 vào dev khi Web chưa lên là chặn release.
 
 ## 1. B01/B03 · Khách đồng ý trước khi đặt lại (phương án a)
 
