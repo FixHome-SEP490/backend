@@ -312,8 +312,11 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
   - `note?` ≤ 500, nội bộ.
 - **Không dùng `expectedVersion`.** Lệnh chỉ thêm dòng, chống trùng bằng `commandId`, và không tăng `workflowVersion` của ca, nên không đẩy người khác vào 409.
 - **Hiệu lực:** ghi `support_case_contact_attempts` (`id`, `case_id`, `party`, `outcome`, `callback_at`, `note`, `recorded_by`, `recorded_at` theo giờ server, `command_id` UNIQUE) và audit. Không đổi đơn, ca, phân công.
-- **Receipt:** `kind = CONTACT_RECORDED`, `attemptId`, `recordedAt`.
-- **Đọc:** workbench `contactAttempts` (20 dòng mới nhất), `nextCallbackAt`, `callbackOverdue` (chỉ là cờ nhắc). Không tự gọi, không tự hủy. Khách/KTV không thấy.
+- **Receipt:** `kind = CONTACT_RECORDED`, `attemptId`, `recordedAt`; `case` là workbench. Gửi lại cùng `commandId` cùng nội dung: receipt cũ, `meta.replayed: true`; khác nội dung: 409 `SUPPORT_COMMAND_REUSED`. Lưu thêm cột `command_fingerprint` để so nội dung.
+- **Lỗi:** không phải chủ ca 409 `SUPPORT_CASE_NOT_OWNER`; ca đã đóng hoặc `technician` khi ca không có KTV 409 `SUPPORT_ACTION_UNAVAILABLE`; `callbackAt` sai luật 422 `VALIDATION_FAILED`.
+- **Đọc:** workbench `contactAttempts` (20 dòng mới nhất: `{ id, party, outcome, callbackAt, note, recordedBy, recordedAt }`), `nextCallbackAt`, `callbackOverdue` (chỉ là cờ nhắc). Không tự gọi, không tự hủy. Khách/KTV không thấy.
+  - `nextCallbackAt`: với mỗi bên, cuộc gọi mới nhất quyết định (một cuộc gọi sau, bất kỳ kết quả nào, thay cho lời hẹn trước của cùng bên); lấy giờ sớm nhất giữa hai bên. Ca đã đóng thì null.
+  - `callbackOverdue` = `nextCallbackAt` đã qua.
 - **Migration:** `1798200000000-SupportCaseContactAttempts`.
 
 ## 5. C06 · Ca tiếp nối có `parentCaseId`

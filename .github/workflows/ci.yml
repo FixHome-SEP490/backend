@@ -150,6 +150,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_INTAKE_RECEIPTS_DEV_RELEASE=1 backend node dist/database/support-case-intake-receipts-dev-release.js
             # B01 rebook proposals: one new table (RLS on, Data API roles revoked) and one nullable support_cases column; same reason as above.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_REBOOK_PROPOSALS_DEV_RELEASE=1 backend node dist/database/support-case-rebook-proposals-dev-release.js
+            # C05 contact attempts: one new append-only table (RLS on, Data API roles revoked); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CONTACT_ATTEMPTS_DEV_RELEASE=1 backend node dist/database/support-case-contact-attempts-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js

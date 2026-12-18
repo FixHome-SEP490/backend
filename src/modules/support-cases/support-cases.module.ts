@@ -22,6 +22,8 @@ import { TechnicianReportService } from './technician-report.service';
 import { OnsiteInterruptionController } from './onsite-interruption.controller';
 import { GroupStopController } from './group-stop.controller';
 import { GroupStopService } from './group-stop.service';
+import { ContactAttemptsController } from './contact-attempts.controller';
+import { ContactAttemptsService } from './contact-attempts.service';
 
 @Module({
   imports: [
@@ -43,8 +45,9 @@ import { GroupStopService } from './group-stop.service';
     ]),
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
-    SupportCaseChatController],
-  providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway],
+    SupportCaseChatController, ContactAttemptsController],
+  providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
+    ContactAttemptsService],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}

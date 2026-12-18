@@ -3,6 +3,7 @@ import { groupStopCorrelations } from './group-stop-read';
 import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
+import { ContactAttemptsService } from './contact-attempts.service';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
@@ -647,7 +648,9 @@ export class SupportCasesService {
     // SM R2 B01/B03: proposal, capabilities and, for its owner, the consent step (contract §1.2, §1.5).
     const rebook = await this.moduleRef.get(RebookProposalService, { strict: false })
       .workbenchView(manager, item, actor, await rbac.hasPermission(actor.role, 'support:resolve', actor.id));
-    return { ...base, ...rebook };
+    // C05: the owner's calls and the callback reminder (contract §4).
+    const contact = await this.moduleRef.get(ContactAttemptsService, { strict: false }).workbenchView(manager, item);
+    return { ...base, ...rebook, ...contact };
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {
