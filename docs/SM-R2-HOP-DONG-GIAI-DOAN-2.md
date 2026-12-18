@@ -266,7 +266,14 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
   - SM có thể chuyển Admin lần nữa: lượt mới, phản hồi mới.
 - **Migration** `1798500000000-SupportCaseAdminResponses`: bảng mới và cấp quyền `support:admin_respond` cho vai `ADMIN` trong bảng RBAC.
 
-> **CHƯA CHỐT:** cấp quyền mới cho Admin. Lát D02 BLOCKED, không code, không hiện nút cho tới khi người dùng chốt.
+> **ĐÃ CHỐT (18/12/2026):** quyền mới `support:admin_respond`, chỉ vai `admin`. Đã code:
+> - Migration idempotent (`ON CONFLICT DO NOTHING` cho quyền và gán vai); `down` gỡ đúng quyền đó và từ chối khi đã có trả lời. Seed RBAC cũng có quyền mới.
+> - Bảng có thêm `command_fingerprint` để phát hiện `commandId` dùng lại (409 `SUPPORT_COMMAND_REUSED`). Gửi lại cùng `commandId` và nội dung: trả receipt cũ, `meta.replayed = true`.
+> - Route chặn hai lớp: `RolesGuard` (chỉ `admin`, SM gọi là 403) và `PermissionGuard` (`support:admin_respond`, thiếu quyền là 403); service kiểm lại.
+> - Lỗi: version cũ 409 `SUPPORT_CASE_VERSION_CHANGED`; ca không ở `in_review` + `escalate_admin`, hoặc lượt chuyển đã có trả lời: 409 `SUPPORT_ACTION_UNAVAILABLE`.
+> - Response: `{ data: { receipt }, meta: { replayed } }` (Admin không đọc workbench SM).
+> - Ca `admin_responded` còn mở: danh sách SM thấy `resolutionExecutionKind = NOT_RECORDED`, `needsManualAction = true`, `nextActor = service_manager`. Ghi chú SM cho Admin vẫn ẩn với khách/KTV.
+> - Workbench: `nextAction = ADMIN_RESPONDED` chỉ với SM chủ ca, kèm `canEscalate = true`.
 
 ## 3. D01 · Tạm dừng an toàn (safety pause)
 

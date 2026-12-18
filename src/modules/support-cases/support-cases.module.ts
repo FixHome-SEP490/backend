@@ -24,6 +24,8 @@ import { GroupStopController } from './group-stop.controller';
 import { GroupStopService } from './group-stop.service';
 import { ContactAttemptsController } from './contact-attempts.controller';
 import { ContactAttemptsService } from './contact-attempts.service';
+import { AdminResponseController } from './admin-response.controller';
+import { AdminResponseService } from './admin-response.service';
 import { SafetyPauseController } from './safety-pause.controller';
 import { SafetyPauseService } from './safety-pause.service';
 
@@ -47,9 +49,9 @@ import { SafetyPauseService } from './safety-pause.service';
     ]),
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
-    SupportCaseChatController, ContactAttemptsController, SafetyPauseController],
+    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController],
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
-    ContactAttemptsService, SafetyPauseService],
+    ContactAttemptsService, SafetyPauseService, AdminResponseService],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}

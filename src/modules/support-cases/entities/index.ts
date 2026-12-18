@@ -8,3 +8,4 @@ export type { RebookProposalStatus, RebookProposalInvalidation } from './support
 export { SupportCaseContactAttempt, CONTACT_OUTCOMES, CONTACT_PARTIES } from './support-case-contact-attempt.entity';
 export type { ContactOutcome, ContactParty } from './support-case-contact-attempt.entity';
 export { SupportCaseSafetyPause } from './support-case-safety-pause.entity';
+export { SupportCaseAdminResponse } from './support-case-admin-response.entity';

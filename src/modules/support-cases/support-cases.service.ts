@@ -4,6 +4,7 @@ import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
 import { ContactAttemptsService } from './contact-attempts.service';
+import { AdminResponseService, ADMIN_RESPONDED_CODE } from './admin-response.service';
 import { SafetyPauseService } from './safety-pause.service';
 import { assertNoSafetyPauseOnCase } from './safety-pause';
 import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-up';
@@ -740,7 +741,9 @@ export class SupportCasesService {
     const contact = await this.moduleRef.get(ContactAttemptsService, { strict: false }).workbenchView(manager, item);
     // D01: the safety pause in force and its two capabilities (contract §3).
     const safety = await this.moduleRef.get(SafetyPauseService, { strict: false }).workbenchView(manager, item, actor, canResolve);
-    return { ...base, ...rebook, ...contact, ...safety };
+    // D02: the admin's answer and, for the owner, the step to close or escalate again (contract §2).
+    const answer = await this.moduleRef.get(AdminResponseService, { strict: false }).workbenchView(manager, item, actor);
+    return { ...base, ...rebook, ...contact, ...safety, ...answer };
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {
@@ -1348,6 +1351,10 @@ export class SupportCasesService {
     const open = [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(supportCase.status);
     if (code === 'escalate_admin' && open && !supportCase.resolvedAt) {
       return { resolutionExecutionKind: 'ESCALATED_ADMIN', needsManualAction: true, nextActor: Role.ADMIN };
+    }
+    // D02: the admin answered; nothing is decided until the owning manager closes the case.
+    if (code === ADMIN_RESPONDED_CODE && open && !supportCase.resolvedAt) {
+      return { resolutionExecutionKind: 'NOT_RECORDED', needsManualAction: true, nextActor: Role.SERVICE_MANAGER };
     }
     const specialized = supportCase.status === SupportCaseStatus.RESOLVED &&
       (code === 'refund_to_wallet' || (code === CASH_SETTLEMENT_MANAGER_CONFIRMATION_CODE
