@@ -2729,7 +2729,11 @@ function orderView(order: ServiceOrder, parts: OrderViewParts): ServiceOrder {
  * BRX-034: Priority Boost chỉ khi khách huỷ sau khi thợ đã đến và check-in: khách tự huỷ lúc đơn đã sang
  * UNDER_REPAIR, hoặc quản lý huỷ theo yêu cầu của khách sau check-in (đánh dấu eligible lúc huỷ, PO 09/12/2026).
  */
-export function isPriorityBoostEligible(cancellation: Pick<Cancellation, 'actor' | 'stateAtCancel'> & { compensationStatus?: CompensationStatus | null }): boolean {
+export function isPriorityBoostEligible(cancellation: Pick<Cancellation, 'actor' | 'stateAtCancel'> & { compensationStatus?: CompensationStatus | null; reason?: string | null }): boolean {
+  // SM R2: the customer's consent to a support rebook proposal records actor=customer at UNDER_REPAIR; it is a
+  // support outcome, not a customer cancelling on the technician, so it never earns the Boost
+  // (SUPPORT_REBOOK_CONSENT_REASON in technician-assignment/close-for-rebook.ts).
+  if (cancellation.reason === 'SUPPORT_REBOOK_CONSENT') return false;
   if (cancellation.compensationStatus === CompensationStatus.ELIGIBLE) return true;
   return cancellation.actor === CancelActor.CUSTOMER && cancellation.stateAtCancel === ServiceOrderStatus.UNDER_REPAIR;
 }

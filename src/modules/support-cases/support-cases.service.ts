@@ -2,6 +2,8 @@ import { CustomerWalletService } from '../customer-wallet/customer-wallet.servic
 import { groupStopCorrelations } from './group-stop-read';
 import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
+import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
+import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
@@ -447,8 +449,11 @@ export class SupportCasesService {
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null)), total };
+    // A proposal only shapes an open case in review (contract §1.5); a closed case reads VIEW_RESULT.
+    const consent = await rebookConsentStates(this.supportCaseRepository.manager,
+      cases.filter((c) => c.status === SupportCaseStatus.IN_REVIEW));
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null)), total };
   }
 
   async findMineById(
@@ -461,8 +466,10 @@ export class SupportCasesService {
     if (!supportCase || supportCase[ownerColumn] !== actor.id || supportCase.caseType === SupportCaseType.TECHNICIAN_DELAY) {
       throw new NotFoundException(`Support case ${id} not found`);
     }
-    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id);
-    return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null);
+    const consent = await rebookConsentStates(this.supportCaseRepository.manager,
+      supportCase.status === SupportCaseStatus.IN_REVIEW ? [supportCase] : []);
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id, consent);
+    return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null);
   }
 
   private ownerColumnFor(actor: SupportCaseActor): 'customerId' | 'technicianId' {
@@ -474,8 +481,11 @@ export class SupportCasesService {
   }
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
-  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null): MySupportCaseDto {
-    const progress = mineProgress(supportCase, actor.role, !!rebookBookingId);
+  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
+    consent: RebookConsentState | null = null): MySupportCaseDto {
+    const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
+    const customer = actor.role === Role.CUSTOMER;
+    const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
     const writtenByOther =
       !!supportCase.createdByUserId && supportCase.createdByUserId !== actor.id;
     return {
@@ -504,6 +514,13 @@ export class SupportCasesService {
       ...progress,
       // B02: the one public marker for the rebook button; the client never infers it from resolutionCode.
       rebookBookingId: progress.nextStep === 'CONFIRM_REBOOK' ? rebookBookingId : null,
+      // B01/B03: the customer's own view of the proposal; a technician never sees it.
+      rebookProposal: customer && consent ? {
+        id: consent.proposal.id, status: consent.status, version: consent.proposal.version,
+        publicReason: consent.proposal.publicReason, proposedAt: consent.proposal.proposedAt, decidedAt: consent.proposal.decidedAt ?? null,
+        canAccept: open && consent.status === 'PENDING', canDecline: open && consent.status === 'PENDING',
+      } : null,
+      rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
     };
   }
 
@@ -621,8 +638,16 @@ export class SupportCasesService {
       this.moduleRef.get(RbacService, { strict: false }), caseId, evidenceId, actor);
   }
 
-  workbench(id: string, actor: SupportCaseActor) {
-    return readCaseWorkbench(this.supportCaseRepository.manager, id, actor, this.moduleRef.get(RbacService, { strict: false }));
+  async workbench(id: string, actor: SupportCaseActor) {
+    const manager = this.supportCaseRepository.manager;
+    const rbac = this.moduleRef.get(RbacService, { strict: false });
+    const base = await readCaseWorkbench(manager, id, actor, rbac);
+    const item = await manager.findOneBy(SupportCase, { id });
+    if (!item) throw new NotFoundException('Support case not found');
+    // SM R2 B01/B03: proposal, capabilities and, for its owner, the consent step (contract §1.2, §1.5).
+    const rebook = await this.moduleRef.get(RebookProposalService, { strict: false })
+      .workbenchView(manager, item, actor, await rbac.hasPermission(actor.role, 'support:resolve', actor.id));
+    return { ...base, ...rebook };
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {

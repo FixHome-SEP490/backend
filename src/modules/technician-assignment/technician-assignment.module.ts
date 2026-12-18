@@ -3,6 +3,8 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { TechnicianAssignmentController } from './technician-assignment.controller';
 import { TechnicianAssignmentService } from './technician-assignment.service';
+import { RebookProposalController } from './rebook-proposal.controller';
+import { RebookProposalService } from './rebook-proposal.service';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { User } from '../users/entities/user.entity';
@@ -31,8 +33,8 @@ import { Invoice } from '../service-orders/entities/invoice.entity';
     MessagingModule,
     NotificationsModule,
   ],
-  controllers: [TechnicianAssignmentController],
-  providers: [TechnicianAssignmentService],
+  controllers: [TechnicianAssignmentController, RebookProposalController],
+  providers: [TechnicianAssignmentService, RebookProposalService],
   exports: [TechnicianAssignmentService],
 })
 export class TechnicianAssignmentModule {}

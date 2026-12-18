@@ -180,6 +180,8 @@ Thêm:
   - khách là chủ ca.
 - Nhánh legacy giữ nguyên điều kiện.
 - `interruption_rebook_sources.source_case_id` trỏ về ca này, như hiện nay.
+- KTV cần loại trừ (`previousTechnicianId` của bản nháp) lấy từ `previous_technician_id` của phương án, đúng cả khi ca có `technicianId = null`.
+- Đường đặt lại thường `POST /bookings/:id/rebook` trả 409 `ORDER_INVALID_TRANSITION` cho đơn dừng theo đồng ý, như với đơn legacy `interrupted_for_rebook`, vì đường thường sẽ mời lại đúng KTV vừa bị thay. Client mở bản nháp theo `rebookBookingId`.
 
 **KTV nhận lời mời.** Trong cùng transaction nhận lời mời hiện có (`invitations.service.ts` assignOrder, và đường nhận chủ động ở `technician-assignment.service.ts`), ngay sau khi có ServiceOrder của booking mới:
 - Nếu booking này là `target_booking_id` của một nguồn trỏ tới ca có phương án `ACCEPTED`, và `rebook_service_order_id` của ca đang null: ghi `rebook_service_order_id` = id đơn mới, `workflowVersion + 1`, audit `SUPPORT_REBOOK_ORDER_LINKED`.

@@ -20,6 +20,7 @@ import {
   SupportChatReadOnlyReason,
   SupportChatViewer,
 } from './support-case-chat.policy';
+import { technicianReplacedByConsent } from '../rebook-consent';
 import { SupportChatGateway } from './support-case-chat.gateway';
 
 export interface SupportChatMessageView {
@@ -172,7 +173,8 @@ export class SupportCaseChatService {
         : Promise.resolve(null),
     ]);
     const unreadCount = await this.unreadFor(manager, supportCase.id, channel, !viewer.staff, mine?.lastReadAt ?? null);
-    const readOnlyReason = supportChatReadOnlyReason(supportCase, viewer);
+    const replaced = channel === 'technician' && await technicianReplacedByConsent(manager, supportCase.id);
+    const readOnlyReason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
     return {
       caseId: supportCase.id,
       channel,
@@ -282,7 +284,8 @@ export class SupportCaseChatService {
         // A retry returns what was stored, even after the case closed.
         if (prior) return { message: this.sameOrConflict(prior, dto.content), duplicate: true, supportCase, notifyUserId: null };
 
-        const reason = supportChatReadOnlyReason(supportCase, viewer);
+        const replaced = channel === 'technician' && await technicianReplacedByConsent(tx, caseId);
+        const reason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
         if (reason) {
           throw new BusinessException(ErrorCodes.SUPPORT_CHAT_READ_ONLY, 'Không thể gửi tin trong hồ sơ này', { reason });
         }

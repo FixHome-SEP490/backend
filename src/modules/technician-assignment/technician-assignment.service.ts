@@ -13,7 +13,7 @@ import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { ServiceOrderStatus, BookingStatus, InvitationStatus, QuotationStatus, Role, SupportCaseStatus, SupportCaseType, PaymentStatus, CancelActor, CompensationStatus, AdditionalCostStatus } from '../../shared/enums';
+import { ServiceOrderStatus, BookingStatus, InvitationStatus, QuotationStatus, Role, SupportCaseStatus, SupportCaseType, PaymentStatus, CancelActor, AdditionalCostStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { technicianEligibility } from '../bookings/technician-eligibility';
@@ -31,10 +31,10 @@ import { VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity'
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
-import { Cancellation } from '../service-orders/entities/cancellation.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
-import { closeBookingForCancelledOrder } from '../service-orders/close-cancelled-booking';
+import { closeOrderForRebook } from './close-for-rebook';
+import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
 import { InterruptionAction, ResolveInterruptionDto } from './resolve-interruption.dto';
 import { EntityManager } from 'typeorm';
 import { assertNoOnsiteInterruption, hasOnsiteInterruption } from '../service-orders/onsite-interruption';
@@ -59,7 +59,8 @@ export class TechnicianAssignmentService {
     @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
-  private async interruptionOptions(manager: EntityManager, supportCase: SupportCase, booking: Booking, order: ServiceOrder) {
+  /** Also read by the consented rebook (B01): the same CLOSE_FOR_REBOOK conditions, never a looser copy. */
+  async interruptionOptions(manager: EntityManager, supportCase: SupportCase, booking: Booking, order: ServiceOrder) {
     const onsiteInterruption = await hasOnsiteInterruption(manager, order.id);
     const scopeId = booking.visitGroupId ?? order.id;
     const activeAssignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true } });
@@ -214,19 +215,8 @@ export class TechnicianAssignmentService {
         sendGreeting = { bookingId: booking.id, technicianId: dto.technicianId!, serviceOrderId: order.id, orderCode: order.code };
       } else if (dto.action === InterruptionAction.CLOSE_FOR_REBOOK) {
         if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.CANCELLED, Role.SERVICE_MANAGER)) throw new ConflictException('Order cannot be closed');
-        await manager.update(ServiceOrder, order.id, { status: ServiceOrderStatus.CANCELLED, laborTotal: 0, partsTotal: 0, grandTotal: 0 });
-        await manager.update(AdditionalCostRequest, { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL },
-          { status: AdditionalCostStatus.CANCELLED, decidedAt: now });
-        await closeBookingForCancelledOrder(manager, booking.id);
-        await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: order.id,
-          actor: CancelActor.SERVICE_MANAGER, actorUserId: actor.id, reason: normalized.reason,
-          stateAtCancel: order.status, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
-        await manager.update(TechnicianAssignment, current!.id, { isActive: false, unassignedAt: now, unassignReason: normalized.reason });
-        if (booking.visitGroupId) {
-          const outcome = await manager.update(VisitGroupItem, { groupId: booking.visitGroupId, bookingId: booking.id, outcome: null },
-            { outcome: 'interrupted', outcomeReason: normalized.reason, outcomeAt: now });
-          if (outcome.affected !== 1) throw new ConflictException('VisitGroup child outcome changed');
-        }
+        await closeOrderForRebook(manager, { order, booking, assignmentId: current!.id, now, unassignReason: normalized.reason,
+          cancellation: { actor: CancelActor.SERVICE_MANAGER, actorUserId: actor.id, reason: normalized.reason } });
       }
       if (dto.action !== InterruptionAction.REJECT_REQUEST) {
         await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: order.status,
@@ -304,6 +294,8 @@ export class TechnicianAssignmentService {
 
       await manager.createQueryBuilder().update(BookingInvitation).set({ status: InvitationStatus.CANCELLED, respondedAt: now }).where('booking_id = :bookingId AND status IN (:...statuses)', { bookingId, statuses: [InvitationStatus.PENDING, InvitationStatus.STANDBY] }).execute();
       await manager.update(Booking, booking.id, { status: BookingStatus.MATCHED });
+      // B03: a consented rebook's case learns its one new order in this same transaction.
+      await linkConsentedRebookOrder(manager, booking.id, serviceOrder.id, actorUser);
 
       await this.messagingService.ensureConversation(manager, booking, technicianId);
       await this.messagingService.attachToServiceOrder(manager, booking.id, technicianId, serviceOrder.id);

@@ -29,6 +29,7 @@ import { TechnicianInvitationPreviewDto, toTechnicianInvitationPreview } from '.
 import { technicianDistances } from './technician-distance';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
+import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
 
 type ManualNotice = Parameters<NotificationsService['createNotification']>[0];
 
@@ -396,6 +397,8 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     await snapshotLaborWarranty(manager, serviceOrder.id, technician.id, booking.serviceId);
     await manager.insert(OrderStatusHistory, { serviceOrderId: serviceOrder.id, fromStatus: replacement ? serviceOrder.status : null, toStatus: serviceOrder.status, actorUserId: technician.id, actorRole: technician.role, reason: `${replacement ? 'Replacement technician accepted invitation' : 'Technician accepted invitation'}${opts.auto ? ' (tự nhận việc)' : ''}` });
     await manager.update(Booking, booking.id, { status: BookingStatus.MATCHED });
+    // B03: a consented rebook's case learns its one new order in this same transaction.
+    await linkConsentedRebookOrder(manager, booking.id, serviceOrder.id, technician);
     return { serviceOrder, code };
   }
 

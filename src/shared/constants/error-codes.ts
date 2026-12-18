@@ -69,6 +69,16 @@ export const ErrorCodes = {
   /** B7: the clientMessageId was already used by this sender on this thread with different text. */
   SUPPORT_CHAT_CLIENT_ID_REUSED: 'SUPPORT_CHAT_CLIENT_ID_REUSED',
 
+  // Support case commands (SM R2 phase 2)
+  /** expectedVersion is stale; nothing was written. Read again, never replay. */
+  SUPPORT_CASE_VERSION_CHANGED: 'SUPPORT_CASE_VERSION_CHANGED',
+  /** The manager no longer owns the case. */
+  SUPPORT_CASE_NOT_OWNER: 'SUPPORT_CASE_NOT_OWNER',
+  /** The case, order or proposal no longer allows this action; nothing was written. */
+  SUPPORT_ACTION_UNAVAILABLE: 'SUPPORT_ACTION_UNAVAILABLE',
+  /** The commandId was already used with different content. */
+  SUPPORT_COMMAND_REUSED: 'SUPPORT_COMMAND_REUSED',
+
   // Media
   /** A video of the problem is longer than a minute (PO 18/10/2026). */
   VIDEO_TOO_LONG: 'VIDEO_TOO_LONG',
@@ -109,6 +119,10 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.PART_RECORD_INCOMPLETE]: 409,
   [ErrorCodes.SUPPORT_CHAT_READ_ONLY]: 403,
   [ErrorCodes.SUPPORT_CHAT_CLIENT_ID_REUSED]: 409,
+  [ErrorCodes.SUPPORT_CASE_VERSION_CHANGED]: 409,
+  [ErrorCodes.SUPPORT_CASE_NOT_OWNER]: 409,
+  [ErrorCodes.SUPPORT_ACTION_UNAVAILABLE]: 409,
+  [ErrorCodes.SUPPORT_COMMAND_REUSED]: 409,
   [ErrorCodes.PART_DECLARATION_LOCKED]: 409,
   [ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM]: 422,
   [ErrorCodes.CHECKIN_OUT_OF_GEOFENCE]: 422,

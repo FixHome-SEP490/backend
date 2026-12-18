@@ -3,6 +3,7 @@ import type { EntityManager } from 'typeorm';
 import { BookingStatus, Role, ServiceOrderStatus, SupportCaseStatus } from '../../shared/enums';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
 import { Address } from '../users/entities/address.entity';
 import { Service } from '../services/entities/service.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
@@ -47,6 +48,7 @@ export async function buildInterruptionDraft(manager: EntityManager, anchorId: s
       action: ONSITE_INTERRUPTION_ACTION, resourceType: 'service_order', resourceId: order.id,
     } });
     let sourceCase: SupportCase;
+    let previousTechnicianId: string | null = null;
     if (receipts.length || await hasOnsiteInterruption(manager, order.id)) {
       // A damaged onsite receipt must never fall back to manager case prose.
       const proof = await verifiedOnsiteInterruption(manager, order, booking);
@@ -57,12 +59,24 @@ export async function buildInterruptionDraft(manager: EntityManager, anchorId: s
       // already excluded by outcome; objective failures keep their own API.
       if (booking.visitGroupId && groupItems.find(item => item.bookingId === sourceId)?.outcome !== 'interrupted') continue;
       if (booking.status !== BookingStatus.CANCELLED || order.status !== ServiceOrderStatus.CANCELLED) continue;
-      sourceCase = await manager.findOneBy(SupportCase, {
-        serviceOrderId: order.id, customerId: actor.id,
-        status: SupportCaseStatus.RESOLVED, resolutionCode: 'interrupted_for_rebook',
-      });
-      if (!sourceCase?.interruptionCommandId || !sourceCase.technicianId
-        || (sourceCase.bookingId != null && sourceCase.bookingId !== sourceId)) deny();
+      // B03: a rebook the customer accepted on an open case. Its own source; the legacy one below keeps its conditions.
+      const consent = booking.visitGroupId ? null : await manager.findOneBy(SupportCaseRebookProposal, {
+        bookingId: sourceId, serviceOrderId: order.id, customerId: actor.id, status: 'ACCEPTED' });
+      if (consent) {
+        const consentCase = await manager.findOneBy(SupportCase, {
+          id: consent.caseId, serviceOrderId: order.id, customerId: actor.id, status: SupportCaseStatus.IN_REVIEW });
+        if (!consentCase || (consentCase.bookingId != null && consentCase.bookingId !== sourceId)
+          || (consentCase.technicianId != null && consentCase.technicianId !== consent.previousTechnicianId)) deny();
+        sourceCase = consentCase!;
+        previousTechnicianId = consent.previousTechnicianId;
+      } else {
+        sourceCase = await manager.findOneBy(SupportCase, {
+          serviceOrderId: order.id, customerId: actor.id,
+          status: SupportCaseStatus.RESOLVED, resolutionCode: 'interrupted_for_rebook',
+        });
+        if (!sourceCase?.interruptionCommandId || !sourceCase.technicianId
+          || (sourceCase.bookingId != null && sourceCase.bookingId !== sourceId)) deny();
+      }
     }
     const service = await manager.findOneBy(Service, { id: booking.serviceId, isActive: true });
     if (!service) deny();
@@ -70,7 +84,7 @@ export async function buildInterruptionDraft(manager: EntityManager, anchorId: s
       serviceId: booking.serviceId, deviceLabel: groupItems.find(item => item.bookingId === sourceId)?.deviceLabel ?? null,
       selectedVariantCode: booking.catalogV2PricingSnapshot?.selectedVariant?.variantCode ?? null,
       description: booking.description ?? '', deviceAttributes: booking.deviceAttributesSnapshot ?? null,
-      quantity: 1, photos: [], previousTechnicianId: sourceCase.technicianId });
+      quantity: 1, photos: [], previousTechnicianId: previousTechnicianId ?? sourceCase.technicianId });
   }
   if (!items.some(item => item.sourceBookingId === anchorId)) deny();
   if (selectedSourceBookingIds && items.length !== selectedSourceBookingIds.length) deny();
