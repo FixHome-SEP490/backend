@@ -1,5 +1,6 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
+import { publicResolutionReason } from './public-case-text';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import {
@@ -480,7 +481,8 @@ export class SupportCasesService {
         ? 'Nội dung chỉ hiển thị cho người gửi và quản lý dịch vụ.'
         : supportCase.reason,
       description: writtenByOther ? null : supportCase.description,
-      resolutionReason: supportCase.resolutionReason,
+      // An open case's resolutionReason is the manager's note to the admin, never the outcome.
+      resolutionReason: publicResolutionReason(supportCase),
       evidenceRefs: writtenByOther ? null : supportCase.evidenceRefs,
       isUrgent: supportCase.isUrgent,
       respondBy: supportCase.respondBy,

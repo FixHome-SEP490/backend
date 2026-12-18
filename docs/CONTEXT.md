@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-17 16:47 (UTC+7) · Người cập nhật (git): Codex · Nhánh: foxonworld/fixhome-sm-v2-1712-be
+> Cập nhật lần cuối: 2026-12-18 12:35 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_ux
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -357,6 +357,7 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 
 - Cash-first/reputation: `GET|POST /api/v1/finance/cash-intents/:scopeKind/:scopeId`, `POST .../received`, `POST .../cancel` cho `SOLO|VISIT_GROUP`; khách gửi UUID `commandId` và voucher reservation nếu có, thợ gửi intent ID, UUID receipt command và đúng NET đã thực nhận. `GET` trả `meta.cashFirstEnabled` sau kiểm quyền, kể cả `data:null`; không trả bằng chứng riêng tư hoặc allocation nội bộ. `POST /api/v1/support/cases/technician-report` cho thợ có lý do typed; `POST /api/v1/support/cases/:id/responsibility` chỉ SM/admin có `support:resolve`, yêu cầu version/command/decision/reason. `CASH_FIRST_ENABLED` và `CASH_LEGACY_COMPAT_ENABLED` mặc định OFF; DEV có thể bật cả hai sau Web + DB QA để Web dùng intent còn Mobile giữ hai bước cũ, ngăn trùng trên cùng scope. Contract DTO, quyền, idempotency và gate tại `docs/CASH_FIRST_REPUTATION_API_CONTRACT.md`; consumer context/runtime NOT VERIFIED.
 
+- Hồ sơ của chính Khách/KTV (`GET /support/cases/mine`, `GET /support/cases/mine/:id`, kết quả `POST /service-orders/:id/stop-replace-request`): `resolutionReason` chỉ có giá trị khi hồ sơ `resolved` hoặc `rejected`; hồ sơ đang mở luôn trả `null`, vì `escalate_admin` lưu ghi chú nội bộ của quản lý vào trường này. `stop-replace-request` trả dạng `MySupportCaseDto` của khách thay cho bản chi tiết của quản lý.
 - P0/P1 dừng sửa/đổi thợ: khách `POST /service-orders/:id/stop-replace-request` chỉ khi `UNDER_REPAIR`; case thợ báo đã GPS check-in ở `EN_ROUTE` hoặc `UNDER_REPAIR` vẫn dùng lệnh quản lý. Quản lý `GET /support/cases/:id/replacement-options` và `POST /support/cases/:id/resolve-interruption`; khách đặt lại nguồn gián đoạn qua `GET /bookings/:id/interruption-draft` và `POST /bookings/:id/interruption-rebook`. Case response có `requestIntent`, `workflowVersion`; group child có `outcome: interrupted`. Route generic `/bookings/:id/rebook` từ nguồn này trả `draftPath`; không tự mời thợ cũ. DTO, response, quyền, fail-closed và cổng migration ở `docs/REPLACEMENT_API_CONTRACT.md`. Web/Mobile và PostgreSQL runtime: NOT VERIFIED; cần cập nhật context consumer trong PR của chúng.
 
 - P1 Admin voucher: `POST /vouchers/campaigns` nhận điều kiện cũ cùng `commandId?: UUID v4`, nay luôn trả DRAFT. Campaign response thêm `status: DRAFT|PUBLISHED|PAUSED|ARCHIVED`, `publishedAt: ISO|null`, `version`. `GET /vouchers/campaigns/:id`; `PATCH /vouchers/campaigns/:id` thay toàn bộ điều kiện kèm `version,commandId`; `PATCH /vouchers/campaigns/:id/lifecycle {status: PUBLISHED|PAUSED|ARCHIVED,version,commandId}`. Tất cả chỉ Admin. Endpoint `/status {active}` cũ chỉ pause/resume campaign đã công bố; không publish draft hoặc phục hồi archive. Version cũ/đổi payload replay/published edit trả 409; replay hợp lệ trả trạng thái hiện tại, không thêm audit/version. Không hard delete. Web source hiện dùng active/setActive phải cập nhật cùng release; Mobile/runtime NOT VERIFIED. Contract chi tiết: `src/modules/vouchers/CAMPAIGN-LIFECYCLE.md`.
@@ -593,6 +594,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-18 12:35 (UTC+7) | hoangtruong01 | hoang_sm_ux | Hồ sơ đang mở không còn trả ghi chú nội bộ của quản lý (`resolutionReason`) cho Khách/KTV; `stop-replace-request` trả bản của khách.
 - 2026-12-17 16:47 (UTC+7) | Codex | foxonworld/fixhome-sm-v2-1712-be | Quản lý hồ sơ hỗ trợ chỉ được kết luận hồ sơ do mình phụ trách và phát hiện phiên bản đã đổi khi client gửi workflowVersion.
 - 2026-12-17 12:20 (UTC+7) | Hgnv11 | dev | Bảo hành ngoại lệ giai đoạn 1 và 2: nhắc thợ 12 giờ, cờ 24 giờ, thợ báo không đến được, quản lý duyệt lý do, khách chọn lại buổi hẹn, giao lại thợ kèm trừ ví, trả công thợ mới.
 - 2026-12-16 18:46 (UTC+7) | hoangtruong01 | hoang_help | Báo trễ không tính thiết bị cùng lượt là đơn đang làm, không trả báo cáo của thợ trước; ghi rủi ro phát hành migration 1797200000000.
@@ -632,4 +634,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-07 13:38 (UTC+7) | Hgnv11 | dev | Thêm khoá auth.require_phone_verified và mã PHONE_NOT_VERIFIED: khách chưa xác thực SĐT không đặt lịch, thợ không nhận việc; migration RequirePhoneVerified (đánh dấu tài khoản cũ đã xác thực) đã chạy trên DB dev
 - 2026-12-06 21:20 (UTC+7) | Hgnv11 | dev | Mọi khai trả linh kiện của thợ là một yêu cầu SM duyệt (PO 06/12): declare-return chuyển sang POST /part-returns/requests; bản ghi thêm pendingRequestQty và returnStatus declared khi có yêu cầu chờ; SM duyệt xong cộng lại tồn kho kho cấp trừ phần hư hỏng.
 - 2026-12-06 13:25 (UTC+7) | Hgnv11 | dev | Bản tóm tắt đơn cũ thêm serviceName, cancelledBy, cancelReason; thông báo tự hủy gọi đúng nút "Bắt đầu di chuyển".
-- 2026-12-05 19:52 (UTC+7) | ToanAltF4 | sec/gentle-strikes | Bảo mật nhẹ tay (PO 05/12): chỉ thao tác lặp mới tính strike; đọc/polling, ping vị trí, đánh dấu đã đọc (RateClassOf read), route đăng nhập/refresh/OTP và hạn mức 10 phút/giờ không tính; khoá tái phạm 30 phút; login 20 lần/phút/IP; mọi 429 chung trả câu tiếng Việt

@@ -20,6 +20,7 @@ export class CustomerStopRequestController {
   @ApiOperation({ summary: 'Customer: request manager review and hold completion for one order under repair' })
   async request(@Param('id', ParseUUIDPipe) id: string, @Body() dto: StopReplaceRequestDto, @CurrentUser() actor: SupportCaseActor) {
     const supportCase = await this.supportCasesService.requestStopOrReplace(id, dto.reason, actor);
-    return { data: await this.supportCasesService.findById(supportCase.id) };
+    // The customer's own view: a request already open may hold the manager's internal note to the admin.
+    return { data: await this.supportCasesService.findMineById(supportCase.id, actor) };
   }
 }
