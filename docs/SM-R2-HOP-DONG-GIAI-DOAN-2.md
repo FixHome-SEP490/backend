@@ -1,0 +1,322 @@
+# Hợp đồng SM R2 giai đoạn 2 (bản nháp chờ duyệt)
+
+Trạng thái: **NHÁP, CHƯA CODE.** Base `hoang_sm_r2` (dev 821da20 + W1). Viết 18/12/2026 theo gói SM-R2-1812 (01 §B, 03 §C05–C06, 04 §3–4).
+
+B01/B03 theo phương án (a) đã chốt: khách đồng ý thì ca vẫn mở và chat vẫn dùng được, tới khi KTV mới nhận lời mời và SM đóng ca.
+
+Sau khi duyệt, Web code đúng tên route, trường, enum và mã lỗi trong file này. Muốn đổi tên thì phải sửa file và duyệt lại.
+
+Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát nào chưa duyệt thì không có route và không có nút.
+
+## 0. Luật chung cho mọi lệnh ghi mới
+
+**Body chung.**
+- `commandId`: UUID v4, client sinh một lần cho mỗi ý định bấm.
+- `expectedVersion`: số nguyên ≥ 0, 0 là hợp lệ.
+  - Lệnh của SM dùng `workflowVersion` của ca (đọc từ workbench).
+  - Lệnh của khách dùng `version` của phương án.
+  - C05 không có `expectedVersion`, xem C05.
+
+**Receipt.** 200/201, `data` = `{ receipt, case }`.
+- `receipt` = `{ commandId, kind, caseId, outcome, caseVersion, at }`, thêm id riêng của lát (ví dụ `proposalId`).
+- `case` là DTO đúng vai người gọi:
+  - SM/Admin: workbench `GET /support/cases/:id/workbench`.
+  - Khách/KTV: `MySupportCaseDto`.
+
+**Gửi lại cùng `commandId`.**
+- Cùng nội dung: trả lại đúng receipt cũ, `meta.replayed: true`, không ghi gì. Vẫn đúng sau khi ca đã đóng.
+- Khác nội dung (fingerprint gồm route, ca, vai và các trường body): 409 `SUPPORT_COMMAND_REUSED`.
+
+**Mã lỗi.** Nằm ở `code` trong response. Bộ lọc lỗi chung bỏ `details`, nên client chỉ dựa vào `code`.
+
+| Mã | HTTP | Nghĩa | Client làm gì |
+|---|---|---|---|
+| `SUPPORT_CASE_VERSION_CHANGED` | 409 | `expectedVersion` cũ. Không ghi gì. | Đọc lại, cho bấm lại bằng lệnh mới. **Không tự replay.** |
+| `SUPPORT_CASE_NOT_OWNER` | 409 | SM không còn là chủ ca. | Hạ quyền ghi, đọc lại. |
+| `SUPPORT_ACTION_UNAVAILABLE` | 409 | Ca, đơn hoặc phương án không còn đủ điều kiện, ví dụ đơn đã đổi trạng thái. Không ghi gì. | Đọc lại. Không hiện nút khi capability đọc được là false. |
+| `SUPPORT_COMMAND_REUSED` | 409 | `commandId` đã dùng cho nội dung khác. | Sinh `commandId` mới sau khi người dùng bấm lại. |
+| 403 / 404 | | Không có quyền / không thấy ca. | Báo chung, không lộ dữ liệu ca khác. |
+
+**Thứ tự khóa trong transaction.** Booking → ServiceOrder → SupportCase → bản ghi con của lát (phương án, pause, …), cùng thứ tự với code hiện hành. Kiểm lại actor, quan hệ, phiên bản và điều kiện sau khi đã khóa.
+
+**Audit và thông báo.**
+- Audit ghi trong cùng transaction.
+- Thông báo chỉ phát sau commit, và không chứa nội dung phương án, ghi chú hay ảnh.
+
+**Capability.** Server phát cờ cho từng nút: workbench cho SM, `MySupportCaseDto` cho khách. Client không tự suy điều kiện bật nút.
+
+**Không đổi ở mọi lát.**
+- Tiền, phí, ưu đãi, phạt, hoàn tiền.
+- VisitGroup, bảo hành, V4, booking chat.
+- Nút legacy `resolve-interruption` / `CLOSE_FOR_REBOOK`: chạy riêng, không gắn vào luồng mới.
+- Mobile native.
+
+**Migration.**
+- Mỗi lát một migration chỉ thêm, kèm script `*-dev-release.ts` và bước `ci.yml` như A01.
+- Bảng mới bật RLS và thu quyền `anon`/`authenticated`.
+- `down` từ chối khi đã có dữ liệu.
+
+**Enum công khai thêm giá trị, không đổi giá trị cũ.**
+- `waitingOn`: thêm `technician`.
+- `nextStep`: thêm `CONFIRM_PROPOSAL`, `WAIT_FOR_TECHNICIAN`, `VIEW_NEW_ORDER`.
+- `readOnlyReason` của chat: thêm `technician_replaced`.
+- Client cũ an toàn:
+  - Mobile `normalizeMine` đổi giá trị lạ thành null.
+  - Web `mineProgress` rơi về suy theo `status`.
+
+## 1. B01/B03 · Khách đồng ý trước khi đặt lại (phương án a)
+
+### 1.1 Dữ liệu (migration `1797900000000-SupportCaseRebookProposals`)
+
+**Bảng `support_case_rebook_proposals`.**
+- Định danh và liên kết:
+  - `id` uuid PK.
+  - `case_id`, `service_order_id`, `booking_id`, `customer_id`, `previous_technician_id` (uuid NOT NULL). Server khóa các trường này từ đối tượng thật lúc gửi phương án.
+- Trạng thái:
+  - `status` varchar CHECK `PENDING|ACCEPTED|DECLINED|INVALIDATED`.
+  - `version` int NOT NULL DEFAULT 1, tăng mỗi lần đổi trạng thái.
+- Nội dung: `public_reason` varchar(500) NOT NULL. Là chữ khách đọc; không chứa giá hay tiền.
+- Lần gửi:
+  - `proposed_by`, `proposed_at`.
+  - `propose_command_id` uuid UNIQUE, `propose_fingerprint` char(64).
+- Quyết định (nullable cho tới khi có):
+  - `decided_by`, `decided_at`.
+  - `decision_command_id` uuid UNIQUE NULL, `decision_fingerprint`.
+  - `decline_note` varchar(500) NULL. Khách ghi, chỉ SM đọc.
+- Vô hiệu: `invalidated_reason` varchar CHECK `MANAGER_WITHDREW|CASE_CLOSED` NULL.
+- Chỉ mục duy nhất một phần:
+  - một `PENDING` mỗi ca;
+  - một `ACCEPTED` mỗi ca, vì đồng ý chỉ một lần.
+
+**Cột mới `support_cases.rebook_service_order_id`** uuid NULL REFERENCES service_orders(id).
+- Đơn mới, có đúng một, sau khi KTV mới nhận lời mời.
+- `service_order_id` gốc và `technician_id` của ca không đổi.
+
+### 1.2 Lệnh và đọc
+
+| Lệnh | Actor và quyền | Body | Kết quả |
+|---|---|---|---|
+| `POST /support/cases/:id/rebook-proposals` | SM, `support:resolve` + `support:read_all`, đúng `assignedManagerId`. Ca `in_review`, không `escalate_admin`. | `commandId`, `expectedVersion` (workflowVersion ca), `publicReason` 10–500 | 201. `receipt.kind = REBOOK_PROPOSED`, `proposalId`, `proposalVersion: 1`. Ca: `workflowVersion + 1`. **Đơn, thợ, tiền giữ nguyên.** |
+| `POST /support/cases/:id/rebook-proposals/:proposalId/withdraw` | SM chủ ca, phương án `PENDING` | `commandId`, `expectedVersion` | Phương án `INVALIDATED` (`MANAGER_WITHDREW`). Không đổi đơn. |
+| `POST /support/cases/mine/:id/rebook-proposals/:proposalId/accept` | Khách của ca (`customerId` ca = `customerId` booking = actor), `order:read_related` | `commandId`, `expectedVersion` (version phương án) | 200. `receipt.kind = REBOOK_ACCEPTED`, `proposalVersion`, `rebookBookingId`. Hiệu lực ở 1.3. |
+| `POST /support/cases/mine/:id/rebook-proposals/:proposalId/decline` | Khách của ca | `commandId`, `expectedVersion`, `note?` ≤ 500 | 200. Phương án `DECLINED`. **Đơn, thợ, lịch, tiền giữ nguyên.** Không tạo nguồn đặt lại. |
+| `POST /support/cases/:id/close-rebook` | SM chủ ca | `commandId`, `expectedVersion`, `outcome: REBOOKED\|NOT_REBOOKED`, `publicNote` 10–500 | Ca `resolved`, `resolutionCode` = `rebooked_after_consent` hoặc `rebook_not_completed`. Phương án `PENDING` (nếu có) thành `INVALIDATED` (`CASE_CLOSED`). Chat chuyển chỉ đọc (`case_closed`). |
+
+**Điều kiện gửi phương án.** Cùng điều kiện như nút legacy `CLOSE_FOR_REBOOK` ở `technician-assignment.service.ts` (interruptionOptions), thêm:
+- ca có `serviceOrderId` và `technicianId`;
+- KTV đang giữ đơn trùng `technicianId` của ca;
+- đơn còn chuyển được sang `cancelled` theo state machine;
+- đơn không có biên nhận dừng tại nhà khách (luồng đó có đường riêng);
+- booking không thuộc VisitGroup. VisitGroup ngoài phạm vi, trả `SUPPORT_ACTION_UNAVAILABLE`.
+
+**`close-rebook`.**
+- `REBOOKED` chỉ hợp lệ khi `rebook_service_order_id` đã có.
+- `NOT_REBOOKED` dùng cho phương án đã `ACCEPTED` (khách bỏ dở) hoặc `DECLINED`.
+- Không đi qua `resolve` chung, vì `resolve` có nhánh tiền.
+
+**Đọc.**
+- `MySupportCaseDto` thêm `rebookProposal`:
+  - Khách: `{ id, status, version, publicReason, proposedAt, decidedAt, canAccept, canDecline }` hoặc `null`.
+  - KTV luôn `null`.
+  - Thêm `rebookServiceOrderId` (chỉ khách, chỉ khi `VIEW_NEW_ORDER`). `rebookBookingId` giữ nghĩa của W1.
+- Workbench SM thêm:
+  - `rebookProposal: { id, status, version, proposedAt, decidedAt, invalidatedReason, declineNote } | null`;
+  - `rebookServiceOrderId`;
+  - `canProposeRebook`, `canWithdrawProposal`, `canCloseRebook`.
+
+### 1.3 Khách đồng ý: một transaction
+
+1. **Khóa và kiểm.**
+   - Khóa theo thứ tự Booking → ServiceOrder → SupportCase → phương án.
+   - Kiểm lại: actor; phương án `PENDING` và đúng version; ca `in_review` và chủ ca không đổi; liên kết ca/đơn/booking/khách khớp bản ghi phương án; KTV đang giữ vẫn là `previous_technician_id`; đơn còn chuyển được sang `cancelled`; vẫn không có dừng tại nhà khách.
+   - Sai bất kỳ điều nào: 409 `SUPPORT_ACTION_UNAVAILABLE`, không ghi gì, phương án vẫn `PENDING`.
+2. **Điều chỉnh đơn cũ đúng như nhánh `CLOSE_FOR_REBOOK` hiện hành** (tách thành helper dùng chung, không đổi hành vi legacy):
+   - đơn `cancelled`, totals 0;
+   - yêu cầu chi phí phát sinh đang chờ thành `cancelled`;
+   - `closeBookingForCancelledOrder`;
+   - gỡ phân công KTV;
+   - `OrderStatusHistory`.
+   - `Cancellation` ghi `actor = customer`, `actorUserId` = khách, `strikeApplied = false`, `compensationStatus = NOT_ELIGIBLE`, lý do "Khách đồng ý phương án hỗ trợ #<mã ca>". **Không giả danh SM, không phạt khách.**
+3. **Cập nhật phương án và ca.**
+   - Phương án `ACCEPTED`: quyết định, actor, thời điểm, fingerprint, `version + 1`.
+   - Ca **giữ `in_review`**, chủ ca giữ nguyên, `workflowVersion + 1`.
+   - `resolutionCode` của ca không đổi, nên luồng legacy `RESOLVED + interrupted_for_rebook` không bị chạm.
+4. **Audit** `SUPPORT_REBOOK_PROPOSAL_ACCEPTED` trong transaction.
+5. **Sau commit, thông báo không kèm nội dung phương án:**
+   - SM chủ ca: "Khách đã đồng ý phương án của hồ sơ #…".
+   - KTV cũ: "Công việc của đơn #… đã dừng theo xác nhận của khách".
+
+### 1.4 Đặt lại và lời mời KTV
+
+**Đặt lại.** Khách chọn lịch và thợ bằng luồng sẵn có, không thêm route:
+- `GET /bookings/:rebookBookingId/interruption-draft`, rồi `POST /bookings/:id/interruption-rebook`.
+- `buildInterruptionDraft` thêm **một nhánh nguồn mới**. Nguồn hợp lệ khi:
+  - ca `in_review`;
+  - có phương án `ACCEPTED` đúng `booking_id`;
+  - đơn `cancelled`;
+  - khách là chủ ca.
+- Nhánh legacy giữ nguyên điều kiện.
+- `interruption_rebook_sources.source_case_id` trỏ về ca này, như hiện nay.
+
+**KTV nhận lời mời.** Trong cùng transaction nhận lời mời hiện có (`invitations.service.ts` assignOrder, và đường nhận chủ động ở `technician-assignment.service.ts`), ngay sau khi có ServiceOrder của booking mới:
+- Nếu booking này là `target_booking_id` của một nguồn trỏ tới ca có phương án `ACCEPTED`, và `rebook_service_order_id` của ca đang null: ghi `rebook_service_order_id` = id đơn mới, `workflowVersion + 1`, audit `SUPPORT_REBOOK_ORDER_LINKED`.
+- Thông báo SM sau commit.
+- Nhận lại cùng đơn (đổi thợ trên booking mới) thì giữ nguyên id.
+- Không bao giờ ghi đè một id khác. Nếu gặp: bỏ qua, ghi audit, nhận lời mời vẫn thành công.
+- Handler consent **không tạo đơn và không gán thợ.**
+
+### 1.5 Tiến độ hiển thị
+
+| Trạng thái | Khách: `waitingOn` / `nextStep` | KTV cũ | Workbench SM `nextAction` |
+|---|---|---|---|
+| Phương án `PENDING` | `customer` / `CONFIRM_PROPOSAL` | `fixhome` / `BEING_HANDLED` | `WAIT_CUSTOMER_DECISION` |
+| `DECLINED` (chưa có phương án mới) | `fixhome` / `BEING_HANDLED` | như trên | `CONTACT_AFTER_DECLINE` |
+| `ACCEPTED`, chưa đặt lại | `customer` / `CONFIRM_REBOOK` + `rebookBookingId` (chỉ khi bản nháp dựng được, như W1) | như trên | `FOLLOW_UP_REBOOK` |
+| Đã đặt lại, chờ KTV nhận | `technician` / `WAIT_FOR_TECHNICIAN` | như trên | `FOLLOW_UP_REBOOK` |
+| Có `rebook_service_order_id` | `fixhome` / `VIEW_NEW_ORDER` + `rebookServiceOrderId` | như trên | `CONFIRM_AND_CLOSE` |
+| Ca đóng | `none` / `VIEW_RESULT` | `none` / `VIEW_RESULT` | `CLOSED` |
+
+**Khách đồng ý nhưng không đặt lại.**
+- Không có cron.
+- Workbench hiện `FOLLOW_UP_REBOOK`; SM liên hệ (C05) rồi `close-rebook` `NOT_REBOOKED` kèm lý do.
+- Đơn cũ đã điều chỉnh từ lúc khách đồng ý, nên không có gì để hoàn tác.
+
+### 1.6 Chat
+
+- **Kênh `customer`:** mở suốt quá trình, tới khi ca đóng.
+- **Kênh `technician` (KTV cũ):** từ lúc phương án `ACCEPTED`, cả hai phía chỉ đọc với `readOnlyReason: technician_replaced`.
+  - Thứ tự xét: `case_closed` trước, rồi `technician_replaced`, rồi các lý do cũ.
+  - Gửi tin kiểm dưới khóa FOR SHARE như hiện nay, nên lệnh đồng ý và tin gửi cùng lúc không lọt.
+- **KTV mới:** không có kênh trong ca này; làm việc qua đơn mới và booking chat.
+- **KTV cũ:** vẫn đọc ca và lịch sử chat (A06).
+
+### 1.7 Test bắt buộc khi code (BE-04/05/06)
+
+**BE-04 — `PENDING` và `DECLINED`.**
+- Đọc lại đơn, thợ, tiền, booking: không đổi.
+- Không có booking hoặc đơn mới.
+- Hai fixture độc lập.
+
+**BE-05 — đồng ý.**
+- Đồng ý đúng một lần. Bấm lại cùng `commandId` trả receipt cũ.
+- Phiên bản cũ: 409, không ghi một phần.
+- Đơn đổi trạng thái giữa chừng: 409 và phương án vẫn `PENDING`.
+
+**BE-06 — đặt lại và lời mời.**
+- Bản nháp mới chỉ mở qua phương án `ACCEPTED`. Legacy không đổi.
+- Lời mời `PENDING`: ca chưa có `rebook_service_order_id`.
+- KTV nhận: đúng một id.
+- Contract DTO → UI với ca do KTV mở (không có `resolutionCode`).
+
+**PostgreSQL cô lập:**
+- hai thứ tự đồng ý và gửi tin chat;
+- đồng ý và SM rút phương án cùng lúc.
+
+## 2. D02 · Admin trả kết quả về cùng ca, SM chốt
+
+**Hiện trạng.** SM chuyển Admin bằng `resolve` với `resolutionCode = escalate_admin`. Ca giữ `in_review` và chủ ca. Admin chỉ xem.
+
+**Lệnh mới.** `POST /support/cases/:id/admin-response`
+- **Actor:** `ADMIN` có quyền mới `support:admin_respond`.
+- **Body:**
+  - `commandId`, `expectedVersion`;
+  - `conclusion: SUPPORT_MANAGER_PLAN | REJECT_REQUEST | NEED_MORE_INFO`;
+  - `note` 10–2000, nội bộ, chỉ SM/Admin đọc.
+- **Điều kiện:** ca `in_review`, `resolutionCode = escalate_admin`, chưa có phản hồi cho lượt chuyển này. Lượt chuyển xác định bằng audit escalation mới nhất.
+- **Hiệu lực:**
+  - Ghi một dòng `support_case_admin_responses` (`id`, `case_id`, `escalation_audit_id` UNIQUE, `admin_id`, `conclusion`, `note`, `command_id` UNIQUE, `created_at`).
+  - Ca: `resolutionCode` → `admin_responded`, `workflowVersion + 1`.
+  - **Chủ ca, trạng thái, đơn, pause, tiền không đổi.**
+  - Sau commit, báo SM chủ ca.
+- **Receipt:** `receipt.kind = ADMIN_RESPONDED`, `responseId`.
+- **Đọc:**
+  - Workbench: `adminResponse: { conclusion, note, respondedAt, adminName } | null` và `nextAction = ADMIN_RESPONDED`.
+  - Khách/KTV chỉ thấy `fixhome` / `BEING_HANDLED`.
+- **SM chốt:**
+  - Đóng ca bằng lệnh đóng đúng loại ca, theo đúng luật hiện hành. `admin-response` không tự đóng.
+  - SM có thể chuyển Admin lần nữa: lượt mới, phản hồi mới.
+- **Migration** `1798000000000-SupportCaseAdminResponses`: bảng mới và cấp quyền `support:admin_respond` cho vai `ADMIN` trong bảng RBAC.
+
+> **Cần Hoàng chốt:** Đây là cấp quyền mới cho Admin. Chưa chốt thì lát D02 BLOCKED, không hiện nút.
+
+## 3. D01 · Tạm dừng an toàn (safety pause)
+
+**Lệnh.** `POST /support/cases/:id/safety-pause` và `POST /support/cases/:id/safety-pause/release`
+- **Actor:** SM chủ ca, `support:resolve` + `support:read_all`.
+- **Body:**
+  - pause: `commandId`, `expectedVersion`, `reason` 10–500 (nội bộ);
+  - release: `commandId`, `expectedVersion`, `reason`.
+- **Điều kiện pause:**
+  - ca mở và có `serviceOrderId`;
+  - đơn chưa `completed` hay `cancelled` và chưa hoàn tất;
+  - chưa có pause đang hiệu lực cho đơn.
+  - Không thỏa: `SUPPORT_ACTION_UNAVAILABLE`, không ghi "đã tạm dừng".
+- **Transaction:**
+  - Khóa ServiceOrder rồi SupportCase, cùng thứ tự với đường hoàn tất.
+  - Ghi `support_case_safety_pauses`: `id`, `case_id`, `service_order_id`, `reason`, `paused_by`, `paused_at`, `pause_command_id` UNIQUE, `released_by`, `released_at`, `release_reason`, `release_command_id` UNIQUE NULL. Chỉ mục duy nhất một phần: một pause đang hiệu lực mỗi đơn.
+  - Ca `workflowVersion + 1`, audit.
+- **Chặn hoàn tất:**
+  - Helper riêng `isSafetyPaused(manager, orderId)`, gọi **dưới khóa đơn** tại cổng hoàn tất thực và trong sweep/retry hoàn tất của `service-orders.service.ts`.
+  - Không gộp vào `isCompletionHeld` hay helper tài chính.
+  - Hoàn tất thắng trước thì pause trả `SUPPORT_ACTION_UNAVAILABLE`. Pause thắng trước thì hoàn tất bị giữ.
+- **Không làm:**
+  - Không hủy đơn, không đổi thợ, không đặt lại.
+  - Không đổi trạng thái thanh toán, không giữ tiền, không phạt.
+  - Không tự tiếp tục khi hết giờ.
+- **Đóng ca không tự gỡ pause.** Đóng ca khi còn pause trả `SUPPORT_ACTION_UNAVAILABLE`; SM phải release trước.
+- **Receipt:** `kind = SAFETY_PAUSED | SAFETY_RELEASED`, `pauseId`. Khác hẳn receipt báo cáo của KTV và receipt dừng việc thật.
+- **Đọc:** workbench `safetyPause: { id, pausedAt, reason, pausedByName } | null`, `canSafetyPause`, `canReleaseSafetyPause`. Khách/KTV không thấy trường này.
+- **Migration:** `1798100000000-SupportCaseSafetyPauses`.
+- **Test PG cô lập:** cả hai thứ tự pause và hoàn tất; replay; đơn đã kết thúc; hồi quy hoàn tất 0đ, tiền mặt, online.
+
+## 4. C05 · Ghi kết quả liên hệ và hẹn gọi lại
+
+**Nút Gọi.** Chỉ mở dialer, không ghi gì.
+
+**Lệnh.** `POST /support/cases/:id/contact-attempts`
+- **Actor:** SM chủ ca.
+- **Body:**
+  - `commandId`;
+  - `party: customer | technician`; `technician` chỉ khi ca có `technicianId`;
+  - `outcome: REACHED | NO_ANSWER | BUSY | WRONG_NUMBER | CALLBACK_REQUESTED`;
+  - `callbackAt`: bắt buộc khi và chỉ khi `CALLBACK_REQUESTED`; trong tương lai, tối đa 14 ngày;
+  - `note?` ≤ 500, nội bộ.
+- **Không dùng `expectedVersion`.** Lệnh chỉ thêm dòng, chống trùng bằng `commandId`, và không tăng `workflowVersion` của ca, nên không đẩy người khác vào 409.
+- **Hiệu lực:** ghi `support_case_contact_attempts` (`id`, `case_id`, `party`, `outcome`, `callback_at`, `note`, `recorded_by`, `recorded_at` theo giờ server, `command_id` UNIQUE) và audit. Không đổi đơn, ca, phân công.
+- **Receipt:** `kind = CONTACT_RECORDED`, `attemptId`, `recordedAt`.
+- **Đọc:** workbench `contactAttempts` (20 dòng mới nhất), `nextCallbackAt`, `callbackOverdue` (chỉ là cờ nhắc). Không tự gọi, không tự hủy. Khách/KTV không thấy.
+- **Migration:** `1798200000000-SupportCaseContactAttempts`.
+
+## 5. C06 · Ca tiếp nối có `parentCaseId`
+
+**Lệnh.** `POST /support/cases/mine/:id/follow-up`
+- **Actor:** khách hoặc KTV là bên của ca gốc (cùng reader `mine`), `order:read_related`.
+- **Body:** `commandId`, `caseType` (theo `allowedCaseTypes` của vai và trạng thái đơn hiện tại), `reason` 10–2000, `description?`.
+- **Điều kiện:** ca gốc đã đóng (`resolved`/`rejected`), không phải `technician_delay`.
+- **Ca mới:**
+  - `open`, chưa ai nhận;
+  - cùng `bookingId`/`serviceOrderId` với ca gốc;
+  - `customerId` từ booking;
+  - `technicianId` = actor nếu actor là KTV, ngược lại lấy `technicianId` của ca gốc;
+  - `createdByUserId` = actor;
+  - `parent_case_id` = ca gốc;
+  - `request_id` = `commandId`, nên dùng lại chỉ mục duy nhất sẵn có để chống trùng.
+- **Ca tiếp nối đang mở cho cùng ca gốc và cùng actor:** trả ca đó với `reused: true`, không tạo thêm.
+- **Ca gốc không đổi:** không mở lại; không chép chat, ảnh, ghi chú; không sửa đơn, booking, hold.
+- **Chat:** chỉ mở trên ca mới.
+- **Receipt:** `MySupportCaseDto` của ca mới, có `parentCaseId` và `reused`.
+- **Đọc:**
+  - `MySupportCaseDto` và DTO SM thêm `parentCaseId`.
+  - Detail SM thêm `followUpCaseIds`.
+  - Hàng đợi hiện ca mới như ca thường.
+- **Migration** `1798300000000-SupportCaseParent`: cột `support_cases.parent_case_id` uuid NULL REFERENCES support_cases(id), kèm chỉ mục.
+
+> **Cần Hoàng chốt:** có giới hạn thời gian sau khi ca gốc đóng hay không (đề xuất: không giới hạn ở lát này). Và KTV đã bị thay có được mở ca tiếp nối hay không (đề xuất: có, vì vẫn là bên của ca gốc).
+
+## 6. Thứ tự đề xuất
+
+1. B (consent): đã có quyết định (a), làm trước.
+2. C05 và C06 sau đó.
+3. D01, D02 sau cùng, sau khi chốt quyền Admin và chạy cổng PG.
+
+Mỗi lát một PR, review và CI riêng. Lát chưa duyệt giữ BLOCKED, không lộ nút.
