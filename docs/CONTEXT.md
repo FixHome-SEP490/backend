@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-19 01:20 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
+> Cập nhật lần cuối: 2026-12-19 09:10 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -442,6 +442,7 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 - Gate trước mỗi commit: `npm run lint`, `npm run typecheck`, `TZ=UTC npm test`, `npm run build`; thêm `npm run test:e2e` khi đụng database. CI chạy thêm `npm audit --omit=dev --audit-level=high` và e2e trên Postgres sạch.
 - Fixture E2E PR #205: `test/app.e2e-spec.ts` giữ đủ 0014/0015 trên DB HTTP hiện tại; rollback/reapply/adopt legacy users chạy ở database tạm riêng, chỉ database replay loại 0014/0015, không gọi down của 0015. `warehouse-w3-finance.e2e-spec.ts` pin migrations trước 0004 rồi chạy 0004 thật để kiểm invoice lịch sử; `delivery-consent-storage.e2e-spec.ts` dùng schema mới nhất, kiểm CHECK shares validated và từ chối invoice thiếu provenance bằng SQL thật. Giữ nguyên isolated W3 release gate; chạy Node 20.19.5 và hoàn thành build trước E2E vì tests dùng `dist`. Không thay migration production hoặc shared DB. Kết quả và giới hạn: `docs/W3_CAPSTONE_AUDIT.md`, mục PR #205.
 - Cổng PostgreSQL SM R2: `test/sm-r2.e2e-spec.ts`, bỏ qua nếu không có `SM_R2_ISOLATED_PG=1`. Tạo database tạm, chạy đủ migration, dùng service thật trên 2 pool và khóa dòng thật cho: 2 intake đồng thời (BE-02); đồng ý với rút phương án và với tin chat KTV (B01); pause với hoàn tất online/tiền mặt/0đ theo cả 2 thứ tự, replay pause, đơn đã kết thúc (D01); 2 follow-up đồng thời (C06). Chạy local cần build trước và một Postgres cô lập (vd. docker `postgres:16-alpine` ở cổng riêng, truyền `DATABASE_HOST=127.0.0.1 DATABASE_PORT=<cổng>`); spec từ chối host khác localhost và khi có cấu hình Supabase.
+- Vòng import `support-cases.service` ↔ `finance.service` có từ trước: `FinanceService` inject `SupportCasesService` bằng `forwardRef`. Không dựa vào thứ tự nạp module, vì một controller mới import `SupportCasesService` sớm hơn đã làm Nest không dựng được app (CI e2e đỏ sau merge a0d57cb). Unit test không bắt được lỗi DI này; chỉ `npm run test:e2e` bắt được.
 - Lưu ý: `npm run build` xoá `dist`, làm dev server đang chạy bằng `start:dev` dừng; kiểm build song song thì dùng `npx tsc -p tsconfig.build.json --outDir <thư mục tạm>`.
 - Quy trình nhánh: tách nhánh từ `dev`, mở PR vào `dev`, CI xanh mới merge. Không ai merge vào `main` ngoài người giữ repo.
 
@@ -614,6 +615,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-19 09:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | Sửa CI e2e đỏ sau merge R2: FinanceService inject SupportCasesService bằng forwardRef (vòng import, thứ tự nạp đổi do rebook-proposal.controller).
 - 2026-12-19 01:20 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2: thêm cổng PostgreSQL cô lập (`test/sm-r2.e2e-spec.ts`, bước CI riêng) cho tranh chấp intake, đồng ý/rút/chat, tạm dừng an toàn và ca tiếp nối.
 - 2026-12-19 00:40 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 D02: Admin trả kết quả về cùng ca (quyền `support:admin_respond` chỉ admin, bảng mới, migration 1798500000000 kèm bước deploy DEV), không tự đóng ca.
 - 2026-12-19 00:05 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 D01: tạm dừng an toàn giữ hoàn tất đơn (bảng mới, migration 1798400000000 kèm bước deploy DEV), chặn ở mọi cổng hoàn tất và khi đóng ca.
@@ -653,4 +655,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-12 16:21 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Đồng bộ cam kết ĐKT, giới hạn kinh nghiệm và snapshot ngày sinh với luồng SM hiện hành. Giữ hai migration rollback lịch sử. Migration phát hành ĐKT và preflight KYC thật còn chờ.
 - 2026-12-12 16:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r3-directory-be | Thêm danh bạ vận hành R3 chỉ đọc, quyền theo mục và lịch theo lượt xét duyệt.
 - 2026-12-12 11:26 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Sửa vòng đời parser khi upload chứng từ KYC quá giới hạn và báo `Connection: close` khi phải bỏ body chưa đọc.
-- 2026-12-12 11:09 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Sửa KYC ACL pre/postflight dùng current_user trên cùng QueryRunner để không resolve login pooler như role; thêm gate PostgreSQL cô lập vào CI, phủ idempotency/concurrent/rollback, NOT RUN locally.

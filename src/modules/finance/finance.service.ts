@@ -798,6 +798,8 @@ export class FinanceService {
     private readonly platformDueRepository: Repository<PlatformDue>,
     private readonly dataSource: DataSource,
     private readonly configService: BusinessConfigService,
+    // support-cases.service imports this file too; whichever loads first, resolve the class lazily.
+    @Inject(forwardRef(() => SupportCasesService))
     private readonly supportCasesService: SupportCasesService,
     private readonly auditLogService: AuditLogService,
     @Inject(PAYMENT_VERIFICATION_PORT)
