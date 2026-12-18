@@ -16,6 +16,8 @@ import {
 } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { RbacService } from '../rbac/rbac.service';
+import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
+import { readCaseEvidencePhoto } from './case-evidence';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -608,6 +610,12 @@ export class SupportCasesService {
     if (!canWrite || !canRead) throw new ForbiddenException('Service manager case read and write required');
     const result = await openCaseFromOrder(this.supportCaseRepository.manager, this.auditLogService, dto, actor);
     return { ...await this.findById(result.caseId), reused: result.reusedReason !== null, reusedReason: result.reusedReason };
+  }
+
+  /** A07: a short-lived link to one private photo the case lists (see case-evidence.ts for every condition). */
+  evidencePhoto(caseId: string, evidenceId: string, actor: SupportCaseActor) {
+    return readCaseEvidencePhoto(this.supportCaseRepository.manager, this.moduleRef.get(OrderEvidenceStorage, { strict: false }),
+      this.moduleRef.get(RbacService, { strict: false }), caseId, evidenceId, actor);
   }
 
   workbench(id: string, actor: SupportCaseActor) {

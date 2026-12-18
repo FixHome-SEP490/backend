@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -200,6 +201,22 @@ export class SupportCasesController {
   @ApiOperation({ summary: 'Service manager: read case context and customer-confirmed rebooking progress' })
   workbench(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: SupportCaseActor) {
     return this.supportCasesService.workbench(id, actor);
+  }
+
+  @Get(':id/evidence/:evidenceId')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'A07 Manager/Admin: a short-lived link to one private photo listed on this case' })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiParam({ name: 'evidenceId', format: 'uuid', description: 'An id from the case evidenceRefs' })
+  @ApiOkResponse({ description: '{ caseId, evidenceId, mimeType, url, expiresInSeconds }. The url expires; ask again instead of storing it.' })
+  @ApiForbiddenResponse({ description: 'Support case read permission required' })
+  @ApiNotFoundResponse({ description: 'The photo is not on this case, not on its order, not from the party who opened it, or cannot be shown' })
+  async evidencePhoto(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('evidenceId', ParseUUIDPipe) evidenceId: string,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    return this.supportCasesService.evidencePhoto(id, evidenceId, actor);
   }
 
   @Get(':id')

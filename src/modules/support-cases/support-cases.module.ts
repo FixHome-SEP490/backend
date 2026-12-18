@@ -2,6 +2,7 @@ import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module'
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLogModule } from '../audit-log/audit-log.module';
+import { MediaModule } from '../media/media.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
@@ -25,6 +26,7 @@ import { GroupStopService } from './group-stop.service';
 @Module({
   imports: [
     AuditLogModule,
+    MediaModule,
     CustomerWalletModule,
     NotificationsModule,
     ReputationModule,
