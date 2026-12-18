@@ -1,6 +1,6 @@
 # Hợp đồng SM R2 giai đoạn 2 (bản nháp chờ duyệt)
 
-Trạng thái: **NHÁP, CHƯA CODE.** Base `hoang_sm_r2` (dev 821da20 + W1). Viết 18/12/2026 theo gói SM-R2-1812 (01 §B, 03 §C05–C06, 04 §3–4).
+Trạng thái: **ĐÃ DUYỆT 18/12/2026 kèm điều kiện (bản này đã sửa theo điều kiện).** D02 vẫn BLOCKED chờ chốt quyền. Base `hoang_sm_r2` (dev 821da20 + W1). Viết 18/12/2026 theo gói SM-R2-1812 (01 §B, 03 §C05–C06, 04 §3–4).
 
 B01/B03 theo phương án (a) đã chốt: khách đồng ý thì ca vẫn mở và chat vẫn dùng được, tới khi KTV mới nhận lời mời và SM đóng ca.
 
@@ -102,9 +102,16 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 | `POST /support/cases/mine/:id/rebook-proposals/:proposalId/decline` | Khách của ca | `commandId`, `expectedVersion`, `note?` ≤ 500 | 200. Phương án `DECLINED`. **Đơn, thợ, lịch, tiền giữ nguyên.** Không tạo nguồn đặt lại. |
 | `POST /support/cases/:id/close-rebook` | SM chủ ca | `commandId`, `expectedVersion`, `outcome: REBOOKED\|NOT_REBOOKED`, `publicNote` 10–500 | Ca `resolved`, `resolutionCode` = `rebooked_after_consent` hoặc `rebook_not_completed`. Phương án `PENDING` (nếu có) thành `INVALIDATED` (`CASE_CLOSED`). Chat chuyển chỉ đọc (`case_closed`). |
 
-**Điều kiện gửi phương án.** Cùng điều kiện như nút legacy `CLOSE_FOR_REBOOK` ở `technician-assignment.service.ts` (interruptionOptions), thêm:
-- ca có `serviceOrderId` và `technicianId`;
-- KTV đang giữ đơn trùng `technicianId` của ca;
+**Điều kiện gửi phương án (đã chốt).** Đúng điều kiện `CLOSE_FOR_REBOOK` của nút legacy ở `technician-assignment.service.ts` (interruptionOptions), tức là:
+- ca `technician_replacement` hoặc `requestIntent = stop_or_replace`, đang mở;
+- đơn đang sửa (hoặc đang đến, với ca đổi thợ);
+- chưa yêu cầu hoàn tất; không có hóa đơn, thanh toán, ưu đãi, báo giá đang mở; không có ca dừng/đổi thợ khác đang mở.
+
+Thêm:
+- ca có `serviceOrderId`;
+- KTV của ca:
+  - ca có `technicianId` (KTV mở ca; khách mở qua `stop-replace-request`; khách mở `POST /support/cases` khi đơn đã có thợ): KTV đang giữ đơn phải trùng `technicianId` của ca. Đây là trường hợp thường gặp.
+  - ca có `technicianId = null` (khách mở khi đơn chưa có thợ, sau đó mới có thợ): `previous_technician_id` lấy từ phân công đang hoạt động của đơn, đọc dưới khóa trong transaction gửi phương án. Điều kiện legacy được xét với KTV đó. Ca **giữ `technicianId = null`** và không có kênh KTV;
 - đơn còn chuyển được sang `cancelled` theo state machine;
 - đơn không có biên nhận dừng tại nhà khách (luồng đó có đường riêng);
 - booking không thuộc VisitGroup. VisitGroup ngoài phạm vi, trả `SUPPORT_ACTION_UNAVAILABLE`.
@@ -130,13 +137,20 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
    - Khóa theo thứ tự Booking → ServiceOrder → SupportCase → phương án.
    - Kiểm lại: actor; phương án `PENDING` và đúng version; ca `in_review` và chủ ca không đổi; liên kết ca/đơn/booking/khách khớp bản ghi phương án; KTV đang giữ vẫn là `previous_technician_id`; đơn còn chuyển được sang `cancelled`; vẫn không có dừng tại nhà khách.
    - Sai bất kỳ điều nào: 409 `SUPPORT_ACTION_UNAVAILABLE`, không ghi gì, phương án vẫn `PENDING`.
-2. **Điều chỉnh đơn cũ đúng như nhánh `CLOSE_FOR_REBOOK` hiện hành** (tách thành helper dùng chung, không đổi hành vi legacy):
+2. **Điều chỉnh đơn cũ đúng như nhánh `CLOSE_FOR_REBOOK` hiện hành** (tách thành helper dùng chung, không đổi hành vi legacy). Trước khi điều chỉnh, xét lại đầy đủ điều kiện legacy dưới khóa (phí, cọc, ưu đãi, hóa đơn, thanh toán, báo giá). Helper chỉ gồm phần ghi, phần kiểm giữ nguyên ở chỗ cũ:
    - đơn `cancelled`, totals 0;
    - yêu cầu chi phí phát sinh đang chờ thành `cancelled`;
    - `closeBookingForCancelledOrder`;
    - gỡ phân công KTV;
    - `OrderStatusHistory`.
-   - `Cancellation` ghi `actor = customer`, `actorUserId` = khách, `strikeApplied = false`, `compensationStatus = NOT_ELIGIBLE`, lý do "Khách đồng ý phương án hỗ trợ #<mã ca>". **Không giả danh SM, không phạt khách.**
+   - `Cancellation` ghi `actor = customer`, `actorUserId` = khách, `strikeApplied = false`, `compensationStatus = NOT_ELIGIBLE`, `reason = SUPPORT_REBOOK_CONSENT` (mã cố định). **Không giả danh SM, không phạt khách.**
+   - Chỗ đọc Cancellation đã rà (grep `Cancellation`, `cancellations`):
+     - `isPriorityBoostEligible` (service-orders.service.ts): khách hủy lúc đơn đang sửa thì đủ điều kiện Boost cho thợ. **Loại** bản ghi `SUPPORT_REBOOK_CONSENT` (trả false), không sửa actor.
+     - `getCancellations` (bảng huỷ của SM/Admin): chỉ hiển thị; `boostEligible` dùng cùng hàm nên tự loại.
+     - `technician-eligibility.ts`: chỉ đếm `actor = technician`, không ảnh hưởng.
+     - Dashboard: chỉ đếm `reason = NO_DEPARTURE`, không ảnh hưởng.
+     - `assertCancelSnapshot`: chỉ đọc bản ghi mới nhất để nhận lệnh huỷ lặp của chính người huỷ, không ảnh hưởng.
+     - Strike/điểm uy tín đi theo bảng riêng; `strikeApplied = false` nên không tạo strike.
 3. **Cập nhật phương án và ca.**
    - Phương án `ACCEPTED`: quyết định, actor, thời điểm, fingerprint, `version + 1`.
    - Ca **giữ `in_review`**, chủ ca giữ nguyên, `workflowVersion + 1`.
@@ -144,7 +158,7 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 4. **Audit** `SUPPORT_REBOOK_PROPOSAL_ACCEPTED` trong transaction.
 5. **Sau commit, thông báo không kèm nội dung phương án:**
    - SM chủ ca: "Khách đã đồng ý phương án của hồ sơ #…".
-   - KTV cũ: "Công việc của đơn #… đã dừng theo xác nhận của khách".
+   - KTV cũ: "Công việc của đơn #… đã dừng theo xác nhận của khách". Không kèm lý do hay nội dung phương án. Ca có `technicianId = null` thì báo `previous_technician_id`.
 
 ### 1.4 Đặt lại và lời mời KTV
 
@@ -167,14 +181,16 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 
 ### 1.5 Tiến độ hiển thị
 
-| Trạng thái | Khách: `waitingOn` / `nextStep` | KTV cũ | Workbench SM `nextAction` |
+| Trạng thái | Khách: `waitingOn` / `nextStep` | KTV của ca (`technicianId`) | Workbench SM `nextAction` |
 |---|---|---|---|
 | Phương án `PENDING` | `customer` / `CONFIRM_PROPOSAL` | `fixhome` / `BEING_HANDLED` | `WAIT_CUSTOMER_DECISION` |
-| `DECLINED` (chưa có phương án mới) | `fixhome` / `BEING_HANDLED` | như trên | `CONTACT_AFTER_DECLINE` |
-| `ACCEPTED`, chưa đặt lại | `customer` / `CONFIRM_REBOOK` + `rebookBookingId` (chỉ khi bản nháp dựng được, như W1) | như trên | `FOLLOW_UP_REBOOK` |
-| Đã đặt lại, chờ KTV nhận | `technician` / `WAIT_FOR_TECHNICIAN` | như trên | `FOLLOW_UP_REBOOK` |
-| Có `rebook_service_order_id` | `fixhome` / `VIEW_NEW_ORDER` + `rebookServiceOrderId` | như trên | `CONFIRM_AND_CLOSE` |
+| `DECLINED` (chưa có phương án mới) | `fixhome` / `BEING_HANDLED` | `fixhome` / `BEING_HANDLED` | `CONTACT_AFTER_DECLINE` |
+| `ACCEPTED`, chưa đặt lại | `customer` / `CONFIRM_REBOOK` + `rebookBookingId` (chỉ khi bản nháp dựng được, như W1) | `none` / `VIEW_RESULT` | `FOLLOW_UP_REBOOK` |
+| Đã đặt lại, chờ KTV nhận | `technician` / `WAIT_FOR_TECHNICIAN` | `none` / `VIEW_RESULT` | `FOLLOW_UP_REBOOK` |
+| Có `rebook_service_order_id` | `fixhome` / `VIEW_NEW_ORDER` + `rebookServiceOrderId` | `none` / `VIEW_RESULT` | `CONFIRM_AND_CLOSE` |
 | Ca đóng | `none` / `VIEW_RESULT` | `none` / `VIEW_RESULT` | `CLOSED` |
+
+Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xong từ lúc khách đồng ý.
 
 **Khách đồng ý nhưng không đặt lại.**
 - Không có cron.
@@ -184,7 +200,7 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 ### 1.6 Chat
 
 - **Kênh `customer`:** mở suốt quá trình, tới khi ca đóng.
-- **Kênh `technician` (KTV cũ):** từ lúc phương án `ACCEPTED`, cả hai phía chỉ đọc với `readOnlyReason: technician_replaced`.
+- **Kênh `technician` (KTV cũ):** chỉ có khi ca có `technicianId`. Từ lúc phương án `ACCEPTED`, cả hai phía chỉ đọc với `readOnlyReason: technician_replaced`. Ca có `technicianId = null` không có kênh này, nên luật này không áp dụng.
   - Thứ tự xét: `case_closed` trước, rồi `technician_replaced`, rồi các lý do cũ.
   - Gửi tin kiểm dưới khóa FOR SHARE như hiện nay, nên lệnh đồng ý và tin gửi cùng lúc không lọt.
 - **KTV mới:** không có kênh trong ca này; làm việc qua đơn mới và booking chat.
@@ -198,6 +214,8 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 - Hai fixture độc lập.
 
 **BE-05 — đồng ý.**
+- Hồi quy: legacy `CLOSE_FOR_REBOOK` cho cùng kết quả (các ghi vào đơn, booking, chi phí phát sinh, Cancellation, phân công, lịch sử, ca) trước và sau khi tách helper.
+- `isPriorityBoostEligible` trả false cho bản ghi `SUPPORT_REBOOK_CONSENT`.
 - Đồng ý đúng một lần. Bấm lại cùng `commandId` trả receipt cũ.
 - Phiên bản cũ: 409, không ghi một phần.
 - Đơn đổi trạng thái giữa chừng: 409 và phương án vẫn `PENDING`.
@@ -237,7 +255,7 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
   - SM có thể chuyển Admin lần nữa: lượt mới, phản hồi mới.
 - **Migration** `1798000000000-SupportCaseAdminResponses`: bảng mới và cấp quyền `support:admin_respond` cho vai `ADMIN` trong bảng RBAC.
 
-> **Cần Hoàng chốt:** Đây là cấp quyền mới cho Admin. Chưa chốt thì lát D02 BLOCKED, không hiện nút.
+> **CHƯA CHỐT:** cấp quyền mới cho Admin. Lát D02 BLOCKED, không code, không hiện nút cho tới khi người dùng chốt.
 
 ## 3. D01 · Tạm dừng an toàn (safety pause)
 
@@ -301,7 +319,8 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
   - `createdByUserId` = actor;
   - `parent_case_id` = ca gốc;
   - `request_id` = `commandId`, nên dùng lại chỉ mục duy nhất sẵn có để chống trùng.
-- **Ca tiếp nối đang mở cho cùng ca gốc và cùng actor:** trả ca đó với `reused: true`, không tạo thêm.
+- **Mỗi actor tối đa 1 ca tiếp nối đang mở (`open`/`in_review`) cho mỗi ca gốc.** Gửi thêm khi đã có thì trả ca đó với `reused: true`, không tạo thêm.
+- KTV đã bị thay vẫn mở được (vẫn là bên của ca gốc), nhưng chỉ với loại ca hợp lệ cho vai KTV theo trạng thái đơn hiện tại (`allowedCaseTypes`). Không giới hạn thời gian sau khi ca gốc đóng ở lát này.
 - **Ca gốc không đổi:** không mở lại; không chép chat, ảnh, ghi chú; không sửa đơn, booking, hold.
 - **Chat:** chỉ mở trên ca mới.
 - **Receipt:** `MySupportCaseDto` của ca mới, có `parentCaseId` và `reused`.
@@ -311,12 +330,10 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
   - Hàng đợi hiện ca mới như ca thường.
 - **Migration** `1798300000000-SupportCaseParent`: cột `support_cases.parent_case_id` uuid NULL REFERENCES support_cases(id), kèm chỉ mục.
 
-> **Cần Hoàng chốt:** có giới hạn thời gian sau khi ca gốc đóng hay không (đề xuất: không giới hạn ở lát này). Và KTV đã bị thay có được mở ca tiếp nối hay không (đề xuất: có, vì vẫn là bên của ca gốc).
+Đã chốt 18/12: không giới hạn thời gian; KTV đã bị thay được mở với loại ca hợp lệ cho vai.
 
 ## 6. Thứ tự đề xuất
 
-1. B (consent): đã có quyết định (a), làm trước.
-2. C05 và C06 sau đó.
-3. D01, D02 sau cùng, sau khi chốt quyền Admin và chạy cổng PG.
+B01/B03 → C05 → C06 → D01. D02 cuối cùng, chỉ khi người dùng chốt quyền.
 
-Mỗi lát một PR, review và CI riêng. Lát chưa duyệt giữ BLOCKED, không lộ nút.
+Mỗi lát một commit riêng trên `hoang_sm_r2` (PR chung), có migration, dev-release, bước `ci.yml` và test. Lát chưa duyệt giữ BLOCKED, không lộ nút.
