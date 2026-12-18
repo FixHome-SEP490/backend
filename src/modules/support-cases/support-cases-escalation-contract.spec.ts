@@ -7,7 +7,7 @@ import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { Role, SupportCaseType } from '../../shared/enums';
 import { SupportCasesController } from './support-cases.controller';
-import { CreateSupportCaseDto, SupportCaseDetailDto } from './dto';
+import { CreateSupportCaseDto, MySupportCaseDto } from './dto';
 
 const validPayload = (): Record<string, unknown> => ({
   caseType: SupportCaseType.CASH_MISMATCH,
@@ -36,8 +36,9 @@ describe('Support escalation API contract metadata', () => {
       DECORATORS.API_RESPONSE,
       SupportCasesController.prototype.create,
     );
+    // A02: the create receipt is the caller's public case, not the Console detail.
     expect(responses['201']).toMatchObject({
-      type: SupportCaseDetailDto,
+      type: MySupportCaseDto,
       isArray: false,
     });
     for (const status of ['400', '401', '403', '404']) {
