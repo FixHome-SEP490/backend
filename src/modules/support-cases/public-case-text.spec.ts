@@ -27,7 +27,9 @@ const serviceFor = (supportCase: SupportCase) => {
     skip: vi.fn().mockReturnThis(), take: vi.fn().mockReturnThis(),
     getManyAndCount: vi.fn().mockResolvedValue([[supportCase], 1]),
   };
-  const repository = { createQueryBuilder: vi.fn(() => queryBuilder), findOneBy: vi.fn().mockResolvedValue(supportCase) };
+  // manager.find: the open case's rebook proposals (none here).
+  const repository = { createQueryBuilder: vi.fn(() => queryBuilder), findOneBy: vi.fn().mockResolvedValue(supportCase),
+    manager: { find: vi.fn().mockResolvedValue([]) } };
   return new SupportCasesService(repository as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, { get: vi.fn() } as any);
 };
 

@@ -9,6 +9,7 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { OpenCaseFromOrderDto } from './dto/open-case-from-order.dto';
 import { SupportCase } from './entities/support-case.entity';
+import { SupportCaseIntakeReceipt } from './entities/support-case-intake-receipt.entity';
 import { openCaseFromOrder } from './manager-intake';
 import { SupportCasesController } from './support-cases.controller';
 
@@ -20,7 +21,7 @@ const body = (overrides: Partial<OpenCaseFromOrderDto> = {}) => ({
   contactSource: 'customer_call', reason: '  Khách gọi báo máy vẫn chảy nước  ', ...overrides,
 }) as OpenCaseFromOrderDto;
 
-type Store = { cases: Partial<SupportCase>[]; order?: Partial<ServiceOrder> | null; booking?: Partial<Booking> | null; assignment?: Partial<TechnicianAssignment> | null };
+type Store = { cases: Partial<SupportCase>[]; receipts?: Partial<SupportCaseIntakeReceipt>[]; order?: Partial<ServiceOrder> | null; booking?: Partial<Booking> | null; assignment?: Partial<TechnicianAssignment> | null };
 
 function fakeManager(store: Store) {
   const writes: Array<{ entity: unknown; data: unknown }> = [];
@@ -30,6 +31,7 @@ function fakeManager(store: Store) {
   });
   const findOneBy = vi.fn(async (entity: unknown, where: Record<string, unknown>) => {
     if (entity === SupportCase) return (store.cases.find(row => match(row as Record<string, unknown>, where)) ?? null);
+    if (entity === SupportCaseIntakeReceipt) return ((store.receipts ??= []).find(row => match(row as Record<string, unknown>, where)) ?? null);
     if (entity === ServiceOrder) return store.order && store.order.id === where.id ? store.order : null;
     if (entity === TechnicianAssignment) return store.assignment ?? null;
     return null;
@@ -48,7 +50,10 @@ function fakeManager(store: Store) {
       return saved;
     }),
     update: vi.fn(async (entity: unknown, _where: unknown, data: unknown) => { writes.push({ entity, data }); return { affected: 1 }; }),
-    insert: vi.fn(async (entity: unknown, data: unknown) => { writes.push({ entity, data }); }),
+    insert: vi.fn(async (entity: unknown, data: unknown) => {
+      writes.push({ entity, data });
+      if (entity === SupportCaseIntakeReceipt) (store.receipts ??= []).push(data as Partial<SupportCaseIntakeReceipt>);
+    }),
   };
   manager.transaction = vi.fn(async (work: (tx: unknown) => unknown) => work(manager));
   return { manager, writes };
@@ -68,7 +73,7 @@ describe('a service manager opens a case from an order (QD-01)', () => {
     const { manager, writes } = fakeManager(orderStore());
     const log = audit();
     await expect(openCaseFromOrder(manager, log, body(), SM)).resolves.toEqual({ caseId: 'case-new', reusedReason: null });
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(2);
     expect(writes[0].entity).toBe(SupportCase);
     expect(writes[0].data).toMatchObject({
       caseType: SupportCaseType.QUALITY, status: SupportCaseStatus.OPEN, serviceOrderId: ORDER_ID, bookingId: 'booking-1',
@@ -78,6 +83,9 @@ describe('a service manager opens a case from an order (QD-01)', () => {
     });
     // The booking is locked to serialize two managers, and only read.
     expect(manager.findOne).toHaveBeenCalledWith(Booking, { where: { id: 'booking-1' }, lock: { mode: 'pessimistic_write' } });
+    // A01: the receipt of this command is written in the same transaction as the case.
+    expect(writes[1]).toEqual({ entity: SupportCaseIntakeReceipt, data: { requestId: REQUEST_ID, caseId: 'case-new', actorUserId: SM.id,
+      serviceOrderId: ORDER_ID, caseType: SupportCaseType.QUALITY, contactSource: 'customer_call', outcome: 'created' } });
     expect(manager.update).not.toHaveBeenCalled();
     expect(log.logWithManagerStrict).toHaveBeenCalledWith(manager, expect.objectContaining({
       action: 'SUPPORT_CASE_OPENED_BY_MANAGER', resourceId: 'case-new', actorUserId: SM.id }));
@@ -111,7 +119,49 @@ describe('a service manager opens a case from an order (QD-01)', () => {
       caseType: SupportCaseType.QUALITY, status: SupportCaseStatus.OPEN }] });
     const { manager, writes } = fakeManager(store);
     await expect(openCaseFromOrder(manager, audit(), body(), SM)).resolves.toEqual({ caseId: 'case-customer', reusedReason: 'open_case' });
+    // A01: the reused case gets a receipt too; the case itself is not written.
+    expect(writes).toEqual([{ entity: SupportCaseIntakeReceipt, data: expect.objectContaining({
+      requestId: REQUEST_ID, caseId: 'case-customer', actorUserId: SM.id, outcome: 'open_case' }) }]);
+  });
+
+  it('A01: replaying a command that reused an open case returns that case, even after it closed', async () => {
+    const store = orderStore({ cases: [{ id: 'case-customer', requestId: null, createdByUserId: 'customer-1', serviceOrderId: ORDER_ID,
+      caseType: SupportCaseType.QUALITY, status: SupportCaseStatus.OPEN }] });
+    const { manager, writes } = fakeManager(store);
+    await openCaseFromOrder(manager, audit(), body(), SM);
+    store.cases[0].status = SupportCaseStatus.RESOLVED;
+    writes.length = 0;
+    await expect(openCaseFromOrder(manager, audit(), body(), SM)).resolves.toEqual({ caseId: 'case-customer', reusedReason: 'request_replay' });
     expect(writes).toHaveLength(0);
+    // A new request id after the close is a deliberate new intake and gets a new case.
+    await expect(openCaseFromOrder(manager, audit(), body({ requestId: '33333333-3333-4333-8333-333333333333' }), SM))
+      .resolves.toEqual({ caseId: 'case-new', reusedReason: null });
+  });
+
+  it('A01: replaying a created case answers the same id after it closed, without writing', async () => {
+    const store = orderStore();
+    const { manager, writes } = fakeManager(store);
+    await openCaseFromOrder(manager, audit(), body(), SM);
+    store.cases[0].status = SupportCaseStatus.REJECTED;
+    writes.length = 0;
+    await expect(openCaseFromOrder(manager, audit(), body(), SM)).resolves.toEqual({ caseId: 'case-new', reusedReason: 'request_replay' });
+    expect(writes).toHaveLength(0);
+  });
+
+  it('A01: the same request id with another intent is a conflict and opens nothing', async () => {
+    for (const changed of [{ serviceOrderId: '44444444-4444-4444-8444-444444444444' }, { caseType: SupportCaseType.CONDUCT },
+      { contactSource: 'technician_call' }] as Partial<OpenCaseFromOrderDto>[]) {
+      const store = orderStore({ cases: [{ id: 'case-customer', serviceOrderId: ORDER_ID, caseType: SupportCaseType.QUALITY,
+        status: SupportCaseStatus.OPEN, createdByUserId: 'customer-1' }] });
+      const { manager, writes } = fakeManager(store);
+      await openCaseFromOrder(manager, audit(), body(), SM);
+      writes.length = 0;
+      await expect(openCaseFromOrder(manager, audit(), body(changed), SM)).rejects.toBeInstanceOf(ConflictException);
+      expect(writes).toHaveLength(0);
+    }
+    const { manager } = fakeManager(orderStore({ receipts: [{ requestId: REQUEST_ID, caseId: 'case-x', actorUserId: 'manager-2',
+      serviceOrderId: ORDER_ID, caseType: SupportCaseType.QUALITY, contactSource: 'customer_call', outcome: 'created' }] }));
+    await expect(openCaseFromOrder(manager, audit(), body(), SM)).rejects.toBeInstanceOf(ConflictException);
   });
 
   it('opens a new case when the only case of that type is closed, or the open one is of another type', async () => {
@@ -129,6 +179,17 @@ describe('a service manager opens a case from an order (QD-01)', () => {
     for (const role of [Role.ADMIN, Role.CUSTOMER, Role.TECHNICIAN]) {
       await expect(openCaseFromOrder(fakeManager(orderStore()).manager, audit(), body(), { id: 'x', role })).rejects.toBeInstanceOf(ForbiddenException);
     }
+  });
+
+  it('A01: returns the winner when two retries race on the receipt key', async () => {
+    const store = orderStore();
+    const { manager } = fakeManager(store);
+    manager.transaction = vi.fn(async () => {
+      store.receipts = [{ requestId: REQUEST_ID, caseId: 'case-open', actorUserId: SM.id, serviceOrderId: ORDER_ID,
+        caseType: SupportCaseType.QUALITY, contactSource: 'customer_call', outcome: 'open_case' }];
+      throw Object.assign(new Error('duplicate key'), { driverError: { code: '23505', constraint: 'pk_support_case_intake_receipts' } });
+    });
+    await expect(openCaseFromOrder(manager, audit(), body(), SM)).resolves.toEqual({ caseId: 'case-open', reusedReason: 'request_replay' });
   });
 
   it('returns the winner when two retries of one command race to insert', async () => {

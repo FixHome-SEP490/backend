@@ -47,6 +47,7 @@ import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { OrderStatusHistory } from '../service-orders/entities/order-status-history.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { BookingInvitation } from './entities/booking-invitation.entity';
 import { InvitationStatus, ServiceOrderStatus } from '../../shared/enums';
@@ -1331,6 +1332,10 @@ export class BookingsService {
     const order = await this.dataSource.manager.findOneBy(ServiceOrder, { bookingId: old.id });
     if (order && (await this.dataSource.manager.findOneBy(SupportCase, {
       serviceOrderId: order.id, customerId: customer.id, resolutionCode: 'interrupted_for_rebook',
+    }) || await this.dataSource.manager.findOneBy(SupportCaseRebookProposal, {
+      // SM R2 B03: an order stopped on the customer's consent rebooks through the draft too, which excludes the
+      // replaced technician; the ordinary rebook would invite that same technician again.
+      serviceOrderId: order.id, customerId: customer.id, status: 'ACCEPTED',
     }) || (old.visitGroupId && await this.dataSource.manager.findOneBy(VisitGroupItem, {
       groupId: old.visitGroupId, bookingId: old.id, outcome: 'interrupted',
     })))) {

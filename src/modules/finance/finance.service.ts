@@ -33,6 +33,7 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { OrderStatusHistory } from '../service-orders/entities/order-status-history.entity';
 import { isCompletionHeld } from '../support-cases/completion-hold';
+import { isSafetyPaused } from '../support-cases/safety-pause';
 import { hasOnsiteInterruption } from '../service-orders/onsite-interruption';
 import { assertPartRecordsComplete } from '../service-orders/part-records';
 import { applyOrderCompletionEffects } from '../service-orders/order-completion-effects';
@@ -2498,7 +2499,9 @@ export class FinanceService {
     if (
       order.completionRequestedAt &&
       order.status === ServiceOrderStatus.UNDER_REPAIR &&
-      !(await isCompletionHeld(manager, order.id))
+      !(await isCompletionHeld(manager, order.id)) &&
+      // D01: paid stays paid; a safety pause only withholds the completion (the order row is locked by the update above).
+      !(await isSafetyPaused(manager, order.id))
     ) {
       if (ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.COMPLETED)) {
         order.status = ServiceOrderStatus.COMPLETED;
@@ -2601,7 +2604,8 @@ export class FinanceService {
       invoice.paidAt = now;
       await manager.save(Invoice, invoice);
       order.paymentStatus = PaymentStatus.PAID;
-      if (!await isCompletionHeld(manager, order.id)) {
+      // D01: a safety pause keeps the free confirmation but withholds the completion, like a case hold.
+      if (!await isCompletionHeld(manager, order.id) && !await isSafetyPaused(manager, order.id)) {
         if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.COMPLETED)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Không thể hoàn tất đơn sửa chữa.');
         order.status = ServiceOrderStatus.COMPLETED;
         order.completedAt = now;
@@ -2872,7 +2876,9 @@ export class FinanceService {
       if (
         order.completionRequestedAt &&
         order.status === ServiceOrderStatus.UNDER_REPAIR &&
-        !(await isCompletionHeld(manager, order.id))
+        !(await isCompletionHeld(manager, order.id)) &&
+        // D01: the cash is recorded; a safety pause only withholds the completion (order row locked by the update above).
+        !(await isSafetyPaused(manager, order.id))
       ) {
         if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.COMPLETED)) {
           throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Illegal order transition');

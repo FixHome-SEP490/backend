@@ -2,6 +2,7 @@ import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module'
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLogModule } from '../audit-log/audit-log.module';
+import { MediaModule } from '../media/media.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
@@ -21,10 +22,17 @@ import { TechnicianReportService } from './technician-report.service';
 import { OnsiteInterruptionController } from './onsite-interruption.controller';
 import { GroupStopController } from './group-stop.controller';
 import { GroupStopService } from './group-stop.service';
+import { ContactAttemptsController } from './contact-attempts.controller';
+import { ContactAttemptsService } from './contact-attempts.service';
+import { AdminResponseController } from './admin-response.controller';
+import { AdminResponseService } from './admin-response.service';
+import { SafetyPauseController } from './safety-pause.controller';
+import { SafetyPauseService } from './safety-pause.service';
 
 @Module({
   imports: [
     AuditLogModule,
+    MediaModule,
     CustomerWalletModule,
     NotificationsModule,
     ReputationModule,
@@ -41,8 +49,9 @@ import { GroupStopService } from './group-stop.service';
     ]),
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
-    SupportCaseChatController],
-  providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway],
+    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController],
+  providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
+    ContactAttemptsService, SafetyPauseService, AdminResponseService],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}

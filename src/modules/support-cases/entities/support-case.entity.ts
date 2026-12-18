@@ -108,6 +108,14 @@ export class SupportCase extends BaseEntity {
   @Column({ name: 'request_id', type: 'uuid', nullable: true })
   requestId: string | null;
 
+  /** B03: the one new order of a consented rebook, linked when the new technician accepts; the original serviceOrderId stays. */
+  /** C06 (SM R2): the closed case this follow-up continues; null for every other case. */
+  @Column({ name: 'parent_case_id', type: 'uuid', nullable: true })
+  parentCaseId?: string | null;
+
+  @Column({ name: 'rebook_service_order_id', type: 'uuid', nullable: true })
+  rebookServiceOrderId?: string | null;
+
   @Column({ name: 'interruption_command_id', type: 'uuid', nullable: true })
   interruptionCommandId: string | null;
 

@@ -9,7 +9,8 @@ export const SUPPORT_CHAT_PREVIEW_LENGTH = 120;
 /** What a customer or technician sees instead of the manager behind a message. */
 export const SUPPORT_CHAT_MANAGER_LABEL = 'FixHome';
 
-export type SupportChatReadOnlyReason = 'case_closed' | 'unclaimed' | 'not_your_case' | 'admin_read_only';
+// technician_replaced (SM R2 B01/B03) is added only; old clients treat an unknown reason as plain read-only.
+export type SupportChatReadOnlyReason = 'case_closed' | 'technician_replaced' | 'unclaimed' | 'not_your_case' | 'admin_read_only';
 
 export interface SupportChatViewer {
   id: string;
@@ -56,8 +57,12 @@ export function partyChannelFor(supportCase: CaseFacts, viewer: SupportChatViewe
 }
 
 /** Why this viewer may read but not write, or null when they may write. Closing always wins. */
-export function supportChatReadOnlyReason(supportCase: CaseFacts, viewer: SupportChatViewer): SupportChatReadOnlyReason | null {
+export function supportChatReadOnlyReason(
+  supportCase: CaseFacts, viewer: SupportChatViewer, channel?: SupportChatChannel, technicianReplaced = false,
+): SupportChatReadOnlyReason | null {
   if (isFinalCase(supportCase)) return 'case_closed';
+  // Since the customer agreed to stop the order, the old technician's thread is history, for them and for FixHome.
+  if (channel === 'technician' && technicianReplaced) return 'technician_replaced';
   if (!viewer.staff) return null;
   if (viewer.role === Role.ADMIN) return 'admin_read_only';
   if (!supportCase.assignedManagerId) return 'unclaimed';

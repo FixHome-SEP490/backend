@@ -51,6 +51,8 @@ const makeService = (
   };
   const transactionManager = {
     findOne: vi.fn().mockResolvedValue(null),
+    // D01: closing reads the case's safety pause (none here).
+    count: vi.fn().mockResolvedValue(0),
     getRepository: vi.fn(
       (entity: unknown) =>
         transactionRepositories?.get(entity) ?? transactionSupportRepository,

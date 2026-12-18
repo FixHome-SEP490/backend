@@ -54,6 +54,8 @@ const makeService = (supportCase = makeCase()) => {
   const supportRepository = {
     createQueryBuilder: vi.fn(() => queryBuilder),
     findOneBy: vi.fn().mockResolvedValue(supportCase),
+    // C06: a closed case reads its order and open follow-ups for canFollowUp (none here).
+    manager: { find: vi.fn().mockResolvedValue([]) },
   };
   const service = new SupportCasesService(
     supportRepository as any,
