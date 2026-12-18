@@ -11,7 +11,11 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { SupportCasesController } from './support-cases.controller';
 import { CustomerStopRequestController } from './customer-stop-request.controller';
 import { SupportCasesService } from './support-cases.service';
-import { SupportCase } from './entities';
+import { SupportCase, SupportCaseChatRead, SupportCaseMessage } from './entities';
+import { User } from '../users/entities/user.entity';
+import { SupportCaseChatController } from './chat/support-case-chat.controller';
+import { SupportCaseChatService } from './chat/support-case-chat.service';
+import { SupportChatGateway } from './chat/support-case-chat.gateway';
 import { ReputationModule } from '../reputation/reputation.module';
 import { TechnicianReportService } from './technician-report.service';
 import { OnsiteInterruptionController } from './onsite-interruption.controller';
@@ -31,10 +35,14 @@ import { GroupStopService } from './group-stop.service';
       Invoice,
       CashSettlement,
       TechnicianAssignment,
+      SupportCaseMessage,
+      SupportCaseChatRead,
+      User,
     ]),
   ],
-  controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController],
-  providers: [SupportCasesService, TechnicianReportService, GroupStopService],
+  controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
+    SupportCaseChatController],
+  providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}

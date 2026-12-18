@@ -14,3 +14,4 @@ export {
   SupportCaseSummaryDto,
   SupportCaseTechnicianDelayDto,
 } from './support-case-response.dto';
+export * from './support-case-chat.dto';

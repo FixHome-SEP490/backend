@@ -251,7 +251,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
       'SmProactiveInvitationMarkers1797100000000', 'ServiceOrderTravelRoute1797200000000',
       'AssignmentScopedDecisions1797400000000', 'WarrantyUnavailableAndRemind1797300000000',
-      'WarrantyHandover1797500000000', 'SupportCaseManagerIntake1797600000000',
+      'WarrantyHandover1797500000000', 'SupportCaseManagerIntake1797600000000', 'SupportCaseChat1797700000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;
