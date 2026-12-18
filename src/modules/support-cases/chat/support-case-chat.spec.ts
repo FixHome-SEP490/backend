@@ -146,6 +146,9 @@ describe('SupportCaseChatService.send', () => {
       message: expect.objectContaining({ senderId: null, senderName: 'FixHome' }),
     }));
     expect(gw.emitToUser).not.toHaveBeenCalledWith(TECH_OLD.id, expect.anything(), expect.anything());
+    expect(gw.emitToCase).toHaveBeenCalledWith(CASE_ID, 'support-chat:message', expect.objectContaining({
+      message: expect.objectContaining({ senderId: SM.id, mine: false, clientMessageId: 'c-1' }),
+    }));
     expect(notes.createNotification).toHaveBeenCalledWith(expect.objectContaining({
       userId: CUSTOMER.id, type: 'SUPPORT_CHAT_MESSAGE', referenceType: 'SUPPORT_CASE', referenceId: CASE_ID,
     }));

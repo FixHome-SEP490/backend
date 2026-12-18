@@ -382,11 +382,12 @@ export class SupportCaseChatService {
   private async publish(supportCase: SupportCase, message: SupportCaseMessage, notifyUserId: string | null): Promise<void> {
     try {
       const staffNames = await this.namesFor(this.dataSource.manager, [message], { staff: true });
-      // The staff room is shared by several managers, so `mine` there is computed by each client from senderId.
+      // The staff room is shared by several managers, so `mine` there is computed by each client from senderId,
+      // and clientMessageId rides along so the sending manager can match its pending bubble.
       this.gateway?.emitToCase(supportCase.id, 'support-chat:message', {
         caseId: supportCase.id,
         channel: message.channel,
-        message: toMessageView(message, { id: '', staff: true }, staffNames),
+        message: { ...toMessageView(message, { id: '', staff: true }, staffNames), clientMessageId: message.clientMessageId },
       });
       const partyId = supportChatParty(supportCase, message.channel);
       if (partyId) {
