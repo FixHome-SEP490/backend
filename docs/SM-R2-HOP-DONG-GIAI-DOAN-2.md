@@ -27,7 +27,10 @@ Mỗi lát (B, D02, D01, C05, C06) có migration riêng và bật riêng. Lát n
 - Cùng nội dung: trả lại đúng receipt cũ, `meta.replayed: true`, không ghi gì. Vẫn đúng sau khi ca đã đóng.
 - Khác nội dung (fingerprint gồm route, ca, vai và các trường body): 409 `SUPPORT_COMMAND_REUSED`.
 
-**Mã lỗi.** Nằm ở `code` trong response. Bộ lọc lỗi chung bỏ `details`, nên client chỉ dựa vào `code`.
+**Mã lỗi.** Cùng khuôn với mọi lỗi hiện nay (`src/common/filters/http-exception.filter.ts`): body là `{ success: false, statusCode, error: { code, message }, timestamp, path }`.
+- Đường dẫn trường: body `error.code`; với axios là `response.data.error.code`. HTTP status ở `response.status` (cũng có ở `response.data.statusCode`).
+- `error.message` là câu tiếng Việt hiển thị được, nhưng client rẽ nhánh theo `error.code`, không theo `message`.
+- Không đặt thông tin cần thiết vào `details`: lỗi mới không dùng `details`; client không đọc `details`.
 
 | Mã | HTTP | Nghĩa | Client làm gì |
 |---|---|---|---|
@@ -324,6 +327,13 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 - **Ca gốc không đổi:** không mở lại; không chép chat, ảnh, ghi chú; không sửa đơn, booking, hold.
 - **Chat:** chỉ mở trên ca mới.
 - **Receipt:** `MySupportCaseDto` của ca mới, có `parentCaseId` và `reused`.
+- **Capability `canFollowUp`** (boolean, luôn có) trên `MySupportCaseDto`. Tính bằng đúng hàm điều kiện server dùng khi nhận lệnh, cho người đang đọc:
+  - ca gốc đã đóng (`resolved`/`rejected`);
+  - không phải `technician_delay`;
+  - người đọc là bên của ca (khách của ca, hoặc KTV của ca);
+  - `allowedCaseTypes` của vai người đọc theo trạng thái đơn hiện tại không rỗng;
+  - người đọc chưa có ca tiếp nối `open`/`in_review` cho ca gốc này.
+  - Web/Mobile: không có cờ hoặc cờ false thì không hiện nút. Khi đã có ca tiếp nối đang mở, cờ false; client mở ca đó qua danh sách `mine` (ca mới có `parentCaseId`).
 - **Đọc:**
   - `MySupportCaseDto` và DTO SM thêm `parentCaseId`.
   - Detail SM thêm `followUpCaseIds`.
