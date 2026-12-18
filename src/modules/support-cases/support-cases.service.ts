@@ -447,8 +447,8 @@ export class SupportCasesService {
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.has(c.id))), total };
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null)), total };
   }
 
   async findMineById(
@@ -461,8 +461,8 @@ export class SupportCasesService {
     if (!supportCase || supportCase[ownerColumn] !== actor.id || supportCase.caseType === SupportCaseType.TECHNICIAN_DELAY) {
       throw new NotFoundException(`Support case ${id} not found`);
     }
-    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role);
-    return this.toMineDto(supportCase, actor, awaiting.has(supportCase.id));
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id);
+    return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null);
   }
 
   private ownerColumnFor(actor: SupportCaseActor): 'customerId' | 'technicianId' {
@@ -474,7 +474,8 @@ export class SupportCasesService {
   }
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
-  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, awaitingRebook = false): MySupportCaseDto {
+  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null): MySupportCaseDto {
+    const progress = mineProgress(supportCase, actor.role, !!rebookBookingId);
     const writtenByOther =
       !!supportCase.createdByUserId && supportCase.createdByUserId !== actor.id;
     return {
@@ -500,7 +501,9 @@ export class SupportCasesService {
       resolvedAt: supportCase.resolvedAt,
       createdAt: supportCase.createdAt,
       updatedAt: supportCase.updatedAt,
-      ...mineProgress(supportCase, actor.role, awaitingRebook),
+      ...progress,
+      // B02: the one public marker for the rebook button; the client never infers it from resolutionCode.
+      rebookBookingId: progress.nextStep === 'CONFIRM_REBOOK' ? rebookBookingId : null,
     };
   }
 

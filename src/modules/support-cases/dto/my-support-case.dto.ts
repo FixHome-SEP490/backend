@@ -77,4 +77,8 @@ export class MySupportCaseDto {
 
   @ApiProperty({ enum: CASE_NEXT_STEPS, description: 'CONFIRM_REBOOK opens GET /bookings/:id/interruption-draft for the closed booking' })
   nextStep: CaseNextStep;
+
+  @ApiPropertyOptional({ format: 'uuid', nullable: true,
+    description: 'B02, customer only: set exactly when nextStep is CONFIRM_REBOOK, after the server built the interruption draft for this closed booking. Open GET /bookings/{rebookBookingId}/interruption-draft; never the ordinary rebook. Null otherwise.' })
+  rebookBookingId?: string | null;
 }

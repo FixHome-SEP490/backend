@@ -3,6 +3,7 @@ import { InterruptionRebookSource } from '../bookings/entities/interruption-rebo
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { Role, SupportCaseStatus } from '../../shared/enums';
 import type { SupportCase } from './entities/support-case.entity';
+import { buildInterruptionDraft } from '../bookings/interruption-draft';
 
 /** Who the case waits for, as its customer or technician may know it. An admin review is still FixHome. */
 export type CaseWaitingOn = 'fixhome' | 'customer' | 'none';
@@ -25,12 +26,15 @@ export function mineProgress(item: ProgressSource, role: string, awaitingRebook:
 
 /**
  * The customer's cases closed for a new booking that the customer has not booked yet: no rebook source row for
- * the closed booking nor for the case (the same links the interruption rebook writes). Reads only; a technician
- * never has this step.
+ * the closed booking nor for the case (the same links the interruption rebook writes), mapped to that closed booking.
+ * B02: with the customer's id, a case also needs the interruption draft the rebook screen opens to build now, so the
+ * step is never offered when that screen would refuse. Reads only; a technician never has this step.
  */
-export async function casesAwaitingRebook(manager: EntityManager, items: ProgressSource[], role: string): Promise<Set<string>> {
+export async function casesAwaitingRebook(
+  manager: EntityManager, items: ProgressSource[], role: string, customerId?: string,
+): Promise<Map<string, string>> {
   const candidates = role === Role.CUSTOMER ? items.filter(closedForRebook) : [];
-  if (!candidates.length) return new Set();
+  if (!candidates.length) return new Map();
   const orderIds = candidates.filter(item => !item.bookingId && item.serviceOrderId).map(item => item.serviceOrderId!);
   const orders = orderIds.length
     ? await manager.find(ServiceOrder, { where: { id: In(orderIds) }, select: ['id', 'bookingId'] }) : [];
@@ -47,7 +51,14 @@ export async function casesAwaitingRebook(manager: EntityManager, items: Progres
   const usedCases = new Set(links.map(link => link.sourceCaseId));
   const usedBookings = new Set(links.map(link => link.sourceBookingId));
   // Without a known closed booking the step cannot be offered truthfully.
-  return new Set(candidates
+  const awaiting = new Map(candidates
     .filter(item => sources.get(item.id) && !usedCases.has(item.id) && !usedBookings.has(sources.get(item.id)!))
-    .map(item => item.id));
+    .map(item => [item.id, sources.get(item.id)!] as const));
+  if (customerId) {
+    for (const [caseId, bookingId] of awaiting) {
+      const draft = await buildInterruptionDraft(manager, bookingId, { id: customerId, role }).catch(() => null);
+      if (!draft?.items.some(entry => entry.sourceCaseId === caseId)) awaiting.delete(caseId);
+    }
+  }
+  return awaiting;
 }

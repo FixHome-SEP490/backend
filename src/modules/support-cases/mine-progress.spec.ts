@@ -8,6 +8,10 @@ import { SupportCase } from './entities/support-case.entity';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { SupportCasesService } from './support-cases.service';
 
+// B02: the step needs the interruption draft to build; this file's cases have one unless a test says otherwise.
+const draft = vi.hoisted(() => ({ build: vi.fn(async (_m: unknown, bookingId: string) => ({ items: [{ sourceBookingId: bookingId, sourceCaseId: 'case-1' }] })) }));
+vi.mock('../bookings/interruption-draft', () => ({ buildInterruptionDraft: draft.build }));
+
 const closed = (overrides: Partial<SupportCase> = {}) => ({
   id: 'case-1', status: SupportCaseStatus.RESOLVED, resolutionCode: 'interrupted_for_rebook',
   interruptionCommandId: 'command-1', bookingId: 'booking-1', serviceOrderId: 'order-1', ...overrides,
@@ -45,7 +49,8 @@ describe('what a customer or technician is told the case waits for', () => {
       [{ id: 'order-2', bookingId: 'booking-2' }],
     );
     const awaiting = await casesAwaitingRebook(manager as any, [pending, booked, usedByCase], Role.CUSTOMER);
-    expect([...awaiting]).toEqual(['case-pending']);
+    // The case maps to the closed booking its rebook opens from.
+    expect([...awaiting]).toEqual([['case-pending', 'booking-2']]);
   });
 
   it('reads nothing for a technician or for cases that were not closed for a new booking', async () => {
@@ -73,8 +78,10 @@ describe('what a customer or technician is told the case waits for', () => {
     const repository = { createQueryBuilder: vi.fn(() => queryBuilder), findOneBy: vi.fn().mockResolvedValue(supportCase), manager: managerWith() };
     const service = new SupportCasesService(repository as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, { get: vi.fn() } as any);
     const customer = { id: 'customer-1', role: Role.CUSTOMER };
-    expect((await service.findMine(customer, new QueryMySupportCasesDto())).data[0]).toMatchObject({ waitingOn: 'customer', nextStep: 'CONFIRM_REBOOK' });
-    expect(await service.findMineById('case-1', customer)).toMatchObject({ waitingOn: 'customer', nextStep: 'CONFIRM_REBOOK' });
-    expect(await service.findMineById('case-1', { id: 'technician-1', role: Role.TECHNICIAN })).toMatchObject({ waitingOn: 'none', nextStep: 'VIEW_RESULT' });
+    expect((await service.findMine(customer, new QueryMySupportCasesDto())).data[0])
+      .toMatchObject({ waitingOn: 'customer', nextStep: 'CONFIRM_REBOOK', rebookBookingId: 'booking-1' });
+    expect(await service.findMineById('case-1', customer)).toMatchObject({ waitingOn: 'customer', nextStep: 'CONFIRM_REBOOK', rebookBookingId: 'booking-1' });
+    expect(await service.findMineById('case-1', { id: 'technician-1', role: Role.TECHNICIAN }))
+      .toMatchObject({ waitingOn: 'none', nextStep: 'VIEW_RESULT', rebookBookingId: null });
   });
 });
