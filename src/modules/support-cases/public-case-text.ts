@@ -11,6 +11,11 @@ export function isFinalCase(supportCase: Pick<SupportCase, 'status'>): boolean {
  * the same time, except escalate_admin, which keeps the case open and stores the manager's note for the admin there.
  * So while the case is open the field is never the outcome, and its parties do not see it.
  */
-export function publicResolutionReason(supportCase: Pick<SupportCase, 'status' | 'resolutionReason'>): string | null {
+export function publicResolutionReason(
+  supportCase: Pick<SupportCase, 'status' | 'resolutionReason'> & Partial<Pick<SupportCase, 'resolutionCode'>>,
+): string | null {
+  // Every closing path today rewrites code and reason together; a future one that only flips the status must still
+  // not publish the note written for the admin.
+  if (supportCase.resolutionCode === 'escalate_admin') return null;
   return isFinalCase(supportCase) ? supportCase.resolutionReason ?? null : null;
 }

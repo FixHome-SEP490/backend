@@ -38,6 +38,8 @@ describe('the manager note on an open case stays with staff', () => {
     expect(publicResolutionReason({ status: SupportCaseStatus.RESOLVED, resolutionReason: 'Đã đổi thợ' })).toBe('Đã đổi thợ');
     expect(publicResolutionReason({ status: SupportCaseStatus.REJECTED, resolutionReason: 'Không đủ căn cứ' })).toBe('Không đủ căn cứ');
     expect(publicResolutionReason({ status: SupportCaseStatus.RESOLVED, resolutionReason: null })).toBeNull();
+    // A case closed by a path that kept the escalation code still hides the note written for the admin.
+    expect(publicResolutionReason({ status: SupportCaseStatus.RESOLVED, resolutionCode: 'escalate_admin', resolutionReason: NOTE })).toBeNull();
   });
 
   it('never gives a customer or technician the note of a case handed to the admin, in the list or the detail', async () => {
