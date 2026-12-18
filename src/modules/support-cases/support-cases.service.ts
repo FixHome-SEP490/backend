@@ -1,6 +1,7 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
 import { publicResolutionReason } from './public-case-text';
+import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import {
@@ -438,7 +439,8 @@ export class SupportCasesService {
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    return { data: cases.map((c) => this.toMineDto(c, actor)), total };
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.has(c.id))), total };
   }
 
   async findMineById(
@@ -451,7 +453,8 @@ export class SupportCasesService {
     if (!supportCase || supportCase[ownerColumn] !== actor.id || supportCase.caseType === SupportCaseType.TECHNICIAN_DELAY) {
       throw new NotFoundException(`Support case ${id} not found`);
     }
-    return this.toMineDto(supportCase, actor);
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role);
+    return this.toMineDto(supportCase, actor, awaiting.has(supportCase.id));
   }
 
   private ownerColumnFor(actor: SupportCaseActor): 'customerId' | 'technicianId' {
@@ -463,7 +466,7 @@ export class SupportCasesService {
   }
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
-  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor): MySupportCaseDto {
+  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, awaitingRebook = false): MySupportCaseDto {
     const writtenByOther =
       !!supportCase.createdByUserId && supportCase.createdByUserId !== actor.id;
     return {
@@ -489,6 +492,7 @@ export class SupportCasesService {
       resolvedAt: supportCase.resolvedAt,
       createdAt: supportCase.createdAt,
       updatedAt: supportCase.updatedAt,
+      ...mineProgress(supportCase, actor.role, awaitingRebook),
     };
   }
 
