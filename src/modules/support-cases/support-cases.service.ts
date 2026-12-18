@@ -1,5 +1,8 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
+import { publicResolutionReason } from './public-case-text';
+import { casesAwaitingRebook, mineProgress } from './mine-progress';
+import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import {
@@ -34,6 +37,7 @@ import {
   CreateSupportCaseDto,
   MySupportCaseDto,
   QueryMySupportCasesDto,
+  OpenCaseFromOrderDto,
   SupportCaseBookingContextDto,
   SupportCaseCashSettlementContextDto,
   SupportCaseDetailDto,
@@ -437,7 +441,8 @@ export class SupportCasesService {
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    return { data: cases.map((c) => this.toMineDto(c, actor)), total };
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.has(c.id))), total };
   }
 
   async findMineById(
@@ -450,7 +455,8 @@ export class SupportCasesService {
     if (!supportCase || supportCase[ownerColumn] !== actor.id || supportCase.caseType === SupportCaseType.TECHNICIAN_DELAY) {
       throw new NotFoundException(`Support case ${id} not found`);
     }
-    return this.toMineDto(supportCase, actor);
+    const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role);
+    return this.toMineDto(supportCase, actor, awaiting.has(supportCase.id));
   }
 
   private ownerColumnFor(actor: SupportCaseActor): 'customerId' | 'technicianId' {
@@ -462,7 +468,7 @@ export class SupportCasesService {
   }
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
-  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor): MySupportCaseDto {
+  private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, awaitingRebook = false): MySupportCaseDto {
     const writtenByOther =
       !!supportCase.createdByUserId && supportCase.createdByUserId !== actor.id;
     return {
@@ -480,13 +486,15 @@ export class SupportCasesService {
         ? 'Nội dung chỉ hiển thị cho người gửi và quản lý dịch vụ.'
         : supportCase.reason,
       description: writtenByOther ? null : supportCase.description,
-      resolutionReason: supportCase.resolutionReason,
+      // An open case's resolutionReason is the manager's note to the admin, never the outcome.
+      resolutionReason: publicResolutionReason(supportCase),
       evidenceRefs: writtenByOther ? null : supportCase.evidenceRefs,
       isUrgent: supportCase.isUrgent,
       respondBy: supportCase.respondBy,
       resolvedAt: supportCase.resolvedAt,
       createdAt: supportCase.createdAt,
       updatedAt: supportCase.updatedAt,
+      ...mineProgress(supportCase, actor.role, awaitingRebook),
     };
   }
 
@@ -560,6 +568,15 @@ export class SupportCasesService {
       data: cases.map((supportCase) => ({ ...this.toSummaryDto(supportCase), groupIncident: correlations.get(supportCase.id) ?? null })),
       total,
     };
+  }
+
+  /** QD-01: a service manager opens a case from an order, or gets the one already open for it. */
+  async openCaseFromOrder(
+    dto: OpenCaseFromOrderDto,
+    actor: SupportCaseActor,
+  ): Promise<SupportCaseDetailDto & { reused: boolean; reusedReason: CaseIntakeReuse }> {
+    const result = await openCaseFromOrder(this.supportCaseRepository.manager, this.auditLogService, dto, actor);
+    return { ...await this.findById(result.caseId), reused: result.reusedReason !== null, reusedReason: result.reusedReason };
   }
 
   workbench(id: string, actor: SupportCaseActor) {
@@ -1140,6 +1157,7 @@ export class SupportCasesService {
       holdCompletion: supportCase.holdCompletion ?? false,
       requestIntent: supportCase.requestIntent ?? null,
       workflowVersion: supportCase.workflowVersion ?? 0,
+      contactSource: supportCase.contactSource ?? null,
       reasonClass: supportCase.reasonClass ?? null,
       reasonCode: supportCase.reasonCode ?? null,
       responsibility: supportCase.responsibility ?? null,

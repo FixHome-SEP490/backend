@@ -185,6 +185,9 @@ export class SupportCaseSummaryDto {
   @ApiProperty()
   workflowVersion: number;
 
+  @ApiPropertyOptional({ enum: ['customer_call', 'technician_call', 'manager_initiated', 'other'], nullable: true, description: 'Set only on cases a manager opened from an order' })
+  contactSource?: 'customer_call' | 'technician_call' | 'manager_initiated' | 'other' | null;
+
   @ApiPropertyOptional({ nullable: true })
   reasonClass: string | null;
 

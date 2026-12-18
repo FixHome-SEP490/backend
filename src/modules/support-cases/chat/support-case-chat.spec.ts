@@ -1,0 +1,233 @@
+import 'reflect-metadata';
+import { NotFoundException, ValidationPipe } from '@nestjs/common';
+import { describe, expect, it, vi } from 'vitest';
+import { ROLES_KEY } from '../../../common/decorators/roles.decorator';
+import { PERMISSION_KEY } from '../../../common/decorators/require-permission.decorator';
+import { Role, SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
+import { SendSupportChatMessageDto } from '../dto/support-case-chat.dto';
+import { SupportCase } from '../entities/support-case.entity';
+import { SupportCaseChatRead } from '../entities/support-case-chat-read.entity';
+import { SupportCaseMessage } from '../entities/support-case-message.entity';
+import { SupportCaseChatController } from './support-case-chat.controller';
+import { partyChannelFor, supportChatChannels, supportChatReadOnlyReason } from './support-case-chat.policy';
+import { SupportCaseChatService, supportChatNotice, toMessageView } from './support-case-chat.service';
+
+// NOT RUN in this change (static checks only); written to be run by CI.
+
+const CASE_ID = '33333333-3333-4333-8333-333333333333';
+const CUSTOMER = { id: 'customer-1', role: Role.CUSTOMER };
+const TECH_OLD = { id: 'tech-old', role: Role.TECHNICIAN };
+const TECH_NEW = { id: 'tech-new', role: Role.TECHNICIAN };
+const SM = { id: 'manager-1', role: Role.SERVICE_MANAGER };
+const OTHER_SM = { id: 'manager-2', role: Role.SERVICE_MANAGER };
+const ADMIN = { id: 'admin-1', role: Role.ADMIN };
+const STRANGER = { id: 'customer-9', role: Role.CUSTOMER };
+
+const openCase = (overrides: Partial<SupportCase> = {}): SupportCase => ({
+  id: CASE_ID,
+  status: SupportCaseStatus.IN_REVIEW,
+  caseType: SupportCaseType.QUALITY,
+  customerId: CUSTOMER.id,
+  technicianId: TECH_OLD.id,
+  assignedManagerId: SM.id,
+  ...overrides,
+}) as SupportCase;
+
+const staff = (a: { id: string; role: string }) => ({ ...a, staff: true });
+const party = (a: { id: string; role: string }) => ({ ...a, staff: false });
+
+describe('support case chat policy', () => {
+  it('keeps the two threads apart: each party reaches only its own', () => {
+    const c = openCase();
+    expect(supportChatChannels(c)).toEqual(['customer', 'technician']);
+    expect(partyChannelFor(c, party(CUSTOMER))).toBe('customer');
+    expect(partyChannelFor(c, party(TECH_OLD))).toBe('technician');
+    expect(partyChannelFor(c, party(STRANGER))).toBeNull();
+  });
+
+  it('gives a replacement technician nothing on the case of the technician they replaced', () => {
+    // technicianId is written once when the case is created; the new technician is never on the old case.
+    const c = openCase({ status: SupportCaseStatus.RESOLVED });
+    expect(partyChannelFor(c, party(TECH_NEW))).toBeNull();
+    expect(partyChannelFor(c, party(TECH_OLD))).toBe('technician');
+    expect(supportChatReadOnlyReason(c, party(TECH_OLD))).toBe('case_closed');
+  });
+
+  it('has no technician thread without a technician and no thread at all on a technician delay case', () => {
+    expect(supportChatChannels(openCase({ technicianId: null }))).toEqual(['customer']);
+    expect(supportChatChannels(openCase({ caseType: SupportCaseType.TECHNICIAN_DELAY }))).toEqual([]);
+  });
+
+  it('lets only the manager holding an open case write', () => {
+    expect(supportChatReadOnlyReason(openCase(), staff(SM))).toBeNull();
+    expect(supportChatReadOnlyReason(openCase(), staff(OTHER_SM))).toBe('not_your_case');
+    expect(supportChatReadOnlyReason(openCase(), staff(ADMIN))).toBe('admin_read_only');
+    expect(supportChatReadOnlyReason(openCase({ status: SupportCaseStatus.OPEN, assignedManagerId: null }), staff(SM))).toBe('unclaimed');
+    expect(supportChatReadOnlyReason(openCase({ status: SupportCaseStatus.OPEN, assignedManagerId: null }), party(CUSTOMER))).toBeNull();
+    expect(supportChatReadOnlyReason(openCase({ status: SupportCaseStatus.REJECTED }), staff(SM))).toBe('case_closed');
+  });
+});
+
+describe('support case chat message view', () => {
+  const message = {
+    id: 'm1', caseId: CASE_ID, channel: 'customer', senderId: SM.id, senderRole: 'manager',
+    content: 'Chào anh', clientMessageId: 'c1', createdAt: new Date('2026-12-18T03:00:00Z'),
+  } as SupportCaseMessage;
+  const names = new Map([[SM.id, 'Nguyễn Quản Lý']]);
+
+  it('hides the manager from the customer and technician', () => {
+    const view = toMessageView(message, { id: CUSTOMER.id, staff: false }, names);
+    expect(view).toMatchObject({ senderId: null, senderName: 'FixHome', mine: false, clientMessageId: null });
+  });
+
+  it('shows staff who wrote it', () => {
+    expect(toMessageView(message, { id: SM.id, staff: true }, names)).toMatchObject({
+      senderId: SM.id, senderName: 'Nguyễn Quản Lý', mine: true, clientMessageId: 'c1',
+    });
+  });
+
+  it('never puts the message text into the notification', () => {
+    const notice = supportChatNotice('manager', 'customer');
+    expect(`${notice.title} ${notice.message}`).not.toContain('Chào anh');
+  });
+});
+
+// --------------------------------------------------------------------- service
+
+function fakeDataSource(c: SupportCase | null, messages: SupportCaseMessage[] = []) {
+  const reads: SupportCaseChatRead[] = [];
+  const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
+    Object.entries(where).every(([k, v]) => row[k] === v);
+  const manager: any = {
+    findOne: vi.fn(async (entity: unknown, options: { where: Record<string, unknown> }) => {
+      if (entity === SupportCase) return c && c.id === options.where.id ? c : null;
+      if (entity === SupportCaseMessage) return messages.filter(m => matches(m as never, options.where)).at(-1) ?? null;
+      return null;
+    }),
+    findOneBy: vi.fn(async (entity: unknown, where: Record<string, unknown>) => {
+      if (entity === SupportCaseMessage) return messages.find(m => matches(m as never, where)) ?? null;
+      if (entity === SupportCaseChatRead) return reads.find(r => matches(r as never, where)) ?? null;
+      return null;
+    }),
+    find: vi.fn(async () => []),
+    create: vi.fn((_e: unknown, data: Record<string, unknown>) => ({ ...data })),
+    save: vi.fn(async (_e: unknown, data: Record<string, unknown>) => {
+      const saved = { ...data, id: `m${messages.length + 1}`, createdAt: new Date() } as SupportCaseMessage;
+      messages.push(saved);
+      return saved;
+    }),
+    query: vi.fn(async (_sql: string, params: unknown[]) => [{ last_read_at: params[3] }]),
+    createQueryBuilder: vi.fn(() => {
+      const qb: any = {
+        where: () => qb, andWhere: () => qb, orderBy: () => qb, addOrderBy: () => qb, take: () => qb,
+        getCount: async () => messages.length, getMany: async () => [...messages].reverse(),
+      };
+      return qb;
+    }),
+  };
+  const dataSource: any = { manager, transaction: vi.fn(async (work: (tx: unknown) => unknown) => work(manager)) };
+  return { dataSource, manager, messages };
+}
+
+const gateway = () => ({ emitToCase: vi.fn(), emitToUser: vi.fn() });
+const notifications = () => ({ createNotification: vi.fn(async () => undefined) });
+
+describe('SupportCaseChatService.send', () => {
+  it('stores a manager message on the customer thread, tells the customer once and hides the manager', async () => {
+    const { dataSource, messages } = fakeDataSource(openCase());
+    const gw = gateway();
+    const notes = notifications();
+    const service = new SupportCaseChatService(dataSource, notes as never, gw as never);
+    const result = await service.send(CASE_ID, 'customer', SM, { content: 'Chào chị', clientMessageId: 'c-1' });
+    expect(result.duplicate).toBe(false);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ channel: 'customer', senderRole: 'manager' });
+    expect(gw.emitToUser).toHaveBeenCalledWith(CUSTOMER.id, 'support-chat:message', expect.objectContaining({
+      message: expect.objectContaining({ senderId: null, senderName: 'FixHome' }),
+    }));
+    expect(gw.emitToUser).not.toHaveBeenCalledWith(TECH_OLD.id, expect.anything(), expect.anything());
+    expect(gw.emitToCase).toHaveBeenCalledWith(CASE_ID, 'support-chat:message', expect.objectContaining({
+      message: expect.objectContaining({ senderId: SM.id, mine: false, clientMessageId: 'c-1' }),
+    }));
+    expect(notes.createNotification).toHaveBeenCalledWith(expect.objectContaining({
+      userId: CUSTOMER.id, type: 'SUPPORT_CHAT_MESSAGE', referenceType: 'SUPPORT_CASE', referenceId: CASE_ID,
+    }));
+  });
+
+  it('returns the stored message for a retry and stores nothing new', async () => {
+    const prior = { id: 'm1', caseId: CASE_ID, channel: 'customer', senderId: CUSTOMER.id, senderRole: 'customer',
+      content: 'Máy vẫn hỏng', clientMessageId: 'c-1', createdAt: new Date() } as SupportCaseMessage;
+    const { dataSource, messages } = fakeDataSource(openCase(), [prior]);
+    const gw = gateway();
+    const service = new SupportCaseChatService(dataSource, notifications() as never, gw as never);
+    const result = await service.send(CASE_ID, 'customer', CUSTOMER, { content: 'Máy vẫn hỏng', clientMessageId: 'c-1' });
+    expect(result).toMatchObject({ duplicate: true, message: { id: 'm1', mine: true } });
+    expect(messages).toHaveLength(1);
+    expect(gw.emitToUser).not.toHaveBeenCalled();
+  });
+
+  it('refuses a reused clientMessageId with different text', async () => {
+    const prior = { id: 'm1', caseId: CASE_ID, channel: 'customer', senderId: CUSTOMER.id, senderRole: 'customer',
+      content: 'Một', clientMessageId: 'c-1', createdAt: new Date() } as SupportCaseMessage;
+    const { dataSource } = fakeDataSource(openCase(), [prior]);
+    const service = new SupportCaseChatService(dataSource);
+    await expect(service.send(CASE_ID, 'customer', CUSTOMER, { content: 'Hai', clientMessageId: 'c-1' }))
+      .rejects.toMatchObject({ status: 409, response: { code: 'SUPPORT_CHAT_CLIENT_ID_REUSED' } });
+  });
+
+  it('refuses to write on a closed case', async () => {
+    const { dataSource, messages } = fakeDataSource(openCase({ status: SupportCaseStatus.RESOLVED }));
+    const service = new SupportCaseChatService(dataSource);
+    await expect(service.send(CASE_ID, 'customer', CUSTOMER, { content: 'Còn đó không', clientMessageId: 'c-2' }))
+      .rejects.toMatchObject({ status: 403, response: { code: 'SUPPORT_CHAT_READ_ONLY', details: { reason: 'case_closed' } } });
+    expect(messages).toHaveLength(0);
+  });
+
+  it('refuses another manager and an admin', async () => {
+    for (const actor of [OTHER_SM, ADMIN]) {
+      const { dataSource } = fakeDataSource(openCase());
+      await expect(new SupportCaseChatService(dataSource).send(CASE_ID, 'customer', actor, { content: 'x', clientMessageId: 'c-3' }))
+        .rejects.toMatchObject({ status: 403 });
+    }
+  });
+
+  it('gives outsiders the same 404 as a missing case', async () => {
+    const { dataSource } = fakeDataSource(openCase());
+    const service = new SupportCaseChatService(dataSource);
+    await expect(service.send(CASE_ID, 'customer', STRANGER, { content: 'x', clientMessageId: 'c-4' })).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.listMessages(CASE_ID, 'technician', TECH_NEW, {})).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.listMessages(CASE_ID, 'customer', TECH_OLD, {})).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.listMessages(CASE_ID, 'nonsense', SM, {})).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('notifies nobody when a customer writes on a case no manager holds yet', async () => {
+    const { dataSource } = fakeDataSource(openCase({ status: SupportCaseStatus.OPEN, assignedManagerId: null }));
+    const notes = notifications();
+    await new SupportCaseChatService(dataSource, notes as never, gateway() as never)
+      .send(CASE_ID, 'customer', CUSTOMER, { content: 'Có ai không', clientMessageId: 'c-5' });
+    expect(notes.createNotification).not.toHaveBeenCalled();
+  });
+});
+
+describe('support case chat request contract', () => {
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+  const meta = { type: 'body' as const, metatype: SendSupportChatMessageDto };
+
+  it('trims text and requires a clientMessageId', async () => {
+    await expect(pipe.transform({ content: '  Chào  ', clientMessageId: 'abc_1-2' }, meta)).resolves.toMatchObject({ content: 'Chào' });
+    await expect(pipe.transform({ content: 'Chào' }, meta)).rejects.toBeTruthy();
+    await expect(pipe.transform({ content: '   ', clientMessageId: 'a' }, meta)).rejects.toBeTruthy();
+    await expect(pipe.transform({ content: 'x'.repeat(2001), clientMessageId: 'a' }, meta)).rejects.toBeTruthy();
+    await expect(pipe.transform({ content: 'x', clientMessageId: 'has space' }, meta)).rejects.toBeTruthy();
+  });
+
+  it('lets only managers send on staff routes and only the parties on mine routes', () => {
+    const proto = SupportCaseChatController.prototype;
+    expect(Reflect.getMetadata(ROLES_KEY, proto.send)).toEqual([Role.SERVICE_MANAGER]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, proto.send)).toEqual(['support:resolve']);
+    expect(Reflect.getMetadata(ROLES_KEY, proto.messages)).toEqual([Role.SERVICE_MANAGER, Role.ADMIN]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, proto.messages)).toEqual(['support:read_all']);
+    expect(Reflect.getMetadata(ROLES_KEY, proto.mineSend)).toEqual([Role.CUSTOMER, Role.TECHNICIAN]);
+    expect(Reflect.getMetadata(PERMISSION_KEY, proto.mineSend)).toEqual(['order:read_related']);
+  });
+});

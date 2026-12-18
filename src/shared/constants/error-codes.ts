@@ -64,6 +64,10 @@ export const ErrorCodes = {
   // Chat
   /** The order is completed and no warranty claim is open on it, so the chat is closed (PO 18/10/2026). */
   CONVERSATION_CLOSED: 'CONVERSATION_CLOSED',
+  /** B7: this support case thread is read-only for the caller (case closed, unclaimed, another manager's, admin). */
+  SUPPORT_CHAT_READ_ONLY: 'SUPPORT_CHAT_READ_ONLY',
+  /** B7: the clientMessageId was already used by this sender on this thread with different text. */
+  SUPPORT_CHAT_CLIENT_ID_REUSED: 'SUPPORT_CHAT_CLIENT_ID_REUSED',
 
   // Media
   /** A video of the problem is longer than a minute (PO 18/10/2026). */
@@ -103,6 +107,8 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.EVIDENCE_REQUIRED_BEFORE]: 409,
   [ErrorCodes.EVIDENCE_REQUIRED_AFTER]: 409,
   [ErrorCodes.PART_RECORD_INCOMPLETE]: 409,
+  [ErrorCodes.SUPPORT_CHAT_READ_ONLY]: 403,
+  [ErrorCodes.SUPPORT_CHAT_CLIENT_ID_REUSED]: 409,
   [ErrorCodes.PART_DECLARATION_LOCKED]: 409,
   [ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM]: 422,
   [ErrorCodes.CHECKIN_OUT_OF_GEOFENCE]: 422,

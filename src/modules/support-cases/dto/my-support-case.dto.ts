@@ -2,6 +2,7 @@ import { IsEnum, IsOptional, IsUUID } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import { SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
+import { CASE_NEXT_STEPS, CASE_WAITING_ON, type CaseNextStep, type CaseWaitingOn } from '../mine-progress';
 
 export class QueryMySupportCasesDto extends PaginationDto {
   @ApiPropertyOptional({ enum: SupportCaseStatus })
@@ -70,4 +71,10 @@ export class MySupportCaseDto {
 
   @ApiProperty({ format: 'date-time' })
   updatedAt: Date;
+
+  @ApiProperty({ enum: CASE_WAITING_ON, description: 'fixhome while open (an admin review included), customer only when the customer still has to book again, none once closed' })
+  waitingOn: CaseWaitingOn;
+
+  @ApiProperty({ enum: CASE_NEXT_STEPS, description: 'CONFIRM_REBOOK opens GET /bookings/:id/interruption-draft for the closed booking' })
+  nextStep: CaseNextStep;
 }
