@@ -102,6 +102,10 @@ export interface OpenSupportCaseInput {
   respondBy?: Date | null;
 }
 
+/** Queue lookup by code: a full case id, or its first 8 hex characters as shown on screen (#ABCD1234). */
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CASE_CODE = /^[0-9a-f]{8}$/i;
+
 @Injectable()
 export class SupportCasesService {
   private readonly logger = new Logger(SupportCasesService.name);
@@ -543,6 +547,18 @@ export class SupportCasesService {
         assignedManagerId: query.assignedManagerId,
       });
     }
+    if (query?.code) {
+      const code = query.code.replace(/^#/, '').trim();
+      const byCase = UUID_TEXT.test(code)
+        ? '(supportCase.id = :caseCodeId OR supportCase.serviceOrderId = :caseCodeId)'
+        : CASE_CODE.test(code) ? 'CAST(supportCase.id AS text) LIKE :caseCodePrefix' : null;
+      // Exact order code through a subquery, so pagination still counts cases only.
+      const byOrder = 'EXISTS (SELECT 1 FROM service_orders code_order WHERE code_order.id = supportCase.serviceOrderId'
+        + ' AND UPPER(code_order.code) = UPPER(:orderCode))';
+      qb.andWhere(byCase ? `(${byCase} OR ${byOrder})` : byOrder, {
+        caseCodeId: code.toLowerCase(), caseCodePrefix: `${code.toLowerCase()}%`, orderCode: code,
+      });
+    }
     if (query?.search) {
       const search = `%${query.search}%`;
       qb.andWhere(
@@ -564,8 +580,16 @@ export class SupportCasesService {
 
     const [cases, total] = await qb.getManyAndCount();
     const correlations = await groupStopCorrelations(this.supportCaseRepository.manager, cases);
+    const orderIds = [...new Set(cases.map(item => item.serviceOrderId).filter((id): id is string => !!id))];
+    // One query for the whole page, not one per row.
+    const orders = orderIds.length
+      ? await this.serviceOrderRepository.find({ where: { id: In(orderIds) }, select: { id: true, code: true } }) : [];
+    const codes = new Map(orders.map(order => [order.id, order.code]));
     return {
-      data: cases.map((supportCase) => ({ ...this.toSummaryDto(supportCase), groupIncident: correlations.get(supportCase.id) ?? null })),
+      data: cases.map((supportCase) => ({
+        ...this.toSummaryDto(supportCase, supportCase.serviceOrderId ? codes.get(supportCase.serviceOrderId) ?? null : null),
+        groupIncident: correlations.get(supportCase.id) ?? null,
+      })),
       total,
     };
   }
@@ -1107,7 +1131,7 @@ export class SupportCasesService {
     ]);
 
     const detail: SupportCaseDetailDto = {
-      ...this.toSummaryDto(supportCase),
+      ...this.toSummaryDto(supportCase, serviceOrder?.code ?? null),
       booking: booking ? this.toBookingContext(booking) : null,
       serviceOrder: serviceOrder
         ? this.toServiceOrderContext(serviceOrder)
@@ -1139,10 +1163,11 @@ export class SupportCasesService {
     return detail;
   }
 
-  private toSummaryDto(supportCase: SupportCase): SupportCaseSummaryDto {
+  private toSummaryDto(supportCase: SupportCase, serviceOrderCode: string | null = null): SupportCaseSummaryDto {
     return {
       ...this.resolutionPresentation(supportCase),
       id: supportCase.id,
+      serviceOrderCode,
       caseType: supportCase.caseType,
       status: supportCase.status,
       bookingId: supportCase.bookingId ?? null,

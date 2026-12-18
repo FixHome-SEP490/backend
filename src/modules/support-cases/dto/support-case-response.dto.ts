@@ -131,6 +131,9 @@ export class SupportCaseSummaryDto {
   @ApiProperty({ enum: SupportCaseType })
   caseType: SupportCaseType;
 
+  @ApiPropertyOptional({ nullable: true, description: 'Code of the linked service order as staff and parties read it (not its id); null without an order' })
+  serviceOrderCode?: string | null;
+
   @ApiProperty({ enum: SupportCaseStatus })
   status: SupportCaseStatus;
 

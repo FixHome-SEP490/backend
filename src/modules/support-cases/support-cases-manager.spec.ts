@@ -76,6 +76,7 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
       status: ServiceOrderStatus.UNDER_REPAIR,
       completedAt: null,
     }),
+    find: vi.fn().mockResolvedValue([{ id: 'order-1', code: 'SO-0001' }]),
   };
   const assignmentRepository = { findOne: vi.fn().mockResolvedValue({ technicianId: 'tech-1' }) };
   const auditLogService = { log: vi.fn().mockResolvedValue(undefined), logWithManagerStrict: vi.fn().mockResolvedValue(undefined) };
@@ -91,7 +92,7 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
     { get: vi.fn() } as any,
     (withNotifications ? notifications : undefined) as any,
   );
-  return { service, supportRepository, txRepo, queryBuilder, auditLogService, notifications };
+  return { service, supportRepository, txRepo, queryBuilder, auditLogService, notifications, orderRepository };
 };
 
 describe('manager takes and holds a case', () => {
@@ -271,6 +272,35 @@ describe('stop or replace queue', () => {
     expect(off.queryBuilder.andWhere).not.toHaveBeenCalled();
     await expect(parse({ unassigned: 'yes' })).rejects.toBeInstanceOf(BadRequestException);
     await expect(parse({ overdue: 'no' })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('A03: looks a case up by its full id, its 8-character code or the exact order code, before pagination', async () => {
+    const byOrder = 'EXISTS (SELECT 1 FROM service_orders code_order WHERE code_order.id = supportCase.serviceOrderId'
+      + ' AND UPPER(code_order.code) = UPPER(:orderCode))';
+    const cases: Array<[string, string | null, Record<string, string>]> = [
+      ['#ABCD1234', 'CAST(supportCase.id AS text) LIKE :caseCodePrefix', { caseCodePrefix: 'abcd1234%', orderCode: 'ABCD1234' }],
+      ['  abcd1234 ', 'CAST(supportCase.id AS text) LIKE :caseCodePrefix', { caseCodePrefix: 'abcd1234%' }],
+      ['ABCD1234-0000-4000-8000-000000000001', '(supportCase.id = :caseCodeId OR supportCase.serviceOrderId = :caseCodeId)',
+        { caseCodeId: 'abcd1234-0000-4000-8000-000000000001' }],
+      ['SO-0001', null, { orderCode: 'SO-0001' }],
+    ];
+    for (const [code, byCase, params] of cases) {
+      const { service, queryBuilder } = makeService();
+      const filters = await parse({ code, status: SupportCaseStatus.OPEN });
+      await service.findAll(filters);
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith(byCase ? `(${byCase} OR ${byOrder})` : byOrder, expect.objectContaining(params));
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.status = :status', { status: SupportCaseStatus.OPEN });
+      expect(queryBuilder.andWhere.mock.invocationCallOrder.at(-1)).toBeLessThan(queryBuilder.skip.mock.invocationCallOrder[0]);
+    }
+    await expect(parse({ code: 'x'.repeat(65) })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('A03: every queue row carries its order code, read in one query for the page', async () => {
+    const { service, orderRepository } = makeService();
+    const result = await service.findAll(await parse({}));
+    expect(result.data[0]).toMatchObject({ serviceOrderId: 'order-1', serviceOrderCode: 'SO-0001' });
+    expect(orderRepository.find).toHaveBeenCalledTimes(1);
+    expect(orderRepository.find).toHaveBeenCalledWith(expect.objectContaining({ select: { id: true, code: true } }));
   });
 
   it('intersects stop sources with case type across two pages without double counting', async () => {
