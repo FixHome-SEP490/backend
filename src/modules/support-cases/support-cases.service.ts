@@ -575,6 +575,13 @@ export class SupportCasesService {
     dto: OpenCaseFromOrderDto,
     actor: SupportCaseActor,
   ): Promise<SupportCaseDetailDto & { reused: boolean; reusedReason: CaseIntakeReuse }> {
+    // A02: the receipt carries the Console detail, so the caller must hold both the write and the read permission,
+    // checked here rather than inferred from the route decorators.
+    const rbac = this.moduleRef.get(RbacService, { strict: false });
+    const [canWrite, canRead] = await Promise.all([
+      rbac.hasPermission(actor.role, 'support:resolve', actor.id), rbac.hasPermission(actor.role, 'support:read_all', actor.id),
+    ]);
+    if (!canWrite || !canRead) throw new ForbiddenException('Service manager case read and write required');
     const result = await openCaseFromOrder(this.supportCaseRepository.manager, this.auditLogService, dto, actor);
     return { ...await this.findById(result.caseId), reused: result.reusedReason !== null, reusedReason: result.reusedReason };
   }

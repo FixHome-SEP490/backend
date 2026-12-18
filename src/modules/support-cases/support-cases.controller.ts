@@ -81,8 +81,8 @@ export class SupportCasesController {
     summary: 'Customer/Technician: open a support escalation case',
   })
   @ApiCreatedResponse({
-    description: 'Support case opened with OPEN status and current context',
-    type: SupportCaseDetailDto,
+    description: 'A02: the receipt is the caller\'s own public case (same shape as GET /support/cases/mine/:id), never the Console object',
+    type: MySupportCaseDto,
   })
   @ApiBadRequestResponse({
     description: 'Invalid escalation body or mismatched booking/order context',
@@ -95,9 +95,9 @@ export class SupportCasesController {
   async create(
     @Body() dto: CreateSupportCaseDto,
     @CurrentUser() actor: SupportCaseActor,
-  ): Promise<SupportCaseDetailDto> {
+  ): Promise<MySupportCaseDto> {
     const created = await this.supportCasesService.openCaseForActor(dto, actor);
-    return this.supportCasesService.findById(created.id);
+    return this.supportCasesService.findMineById(created.id, actor);
   }
 
   @Post('from-order')
