@@ -4,6 +4,9 @@ import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
 import { ContactAttemptsService } from './contact-attempts.service';
+import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-up';
+import { BusinessException } from '../../common/exceptions/business.exception';
+import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
@@ -40,6 +43,7 @@ import { Notification } from '../notifications/entities/notification.entity';
 import { User } from '../users/entities/user.entity';
 import {
   CreateSupportCaseDto,
+  FollowUpSupportCaseDto,
   MySupportCaseDto,
   QueryMySupportCasesDto,
   OpenCaseFromOrderDto,
@@ -454,7 +458,8 @@ export class SupportCasesService {
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
       cases.filter((c) => c.status === SupportCaseStatus.IN_REVIEW));
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null)), total };
+    const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id))), total };
   }
 
   async findMineById(
@@ -470,7 +475,86 @@ export class SupportCasesService {
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
       supportCase.status === SupportCaseStatus.IN_REVIEW ? [supportCase] : []);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id, consent);
-    return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null);
+    const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
+    return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
+      followUp.has(supportCase.id));
+  }
+
+  /**
+   * C06 (contract §5): a customer or technician of a closed case opens a follow-up case on it. At most one open
+   * follow-up per author and parent: asking again returns that one with `reused: true`. The parent case, the order,
+   * the booking and any hold stay as they are; nothing (chat, photos, notes) is copied.
+   */
+  async openFollowUp(parentId: string, dto: FollowUpSupportCaseDto, actor: SupportCaseActor):
+    Promise<{ case: MySupportCaseDto & { reused: boolean }; replayed: boolean }> {
+    if (actor.role !== Role.CUSTOMER && actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Customer or technician role required');
+    const reason = this.requireBoundedText(dto.reason, 'reason', 10, SUPPORT_CASE_MAX_REASON_LENGTH);
+    const description = this.optionalBoundedText(dto.description ?? null, 'description', SUPPORT_CASE_MAX_DESCRIPTION_LENGTH);
+    const notFound = () => new NotFoundException(`Support case ${parentId} not found`);
+    // The command id is the case's request id: the same request returns its case; another request with it is refused.
+    const replay = async (manager: EntityManager) => {
+      const prior = await manager.findOneBy(SupportCase, { requestId: dto.commandId });
+      if (!prior) return null;
+      if (prior.createdByUserId !== actor.id || prior.parentCaseId !== parentId || prior.caseType !== dto.caseType
+        || prior.reason !== reason || (prior.description ?? null) !== description) {
+        throw new BusinessException(ErrorCodes.SUPPORT_COMMAND_REUSED, 'Mã lệnh đã được dùng cho một thao tác khác.');
+      }
+      return prior;
+    };
+    const first = await replay(this.supportCaseRepository.manager);
+    if (first) return { case: { ...await this.findMineById(first.id, actor), reused: false }, replayed: true };
+    let outcome: { item: SupportCase; reused: boolean; created?: boolean };
+    try {
+      outcome = await this.supportCaseRepository.manager.transaction(async (manager: EntityManager) => {
+        // The parent row serializes concurrent follow-ups of the same author; the partial unique index backs it up.
+        const parent = await manager.findOne(SupportCase, { where: { id: parentId }, lock: { mode: 'pessimistic_write' } });
+        if (!parent || parent[this.ownerColumnFor(actor)] !== actor.id || parent.caseType === SupportCaseType.TECHNICIAN_DELAY) throw notFound();
+        const again = await replay(manager);
+        if (again) return { item: again, reused: false };
+        const open = await manager.findOne(SupportCase, { where: { parentCaseId: parentId, createdByUserId: actor.id,
+          status: In(OPEN_CASE_STATUSES) } });
+        if (open) return { item: open, reused: true };
+        const order = parent.serviceOrderId ? await manager.findOneBy(ServiceOrder, { id: parent.serviceOrderId }) : null;
+        const types = followUpCaseTypes(parent, actor, parent.serviceOrderId ? order : null);
+        if (!types.length) {
+          throw new BusinessException(ErrorCodes.SUPPORT_ACTION_UNAVAILABLE, 'Hồ sơ này chưa mở được yêu cầu tiếp nối. Vui lòng tải lại.');
+        }
+        if (!types.includes(dto.caseType)) throw new BadRequestException('Loại khiếu nại này không áp dụng ở trạng thái hiện tại của đơn.');
+        // Same rule as opening any case: "Cần thay đổi thợ" only after this technician checked in on site.
+        if (dto.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT && order) {
+          const checkedIn = await manager.query(
+            `SELECT 1 FROM "arrival_check_ins" WHERE "service_order_id" = $1 AND "technician_id" = $2 AND "result" = 'valid' LIMIT 1`,
+            [order.id, actor.id],
+          );
+          if (!checkedIn.length) throw new BadRequestException('Chỉ báo cần thay đổi thợ sau khi đã check-in tại nhà khách.');
+        }
+        const bookingId = parent.bookingId ?? order?.bookingId ?? null;
+        const booking = bookingId ? await manager.findOneBy(Booking, { id: bookingId }) : null;
+        const item = await manager.save(SupportCase, manager.create(SupportCase, {
+          caseType: dto.caseType, status: SupportCaseStatus.OPEN, reason, description,
+          bookingId: parent.bookingId ?? null, serviceOrderId: parent.serviceOrderId ?? null,
+          customerId: booking?.customerId ?? parent.customerId ?? null,
+          technicianId: actor.role === Role.TECHNICIAN ? actor.id : parent.technicianId ?? null,
+          createdByUserId: actor.id, assignedManagerId: null, parentCaseId: parentId, requestId: dto.commandId,
+          resolutionCode: null, resolutionReason: null, evidenceRefs: null, resolvedAt: null,
+          isUrgent: false, respondBy: respondByFor(order?.status ?? null, false),
+        }));
+        return { item, reused: false, created: true };
+      });
+    } catch (error) {
+      // A concurrent identical request or a concurrent follow-up won the race: answer with what it stored.
+      if ((error as { driverError?: { code?: string } })?.driverError?.code !== '23505') throw error;
+      const stored = await replay(this.supportCaseRepository.manager)
+        ?? await this.supportCaseRepository.manager.findOne(SupportCase, { where: { parentCaseId: parentId, createdByUserId: actor.id,
+          status: In(OPEN_CASE_STATUSES) } });
+      if (!stored) throw error;
+      outcome = { item: stored, reused: stored.requestId !== dto.commandId };
+    }
+    if (outcome.created) {
+      await this.notifyManagers('Có yêu cầu tiếp nối', 'Có yêu cầu hỗ trợ tiếp nối một hồ sơ đã đóng, đang chờ tiếp nhận.',
+        'SUPPORT_CASE_OPENED', outcome.item.id);
+    }
+    return { case: { ...await this.findMineById(outcome.item.id, actor), reused: outcome.reused }, replayed: false };
   }
 
   private ownerColumnFor(actor: SupportCaseActor): 'customerId' | 'technicianId' {
@@ -483,7 +567,7 @@ export class SupportCasesService {
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
-    consent: RebookConsentState | null = null): MySupportCaseDto {
+    consent: RebookConsentState | null = null, canFollowUp = false): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -522,6 +606,8 @@ export class SupportCasesService {
         canAccept: open && consent.status === 'PENDING', canDecline: open && consent.status === 'PENDING',
       } : null,
       rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
+      parentCaseId: supportCase.parentCaseId ?? null,
+      canFollowUp,
     };
   }
 
@@ -661,7 +747,11 @@ export class SupportCasesService {
 
     const detail = await this.toDetailDto(supportCase);
     const correlations = await groupStopCorrelations(this.supportCaseRepository.manager, [supportCase]);
-    return { ...detail, groupIncident: correlations.get(supportCase.id) ?? null };
+    // C06: follow-ups exist only on a closed case; the Console links them from its detail.
+    const followUps = [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(supportCase.status)
+      ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
+        order: { createdAt: 'ASC' } }) : [];
+    return { ...detail, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(
@@ -1206,6 +1296,7 @@ export class SupportCasesService {
     return {
       ...this.resolutionPresentation(supportCase),
       id: supportCase.id,
+      parentCaseId: supportCase.parentCaseId ?? null,
       serviceOrderCode,
       caseType: supportCase.caseType,
       status: supportCase.status,

@@ -38,6 +38,7 @@ import {
   SetSupportCaseHoldDto,
   SupportCaseDetailDto,
   SupportCaseSummaryDto,
+  FollowUpSupportCaseDto,
 } from './dto';
 import { SupportCasesService, SupportCaseActor } from './support-cases.service';
 import { TechnicianReportService } from './technician-report.service';
@@ -162,6 +163,21 @@ export class SupportCasesController {
     @CurrentUser() actor: SupportCaseActor,
   ): Promise<MySupportCaseDto> {
     return this.supportCasesService.findMineById(id, actor);
+  }
+
+  @Post('mine/:id/follow-up')
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN)
+  @RequirePermission('order:read_related')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'C06 Customer/Technician: open a follow-up of my closed case (at most one open per case; asking again returns it with reused: true)' })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'The closed parent case' })
+  async followUp(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: FollowUpSupportCaseDto,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    const { case: data, replayed } = await this.supportCasesService.openFollowUp(id, body, actor);
+    return { data, meta: { replayed } };
   }
 
   @Get()

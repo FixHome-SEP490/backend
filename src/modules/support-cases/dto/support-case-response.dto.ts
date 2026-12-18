@@ -113,6 +113,9 @@ export class SupportCaseCashSettlementContextDto {
 }
 
 export class SupportCaseSummaryDto {
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'C06: the closed case this follow-up continues; null otherwise.' })
+  parentCaseId?: string | null;
+
   @ApiPropertyOptional({ nullable: true, description: 'Shared logical visit incident; group queue rows by commandId' })
   groupIncident?: { groupId: string; commandId: string; incidentPath: string; childCaseIds: string[]; financialFollowupRequired: true } | null;
   @ApiProperty({ enum: ['NOT_RECORDED', 'DECISION_RECORDED', 'DOMAIN_ACTION_EXECUTED', 'EXECUTION_NOT_VERIFIED', 'ESCALATED_ADMIN'],
@@ -259,6 +262,9 @@ export class SupportCaseDetailDto extends SupportCaseSummaryDto {
     nullable: true,
   })
   cashSettlement: SupportCaseCashSettlementContextDto | null;
+
+  @ApiPropertyOptional({ type: [String], description: 'C06: follow-up cases opened on this case, oldest first.' })
+  followUpCaseIds?: string[];
 }
 
 export { SupportCaseDetailDto as SupportCaseResponseDto };

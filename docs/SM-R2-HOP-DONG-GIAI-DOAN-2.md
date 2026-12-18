@@ -337,7 +337,11 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 - KTV đã bị thay vẫn mở được (vẫn là bên của ca gốc), nhưng chỉ với loại ca hợp lệ cho vai KTV theo trạng thái đơn hiện tại (`allowedCaseTypes`). Không giới hạn thời gian sau khi ca gốc đóng ở lát này.
 - **Ca gốc không đổi:** không mở lại; không chép chat, ảnh, ghi chú; không sửa đơn, booking, hold.
 - **Chat:** chỉ mở trên ca mới.
-- **Receipt:** `MySupportCaseDto` của ca mới, có `parentCaseId` và `reused`.
+- **Receipt:** 201, `data` = `MySupportCaseDto` của ca mới (hoặc ca tiếp nối đang mở), có `parentCaseId` và `reused`; `meta.replayed`.
+  - Gửi lại cùng `commandId` cùng nội dung (`caseType`, `reason`, `description`, ca gốc): trả ca đã tạo, `meta.replayed: true`. Khác nội dung: 409 `SUPPORT_COMMAND_REUSED`.
+  - `commandId` khác khi đã có ca tiếp nối đang mở: trả ca đó, `reused: true`, không tạo thêm (chỉ mục duy nhất một phần `uq_support_cases_open_follow_up` chặn cả khi gửi đồng thời).
+- **Lỗi:** ca gốc không thấy được (không phải bên của ca, `technician_delay`): 404. Ca gốc chưa đóng hoặc vai không còn loại ca nào: 409 `SUPPORT_ACTION_UNAVAILABLE`. `caseType` không thuộc loại hợp lệ: 400. `technician_replacement` vẫn cần KTV đã check-in hợp lệ như khi mở ca thường.
+- Ca mới là ca thường: báo quản lý như ca mới, `respondBy` theo trạng thái đơn, không tính vào giới hạn 3 ca mở mỗi đơn của lệnh mở ca thường.
 - **Capability `canFollowUp`** (boolean, luôn có) trên `MySupportCaseDto`. Tính bằng đúng hàm điều kiện server dùng khi nhận lệnh, cho người đang đọc:
   - ca gốc đã đóng (`resolved`/`rejected`);
   - không phải `technician_delay`;
@@ -347,7 +351,7 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
   - Web/Mobile: không có cờ hoặc cờ false thì không hiện nút. Khi đã có ca tiếp nối đang mở, cờ false; client mở ca đó qua danh sách `mine` (ca mới có `parentCaseId`).
 - **Đọc:**
   - `MySupportCaseDto` và DTO SM thêm `parentCaseId`.
-  - Detail SM thêm `followUpCaseIds`.
+  - Detail SM (`GET /support/cases/:id`) thêm `followUpCaseIds` (cũ trước, chỉ ca gốc đã đóng mới có; phản hồi của các lệnh ghi không mang trường này).
   - Hàng đợi hiện ca mới như ca thường.
 - **Migration** `1798300000000-SupportCaseParent`: cột `support_cases.parent_case_id` uuid NULL REFERENCES support_cases(id), kèm chỉ mục.
 
