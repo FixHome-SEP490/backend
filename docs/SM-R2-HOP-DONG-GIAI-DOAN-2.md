@@ -237,9 +237,9 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 - KTV nhận: đúng một id.
 - Contract DTO → UI với ca do KTV mở (không có `resolutionCode`).
 
-**PostgreSQL cô lập:**
-- hai thứ tự đồng ý và gửi tin chat;
-- đồng ý và SM rút phương án cùng lúc.
+**PostgreSQL cô lập** (đã có: `test/sm-r2.e2e-spec.ts`, bước CI `Isolated SM R2 PostgreSQL gate`):
+- hai thứ tự đồng ý và gửi tin chat: tin gửi trước được giữ và có thời điểm trước lúc khách đồng ý; sau khi đồng ý, tin KTV bị từ chối với lý do `technician_replaced`;
+- đồng ý và SM rút phương án cùng lúc: đồng ý xếp hàng trước thì thắng, lệnh rút nhận 409 `SUPPORT_CASE_VERSION_CHANGED`; rút xếp hàng trước thì thắng, lệnh đồng ý nhận 409 `SUPPORT_ACTION_UNAVAILABLE` và đơn, thợ giữ nguyên.
 
 ## 2. D02 · Admin trả kết quả về cùng ca, SM chốt
 
@@ -300,6 +300,7 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
   - Không đổi trạng thái thanh toán, không giữ tiền, không phạt.
   - Không tự tiếp tục khi hết giờ.
 - **Các cổng hoàn tất đã gắn `isSafetyPaused` (đã code):** `finalizeIfSatisfied`, `complete`, `retryCompletion` và sweep đơn đã trả tiền (cả câu SQL lẫn kiểm lại dưới khóa) trong `service-orders.service.ts`; ba đường của `finance.service.ts`: online (`markInvoicePaidOnline`), tiền mặt (`applyConfirmedCash`), 0đ (`confirmNoChargeInvoice`). Ở ba đường finance, tiền vẫn được ghi nhận như bình thường, chỉ bước chuyển `completed` bị giữ (giống `isCompletionHeld`); sau khi release, sweep hoặc lệnh retry của SM hoàn tất đơn.
+- **PostgreSQL cô lập** (`test/sm-r2.e2e-spec.ts`): pause và hoàn tất theo cả hai thứ tự ở ba đường online, tiền mặt, 0đ; replay pause đồng thời; đơn đã kết thúc trả UNAVAILABLE.
 - **Gỡ pause không tự hoàn tất đơn.**
 - **Đóng ca không tự gỡ pause.** Đóng ca khi còn pause trả `SUPPORT_ACTION_UNAVAILABLE`; SM phải release trước. Áp dụng ở `resolve` (trừ `escalate_admin`, vì ca vẫn mở), `resolve-interruption` và `close-rebook`.
 - **Lưu thêm** `pause_fingerprint`, `release_fingerprint` để phát hiện `commandId` dùng lại (409 `SUPPORT_COMMAND_REUSED`).

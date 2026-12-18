@@ -62,6 +62,16 @@ jobs:
         run: npx vitest run src/database/sm-proactive-invitation.postgres.spec.ts
         env:
           SM_PROACTIVE_INVITATION_ISOLATED_PG: '1'
+      - name: Isolated SM R2 PostgreSQL gate
+        # Fresh database with every migration; real services on two pools: intake, consent, chat, safety pause, follow-up races.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/sm-r2.e2e-spec.ts
+        env:
+          SM_R2_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Integration tests
         run: npm run test:e2e
         env:
