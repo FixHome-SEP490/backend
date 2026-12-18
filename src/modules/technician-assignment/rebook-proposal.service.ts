@@ -16,6 +16,7 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
+import { assertNoSafetyPauseOnCase } from '../support-cases/safety-pause';
 import { closeOrderForRebook, SUPPORT_REBOOK_CONSENT_REASON } from './close-for-rebook';
 import { TechnicianAssignmentService } from './technician-assignment.service';
 
@@ -342,6 +343,7 @@ export class RebookProposalService {
       }
       this.assertOwner(supportCase, actor, dto.expectedVersion);
       if (supportCase.status !== SupportCaseStatus.IN_REVIEW) unavailable();
+      await assertNoSafetyPauseOnCase(manager, caseId);
       const proposals = await manager.find(SupportCaseRebookProposal, { where: { caseId }, lock: { mode: 'pessimistic_write' } });
       const live = proposals.filter(item => item.status !== 'INVALIDATED');
       // NOT_REBOOKED closes an accepted proposal the customer did not follow up, or a declined one; REBOOKED needs the

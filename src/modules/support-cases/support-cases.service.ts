@@ -4,6 +4,8 @@ import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
 import { ContactAttemptsService } from './contact-attempts.service';
+import { SafetyPauseService } from './safety-pause.service';
+import { assertNoSafetyPauseOnCase } from './safety-pause';
 import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-up';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -732,11 +734,13 @@ export class SupportCasesService {
     const item = await manager.findOneBy(SupportCase, { id });
     if (!item) throw new NotFoundException('Support case not found');
     // SM R2 B01/B03: proposal, capabilities and, for its owner, the consent step (contract §1.2, §1.5).
-    const rebook = await this.moduleRef.get(RebookProposalService, { strict: false })
-      .workbenchView(manager, item, actor, await rbac.hasPermission(actor.role, 'support:resolve', actor.id));
+    const canResolve = await rbac.hasPermission(actor.role, 'support:resolve', actor.id);
+    const rebook = await this.moduleRef.get(RebookProposalService, { strict: false }).workbenchView(manager, item, actor, canResolve);
     // C05: the owner's calls and the callback reminder (contract §4).
     const contact = await this.moduleRef.get(ContactAttemptsService, { strict: false }).workbenchView(manager, item);
-    return { ...base, ...rebook, ...contact };
+    // D01: the safety pause in force and its two capabilities (contract §3).
+    const safety = await this.moduleRef.get(SafetyPauseService, { strict: false }).workbenchView(manager, item, actor, canResolve);
+    return { ...base, ...rebook, ...contact, ...safety };
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {
@@ -812,6 +816,8 @@ export class SupportCasesService {
         if (dto.expectedVersion !== undefined && supportCase.workflowVersion !== dto.expectedVersion) {
           throw new ConflictException('Hồ sơ đã thay đổi. Vui lòng tải lại trước khi kết luận.');
         }
+        // D01: closing never releases a safety pause; escalating keeps the case open, so it may.
+        if (resolutionCode !== 'escalate_admin') await assertNoSafetyPauseOnCase(manager, id);
         if ((supportCase.requestIntent === 'stop_or_replace' || supportCase.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT)
           && ['worker_reassigned', 'order_cancelled_no_fee'].includes(resolutionCode)) {
           throw new ConflictException('Dùng lệnh resolve-interruption để cập nhật đơn và hồ sơ hỗ trợ cùng lúc.');

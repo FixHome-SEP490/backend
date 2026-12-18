@@ -98,6 +98,7 @@ import { repairFailureIncident, repairFailureRequest, REPAIR_FAILURE_ACTION } fr
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { isCompletionHeld } from '../support-cases/completion-hold';
+import { isSafetyPaused, SAFETY_PAUSE_SQL } from '../support-cases/safety-pause';
 import { VouchersService } from '../vouchers/vouchers.service';
 import { historicalOrderSummary, type HistoricalOrderSummary } from './historical-order-summary';
 import { repairHistoryStatuses } from './repair-history-filter';
@@ -363,6 +364,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
                 SELECT 1 FROM support_cases sc
                  WHERE sc.service_order_id = o.id AND sc.hold_completion = true
                    AND sc.status::text IN ('open', 'in_review'))
+          AND ${SAFETY_PAUSE_SQL}
         ORDER BY o.completion_requested_at ASC
         LIMIT $3`,
       [PaymentStatus.PAID, ServiceOrderStatus.UNDER_REPAIR, limit * 5],
@@ -371,7 +373,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       try {
         const done = await this.dataSource.transaction(async manager => {
           const order = await manager.findOne(ServiceOrder, { where: { id }, lock: { mode: 'pessimistic_write' } });
-          if (!order || await isCompletionHeld(manager, id)) return false;
+          if (!order || await isCompletionHeld(manager, id) || await isSafetyPaused(manager, id)) return false;
           return this.finalizeIfSatisfied(manager, order, { id: null, role: 'system' });
         });
         if (done) {
@@ -1250,6 +1252,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       if (order.status === ServiceOrderStatus.COMPLETED) return order;
       if (await isCompletionHeld(manager, order.id)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đang được quản lý dịch vụ xem xét khiếu nại nên chưa thể hoàn tất.');
+      if (await isSafetyPaused(manager, order.id)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đang được quản lý dịch vụ tạm dừng an toàn nên chưa thể hoàn tất.');
       if (!await this.finalizeIfSatisfied(manager, order, actor)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Verified payment is required');
       return manager.findOneByOrFail(ServiceOrder, { id: orderId });
     });
@@ -1261,6 +1264,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const order = await authorizeOrder(manager, orderId, actor, 'read', true);
       if (order.status === ServiceOrderStatus.COMPLETED) return { completed: true, order };
       if (await isCompletionHeld(manager, order.id)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn vẫn đang bị giữ hoàn tất bởi một khiếu nại chưa xử lý.');
+      if (await isSafetyPaused(manager, order.id)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đang được quản lý dịch vụ tạm dừng an toàn nên chưa thể hoàn tất.');
       const completed = await this.finalizeIfSatisfied(manager, order, actor);
       return { completed, order: await manager.findOneByOrFail(ServiceOrder, { id: orderId }) };
     });
@@ -2434,7 +2438,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
   private async finalizeIfSatisfied(manager: EntityManager, order: ServiceOrder, actor: { id: string | null; role: string }): Promise<boolean> {
     if (order.status !== ServiceOrderStatus.UNDER_REPAIR || !order.completionRequestedAt) return false;
-    if (await isCompletionHeld(manager, order.id)) return false;
+    // D01: a safety pause holds completion like a case hold, read under the caller's order lock.
+    if (await isCompletionHeld(manager, order.id) || await isSafetyPaused(manager, order.id)) return false;
     await this.assertCompletionReady(manager, order);
     // No customer acceptance step (PO 09/10/2026): the technician's completion with the after photo is the
     // acceptance; what is left is the payment.

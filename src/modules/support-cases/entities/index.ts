@@ -7,3 +7,4 @@ export { SupportCaseRebookProposal } from './support-case-rebook-proposal.entity
 export type { RebookProposalStatus, RebookProposalInvalidation } from './support-case-rebook-proposal.entity';
 export { SupportCaseContactAttempt, CONTACT_OUTCOMES, CONTACT_PARTIES } from './support-case-contact-attempt.entity';
 export type { ContactOutcome, ContactParty } from './support-case-contact-attempt.entity';
+export { SupportCaseSafetyPause } from './support-case-safety-pause.entity';

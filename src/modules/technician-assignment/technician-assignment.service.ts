@@ -35,6 +35,7 @@ import { Notification } from '../notifications/entities/notification.entity';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { closeOrderForRebook } from './close-for-rebook';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
+import { assertNoSafetyPauseOnCase } from '../support-cases/safety-pause';
 import { InterruptionAction, ResolveInterruptionDto } from './resolve-interruption.dto';
 import { EntityManager } from 'typeorm';
 import { assertNoOnsiteInterruption, hasOnsiteInterruption } from '../service-orders/onsite-interruption';
@@ -177,6 +178,8 @@ export class TechnicianAssignmentService {
       if (supportCase.assignedManagerId && supportCase.assignedManagerId !== actor.id) throw new ConflictException('Hồ sơ đang do quản lý khác phụ trách.');
       if (supportCase.resolutionCode === 'escalate_admin') throw new ConflictException('Hồ sơ đã chuyển quản trị viên xem xét.');
       if (supportCase.workflowVersion !== dto.expectedCaseVersion) throw new ConflictException('Support case version changed');
+      // D01: every decision here closes the case, and a case is never closed over its safety pause.
+      await assertNoSafetyPauseOnCase(manager, supportCase.id);
       const options = await this.interruptionOptions(manager, supportCase, booking, order);
       const decision = options.actions[dto.action];
       if (!decision.allowed) {

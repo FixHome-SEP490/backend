@@ -264,7 +264,7 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 - **SM chốt:**
   - Đóng ca bằng lệnh đóng đúng loại ca, theo đúng luật hiện hành. `admin-response` không tự đóng.
   - SM có thể chuyển Admin lần nữa: lượt mới, phản hồi mới.
-- **Migration** `1798000000000-SupportCaseAdminResponses`: bảng mới và cấp quyền `support:admin_respond` cho vai `ADMIN` trong bảng RBAC.
+- **Migration** `1798500000000-SupportCaseAdminResponses`: bảng mới và cấp quyền `support:admin_respond` cho vai `ADMIN` trong bảng RBAC.
 
 > **CHƯA CHỐT:** cấp quyền mới cho Admin. Lát D02 BLOCKED, không code, không hiện nút cho tới khi người dùng chốt.
 
@@ -292,10 +292,13 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
   - Không hủy đơn, không đổi thợ, không đặt lại.
   - Không đổi trạng thái thanh toán, không giữ tiền, không phạt.
   - Không tự tiếp tục khi hết giờ.
-- **Đóng ca không tự gỡ pause.** Đóng ca khi còn pause trả `SUPPORT_ACTION_UNAVAILABLE`; SM phải release trước.
+- **Các cổng hoàn tất đã gắn `isSafetyPaused` (đã code):** `finalizeIfSatisfied`, `complete`, `retryCompletion` và sweep đơn đã trả tiền (cả câu SQL lẫn kiểm lại dưới khóa) trong `service-orders.service.ts`; ba đường của `finance.service.ts`: online (`markInvoicePaidOnline`), tiền mặt (`applyConfirmedCash`), 0đ (`confirmNoChargeInvoice`). Ở ba đường finance, tiền vẫn được ghi nhận như bình thường, chỉ bước chuyển `completed` bị giữ (giống `isCompletionHeld`); sau khi release, sweep hoặc lệnh retry của SM hoàn tất đơn.
+- **Gỡ pause không tự hoàn tất đơn.**
+- **Đóng ca không tự gỡ pause.** Đóng ca khi còn pause trả `SUPPORT_ACTION_UNAVAILABLE`; SM phải release trước. Áp dụng ở `resolve` (trừ `escalate_admin`, vì ca vẫn mở), `resolve-interruption` và `close-rebook`.
+- **Lưu thêm** `pause_fingerprint`, `release_fingerprint` để phát hiện `commandId` dùng lại (409 `SUPPORT_COMMAND_REUSED`).
 - **Receipt:** `kind = SAFETY_PAUSED | SAFETY_RELEASED`, `pauseId`. Khác hẳn receipt báo cáo của KTV và receipt dừng việc thật.
 - **Đọc:** workbench `safetyPause: { id, pausedAt, reason, pausedByName } | null`, `canSafetyPause`, `canReleaseSafetyPause`. Khách/KTV không thấy trường này.
-- **Migration:** `1798100000000-SupportCaseSafetyPauses`.
+- **Migration:** `1798400000000-SupportCaseSafetyPauses`.
 - **Test PG cô lập:** cả hai thứ tự pause và hoàn tất; replay; đơn đã kết thúc; hồi quy hoàn tất 0đ, tiền mặt, online.
 
 ## 4. C05 · Ghi kết quả liên hệ và hẹn gọi lại

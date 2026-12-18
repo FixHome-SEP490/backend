@@ -37,6 +37,8 @@ function fixture(caseType = SupportCaseType.QUALITY) {
     update: async (_where: any, updates: any) => { Object.assign(row, updates); return { affected: 1 }; },
   };
   const manager: any = {
+    // D01: closing reads the case's safety pause (none here).
+    count: async () => 0,
     getRepository: (entity: any) => entity === SupportCase ? repo : { findOne: async () => null },
     find: async (entity: any, options: any) => entity === AuditLog
       ? audits.filter(a => a.action === options.where.action && a.resourceId === options.where.resourceId)
