@@ -142,6 +142,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_PROACTIVE_INVITATION_DEV_RELEASE=1 backend node dist/database/sm-proactive-invitation-dev-release.js --preflight-only
             # Assignment-scoped decisions: three additive nullable columns the new code reads; applied here because the KYC preflight below refuses any other pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSIGNMENT_SCOPED_DECISIONS_DEV_RELEASE=1 backend node dist/database/assignment-scoped-decisions-dev-release.js
+            # QD-01 manager intake: two additive nullable support_cases columns the new code reads; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_MANAGER_INTAKE_DEV_RELEASE=1 backend node dist/database/support-case-manager-intake-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js
