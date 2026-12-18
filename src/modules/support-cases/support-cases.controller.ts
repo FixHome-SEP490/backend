@@ -30,6 +30,7 @@ import { Role } from '../../shared/enums';
 import {
   CreateSupportCaseDto,
   MySupportCaseDto,
+  OpenCaseFromOrderDto,
   QueryMySupportCasesDto,
   QuerySupportCasesDto,
   ResolveSupportCaseDto,
@@ -97,6 +98,22 @@ export class SupportCasesController {
   ): Promise<SupportCaseDetailDto> {
     const created = await this.supportCasesService.openCaseForActor(dto, actor);
     return this.supportCasesService.findById(created.id);
+  }
+
+  @Post('from-order')
+  @HttpCode(HttpStatus.OK)
+  @Roles(Role.SERVICE_MANAGER)
+  @RequirePermission('support:resolve')
+  @ApiOperation({ summary: 'Service manager: open a support case from an order, or reuse the one already open for the same order and type' })
+  @ApiOkResponse({ description: 'The case, with reused and reusedReason (request_replay | open_case | null). The order is never changed.', type: SupportCaseDetailDto })
+  @ApiBadRequestResponse({ description: 'Invalid body or a case type with its own workflow' })
+  @ApiNotFoundResponse({ description: 'Service order not found' })
+  @ApiConflictResponse({ description: 'requestId already used for another case' })
+  async openFromOrder(
+    @Body() dto: OpenCaseFromOrderDto,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    return { data: await this.supportCasesService.openCaseFromOrder(dto, actor) };
   }
 
   @Get('mine')

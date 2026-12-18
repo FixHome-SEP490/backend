@@ -2,6 +2,7 @@ import { CustomerWalletService } from '../customer-wallet/customer-wallet.servic
 import { groupStopCorrelations } from './group-stop-read';
 import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
+import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import {
@@ -36,6 +37,7 @@ import {
   CreateSupportCaseDto,
   MySupportCaseDto,
   QueryMySupportCasesDto,
+  OpenCaseFromOrderDto,
   SupportCaseBookingContextDto,
   SupportCaseCashSettlementContextDto,
   SupportCaseDetailDto,
@@ -566,6 +568,15 @@ export class SupportCasesService {
       data: cases.map((supportCase) => ({ ...this.toSummaryDto(supportCase), groupIncident: correlations.get(supportCase.id) ?? null })),
       total,
     };
+  }
+
+  /** QD-01: a service manager opens a case from an order, or gets the one already open for it. */
+  async openCaseFromOrder(
+    dto: OpenCaseFromOrderDto,
+    actor: SupportCaseActor,
+  ): Promise<SupportCaseDetailDto & { reused: boolean; reusedReason: CaseIntakeReuse }> {
+    const result = await openCaseFromOrder(this.supportCaseRepository.manager, this.auditLogService, dto, actor);
+    return { ...await this.findById(result.caseId), reused: result.reusedReason !== null, reusedReason: result.reusedReason };
   }
 
   workbench(id: string, actor: SupportCaseActor) {
@@ -1146,6 +1157,7 @@ export class SupportCasesService {
       holdCompletion: supportCase.holdCompletion ?? false,
       requestIntent: supportCase.requestIntent ?? null,
       workflowVersion: supportCase.workflowVersion ?? 0,
+      contactSource: supportCase.contactSource ?? null,
       reasonClass: supportCase.reasonClass ?? null,
       reasonCode: supportCase.reasonCode ?? null,
       responsibility: supportCase.responsibility ?? null,
