@@ -64,6 +64,15 @@ export class QuerySupportCasesDto extends PaginationDto {
   @IsIn(['newest', 'priority'])
   sort?: 'newest' | 'priority';
 
+  @ApiPropertyOptional({
+    maxLength: 64,
+    description: 'Exact lookup across all pages: the full case id (or full service order id), the 8-character case code (#ABCD1234, the "#" is optional) or the exact service order code (case-insensitive). Combines with the other filters.',
+  })
+  @IsOptional()
+  @Transform(trimString)
+  @MaxLength(64)
+  code?: string;
+
   @ApiPropertyOptional({ maxLength: SUPPORT_CASE_MAX_SEARCH_LENGTH })
   @IsOptional()
   @Transform(trimString)

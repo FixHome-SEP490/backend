@@ -100,6 +100,11 @@ describe('#28 violations come from reputation points, not a manual confirmation'
     expect(s.saved).toHaveLength(0);
   });
 
+  it('never offers the Boost for a customer consent to a support rebook proposal (SM R2)', () => {
+    expect(isPriorityBoostEligible({ actor: CancelActor.CUSTOMER, stateAtCancel: 'under_repair' })).toBe(true);
+    expect(isPriorityBoostEligible({ actor: CancelActor.CUSTOMER, stateAtCancel: 'under_repair', reason: 'SUPPORT_REBOOK_CONSENT' })).toBe(false);
+  });
+
   it('grants the Boost for a manager cancellation made at the customer request after check-in (PO 09/12/2026)', async () => {
     expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.ELIGIBLE })).toBe(true);
     expect(isPriorityBoostEligible({ actor: CancelActor.SERVICE_MANAGER, stateAtCancel: 'en_route', compensationStatus: CompensationStatus.NOT_ELIGIBLE })).toBe(false);

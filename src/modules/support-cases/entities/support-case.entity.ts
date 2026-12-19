@@ -14,6 +14,7 @@ import {
 @Index('idx_support_cases_service_order_id', ['serviceOrderId'])
 @Index('idx_support_cases_booking_id', ['bookingId'])
 @Index('idx_support_cases_assigned_manager_id', ['assignedManagerId'])
+@Index('uq_support_cases_request_id', ['requestId'], { unique: true, where: 'request_id IS NOT NULL' })
 export class SupportCase extends BaseEntity {
   @Column({
     name: 'case_type',
@@ -98,6 +99,22 @@ export class SupportCase extends BaseEntity {
 
   @Column({ name: 'workflow_version', type: 'integer', default: 0 })
   workflowVersion: number;
+
+  /** How a manager-opened case came in; NULL for cases opened by customers, technicians or the system. */
+  @Column({ name: 'contact_source', type: 'varchar', length: 32, nullable: true })
+  contactSource: 'customer_call' | 'technician_call' | 'manager_initiated' | 'other' | null;
+
+  /** The manager's command id; a retry with the same id returns this case. */
+  @Column({ name: 'request_id', type: 'uuid', nullable: true })
+  requestId: string | null;
+
+  /** B03: the one new order of a consented rebook, linked when the new technician accepts; the original serviceOrderId stays. */
+  /** C06 (SM R2): the closed case this follow-up continues; null for every other case. */
+  @Column({ name: 'parent_case_id', type: 'uuid', nullable: true })
+  parentCaseId?: string | null;
+
+  @Column({ name: 'rebook_service_order_id', type: 'uuid', nullable: true })
+  rebookServiceOrderId?: string | null;
 
   @Column({ name: 'interruption_command_id', type: 'uuid', nullable: true })
   interruptionCommandId: string | null;

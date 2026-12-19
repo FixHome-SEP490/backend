@@ -9,6 +9,7 @@ import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { SupportCaseSafetyPause } from '../support-cases/entities/support-case-safety-pause.entity';
 import { Payment } from './entities/payment.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { CostItemType, PaymentMode, Role } from '../../shared/enums';
@@ -28,6 +29,7 @@ function setup(amount = 0) {
   const payments: any[] = [];
   const cash: any[] = [];
   let held = false;
+  let paused = false;
   const repository = (entity: any) => ({
     findOne: async () => entity === Invoice ? invoice : entity === ServiceOrder ? order : null,
     save: async (value: any) => { writes.push({ entity, value: structuredClone(value) }); return value; },
@@ -47,7 +49,8 @@ function setup(amount = 0) {
     findOneBy: async (entity: any) => entity === TechnicianAssignment ? { technicianId: 'tech' } : entity === Booking ? booking : null,
     findOneOrFail: async (entity: any, options: any) => manager.findOne(entity, options),
     find: async (entity: any) => entity === InvoiceItem ? [{ type: 'labor', quantity: 1, unitPrice: amount, lineTotal: amount, warrantyDaysSnapshot: 0 }] : [],
-    count: vi.fn(async entity => entity === RepairEvidence ? 1 : entity === SupportCase && held ? 1 : 0),
+    count: vi.fn(async entity => entity === RepairEvidence ? 1 : entity === SupportCase && held ? 1
+      : entity === SupportCaseSafetyPause && paused ? 1 : 0),
     query: async () => [{ held }],
     getRepository: (entity: any) => entity === Payment ? {
       create: (value: any) => value, findOne: async () => null,
@@ -71,7 +74,7 @@ function setup(amount = 0) {
     paymentVerificationPort: { verify: vi.fn() },
     settlementService: { trySettleOrder: vi.fn() },
   });
-  return { service, invoice, order, booking, quote, audits, writes, payments, cash, manager, hold: () => { held = true; } };
+  return { service, invoice, order, booking, quote, audits, writes, payments, cash, manager, hold: () => { held = true; }, pause: () => { paused = true; } };
 }
 
 describe('P013 genuine free invoice confirmation', () => {
@@ -91,6 +94,13 @@ describe('P013 genuine free invoice confirmation', () => {
     expect(s.service.paymentVerificationPort.verify).not.toHaveBeenCalled();
     expect(s.service.settlementService.trySettleOrder).not.toHaveBeenCalled();
     expect(s.manager.findOne).toHaveBeenCalledWith(ServiceOrder, expect.objectContaining({ lock: { mode: 'pessimistic_write' } }));
+  });
+
+  it('D01 keeps the free confirmation but withholds the completion while a safety pause is in force', async () => {
+    const s = setup(); s.pause();
+    await s.service.confirmNoChargeInvoice('invoice', customer);
+    expect(s.invoice.paymentStatus).toBe('paid');
+    expect(s.order.status).toBe('under_repair');
   });
 
   it('B06 preserves a completion hold after free confirmation', async () => {

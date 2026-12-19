@@ -62,6 +62,16 @@ jobs:
         run: npx vitest run src/database/sm-proactive-invitation.postgres.spec.ts
         env:
           SM_PROACTIVE_INVITATION_ISOLATED_PG: '1'
+      - name: Isolated SM R2 PostgreSQL gate
+        # Fresh database with every migration; real services on two pools: intake, consent, chat, safety pause, follow-up races.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/sm-r2.e2e-spec.ts
+        env:
+          SM_R2_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Integration tests
         run: npm run test:e2e
         env:
@@ -142,6 +152,22 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_PROACTIVE_INVITATION_DEV_RELEASE=1 backend node dist/database/sm-proactive-invitation-dev-release.js --preflight-only
             # Assignment-scoped decisions: three additive nullable columns the new code reads; applied here because the KYC preflight below refuses any other pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSIGNMENT_SCOPED_DECISIONS_DEV_RELEASE=1 backend node dist/database/assignment-scoped-decisions-dev-release.js
+            # QD-01 manager intake: two additive nullable support_cases columns the new code reads; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_MANAGER_INTAKE_DEV_RELEASE=1 backend node dist/database/support-case-manager-intake-dev-release.js
+            # B7 support case chat: two new tables (RLS on, Data API roles revoked); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CHAT_DEV_RELEASE=1 backend node dist/database/support-case-chat-dev-release.js
+            # A01 intake receipts: one new table (RLS on, Data API roles revoked); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_INTAKE_RECEIPTS_DEV_RELEASE=1 backend node dist/database/support-case-intake-receipts-dev-release.js
+            # B01 rebook proposals: one new table (RLS on, Data API roles revoked) and one nullable support_cases column; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_REBOOK_PROPOSALS_DEV_RELEASE=1 backend node dist/database/support-case-rebook-proposals-dev-release.js
+            # C05 contact attempts: one new append-only table (RLS on, Data API roles revoked); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CONTACT_ATTEMPTS_DEV_RELEASE=1 backend node dist/database/support-case-contact-attempts-dev-release.js
+            # C06 follow-up cases: one nullable support_cases column and two indexes (no new table); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_PARENT_DEV_RELEASE=1 backend node dist/database/support-case-parent-dev-release.js
+            # D01 safety pauses: one new table (RLS on, Data API roles revoked); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SAFETY_PAUSES_DEV_RELEASE=1 backend node dist/database/support-case-safety-pauses-dev-release.js
+            # D02 admin responses: one new table (RLS on, Data API roles revoked) and the support:admin_respond grant to admin.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_ADMIN_RESPONSES_DEV_RELEASE=1 backend node dist/database/support-case-admin-responses-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js

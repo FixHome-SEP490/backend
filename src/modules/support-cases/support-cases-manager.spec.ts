@@ -1,12 +1,13 @@
 import 'reflect-metadata';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ValidationPipe } from '@nestjs/common';
+import { Equal, IsNull, Or } from 'typeorm';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { isCompletionHeld } from './completion-hold';
-import { QuerySupportCasesDto, ResolveSupportCaseDto } from './dto';
+import { QuerySupportCasesDto, ResolveSupportCaseDto, SetSupportCaseHoldDto } from './dto';
 import { SupportCase } from './entities/support-case.entity';
 import { SupportCasesController } from './support-cases.controller';
 import { SupportCasesService } from './support-cases.service';
@@ -35,6 +36,7 @@ const makeCase = (overrides: Partial<SupportCase> = {}): SupportCase =>
     isUrgent: false,
     respondBy: null,
     holdCompletion: false,
+    workflowVersion: 0,
     liableParty: null,
     amount: null,
     ...overrides,
@@ -63,7 +65,8 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
     createQueryBuilder: vi.fn(() => queryBuilder),
     manager: {
       find: vi.fn().mockResolvedValue([{ id: 'sm-1' }, { id: 'sm-2' }]),
-      transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo })),
+      // D01: closing reads the case's safety pause (none here).
+      transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo, count: async () => 0 })),
     },
   };
   const bookingRepository = { findOne: vi.fn().mockResolvedValue({ id: 'booking-1', customerId: 'customer-1' }) };
@@ -74,6 +77,7 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
       status: ServiceOrderStatus.UNDER_REPAIR,
       completedAt: null,
     }),
+    find: vi.fn().mockResolvedValue([{ id: 'order-1', code: 'SO-0001' }]),
   };
   const assignmentRepository = { findOne: vi.fn().mockResolvedValue({ technicianId: 'tech-1' }) };
   const auditLogService = { log: vi.fn().mockResolvedValue(undefined), logWithManagerStrict: vi.fn().mockResolvedValue(undefined) };
@@ -89,7 +93,7 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
     { get: vi.fn() } as any,
     (withNotifications ? notifications : undefined) as any,
   );
-  return { service, supportRepository, txRepo, queryBuilder, auditLogService, notifications };
+  return { service, supportRepository, txRepo, queryBuilder, auditLogService, notifications, orderRepository };
 };
 
 describe('manager takes and holds a case', () => {
@@ -99,7 +103,7 @@ describe('manager takes and holds a case', () => {
     await service.startReview('case-1', SM);
 
     expect(supportRepository.update).toHaveBeenCalledWith(
-      { id: 'case-1', status: SupportCaseStatus.OPEN },
+      { id: 'case-1', status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(SM.id)) },
       expect.objectContaining({ status: SupportCaseStatus.IN_REVIEW, assignedManagerId: 'sm-1', workflowVersion: expect.any(Function) }),
     );
     expect(auditLogService.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_REVIEW_STARTED' }));
@@ -118,23 +122,49 @@ describe('manager takes and holds a case', () => {
     await expect(makeService().service.startReview('case-1', { id: 'a', role: Role.ADMIN })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  it('rejects a stale hold version before any write or audit', async () => {
+    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 1 }));
+    await expect(f.service.setHold('case-1', false, SM, 0)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.supportRepository.update).not.toHaveBeenCalled();
+    expect(f.auditLogService.log).not.toHaveBeenCalled();
+  });
+
+  it('requires an integer hold version at the API boundary and accepts zero', async () => {
+    for (const version of [undefined, null, -1, 0.5]) {
+      const dto = Object.assign(new SetSupportCaseHoldDto(), { hold: true, expectedVersion: version });
+      expect(await validate(dto)).toEqual(expect.arrayContaining([expect.objectContaining({ property: 'expectedVersion' })]));
+    }
+    expect(await validate(Object.assign(new SetSupportCaseHoldDto(), { hold: true, expectedVersion: 0 }))).toEqual([]);
+  });
+
+  it('updates a hold against the version read and never audits a lost update', async () => {
+    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW }));
+    f.supportRepository.update.mockResolvedValueOnce({ affected: 0 });
+    await expect(f.service.setHold('case-1', true, SM, 4)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.supportRepository.update).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'case-1', assignedManagerId: SM.id, workflowVersion: 4 }),
+      expect.objectContaining({ holdCompletion: true }),
+    );
+    expect(f.auditLogService.log).not.toHaveBeenCalled();
+  });
+
   it('holds and releases completion only for an unresolved case linked to an order', async () => {
     const ok = makeService();
-    await ok.service.setHold('case-1', true, SM);
+    await ok.service.setHold('case-1', true, SM, 0);
     expect(ok.supportRepository.update).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'case-1' }),
+      expect.objectContaining({ id: 'case-1', workflowVersion: 0 }),
       expect.objectContaining({ holdCompletion: true, workflowVersion: expect.any(Function) }),
     );
     expect(ok.auditLogService.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_HOLD_COMPLETION' }));
 
-    await ok.service.setHold('case-1', false, SM);
+    await ok.service.setHold('case-1', false, SM, 0);
     expect(ok.auditLogService.log).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_RELEASE_COMPLETION' }));
 
     const noOrder = makeService(makeCase({ serviceOrderId: null }));
-    await expect(noOrder.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(noOrder.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(BadRequestException);
 
     const closed = makeService(makeCase({ status: SupportCaseStatus.RESOLVED }));
-    await expect(closed.service.setHold('case-1', true, SM)).rejects.toBeInstanceOf(ConflictException);
+    await expect(closed.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(ConflictException);
   });
 });
 
@@ -243,6 +273,35 @@ describe('stop or replace queue', () => {
     expect(off.queryBuilder.andWhere).not.toHaveBeenCalled();
     await expect(parse({ unassigned: 'yes' })).rejects.toBeInstanceOf(BadRequestException);
     await expect(parse({ overdue: 'no' })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('A03: looks a case up by its full id, its 8-character code or the exact order code, before pagination', async () => {
+    const byOrder = 'EXISTS (SELECT 1 FROM service_orders code_order WHERE code_order.id = supportCase.serviceOrderId'
+      + ' AND UPPER(code_order.code) = UPPER(:orderCode))';
+    const cases: Array<[string, string | null, Record<string, string>]> = [
+      ['#ABCD1234', 'CAST(supportCase.id AS text) LIKE :caseCodePrefix', { caseCodePrefix: 'abcd1234%', orderCode: 'ABCD1234' }],
+      ['  abcd1234 ', 'CAST(supportCase.id AS text) LIKE :caseCodePrefix', { caseCodePrefix: 'abcd1234%' }],
+      ['ABCD1234-0000-4000-8000-000000000001', '(supportCase.id = :caseCodeId OR supportCase.serviceOrderId = :caseCodeId)',
+        { caseCodeId: 'abcd1234-0000-4000-8000-000000000001' }],
+      ['SO-0001', null, { orderCode: 'SO-0001' }],
+    ];
+    for (const [code, byCase, params] of cases) {
+      const { service, queryBuilder } = makeService();
+      const filters = await parse({ code, status: SupportCaseStatus.OPEN });
+      await service.findAll(filters);
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith(byCase ? `(${byCase} OR ${byOrder})` : byOrder, expect.objectContaining(params));
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.status = :status', { status: SupportCaseStatus.OPEN });
+      expect(queryBuilder.andWhere.mock.invocationCallOrder.at(-1)).toBeLessThan(queryBuilder.skip.mock.invocationCallOrder[0]);
+    }
+    await expect(parse({ code: 'x'.repeat(65) })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('A03: every queue row carries its order code, read in one query for the page', async () => {
+    const { service, orderRepository } = makeService();
+    const result = await service.findAll(await parse({}));
+    expect(result.data[0]).toMatchObject({ serviceOrderId: 'order-1', serviceOrderCode: 'SO-0001' });
+    expect(orderRepository.find).toHaveBeenCalledTimes(1);
+    expect(orderRepository.find).toHaveBeenCalledWith(expect.objectContaining({ select: { id: true, code: true } }));
   });
 
   it('intersects stop sources with case type across two pages without double counting', async () => {

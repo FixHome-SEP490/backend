@@ -7,7 +7,7 @@ import type { CloudinaryInstance, UploadApiResponse } from '../../shared/cloudin
 export type EvidenceFile = { buffer: Buffer; mimetype: string; size: number };
 
 const CLOUDINARY_EVIDENCE_PREFIX = 'cloudinary://evidence/';
-const STAFF_PHOTO_TTL_SECONDS = 300;
+export const STAFF_PHOTO_TTL_SECONDS = 300;
 const IMAGE_DOWNLOAD_FORMATS = new Map([
   ['image/jpeg', 'jpg'],
   ['image/png', 'png'],

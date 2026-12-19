@@ -5,8 +5,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * and the old record is kept, marked replaced and linked both ways (agreed 20/12/2026).
  * The record is still evidence only: no part warranty, `covered_part` stays off. Forward-only.
  */
-export class WarrantyPartReplacement1797600000000 implements MigrationInterface {
-  name = 'WarrantyPartReplacement1797600000000';
+export class WarrantyPartReplacement1798600000000 implements MigrationInterface {
+  name = 'WarrantyPartReplacement1798600000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TYPE "part_declaration_status_enum" ADD VALUE IF NOT EXISTS 'replaced'`);

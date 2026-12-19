@@ -5,7 +5,7 @@ import { DECORATORS } from '@nestjs/swagger/dist/constants';
 import { of } from 'rxjs';
 import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
 import { SupportCasesController } from './support-cases.controller';
-import { SupportCaseDetailDto } from './dto';
+import { MySupportCaseDto, SupportCaseDetailDto } from './dto';
 
 const detail = {
   id: '33333333-3333-4333-8333-333333333333',
@@ -31,10 +31,14 @@ const detail = {
   cashSettlement: null,
 } as unknown as SupportCaseDetailDto;
 
+// A02: the customer/technician create receipt is the public case of the caller.
+const mine = { id: detail.id, caseType: detail.caseType, status: detail.status } as unknown as MySupportCaseDto;
+
 const makeController = () => {
   const supportCasesService = {
     openCaseForActor: vi.fn().mockResolvedValue({ id: detail.id }),
     findById: vi.fn().mockResolvedValue(detail),
+    findMineById: vi.fn().mockResolvedValue(mine),
     resolveCase: vi.fn().mockResolvedValue(detail),
     findAll: vi.fn().mockResolvedValue({
       data: [
@@ -53,15 +57,15 @@ const makeController = () => {
 };
 
 describe('Support case single-resource envelope', () => {
-  it('returns the inner detail DTO directly for create/detail/resolve', async () => {
-    const { controller } = makeController();
+  it('returns the inner DTO directly for create/detail/resolve, the public one for create (A02)', async () => {
+    const { controller, supportCasesService } = makeController();
 
-    const created = await controller.create({} as any, {
-      id: 'customer-1',
-      role: 'customer',
-    });
-    expect(created).toBe(detail);
+    const actor = { id: 'customer-1', role: 'customer' };
+    const created = await controller.create({} as any, actor);
+    expect(created).toBe(mine);
     expect(created).not.toHaveProperty('data');
+    expect(supportCasesService.findMineById).toHaveBeenCalledWith(detail.id, actor);
+    expect(supportCasesService.findById).not.toHaveBeenCalled();
 
     const found = await controller.findOne(detail.id);
     expect(found).toBe(detail);
@@ -117,7 +121,7 @@ describe('Support case single-resource envelope', () => {
       DECORATORS.API_RESPONSE,
       SupportCasesController.prototype.resolve,
     );
-    expect(created['201']).toMatchObject({ type: SupportCaseDetailDto, isArray: false });
+    expect(created['201']).toMatchObject({ type: MySupportCaseDto, isArray: false });
     expect(found['200']).toMatchObject({ type: SupportCaseDetailDto, isArray: false });
     expect(resolved['200']).toMatchObject({ type: SupportCaseDetailDto, isArray: false });
   });
