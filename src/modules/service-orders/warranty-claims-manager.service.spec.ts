@@ -46,6 +46,7 @@ const makeVisit = (overrides: Record<string, unknown> = {}) => ({
   warrantyClaimId: 'claim-1',
   status: WarrantyVisitStatus.INSPECTED,
   proposedResult: WarrantyInspectionResult.COVERED_PART,
+  faultyPartIds: ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
   notCoveredReasonCode: null,
   ...overrides,
 });
@@ -262,6 +263,12 @@ describe('manager approve', () => {
     );
     expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_APPROVED', 'order-1');
     expect(auditLog.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'WARRANTY_PROPOSAL_APPROVED' }));
+  });
+
+  it('will not approve a part fault when the technician named no faulty part', async () => {
+    const { service, claimRepo } = makeService({ visits: [makeVisit({ faultyPartIds: null })] });
+    await expect(service.approve('claim-1', {}, SM)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    expect(claimRepo.update).not.toHaveBeenCalled();
   });
 
   it('stores the lines the claim covers: the manager\'s choice, else what the technician found, none when not covered', async () => {

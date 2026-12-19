@@ -10,21 +10,20 @@ const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION
 export interface CoveredLines {
   /** The warranty lines the claim covers. */
   coverageIds: string[];
-  /** covered_part: the invoice part lines that are faulty (the parts of the covered lines). */
-  faultyInvoiceItemIds: string[] | null;
 }
 
 /**
  * Which warranty lines a covered conclusion applies to. A claim is for the order and the customer does not know what is faulty, so
  * the technician names the lines at the inspection. A line counts only if it was not voided and was still in warranty on the day the
- * claim was filed. Older clients send only faultyInvoiceItemIds (parts) or nothing (workmanship): the lines are derived from those.
+ * claim was filed. Warranty covers the labour: a part fault (covered_part) is covered by the same labour lines as a workmanship fault,
+ * and the faulty parts are named separately (faultyPartIds), not as warranty lines. Without a choice, every labour line is covered.
  */
 export async function resolveCoveredLines(
   manager: EntityManager,
   claim: { serviceOrderId: string; submittedAt: Date },
-  input: { result: WarrantyInspectionResult; coveredCoverageIds?: string[] | null; faultyInvoiceItemIds?: string[] | null },
+  input: { result: WarrantyInspectionResult; coveredCoverageIds?: string[] | null },
 ): Promise<CoveredLines> {
-  if (input.result === WarrantyInspectionResult.NOT_COVERED) return { coverageIds: [], faultyInvoiceItemIds: null };
+  if (input.result === WarrantyInspectionResult.NOT_COVERED) return { coverageIds: [] };
 
   const filedAt = +new Date(claim.submittedAt);
   const eligible = (await manager.find(WarrantyCoverage, { where: { serviceOrderId: claim.serviceOrderId } }))
@@ -39,19 +38,10 @@ export async function resolveCoveredLines(
   if (input.coveredCoverageIds?.length) {
     ids = [...new Set(input.coveredCoverageIds)];
     if (ids.some((id) => !byId.has(id))) throw invalid('Hạng mục bảo hành được chọn không còn hiệu lực hoặc không thuộc đơn này.');
-  } else if (input.result === WarrantyInspectionResult.COVERED_PART) {
-    const faulty = new Set(input.faultyInvoiceItemIds ?? []);
-    ids = eligible.filter((c) => isPart(c) && faulty.has(c.invoiceItemId!)).map((c) => c.id);
   } else {
     ids = eligible.filter((c) => !isPart(c)).map((c) => c.id);
   }
   if (!ids.length) throw invalid('Chọn ít nhất một hạng mục bảo hành còn hiệu lực.');
 
-  if (input.result !== WarrantyInspectionResult.COVERED_PART) return { coverageIds: ids, faultyInvoiceItemIds: null };
-  const partItems = ids.map((id) => byId.get(id)!).filter(isPart).map((c) => c.invoiceItemId!);
-  if (!partItems.length) throw invalid('Kết luận lỗi linh kiện cần chọn ít nhất một linh kiện.');
-  if (input.faultyInvoiceItemIds?.length && input.faultyInvoiceItemIds.some((id) => !partItems.includes(id))) {
-    throw invalid('Linh kiện hỏng phải nằm trong các hạng mục bảo hành đã chọn.');
-  }
-  return { coverageIds: ids, faultyInvoiceItemIds: input.faultyInvoiceItemIds?.length ? input.faultyInvoiceItemIds : partItems };
+  return { coverageIds: ids };
 }

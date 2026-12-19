@@ -397,8 +397,8 @@ export class WarrantyPartCheckDto {
 }
 
 export class ProposeWarrantyInspectionDto {
-  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers workmanship only; spare parts are settled between customer and technician.' })
-  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
+  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers labour. covered_part: the fault is in a part, not caused by the customer; the technician names the parts and replaces them free of labour (parts are settled between customer and technician).' })
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
   result: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Required when the result is not_covered' })
@@ -413,7 +413,7 @@ export class ProposeWarrantyInspectionDto {
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
   findings: string;
 
-  @ApiPropertyOptional({ type: [String], description: 'At least one item is required for not_covered and covered_part (FixHome pays the part)' })
+  @ApiPropertyOptional({ type: [String], description: 'Photo links; whether they are required is decided by the service (not_covered without field proof).' })
   // Whether photos are required is decided by the service (field-proof visits use private photos instead of these links).
   @ValidateIf((o: ProposeWarrantyInspectionDto) => o.evidenceRefs !== undefined)
   @IsArray()
@@ -430,6 +430,13 @@ export class ProposeWarrantyInspectionDto {
   @ArrayMaxSize(30)
   @IsCanonicalUuid({ each: true })
   coveredCoverageIds?: string[];
+
+  @ApiPropertyOptional({ type: [String], description: 'Required for covered_part: the installed part records of the original job that are faulty.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsCanonicalUuid({ each: true })
+  faultyPartIds?: string[];
 
   @ApiPropertyOptional({ type: () => WarrantyPartCheckDto, isArray: true, description: 'Required, one entry for every part installed on the original job, when the order has any.' })
   @IsOptional()
@@ -505,6 +512,8 @@ export class WarrantyVisitViewDto {
 
   @ApiPropertyOptional({ type: 'object', additionalProperties: { type: 'integer' }, nullable: true })
   faultyQuantities: Record<string, number> | null;
+  /** covered_part: the part records of the original job the technician found faulty. */
+  faultyPartIds: string[] | null;
 
   @ApiPropertyOptional({ nullable: true })
   reServiceNotes: string | null;
@@ -631,9 +640,9 @@ export class ReviewWarrantyDeclineDto {
 }
 
 export class ApproveWarrantyProposalDto {
-  @ApiPropertyOptional({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Overrides the technician proposal' })
+  @ApiPropertyOptional({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Overrides the technician proposal' })
   @IsOptional()
-  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
   result?: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Final reason when not covered' })

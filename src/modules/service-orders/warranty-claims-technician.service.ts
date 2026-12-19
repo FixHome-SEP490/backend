@@ -1,7 +1,7 @@
 import { slotWindow } from '../bookings/booking-slots';
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -201,19 +201,19 @@ export class WarrantyClaimsTechnicianService {
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.CHECKED_IN]);
     await this.proof.assertReadyForProposal(visit, dto.result);
     const notCovered = dto.result === WarrantyInspectionResult.NOT_COVERED;
-    if (!visit.proofRequired) {
-      if (notCovered && !dto.evidenceRefs?.length) {
-        throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
-      }
+    // "Not covered" ends the claim: the reason always needs a photo, whether or not the visit has field proof.
+    if (notCovered && !dto.evidenceRefs?.length) {
+      throw invalid('Cần ít nhất một ảnh hoặc video làm bằng chứng khi kết luận không bảo hành.');
     }
     // The customer only asked for a warranty; the technician now says which lines are faulty (and so what the claim is worth).
     const lines = await resolveCoveredLines(this.claimRepo.manager, claim, dto);
     const partChecks = await this.partChecksOf(claim.serviceOrderId, dto);
+    const faultyPartIds = await this.faultyPartsOf(claim.serviceOrderId, dto);
 
-    // A workmanship fault costs FixHome nothing and runs against the technician's own interest:
-    // the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
+    // A covered conclusion costs FixHome nothing (warranty is labour, done by the technician; parts are settled between customer and
+    // technician): the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
     // (resolveCoveredLines already refused lines that are voided or were out of warranty when the claim was filed.)
-    const auto = dto.result === WarrantyInspectionResult.COVERED_WORKMANSHIP && !claim.submittedAfterExpiry;
+    const auto = !notCovered && !claim.submittedAfterExpiry;
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager
@@ -228,7 +228,7 @@ export class WarrantyClaimsTechnicianService {
                 customerResponse: null,
                 customerRespondedAt: null,
                 coveredCoverageIds: lines.coverageIds,
-                finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP,
+                finalResult: dto.result,
                 finalReasonCode: null,
                 smOverrodeProposal: false,
                 reviewedByManagerId: null,
@@ -245,6 +245,7 @@ export class WarrantyClaimsTechnicianService {
           notCoveredReasonCode: notCovered ? (dto.notCoveredReasonCode ?? null) : null,
           findings: dto.findings,
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
+          faultyPartIds,
           partChecks,
         },
       );
@@ -252,7 +253,7 @@ export class WarrantyClaimsTechnicianService {
     if (auto) {
       await this.notifier.toManagers(
         'Yêu cầu bảo hành được tự động duyệt',
-        'Lỗi do công lắp đặt, không cần linh kiện: kỹ thuật viên sửa lại miễn phí, không cần duyệt. Xem lại khi cần.',
+        'Kỹ thuật viên kết luận thuộc phạm vi bảo hành: sửa lại miễn phí, không cần duyệt. Xem lại khi cần.',
         'WARRANTY_AUTO_APPROVED',
         claim.serviceOrderId,
       );
@@ -278,6 +279,7 @@ export class WarrantyClaimsTechnicianService {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.IN_PROGRESS);
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
     await this.proof.assertReadyForCompletion(visit);
+    await this.assertFaultyPartsReplaced(claim.serviceOrderId, visit);
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager.getRepository(WarrantyClaim).update(
@@ -352,6 +354,35 @@ export class WarrantyClaimsTechnicianService {
       const decl = installed.find((d) => d.id === c.declarationId)!;
       return { declarationId: c.declarationId, sealStatus: c.sealStatus, observedSerial: c.observedSerial?.trim() || null, serialMatches: serialMatches(decl, c.observedSerial), photoRef: c.photoRef };
     });
+  }
+
+  /** The parts the technician found faulty: each an installed part record of the original job, named once. */
+  private async faultyPartsOf(orderId: string, dto: ProposeWarrantyInspectionDto): Promise<string[] | null> {
+    const ids = dto.faultyPartIds ?? [];
+    if (dto.result === WarrantyInspectionResult.NOT_COVERED) {
+      if (ids.length) throw invalid('Kết luận không bảo hành không kèm linh kiện lỗi.');
+      return null;
+    }
+    if (dto.result === WarrantyInspectionResult.COVERED_PART && !ids.length) {
+      throw invalid('Kết luận lỗi linh kiện cần chọn ít nhất một linh kiện bị lỗi.');
+    }
+    if (!ids.length) return null;
+    if (new Set(ids).size !== ids.length) throw invalid('Linh kiện bị lỗi chọn trùng nhau.');
+    const installed = await this.claimRepo.manager.find(OrderPartDeclaration, { where: { id: In(ids), serviceOrderId: orderId, status: PartDeclarationStatus.INSTALLED }, select: { id: true } });
+    if (installed.length !== ids.length) throw invalid('Linh kiện bị lỗi phải là linh kiện đã lắp của đơn gốc.');
+    return ids;
+  }
+
+  /** A faulty part is done with only once a new part record has taken its place (the old record turns replaced). */
+  private async assertFaultyPartsReplaced(orderId: string, visit: WarrantyVisit): Promise<void> {
+    const ids = visit.faultyPartIds ?? [];
+    if (!ids.length) return;
+    const replaced = await this.claimRepo.manager.find(OrderPartDeclaration, { where: { id: In(ids), serviceOrderId: orderId, status: PartDeclarationStatus.REPLACED }, select: { id: true } });
+    const done = new Set(replaced.map((d) => d.id));
+    const missing = ids.filter((id) => !done.has(id));
+    if (missing.length) {
+      throw new BusinessException(ErrorCodes.PART_RECORD_INCOMPLETE, 'Cần ghi linh kiện mới thay cho linh kiện bị lỗi trước khi báo hoàn tất.', { faultyPartIds: missing });
+    }
   }
 
   private async viewOf(claimId: string): Promise<StaffWarrantyClaimDto> {

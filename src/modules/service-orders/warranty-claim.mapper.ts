@@ -97,6 +97,7 @@ export function toVisitView(visit: WarrantyVisit, proof?: WarrantyVisitProofDto 
     evidenceRefs: visit.evidenceRefs ?? null,
     faultyInvoiceItemIds: visit.faultyInvoiceItemIds ?? null,
     faultyQuantities: visit.faultyQuantities ?? null,
+    faultyPartIds: visit.faultyPartIds ?? null,
     reServiceNotes: visit.reServiceNotes ?? null,
     reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
     completedAt: visit.completedAt ?? null,
