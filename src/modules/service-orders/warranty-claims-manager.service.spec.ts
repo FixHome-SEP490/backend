@@ -90,7 +90,7 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     find: vi.fn().mockResolvedValue([]),
   };
   const dataSource = { transaction: vi.fn(async (cb: any) => cb(decisionTx)) };
-  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined) };
+  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined), handover: vi.fn().mockResolvedValue(0), refundHandover: vi.fn().mockResolvedValue(undefined), payReplacement: vi.fn().mockResolvedValue(0) };
   const reader = { toStaffViews: vi.fn().mockImplementation(async (claims: any[]) => claims.map((c) => ({ id: c.id }))) };
   const notifier = { toUser: vi.fn().mockResolvedValue(undefined), toManagers: vi.fn() };
   const auditLog = { log: vi.fn().mockResolvedValue(undefined) };
@@ -167,21 +167,19 @@ describe('manager warranty queue', () => {
 });
 
 describe('eligible technicians', () => {
-  it('lists only active technician accounts, sorted by name', async () => {
-    const { service, userRepo } = makeService();
+  it('asks for verified, available technicians offering the service, leaving out the holder and the one who declined', async () => {
+    const { service, claimRepo } = makeService({
+      claim: makeClaim({ declinedByTechnicianId: 'tech-9' }),
+      queryRows: [[{ serviceId: 'svc-1' }], [{ value: '300000' }], [{ id: 'tech-2', fullName: 'Kỹ thuật viên B' }]],
+    });
 
-    const result = await service.eligibleTechnicians();
+    const result = await service.eligibleTechnicians('claim-1');
 
-    expect(userRepo.find).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ role: Role.TECHNICIAN, isActive: true }),
-        order: { fullName: 'ASC' },
-      }),
-    );
-    expect(result).toEqual([
-      { id: 'tech-1', fullName: 'Kỹ thuật viên A' },
-      { id: 'tech-2', fullName: 'Kỹ thuật viên B' },
-    ]);
+    const [sql, params] = (claimRepo.manager.query as any).mock.calls[2] as [string, unknown[]];
+    expect(sql).toContain("verification_status = 'verified'");
+    expect(sql).toContain('technician_skills');
+    expect(params).toEqual([300000, 'svc-1', 'tech-1', 'tech-9']);
+    expect(result).toEqual([{ id: 'tech-2', fullName: 'Kỹ thuật viên B' }]);
   });
 });
 
@@ -195,16 +193,36 @@ describe('manager assign', () => {
 
     expect(claimTx.update).toHaveBeenCalledWith(
       { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED },
-      { technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null },
+      { technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null, customerSlotRequired: false },
     );
     expect(visitTx.update).toHaveBeenCalledWith(
       expect.objectContaining({ warrantyClaimId: 'claim-1' }),
       { status: WarrantyVisitStatus.CANCELLED },
     );
     expect(notifier.toUser).toHaveBeenCalledWith('tech-2', expect.any(String), expect.any(String), 'WARRANTY_INSPECTION_ASSIGNED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_SLOT_REQUIRED', 'order-1');
     expect(auditLog.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'WARRANTY_CLAIM_ASSIGNED', resourceId: 'claim-1', actorUserId: 'sm-1' }),
     );
+  });
+
+  it('charges the original technician unless the account is locked or a manager accepted the reason', async () => {
+    const charged = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED, preferredSlot: 'morning' }) });
+    charged.userRepo.findOne.mockResolvedValueOnce({ id: 'tech-2' }).mockResolvedValueOnce({ id: 'tech-1', status: 'active', isActive: true });
+    await charged.service.assign('claim-1', { technicianId: 'tech-2' }, SM);
+    expect(charged.cost.handover).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), expect.anything(), 'sm-1', expect.objectContaining({ justified: false }));
+    expect(charged.claimTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ customerSlotRequired: true }));
+
+    const locked = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
+    locked.userRepo.findOne.mockResolvedValueOnce({ id: 'tech-2' }).mockResolvedValueOnce({ id: 'tech-1', status: 'locked', isActive: false });
+    await locked.service.assign('claim-1', { technicianId: 'tech-2' }, SM);
+    expect(locked.cost.handover).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), 'sm-1', expect.objectContaining({ justified: true }));
+  });
+
+  it('gives the charge back when the reason is judged valid after the handover', async () => {
+    const { service, cost } = makeService({ claim: makeClaim({ technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
+    await service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Có giấy nghỉ ốm hợp lệ.' }), SM);
+    expect(cost.refundHandover).toHaveBeenCalledWith(expect.anything(), 'claim-1', 'tech-1');
   });
 
   it('refuses a claim past inspection, a non-technician, and a lost race', async () => {
@@ -338,10 +356,22 @@ describe('manager review of a decline or missed response', () => {
     expect(invalid.claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, { declineReview: 'invalid' });
     expect(invalid.cost.penalize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), 'decline', 'sm-1', expect.any(String));
 
-    const valid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending' }) });
+    const valid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
     await valid.service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Có đơn xin nghỉ được duyệt.' }), SM);
-    expect(valid.claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, { declineReview: 'valid' });
+    expect(valid.claimRepo.update).toHaveBeenCalledWith(
+      { id: 'claim-1', declineReview: 'pending' },
+      expect.objectContaining({ declineReview: 'valid', customerSlotRequired: true, status: WarrantyClaimStatus.SUBMITTED }),
+    );
+    expect(valid.claimRepo.update).toHaveBeenCalledWith({ warrantyClaimId: 'claim-1', status: WarrantyVisitStatus.SCHEDULED }, { status: WarrantyVisitStatus.CANCELLED });
     expect(valid.cost.penalize).not.toHaveBeenCalled();
+    expect(valid.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_SLOT_REQUIRED', 'order-1');
+  });
+
+  it('lets an excused silent technician keep the claim without asking the customer for a new session', async () => {
+    const { claimRepo, service, notifier } = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declineReasonCode: 'no_response' }) });
+    await service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Mất sóng điện thoại.' }), SM);
+    expect(claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, { declineReview: 'valid' });
+    expect(notifier.toUser).not.toHaveBeenCalledWith('customer-1', expect.anything(), expect.anything(), 'WARRANTY_SLOT_REQUIRED', expect.anything());
   });
 
   it('treats a flagged no-show as a no-show, not a decline', async () => {

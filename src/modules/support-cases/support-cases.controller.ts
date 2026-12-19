@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -30,12 +31,14 @@ import { Role } from '../../shared/enums';
 import {
   CreateSupportCaseDto,
   MySupportCaseDto,
+  OpenCaseFromOrderDto,
   QueryMySupportCasesDto,
   QuerySupportCasesDto,
   ResolveSupportCaseDto,
   SetSupportCaseHoldDto,
   SupportCaseDetailDto,
   SupportCaseSummaryDto,
+  FollowUpSupportCaseDto,
 } from './dto';
 import { SupportCasesService, SupportCaseActor } from './support-cases.service';
 import { TechnicianReportService } from './technician-report.service';
@@ -80,8 +83,8 @@ export class SupportCasesController {
     summary: 'Customer/Technician: open a support escalation case',
   })
   @ApiCreatedResponse({
-    description: 'Support case opened with OPEN status and current context',
-    type: SupportCaseDetailDto,
+    description: 'A02: the receipt is the caller\'s own public case (same shape as GET /support/cases/mine/:id), never the Console object',
+    type: MySupportCaseDto,
   })
   @ApiBadRequestResponse({
     description: 'Invalid escalation body or mismatched booking/order context',
@@ -94,9 +97,25 @@ export class SupportCasesController {
   async create(
     @Body() dto: CreateSupportCaseDto,
     @CurrentUser() actor: SupportCaseActor,
-  ): Promise<SupportCaseDetailDto> {
+  ): Promise<MySupportCaseDto> {
     const created = await this.supportCasesService.openCaseForActor(dto, actor);
-    return this.supportCasesService.findById(created.id);
+    return this.supportCasesService.findMineById(created.id, actor);
+  }
+
+  @Post('from-order')
+  @HttpCode(HttpStatus.OK)
+  @Roles(Role.SERVICE_MANAGER)
+  @RequirePermission('support:resolve')
+  @ApiOperation({ summary: 'Service manager: open a support case from an order, or reuse the one already open for the same order and type' })
+  @ApiOkResponse({ description: 'The case, with reused and reusedReason (request_replay | open_case | null). The order is never changed.', type: SupportCaseDetailDto })
+  @ApiBadRequestResponse({ description: 'Invalid body or a case type with its own workflow' })
+  @ApiNotFoundResponse({ description: 'Service order not found' })
+  @ApiConflictResponse({ description: 'requestId already used for another case' })
+  async openFromOrder(
+    @Body() dto: OpenCaseFromOrderDto,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    return { data: await this.supportCasesService.openCaseFromOrder(dto, actor) };
   }
 
   @Get('mine')
@@ -146,6 +165,21 @@ export class SupportCasesController {
     return this.supportCasesService.findMineById(id, actor);
   }
 
+  @Post('mine/:id/follow-up')
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN)
+  @RequirePermission('order:read_related')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'C06 Customer/Technician: open a follow-up of my closed case (at most one open per case; asking again returns it with reused: true)' })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'The closed parent case' })
+  async followUp(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: FollowUpSupportCaseDto,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    const { case: data, replayed } = await this.supportCasesService.openFollowUp(id, body, actor);
+    return { data, meta: { replayed } };
+  }
+
   @Get()
   @ApiOperation({
     summary: 'List support cases for Service Manager operations',
@@ -183,6 +217,22 @@ export class SupportCasesController {
   @ApiOperation({ summary: 'Service manager: read case context and customer-confirmed rebooking progress' })
   workbench(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: SupportCaseActor) {
     return this.supportCasesService.workbench(id, actor);
+  }
+
+  @Get(':id/evidence/:evidenceId')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'A07 Manager/Admin: a short-lived link to one private photo listed on this case' })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiParam({ name: 'evidenceId', format: 'uuid', description: 'An id from the case evidenceRefs' })
+  @ApiOkResponse({ description: '{ caseId, evidenceId, mimeType, url, expiresInSeconds }. The url expires; ask again instead of storing it.' })
+  @ApiForbiddenResponse({ description: 'Support case read permission required' })
+  @ApiNotFoundResponse({ description: 'The photo is not on this case, not on its order, not from the party who opened it, or cannot be shown' })
+  async evidencePhoto(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('evidenceId', ParseUUIDPipe) evidenceId: string,
+    @CurrentUser() actor: SupportCaseActor,
+  ) {
+    return this.supportCasesService.evidencePhoto(id, evidenceId, actor);
   }
 
   @Get(':id')
@@ -230,13 +280,14 @@ export class SupportCasesController {
   @ApiParam({ name: 'id', format: 'uuid', description: 'Support case UUID' })
   @ApiOkResponse({ type: SupportCaseDetailDto })
   @ApiNotFoundResponse({ description: 'Support case not found' })
-  @ApiConflictResponse({ description: 'Support case is already terminal' })
+  @ApiBadRequestResponse({ description: 'A non-negative integer expectedVersion and a boolean hold are required' })
+  @ApiConflictResponse({ description: 'Support case changed, is assigned to another manager, or is terminal' })
   async setHold(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SetSupportCaseHoldDto,
     @CurrentUser() actor: SupportCaseActor,
   ): Promise<SupportCaseDetailDto> {
-    return this.supportCasesService.setHold(id, dto.hold, actor);
+    return this.supportCasesService.setHold(id, dto.hold, actor, dto.expectedVersion);
   }
 
   @Post(':id/resolve')

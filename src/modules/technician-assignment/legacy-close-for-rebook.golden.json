@@ -1,0 +1,312 @@
+{
+ "solo": [
+  [
+   "update",
+   "ServiceOrder",
+   "order-1",
+   {
+    "status": "cancelled",
+    "laborTotal": 0,
+    "partsTotal": 0,
+    "grandTotal": 0
+   }
+  ],
+  [
+   "update",
+   "AdditionalCostRequest",
+   {
+    "serviceOrderId": "order-1",
+    "status": "pending_approval"
+   },
+   {
+    "status": "cancelled",
+    "decidedAt": "DATE"
+   }
+  ],
+  [
+   "update",
+   "Booking",
+   "booking-1",
+   {
+    "status": "cancelled"
+   }
+  ],
+  [
+   "update",
+   "BookingInvitation",
+   {
+    "bookingId": "booking-1",
+    "status": {
+     "_type": "in",
+     "_value": [
+      "pending",
+      "standby"
+     ],
+     "_useParameter": true,
+     "_multipleParameters": true
+    }
+   },
+   {
+    "status": "cancelled",
+    "respondedAt": "DATE"
+   }
+  ],
+  [
+   "save",
+   "Cancellation",
+   {
+    "serviceOrderId": "order-1",
+    "actor": "service_manager",
+    "actorUserId": "manager-1",
+    "reason": "Khách cần kỹ thuật viên khác cho thiết bị này",
+    "stateAtCancel": "under_repair",
+    "strikeApplied": false,
+    "compensationStatus": "not_eligible"
+   }
+  ],
+  [
+   "update",
+   "TechnicianAssignment",
+   "assignment-1",
+   {
+    "isActive": false,
+    "unassignedAt": "DATE",
+    "unassignReason": "Khách cần kỹ thuật viên khác cho thiết bị này"
+   }
+  ],
+  [
+   "insert",
+   "OrderStatusHistory",
+   {
+    "serviceOrderId": "order-1",
+    "fromStatus": "under_repair",
+    "toStatus": "cancelled",
+    "actorUserId": "manager-1",
+    "actorRole": "service_manager",
+    "reason": "Khách cần kỹ thuật viên khác cho thiết bị này"
+   }
+  ],
+  [
+   "update",
+   "SupportCase",
+   "case-1",
+   {
+    "status": "resolved",
+    "resolutionCode": "interrupted_for_rebook",
+    "resolutionReason": "Khách cần kỹ thuật viên khác cho thiết bị này",
+    "resolvedAt": "DATE",
+    "assignedManagerId": "manager-1",
+    "holdCompletion": false,
+    "workflowVersion": 1,
+    "interruptionCommandId": "5d1ca553-5f1d-46c0-8c71-1248bcdb855e",
+    "interruptionFingerprint": "ff8a9fa42d13af4a12dc5cb2ac8699f08d876da057fa19b4f4cd40b249e11ba4"
+   }
+  ],
+  [
+   "audit",
+   {
+    "actorUserId": "manager-1",
+    "actorRole": "service_manager",
+    "action": "MANAGER_RESOLVE_INTERRUPTION",
+    "resourceType": "support_case",
+    "resourceId": "case-1",
+    "before": {
+     "status": "open",
+     "orderStatus": "under_repair"
+    },
+    "after": {
+     "action": "CLOSE_FOR_REBOOK",
+     "resolutionCode": "interrupted_for_rebook",
+     "orderId": "order-1",
+     "visitGroupId": null,
+     "previousTechnicianId": "tech-1",
+     "technicianId": null
+    }
+   }
+  ],
+  [
+   "insert",
+   "Notification",
+   [
+    {
+     "userId": "customer-1",
+     "title": "Yêu cầu đổi thợ đã được xử lý",
+     "message": "Quản lý đã xử lý yêu cầu của đơn #FH-1. Vui lòng xem kết quả.",
+     "type": "MANAGER_RESOLVE_INTERRUPTION",
+     "referenceId": "case-1",
+     "referenceType": "SUPPORT_CASE"
+    },
+    {
+     "userId": "tech-1",
+     "title": "Yêu cầu đổi thợ đã được xử lý",
+     "message": "Quản lý đã xử lý yêu cầu của đơn #FH-1. Vui lòng xem kết quả.",
+     "type": "MANAGER_RESOLVE_INTERRUPTION",
+     "referenceId": "case-1",
+     "referenceType": "SUPPORT_CASE"
+    }
+   ]
+  ]
+ ],
+ "group": [
+  [
+   "update",
+   "ServiceOrder",
+   "order-1",
+   {
+    "status": "cancelled",
+    "laborTotal": 0,
+    "partsTotal": 0,
+    "grandTotal": 0
+   }
+  ],
+  [
+   "update",
+   "AdditionalCostRequest",
+   {
+    "serviceOrderId": "order-1",
+    "status": "pending_approval"
+   },
+   {
+    "status": "cancelled",
+    "decidedAt": "DATE"
+   }
+  ],
+  [
+   "update",
+   "Booking",
+   "booking-1",
+   {
+    "status": "cancelled"
+   }
+  ],
+  [
+   "update",
+   "BookingInvitation",
+   {
+    "bookingId": "booking-1",
+    "status": {
+     "_type": "in",
+     "_value": [
+      "pending",
+      "standby"
+     ],
+     "_useParameter": true,
+     "_multipleParameters": true
+    }
+   },
+   {
+    "status": "cancelled",
+    "respondedAt": "DATE"
+   }
+  ],
+  [
+   "save",
+   "Cancellation",
+   {
+    "serviceOrderId": "order-1",
+    "actor": "service_manager",
+    "actorUserId": "manager-1",
+    "reason": "Khách cần kỹ thuật viên khác cho thiết bị này",
+    "stateAtCancel": "under_repair",
+    "strikeApplied": false,
+    "compensationStatus": "not_eligible"
+   }
+  ],
+  [
+   "update",
+   "TechnicianAssignment",
+   "assignment-1",
+   {
+    "isActive": false,
+    "unassignedAt": "DATE",
+    "unassignReason": "Khách cần kỹ thuật viên khác cho thiết bị này"
+   }
+  ],
+  [
+   "update",
+   "VisitGroupItem",
+   {
+    "groupId": "group-1",
+    "bookingId": "booking-1",
+    "outcome": null
+   },
+   {
+    "outcome": "interrupted",
+    "outcomeReason": "Khách cần kỹ thuật viên khác cho thiết bị này",
+    "outcomeAt": "DATE"
+   }
+  ],
+  [
+   "insert",
+   "OrderStatusHistory",
+   {
+    "serviceOrderId": "order-1",
+    "fromStatus": "under_repair",
+    "toStatus": "cancelled",
+    "actorUserId": "manager-1",
+    "actorRole": "service_manager",
+    "reason": "Khách cần kỹ thuật viên khác cho thiết bị này"
+   }
+  ],
+  [
+   "update",
+   "SupportCase",
+   "case-1",
+   {
+    "status": "resolved",
+    "resolutionCode": "interrupted_for_rebook",
+    "resolutionReason": "Khách cần kỹ thuật viên khác cho thiết bị này",
+    "resolvedAt": "DATE",
+    "assignedManagerId": "manager-1",
+    "holdCompletion": false,
+    "workflowVersion": 1,
+    "interruptionCommandId": "5d1ca553-5f1d-46c0-8c71-1248bcdb855e",
+    "interruptionFingerprint": "ff8a9fa42d13af4a12dc5cb2ac8699f08d876da057fa19b4f4cd40b249e11ba4"
+   }
+  ],
+  [
+   "audit",
+   {
+    "actorUserId": "manager-1",
+    "actorRole": "service_manager",
+    "action": "MANAGER_RESOLVE_INTERRUPTION",
+    "resourceType": "support_case",
+    "resourceId": "case-1",
+    "before": {
+     "status": "open",
+     "orderStatus": "under_repair"
+    },
+    "after": {
+     "action": "CLOSE_FOR_REBOOK",
+     "resolutionCode": "interrupted_for_rebook",
+     "orderId": "order-1",
+     "visitGroupId": "group-1",
+     "previousTechnicianId": "tech-1",
+     "technicianId": null
+    }
+   }
+  ],
+  [
+   "insert",
+   "Notification",
+   [
+    {
+     "userId": "customer-1",
+     "title": "Yêu cầu đổi thợ đã được xử lý",
+     "message": "Quản lý đã xử lý yêu cầu của đơn #FH-1. Vui lòng xem kết quả.",
+     "type": "MANAGER_RESOLVE_INTERRUPTION",
+     "referenceId": "case-1",
+     "referenceType": "SUPPORT_CASE"
+    },
+    {
+     "userId": "tech-1",
+     "title": "Yêu cầu đổi thợ đã được xử lý",
+     "message": "Quản lý đã xử lý yêu cầu của đơn #FH-1. Vui lòng xem kết quả.",
+     "type": "MANAGER_RESOLVE_INTERRUPTION",
+     "referenceId": "case-1",
+     "referenceType": "SUPPORT_CASE"
+    }
+   ]
+  ]
+ ]
+}

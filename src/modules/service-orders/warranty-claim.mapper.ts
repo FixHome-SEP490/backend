@@ -9,6 +9,9 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import type { PartDeclarationView } from './part-records';
 
+/** Decline codes the sweep sets by itself; any other code is a reason the technician reported. */
+export const SYSTEM_FLAGS = new Set(['no_response', 'no_show']);
+
 /** Actor-safe claim view: only id and name of the technician, never contact or account data. */
 export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date | null): WarrantyClaimViewDto {
   return {
@@ -31,6 +34,8 @@ export function toClaimView(claim: WarrantyClaim, inspectionScheduledAt?: Date |
     preferredDate: claim.preferredDate ? String(claim.preferredDate).slice(0, 10) : null,
     preferredSlot: claim.preferredSlot ?? null,
     rescheduleCount: claim.customerRescheduleCount ?? 0,
+    customerSlotRequired: !!claim.customerSlotRequired,
+    unavailableReview: claim.declineReview === 'pending' && !!claim.declineReasonCode && !SYSTEM_FLAGS.has(claim.declineReasonCode),
     ...(inspectionScheduledAt !== undefined ? { inspectionScheduledAt } : {}),
   };
 }

@@ -90,7 +90,11 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'ai.rate_limit_per_user_per_hour':    { type: 'int', min: 1, max: 1000 },
   'payment.mode':                       { type: 'enum', enumValues: ['DEMO', 'LIVE'] },
   'wallet.minimum_balance':             { type: 'bigint', min: 0, max: 100000000 },
+  'warranty.tech_remind_hours':         { type: 'int', min: 1, max: 720 },
   'warranty.tech_response_hours':       { type: 'int', min: 1, max: 720 },
+  'warranty.unavailable_review_hours':  { type: 'int', min: 1, max: 720 },
+  'warranty.replacement_labor_cap':     { type: 'bigint', min: 0, max: 100000000 },
+  'warranty.replacement_visit_fee':     { type: 'bigint', min: 0, max: 100000000 },
   'warranty.inspection_hours':          { type: 'int', min: 1, max: 720 },
   'warranty.customer_response_hours':   { type: 'int', min: 1, max: 720 },
   'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
@@ -249,9 +253,25 @@ const KEY_EFFECT: Record<
     evidence:
       'src/modules/service-orders/labor-warranty.ts — laborWarrantyDefault() falls back to this when the technician set no labor warranty for the service nor a default; snapshotted onto service_orders.labor_warranty_days at assignment.',
   },
+  'warranty.tech_remind_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepRemind.',
+  },
   'warranty.tech_response_hours': {
     status: 'ACTIVE',
     evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepUnresponded and sweepUnassigned.',
+  },
+  'warranty.replacement_labor_cap': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-cost.service.ts: handoverAdvance and payReplacement.',
+  },
+  'warranty.replacement_visit_fee': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-cost.service.ts: payReplacement.',
+  },
+  'warranty.unavailable_review_hours': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepReviewOverdue.',
   },
   'warranty.inspection_hours': {
     status: 'ACTIVE',

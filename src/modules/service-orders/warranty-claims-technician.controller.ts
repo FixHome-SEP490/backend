@@ -41,6 +41,7 @@ import {
   CheckInWarrantyVisitDto,
   CompleteWarrantyReServiceDto,
   ProposeWarrantyInspectionDto,
+  ReportWarrantyUnavailableDto,
   StaffWarrantyClaimDto,
   UpdateWarrantyLocationDto,
   WarrantyEvidenceDto,
@@ -116,6 +117,19 @@ export class WarrantyClaimsTechnicianController {
     @Req() req: Req,
   ) {
     return { data: await this.service.reschedule(claimId, dto, req.user) };
+  }
+
+  @Post(':claimId/report-unavailable')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: report that I cannot come, with a reason a manager will judge' })
+  @ApiNotFoundResponse({ description: 'Claim is not assigned to the caller' })
+  @ApiConflictResponse({ description: 'Claim is not waiting for the technician, or a report is already pending' })
+  async reportUnavailable(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Body() dto: ReportWarrantyUnavailableDto,
+    @Req() req: Req,
+  ) {
+    return { data: await this.service.reportUnavailable(claimId, dto, req.user) };
   }
 
   @Post(':claimId/en-route')

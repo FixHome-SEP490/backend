@@ -1,0 +1,437 @@
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { DataSource, EntityManager, In, QueryFailedError } from 'typeorm';
+import { BusinessException } from '../../../common/exceptions/business.exception';
+import { ErrorCodes } from '../../../shared/constants/error-codes';
+import { NotificationsService } from '../../notifications/notifications.service';
+import { User } from '../../users/entities/user.entity';
+import { SupportCase } from '../entities/support-case.entity';
+import { SupportCaseChatRead } from '../entities/support-case-chat-read.entity';
+import { SupportCaseMessage, SupportChatChannel, SupportChatSenderRole } from '../entities/support-case-message.entity';
+import {
+  isSupportChatChannel,
+  isSupportChatStaff,
+  partyChannelFor,
+  senderRoleOf,
+  SUPPORT_CHAT_MANAGER_LABEL,
+  SUPPORT_CHAT_PREVIEW_LENGTH,
+  supportChatChannels,
+  supportChatParty,
+  supportChatReadOnlyReason,
+  SupportChatReadOnlyReason,
+  SupportChatViewer,
+} from './support-case-chat.policy';
+import { technicianReplacedByConsent } from '../rebook-consent';
+import { SupportChatGateway } from './support-case-chat.gateway';
+
+export interface SupportChatMessageView {
+  id: string;
+  caseId: string;
+  channel: SupportChatChannel;
+  senderRole: SupportChatSenderRole;
+  /** Null for a manager's message read by a customer or technician. */
+  senderId: string | null;
+  /** "FixHome" for a manager's message read by a customer or technician. */
+  senderName: string | null;
+  mine: boolean;
+  content: string;
+  /** Only on the viewer's own messages, so an optimistic bubble can be matched. */
+  clientMessageId: string | null;
+  createdAt: Date;
+}
+
+export interface SupportChatChannelView {
+  caseId: string;
+  channel: SupportChatChannel;
+  canSend: boolean;
+  readOnlyReason: SupportChatReadOnlyReason | null;
+  /** The customer or technician, for staff only; null for the party itself. */
+  counterpart: { userId: string; fullName: string | null } | null;
+  unreadCount: number;
+  lastMessage: { id: string; senderRole: SupportChatSenderRole; preview: string; createdAt: Date } | null;
+  lastReadAt: Date | null;
+  counterpartLastReadAt: Date | null;
+}
+
+export interface SupportChatSendResult {
+  message: SupportChatMessageView;
+  duplicate: boolean;
+}
+
+export const SUPPORT_CHAT_NOTIFICATION_TYPE = 'SUPPORT_CHAT_MESSAGE';
+const UNIQUE_VIOLATION = '23505';
+const CLIENT_ID_INDEX = 'uq_support_case_messages_client';
+
+export function toViewer(actor: { id: string; role: string }): SupportChatViewer {
+  return { id: actor.id, role: actor.role, staff: isSupportChatStaff(actor.role) };
+}
+
+/** A message as this viewer may see it: the manager behind a message stays hidden from the customer and technician. */
+export function toMessageView(
+  message: SupportCaseMessage,
+  viewer: Pick<SupportChatViewer, 'id' | 'staff'>,
+  names: ReadonlyMap<string, string>,
+): SupportChatMessageView {
+  const hideSender = !viewer.staff && message.senderRole === 'manager';
+  const mine = message.senderId === viewer.id;
+  return {
+    id: message.id,
+    caseId: message.caseId,
+    channel: message.channel,
+    senderRole: message.senderRole,
+    senderId: hideSender ? null : message.senderId,
+    senderName: hideSender ? SUPPORT_CHAT_MANAGER_LABEL : names.get(message.senderId) ?? null,
+    mine,
+    content: message.content,
+    clientMessageId: mine ? message.clientMessageId : null,
+    createdAt: message.createdAt,
+  };
+}
+
+/**
+ * B7 (SM 18/12/2026): text chat on a support case. Two threads per case, manager side with the customer and
+ * manager side with the technician; each party only ever reaches its own. Staff (service managers, admins) read
+ * both; only the manager who holds the case writes. A closed case is read-only for everyone.
+ */
+@Injectable()
+export class SupportCaseChatService {
+  private readonly logger = new Logger(SupportCaseChatService.name);
+
+  constructor(
+    private readonly dataSource: DataSource,
+    @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly gateway?: SupportChatGateway,
+  ) {}
+
+  // ------------------------------------------------------------------ access
+
+  /** The case and the threads this viewer may read; one 404 for missing, foreign and channel-less cases. */
+  private async access(
+    manager: EntityManager,
+    caseId: string,
+    viewer: SupportChatViewer,
+    requested?: string,
+    lock = false,
+  ): Promise<{ supportCase: SupportCase; channels: SupportChatChannel[] }> {
+    const supportCase = await manager.findOne(SupportCase, {
+      where: { id: caseId },
+      ...(lock ? { lock: { mode: 'pessimistic_read' as const } } : {}),
+    });
+    if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
+    let channels: SupportChatChannel[];
+    if (viewer.staff) {
+      channels = supportChatChannels(supportCase);
+    } else {
+      const own = partyChannelFor(supportCase, viewer);
+      channels = own ? [own] : [];
+    }
+    if (requested !== undefined) {
+      if (!isSupportChatChannel(requested) || !channels.includes(requested)) {
+        throw new NotFoundException(`Support case ${caseId} not found`);
+      }
+      channels = [requested];
+    }
+    if (!channels.length) throw new NotFoundException(`Support case ${caseId} not found`);
+    return { supportCase, channels };
+  }
+
+  /** A customer or technician has exactly one thread on their own case. */
+  async partyChannel(caseId: string, actor: { id: string; role: string }): Promise<SupportChatChannel> {
+    const viewer = toViewer(actor);
+    const { channels } = await this.access(this.dataSource.manager, caseId, viewer);
+    return channels[0];
+  }
+
+  // ------------------------------------------------------------------- reads
+
+  async listChannels(caseId: string, actor: { id: string; role: string }): Promise<SupportChatChannelView[]> {
+    const viewer = toViewer(actor);
+    const manager = this.dataSource.manager;
+    const { supportCase, channels } = await this.access(manager, caseId, viewer);
+    return Promise.all(channels.map((channel) => this.channelView(manager, supportCase, channel, viewer)));
+  }
+
+  private async channelView(
+    manager: EntityManager,
+    supportCase: SupportCase,
+    channel: SupportChatChannel,
+    viewer: SupportChatViewer,
+  ): Promise<SupportChatChannelView> {
+    const partyId = supportChatParty(supportCase, channel);
+    // Staff see when the party read; the party sees when the manager holding the case read.
+    const counterpartId = viewer.staff ? partyId : supportCase.assignedManagerId ?? null;
+    const [last, mine, theirs, counterpartUser] = await Promise.all([
+      manager.findOne(SupportCaseMessage, {
+        where: { caseId: supportCase.id, channel },
+        order: { createdAt: 'DESC', id: 'DESC' },
+      }),
+      manager.findOneBy(SupportCaseChatRead, { caseId: supportCase.id, channel, userId: viewer.id }),
+      counterpartId
+        ? manager.findOneBy(SupportCaseChatRead, { caseId: supportCase.id, channel, userId: counterpartId })
+        : Promise.resolve(null),
+      viewer.staff && partyId
+        ? manager.findOne(User, { where: { id: partyId }, select: { id: true, fullName: true } })
+        : Promise.resolve(null),
+    ]);
+    const unreadCount = await this.unreadFor(manager, supportCase.id, channel, !viewer.staff, mine?.lastReadAt ?? null);
+    const replaced = channel === 'technician' && await technicianReplacedByConsent(manager, supportCase.id);
+    const readOnlyReason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
+    return {
+      caseId: supportCase.id,
+      channel,
+      canSend: readOnlyReason === null,
+      readOnlyReason,
+      counterpart: viewer.staff && partyId ? { userId: partyId, fullName: counterpartUser?.fullName ?? null } : null,
+      unreadCount,
+      lastMessage: last
+        ? {
+          id: last.id,
+          senderRole: last.senderRole,
+          preview: last.content.slice(0, SUPPORT_CHAT_PREVIEW_LENGTH),
+          createdAt: last.createdAt,
+        }
+        : null,
+      lastReadAt: mine?.lastReadAt ?? null,
+      counterpartLastReadAt: theirs?.lastReadAt ?? null,
+    };
+  }
+
+  /** Messages from the other side newer than the reader's cursor. */
+  private unreadFor(
+    manager: EntityManager,
+    caseId: string,
+    channel: SupportChatChannel,
+    readerIsParty: boolean,
+    lastReadAt: Date | null,
+  ): Promise<number> {
+    const qb = manager
+      .createQueryBuilder(SupportCaseMessage, 'm')
+      .where('m.case_id = :caseId AND m.channel = :channel', { caseId, channel })
+      .andWhere(readerIsParty ? "m.sender_role = 'manager'" : "m.sender_role <> 'manager'");
+    if (lastReadAt) qb.andWhere('m.created_at > :lastReadAt', { lastReadAt });
+    return qb.getCount();
+  }
+
+  /** Newest first; `before` is the id of the oldest message already shown (exact keyset, no timestamp rounding). */
+  async listMessages(
+    caseId: string,
+    requested: string,
+    actor: { id: string; role: string },
+    query: { limit?: number; before?: string },
+  ): Promise<{ data: SupportChatMessageView[]; nextBefore: string | null }> {
+    const viewer = toViewer(actor);
+    const manager = this.dataSource.manager;
+    const { channels } = await this.access(manager, caseId, viewer, requested);
+    const channel = channels[0];
+    const limit = Math.min(Math.max(query.limit ?? 30, 1), 100);
+    const qb = manager
+      .createQueryBuilder(SupportCaseMessage, 'm')
+      .where('m.case_id = :caseId AND m.channel = :channel', { caseId, channel })
+      .orderBy('m.created_at', 'DESC')
+      .addOrderBy('m.id', 'DESC')
+      .take(limit + 1);
+    if (query.before) {
+      // A cursor from another thread matches nothing rather than leaking a position.
+      qb.andWhere(
+        `(m.created_at, m.id) < (SELECT c.created_at, c.id FROM support_case_messages c
+           WHERE c.id = :before AND c.case_id = :caseId AND c.channel = :channel)`,
+        { before: query.before },
+      );
+    }
+    const rows = await qb.getMany();
+    const page = rows.slice(0, limit);
+    const names = await this.namesFor(manager, page, viewer);
+    return {
+      data: page.map((m) => toMessageView(m, viewer, names)),
+      nextBefore: rows.length > limit ? page[page.length - 1].id : null,
+    };
+  }
+
+  private async namesFor(
+    manager: EntityManager,
+    messages: SupportCaseMessage[],
+    viewer: Pick<SupportChatViewer, 'staff'>,
+  ): Promise<Map<string, string>> {
+    // A party never learns a manager's name, so those ids are not even looked up for them.
+    const ids = [...new Set(messages.filter((m) => viewer.staff || m.senderRole !== 'manager').map((m) => m.senderId))];
+    if (!ids.length) return new Map();
+    const users = await manager.find(User, { where: { id: In(ids) }, select: { id: true, fullName: true } });
+    return new Map(users.map((u) => [u.id, u.fullName]));
+  }
+
+  // ------------------------------------------------------------------ writes
+
+  async send(
+    caseId: string,
+    requested: string,
+    actor: { id: string; role: string },
+    dto: { content: string; clientMessageId: string },
+  ): Promise<SupportChatSendResult> {
+    const viewer = toViewer(actor);
+    let outcome: {
+      message: SupportCaseMessage;
+      duplicate: boolean;
+      supportCase: SupportCase;
+      notifyUserId: string | null;
+    };
+    try {
+      outcome = await this.dataSource.transaction(async (tx) => {
+        // FOR SHARE: a case closing at the same moment waits for this message or refuses it, never both.
+        const { supportCase, channels } = await this.access(tx, caseId, viewer, requested, true);
+        const channel = channels[0];
+        const prior = await tx.findOneBy(SupportCaseMessage, {
+          caseId, channel, senderId: viewer.id, clientMessageId: dto.clientMessageId,
+        });
+        // A retry returns what was stored, even after the case closed.
+        if (prior) return { message: this.sameOrConflict(prior, dto.content), duplicate: true, supportCase, notifyUserId: null };
+
+        const replaced = channel === 'technician' && await technicianReplacedByConsent(tx, caseId);
+        const reason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
+        if (reason) {
+          throw new BusinessException(ErrorCodes.SUPPORT_CHAT_READ_ONLY, 'Không thể gửi tin trong hồ sơ này', { reason });
+        }
+        const message = await tx.save(SupportCaseMessage, tx.create(SupportCaseMessage, {
+          caseId,
+          channel,
+          senderId: viewer.id,
+          senderRole: senderRoleOf(viewer),
+          content: dto.content,
+          clientMessageId: dto.clientMessageId,
+        }));
+        await this.moveCursor(tx, caseId, channel, viewer.id, message.createdAt);
+
+        // Manager writes reach the party; party writes reach the manager holding the case (none yet: nobody).
+        const recipient = viewer.staff ? supportChatParty(supportCase, channel) : supportCase.assignedManagerId ?? null;
+        let notifyUserId: string | null = null;
+        if (recipient) {
+          const read = await tx.findOneBy(SupportCaseChatRead, { caseId, channel, userId: recipient });
+          // Only the first unread message notifies, so a burst does not become a burst of notifications.
+          const unread = await this.unreadFor(tx, caseId, channel, viewer.staff, read?.lastReadAt ?? null);
+          if (unread === 1) notifyUserId = recipient;
+        }
+        return { message, duplicate: false, supportCase, notifyUserId };
+      });
+    } catch (error) {
+      if (!this.isClientIdRace(error)) throw error;
+      // Two retries of one message raced; the other one stored it.
+      const { supportCase, channels } = await this.access(this.dataSource.manager, caseId, viewer, requested);
+      const stored = await this.dataSource.manager.findOneBy(SupportCaseMessage, {
+        caseId, channel: channels[0], senderId: viewer.id, clientMessageId: dto.clientMessageId,
+      });
+      if (!stored) throw error;
+      outcome = { message: this.sameOrConflict(stored, dto.content), duplicate: true, supportCase, notifyUserId: null };
+    }
+
+    const names = await this.namesFor(this.dataSource.manager, [outcome.message], viewer);
+    const view = toMessageView(outcome.message, viewer, names);
+    if (!outcome.duplicate) await this.publish(outcome.supportCase, outcome.message, outcome.notifyUserId);
+    return { message: view, duplicate: outcome.duplicate };
+  }
+
+  private sameOrConflict(stored: SupportCaseMessage, content: string): SupportCaseMessage {
+    if (stored.content !== content) {
+      throw new BusinessException(
+        ErrorCodes.SUPPORT_CHAT_CLIENT_ID_REUSED,
+        'clientMessageId đã được dùng cho một tin khác',
+      );
+    }
+    return stored;
+  }
+
+  private isClientIdRace(error: unknown): boolean {
+    if (!(error instanceof QueryFailedError)) return false;
+    const driver = (error as QueryFailedError & { driverError?: { code?: string; constraint?: string } }).driverError;
+    return driver?.code === UNIQUE_VIOLATION && driver.constraint === CLIENT_ID_INDEX;
+  }
+
+  async markRead(
+    caseId: string,
+    requested: string,
+    actor: { id: string; role: string },
+  ): Promise<{ lastReadAt: Date }> {
+    const viewer = toViewer(actor);
+    const { supportCase, channels } = await this.access(this.dataSource.manager, caseId, viewer, requested);
+    const channel = channels[0];
+    const lastReadAt = await this.moveCursor(this.dataSource.manager, caseId, channel, viewer.id, new Date());
+    const payload = { caseId, channel, side: viewer.staff ? 'manager' : 'party', lastReadAt };
+    this.gateway?.emitToCase(caseId, 'support-chat:read', payload);
+    // The party sees "read" only from the manager holding the case, and their own other devices follow along.
+    const partyId = supportChatParty(supportCase, channel);
+    if (partyId && (!viewer.staff || viewer.id === supportCase.assignedManagerId)) {
+      this.gateway?.emitToUser(partyId, 'support-chat:read', payload);
+    }
+    return { lastReadAt };
+  }
+
+  /** Cursors only move forward. */
+  private async moveCursor(
+    manager: EntityManager,
+    caseId: string,
+    channel: SupportChatChannel,
+    userId: string,
+    at: Date,
+  ): Promise<Date> {
+    const rows: Array<{ last_read_at: Date }> = await manager.query(
+      `INSERT INTO support_case_chat_reads (case_id, channel, user_id, last_read_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (case_id, channel, user_id)
+       DO UPDATE SET last_read_at = GREATEST(support_case_chat_reads.last_read_at, EXCLUDED.last_read_at)
+       RETURNING last_read_at`,
+      [caseId, channel, userId, at],
+    );
+    return rows[0]?.last_read_at ?? at;
+  }
+
+  // ----------------------------------------------------------- after commit
+
+  private async publish(supportCase: SupportCase, message: SupportCaseMessage, notifyUserId: string | null): Promise<void> {
+    try {
+      const staffNames = await this.namesFor(this.dataSource.manager, [message], { staff: true });
+      // The staff room is shared by several managers, so `mine` there is computed by each client from senderId,
+      // and clientMessageId rides along so the sending manager can match its pending bubble.
+      this.gateway?.emitToCase(supportCase.id, 'support-chat:message', {
+        caseId: supportCase.id,
+        channel: message.channel,
+        message: { ...toMessageView(message, { id: '', staff: true }, staffNames), clientMessageId: message.clientMessageId },
+      });
+      const partyId = supportChatParty(supportCase, message.channel);
+      if (partyId) {
+        const partyNames = await this.namesFor(this.dataSource.manager, [message], { staff: false });
+        this.gateway?.emitToUser(partyId, 'support-chat:message', {
+          caseId: supportCase.id,
+          channel: message.channel,
+          message: toMessageView(message, { id: partyId, staff: false }, partyNames),
+        });
+      }
+      if (notifyUserId && this.notifications) {
+        await this.notifications.createNotification({
+          userId: notifyUserId,
+          type: SUPPORT_CHAT_NOTIFICATION_TYPE,
+          referenceType: 'SUPPORT_CASE',
+          referenceId: supportCase.id,
+          ...supportChatNotice(message.senderRole, message.channel),
+        });
+      }
+    } catch (error) {
+      // The message is stored; a missed live update or notice is recovered by the next read.
+      this.logger.warn(`Support chat publish failed for case ${supportCase.id}: ${error instanceof Error ? error.message : 'unknown'}`);
+    }
+  }
+}
+
+/** Notification text never carries the message itself. */
+export function supportChatNotice(
+  senderRole: SupportChatSenderRole,
+  channel: SupportChatChannel,
+): { title: string; message: string } {
+  if (senderRole === 'manager') {
+    return {
+      title: 'Tin nhắn mới từ FixHome',
+      message: 'FixHome vừa nhắn cho bạn về yêu cầu hỗ trợ. Mở để xem.',
+    };
+  }
+  return {
+    title: 'Tin nhắn mới trong hồ sơ hỗ trợ',
+    message: channel === 'customer'
+      ? 'Khách hàng vừa nhắn trong hồ sơ hỗ trợ bạn đang phụ trách.'
+      : 'Kỹ thuật viên vừa nhắn trong hồ sơ hỗ trợ bạn đang phụ trách.',
+  };
+}

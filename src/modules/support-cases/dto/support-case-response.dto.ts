@@ -113,6 +113,9 @@ export class SupportCaseCashSettlementContextDto {
 }
 
 export class SupportCaseSummaryDto {
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'C06: the closed case this follow-up continues; null otherwise.' })
+  parentCaseId?: string | null;
+
   @ApiPropertyOptional({ nullable: true, description: 'Shared logical visit incident; group queue rows by commandId' })
   groupIncident?: { groupId: string; commandId: string; incidentPath: string; childCaseIds: string[]; financialFollowupRequired: true } | null;
   @ApiProperty({ enum: ['NOT_RECORDED', 'DECISION_RECORDED', 'DOMAIN_ACTION_EXECUTED', 'EXECUTION_NOT_VERIFIED', 'ESCALATED_ADMIN'],
@@ -130,6 +133,9 @@ export class SupportCaseSummaryDto {
 
   @ApiProperty({ enum: SupportCaseType })
   caseType: SupportCaseType;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Code of the linked service order as staff and parties read it (not its id); null without an order' })
+  serviceOrderCode?: string | null;
 
   @ApiProperty({ enum: SupportCaseStatus })
   status: SupportCaseStatus;
@@ -184,6 +190,9 @@ export class SupportCaseSummaryDto {
 
   @ApiProperty()
   workflowVersion: number;
+
+  @ApiPropertyOptional({ enum: ['customer_call', 'technician_call', 'manager_initiated', 'other'], nullable: true, description: 'Set only on cases a manager opened from an order' })
+  contactSource?: 'customer_call' | 'technician_call' | 'manager_initiated' | 'other' | null;
 
   @ApiPropertyOptional({ nullable: true })
   reasonClass: string | null;
@@ -253,6 +262,9 @@ export class SupportCaseDetailDto extends SupportCaseSummaryDto {
     nullable: true,
   })
   cashSettlement: SupportCaseCashSettlementContextDto | null;
+
+  @ApiPropertyOptional({ type: [String], description: 'C06: follow-up cases opened on this case, oldest first.' })
+  followUpCaseIds?: string[];
 }
 
 export { SupportCaseDetailDto as SupportCaseResponseDto };

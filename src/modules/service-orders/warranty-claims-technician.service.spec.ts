@@ -245,6 +245,47 @@ describe('technician warranty commands', () => {
     await expect(before.service.reschedule('claim-1', { scheduledAt: '2020-01-01T00:00:00.000Z' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
   });
 
+  it('reports being unable to come: records the reason for a manager and tells no one else yet', async () => {
+    const accepted = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
+    await accepted.service.reportUnavailable('claim-1', { reason: 'sick', note: ' Ốm sốt cao, có giấy khám ', evidenceRefs: ['https://img.test/a.jpg'] }, TECH);
+    expect(accepted.claimRepo.update).toHaveBeenCalledWith(
+      { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED, technicianId: TECH.id },
+      expect.objectContaining({ declineReasonCode: 'sick', declineNote: 'Ốm sốt cao, có giấy khám', declineEvidenceRefs: ['https://img.test/a.jpg'], declineReview: 'pending', declinedByTechnicianId: TECH.id }),
+    );
+    expect(accepted.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1');
+    expect(accepted.notifier.toUser).not.toHaveBeenCalled();
+
+    const submitted = makeService();
+    await submitted.service.reportUnavailable('claim-1', { reason: 'busy', note: 'Đang làm đơn khác cùng giờ', evidenceRefs: ['https://img.test/a.jpg'] }, TECH);
+    expect(submitted.claimRepo.update).toHaveBeenCalled();
+  });
+
+  it('refuses a report that is not possible', async () => {
+    const ok = { note: 'Đang làm đơn khác cùng giờ', evidenceRefs: ['https://img.test/a.jpg'] };
+    const reject = async (options: Parameters<typeof makeService>[0], dto: { reason: any; note: string; evidenceRefs: string[] }, code: string) => {
+      const { service, claimRepo } = makeService(options);
+      await expect(service.reportUnavailable('claim-1', dto, TECH)).rejects.toMatchObject({ response: { code } });
+      expect(claimRepo.update).not.toHaveBeenCalled();
+    };
+    await reject({ claim: makeClaim({ technicianId: 'tech-9' }) }, { reason: 'busy', ...ok }, ErrorCodes.NOT_FOUND);
+    await reject({ claim: makeClaim({ status: WarrantyClaimStatus.INSPECTED }) }, { reason: 'busy', ...ok }, ErrorCodes.CONFLICT);
+    await reject({ claim: makeClaim({ customerSlotRequired: true }) }, { reason: 'busy', ...ok }, ErrorCodes.CONFLICT);
+    await reject({ claim: makeClaim({ declineReview: 'pending', declineReasonCode: 'busy' }) }, { reason: 'sick', ...ok }, ErrorCodes.CONFLICT);
+    await reject({}, { reason: 'other', note: 'Xe hỏng giữa đường', evidenceRefs: [] }, ErrorCodes.VALIDATION_FAILED);
+    await reject({}, { reason: 'busy', note: 'Bận', evidenceRefs: ok.evidenceRefs }, ErrorCodes.VALIDATION_FAILED);
+    await reject({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ enRouteAt: new Date() })] }, { reason: 'busy', ...ok }, ErrorCodes.CONFLICT);
+    await reject({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] }, { reason: 'busy', ...ok }, ErrorCodes.CONFLICT);
+  });
+
+  it('may report after the system flagged the silence, and cannot accept while the customer must choose again', async () => {
+    const flagged = makeService({ claim: makeClaim({ declineReview: 'pending', declineReasonCode: 'no_response' }) });
+    await flagged.service.reportUnavailable('claim-1', { reason: 'on_leave', note: 'Nghỉ phép đã đăng ký', evidenceRefs: ['https://img.test/a.jpg'] }, TECH);
+    expect(flagged.claimRepo.update).toHaveBeenCalled();
+
+    const waiting = makeService({ claim: makeClaim({ customerSlotRequired: true }) });
+    await expect(waiting.service.accept('claim-1', {}, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+  });
+
   it('proposes a conclusion only after check-in and moves the claim to inspected for manager approval', async () => {
     const early = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
     await expect(

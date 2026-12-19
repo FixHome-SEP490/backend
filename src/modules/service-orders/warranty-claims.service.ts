@@ -290,6 +290,8 @@ export class WarrantyClaimsService {
 
   /** The customer may move a visit the technician has not set out for yet, a limited number of times. */
   private canReschedule(claim: WarrantyClaim, visit: WarrantyVisit | undefined | null, max: number): boolean {
+    // A manager accepted the technician's reason: the customer picks again, outside the limit.
+    if (claim.customerSlotRequired) return claim.status === WarrantyClaimStatus.SUBMITTED;
     if (!claim.preferredSlot || claim.customerRescheduleCount >= max) return false;
     if (claim.status === WarrantyClaimStatus.SUBMITTED) return true;
     return claim.status === WarrantyClaimStatus.ACCEPTED && !!visit && visit.status === WarrantyVisitStatus.SCHEDULED && !visit.enRouteAt;
@@ -326,14 +328,18 @@ export class WarrantyClaimsService {
     const window = slotWindow(dto.date, dto.slot);
     if (!window || !this.slots) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Ngày hẹn không hợp lệ');
     const scheduledAt = new Date(Math.max(window.start.getTime(), Date.now() + 10 * 60_000));
+    const free = claim.customerSlotRequired; // the visit was cancelled by the manager's verdict; nothing to move, no lượt consumed
     await this.dataSource.transaction('READ COMMITTED', async (manager) => {
       await this.slots!.reserve(manager, claim.serviceOrderId, claim.technicianId, dto.date, dto.slot, claim.id);
       const moved = await manager.getRepository(WarrantyClaim).update(
-        { id: claim.id, customerRescheduleCount: claim.customerRescheduleCount, status: claim.status },
-        { preferredDate: dto.date, preferredSlot: dto.slot, customerRescheduleCount: claim.customerRescheduleCount + 1 },
+        { id: claim.id, customerRescheduleCount: claim.customerRescheduleCount, status: claim.status, customerSlotRequired: claim.customerSlotRequired },
+        {
+          preferredDate: dto.date, preferredSlot: dto.slot, customerSlotRequired: false,
+          customerRescheduleCount: free ? claim.customerRescheduleCount : claim.customerRescheduleCount + 1,
+        },
       );
       if (moved.affected !== 1) throw new BusinessException(ErrorCodes.CONFLICT, 'Yêu cầu bảo hành vừa thay đổi, vui lòng tải lại.');
-      if (visit) {
+      if (visit && !free) {
         const visitMoved = await manager.getRepository(WarrantyVisit).update(
           { id: visit.id, status: WarrantyVisitStatus.SCHEDULED, enRouteAt: IsNull() },
           { scheduledAt },
@@ -341,7 +347,11 @@ export class WarrantyClaimsService {
         if (visitMoved.affected !== 1) throw new BusinessException(ErrorCodes.CONFLICT, 'Kỹ thuật viên đã xuất phát, không thể đổi lịch.');
       }
     });
-    await this.notifier.toUser(claim.technicianId, 'Khách đổi lịch bảo hành', 'Khách hàng vừa đổi buổi hẹn bảo hành. Vui lòng xem lịch mới.', 'WARRANTY_RESCHEDULED', claim.serviceOrderId);
+    await this.notifier.toUser(
+      claim.technicianId, free ? 'Khách đã chọn buổi hẹn bảo hành mới' : 'Khách đổi lịch bảo hành',
+      free ? 'Khách hàng đã chọn buổi hẹn mới. Vui lòng nhận và xác nhận lịch.' : 'Khách hàng vừa đổi buổi hẹn bảo hành. Vui lòng xem lịch mới.',
+      'WARRANTY_RESCHEDULED', claim.serviceOrderId,
+    );
     return this.viewById(claim.id);
   }
 

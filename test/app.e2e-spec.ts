@@ -250,7 +250,9 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'KycStaffSupplementDocuments1796200000001', 'TechnicianProfileReviewMode1796200000002',
       'AdditionalCostItemPriceSource1796300000000', 'TechnicianDeclaration1797000000000',
       'SmProactiveInvitationMarkers1797100000000', 'ServiceOrderTravelRoute1797200000000',
-      'AssignmentScopedDecisions1797400000000',
+      'AssignmentScopedDecisions1797400000000', 'WarrantyUnavailableAndRemind1797300000000',
+      'WarrantyHandover1797500000000', 'SupportCaseManagerIntake1797600000000', 'SupportCaseChat1797700000000',
+      'SupportCaseIntakeReceipts1797800000000', 'SupportCaseRebookProposals1797900000000', 'SupportCaseContactAttempts1798200000000', 'SupportCaseParent1798300000000', 'SupportCaseSafetyPauses1798400000000', 'SupportCaseAdminResponses1798500000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;

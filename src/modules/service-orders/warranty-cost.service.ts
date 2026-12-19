@@ -3,6 +3,7 @@ import { EntityManager, In } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
+  CostItemType,
   PaymentStatus,
   WalletTransactionType,
   WarrantyStatus,
@@ -82,6 +83,93 @@ export class WarrantyCostService {
     if (already + amount >= total) {
       await manager.update(WarrantyCoverage, { serviceOrderId: order.id }, { status: WarrantyStatus.VOIDED });
     }
+    return amount;
+  }
+
+  /** Labour of the order, capped: what a replacement technician is worth to FixHome, and what is charged to the original one. */
+  private async laborOf(manager: EntityManager, claim: WarrantyClaim, onlyFaulty: boolean): Promise<number> {
+    const cap = await this.config.getInt('warranty.replacement_labor_cap', 500000);
+    const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: claim.serviceOrderId } });
+    if (!invoice) return 0;
+    let labor = Number(invoice.laborTotal);
+    const lineIds = claim.coveredCoverageIds ?? [];
+    if (onlyFaulty && lineIds.length) {
+      const coverages = await manager.find(WarrantyCoverage, { where: { id: In(lineIds) } });
+      const itemIds = coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id);
+      const items = itemIds.length ? await manager.find(InvoiceItem, { where: { id: In(itemIds) } }) : [];
+      const faulty = items.filter((i) => i.type === CostItemType.LABOR).reduce((sum, i) => sum + Number(i.lineTotal), 0);
+      if (faulty > 0) labor = faulty;
+    }
+    return Math.min(cap, Math.max(0, labor));
+  }
+
+  /**
+   * A manager hands the claim over: the original technician (the first handover only) is charged the advance at once, unless the
+   * reason is already judged justified. The wallet may go negative; that blocks withdrawals and new jobs by itself.
+   */
+  async handover(
+    manager: EntityManager,
+    claim: WarrantyClaim,
+    to: { id: string },
+    managerId: string,
+    options: { justified: boolean; reasonCode: string | null },
+  ): Promise<number> {
+    const sequence = (claim.handoverCount ?? 0) + 1;
+    const charge = sequence === 1 && !options.justified && !!claim.technicianId;
+    const advance = charge ? await this.laborOf(manager, claim, false) : 0;
+    const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
+    if (charge && advance > 0) {
+      const wallet = await this.walletService.getOrCreateWallet(claim.technicianId!, manager);
+      await this.walletService.mutateBalance({
+        walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount: advance,
+        referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `WARRANTY_HANDOVER:${claim.id}:${sequence}`,
+        description: `Thu lại tiền công bảo hành giao cho kỹ thuật viên khác, đơn #${order?.code ?? ''}`, allowNegative: true, manager,
+      });
+    }
+    await manager.query(
+      `INSERT INTO warranty_handovers (warranty_claim_id, sequence, from_technician_id, to_technician_id, manager_id, reason_code, advance_amount, charged)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [claim.id, sequence, claim.technicianId, to.id, managerId, options.reasonCode, advance, charge && advance > 0],
+    );
+    await manager.update(WarrantyClaim, claim.id, { handoverCount: sequence });
+    return advance;
+  }
+
+  /** The manager judged the technician's reason valid after the claim was handed over: give the charge back, once. */
+  async refundHandover(manager: EntityManager, claimId: string, technicianId: string | null): Promise<void> {
+    if (!technicianId) return;
+    const rows = await manager.query(
+      `UPDATE warranty_handovers SET refunded_at = now()
+        WHERE warranty_claim_id = $1 AND from_technician_id = $2 AND charged AND refunded_at IS NULL
+        RETURNING sequence, advance_amount`,
+      [claimId, technicianId],
+    ) as Array<{ sequence: number; advance_amount: string }>;
+    for (const row of rows) {
+      const wallet = await this.walletService.getOrCreateWallet(technicianId, manager);
+      await this.walletService.mutateBalance({
+        walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount: Number(row.advance_amount),
+        referenceType: REFERENCE, referenceId: claimId, idempotencyKey: `WARRANTY_HANDOVER_REFUND:${claimId}:${row.sequence}`,
+        description: 'Hoàn lại tiền công bảo hành vì lý do được xác nhận chính đáng', allowNegative: true, manager,
+      });
+    }
+  }
+
+  /**
+   * The replacement technician is paid by FixHome: labour of the faulty lines (capped) when the work is reported done, a fixed
+   * visit fee when the claim is concluded not covered. Only claims that were handed over; once per claim.
+   */
+  async payReplacement(manager: EntityManager, claim: WarrantyClaim, kind: 'work' | 'visit'): Promise<number> {
+    if (!claim.technicianId || (claim.handoverCount ?? 0) < 1) return 0;
+    const amount = kind === 'work' ? await this.laborOf(manager, claim, true) : await this.config.getInt('warranty.replacement_visit_fee', 100000);
+    if (amount <= 0) return 0;
+    const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
+    const wallet = await this.walletService.getOrCreateWallet(claim.technicianId, manager);
+    await this.walletService.mutateBalance({
+      walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount,
+      referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `${kind === 'work' ? 'WARRANTY_PAYOUT' : 'WARRANTY_VISIT'}:${claim.id}`,
+      description: kind === 'work' ? `Tiền công bảo hành thay thế đơn #${order?.code ?? ''}` : `Phí đi lại bảo hành không thuộc bảo hành đơn #${order?.code ?? ''}`,
+      allowNegative: true, manager,
+    });
     return amount;
   }
 
