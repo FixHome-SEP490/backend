@@ -81,7 +81,9 @@ export class WarrantyClaimReadService {
       ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
       : new Map();
 
-    const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(unique(claims.map((c) => c.serviceOrderId))) : new Map();
+    const orderIds = unique(claims.map((c) => c.serviceOrderId));
+    const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(orderIds) : new Map();
+    const replacedByOrder = this.partRecords ? await this.partRecords.replacedByOrder(orderIds) : new Map();
 
     const views = claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
@@ -131,6 +133,7 @@ export class WarrantyClaimReadService {
         coveredCoverages: (claim.coveredCoverageIds ?? []).map((id) => coverageById.get(id)).filter((c): c is WarrantyCoverage => !!c).map(describe),
         visit: visit ? toVisitView(visit, proofByVisit.get(visit.id) ?? null) : null,
         originalPartRecords: partsByOrder.get(claim.serviceOrderId) ?? [],
+        replacedPartRecords: replacedByOrder.get(claim.serviceOrderId) ?? [],
         partChecks: visit?.partChecks ?? null,
         partSuggestion: partSuggestion(visit?.partChecks),
         declineReview: claim.declineReview ?? null,

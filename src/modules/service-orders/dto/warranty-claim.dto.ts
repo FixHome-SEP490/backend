@@ -285,6 +285,9 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'Parts installed on the original job (serial, photos, seal), the evidence the claim is judged against.' })
   originalPartRecords?: PartDeclarationView[];
 
+  @ApiPropertyOptional({ description: 'Parts swapped during warranty visits: kept as history, marked replaced and linked to the part that replaced them.' })
+  replacedPartRecords?: PartDeclarationView[];
+
   @ApiPropertyOptional({ nullable: true, description: 'Seal and serial the technician saw at the inspection. Customers read it once the claim is decided.' })
   partChecks?: PartCheck[] | null;
 

@@ -12,6 +12,8 @@ export enum PartDeclarationStatus {
   APPROVED = 'approved',
   INSTALLED = 'installed',
   NOT_USED = 'not_used',
+  /** Swapped for a new part during a warranty visit; the record is kept as history. */
+  REPLACED = 'replaced',
 }
 
 export enum OldPartDisposition {

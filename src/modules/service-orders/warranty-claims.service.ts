@@ -281,7 +281,8 @@ export class WarrantyClaimsService {
     const proofs = this.proof ? await this.proof.customerProofsOf([claim], visits) : new Map();
     const max = await this.maxReschedules();
     const parts = await this.partRecords?.installedByOrder([claim.serviceOrderId]);
-    return { ...toCustomerClaimView(claim, visits.get(id), proofs.get(id), parts?.get(claim.serviceOrderId) ?? []), canReschedule: this.canReschedule(claim, visits.get(id), max) };
+    const replaced = await this.partRecords?.replacedByOrder([claim.serviceOrderId]);
+    return { ...toCustomerClaimView(claim, visits.get(id), proofs.get(id), parts?.get(claim.serviceOrderId) ?? [], replaced?.get(claim.serviceOrderId) ?? []), canReschedule: this.canReschedule(claim, visits.get(id), max) };
   }
 
   private async maxReschedules(): Promise<number> {

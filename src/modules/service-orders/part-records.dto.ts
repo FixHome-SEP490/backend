@@ -1,8 +1,8 @@
 // src/modules/service-orders/part-records.dto.ts
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsEnum, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
-import { OldPartDisposition } from '../../shared/enums';
+import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { EvidenceType, OldPartDisposition, PartDeclarationSource } from '../../shared/enums';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
@@ -22,4 +22,20 @@ export class NotUsedPartDto {
 export class CustomerPaidPartsDto {
   @ApiProperty({ minimum: 0, maximum: 999999999, description: 'VND the customer paid the technician directly for parts.' })
   @IsInt() @Min(0) @Max(999999999) amountVnd: number;
+}
+
+/** Starts the record of the part that replaces an installed one during a warranty visit. */
+export class CreatePartReplacementDto {
+  @ApiProperty({ description: 'The installed part record being replaced' }) @IsUUID() replacesId: string;
+  @ApiPropertyOptional({ maxLength: 200 }) @Transform(trim) @IsOptional() @IsString() @IsNotEmpty() @MaxLength(200) name?: string;
+  @ApiPropertyOptional({ maxLength: 200, nullable: true }) @Transform(trim) @IsOptional() @IsString() @MaxLength(200) brandModel?: string | null;
+  @ApiPropertyOptional({ minimum: 1, maximum: 100 }) @IsOptional() @IsInt() @Min(1) @Max(100) quantity?: number;
+  @ApiPropertyOptional({ enum: PartDeclarationSource }) @IsOptional() @IsEnum(PartDeclarationSource) source?: PartDeclarationSource;
+  @ApiPropertyOptional({ minimum: 0, maximum: 999999999 }) @IsOptional() @IsInt() @Min(0) @Max(999999999) referencePriceVnd?: number;
+}
+
+export class PartReplacementPhotoDto {
+  @ApiProperty({ enum: [EvidenceType.PART_OLD, EvidenceType.PART_NEW, EvidenceType.PART_INSTALLED] })
+  @IsEnum(EvidenceType) type: EvidenceType;
+  @ApiPropertyOptional({ format: 'date-time' }) @IsOptional() @IsDateString() capturedAt?: string;
 }

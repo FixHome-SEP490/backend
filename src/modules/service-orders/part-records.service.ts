@@ -6,25 +6,18 @@ import { RepairEvidence } from './entities/repair-evidence.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { authorizeOrder } from './order-access';
 import {
-  computeMissing, loadPartConfig, receiptRequiredFor, toPartDeclarationViews, type PartConfig, type PartDeclarationView,
+  applyPartPatch, computeMissing, loadPartConfig, receiptRequiredFor, toPartDeclarationViews, type PartConfig, type PartDeclarationView, type PartPatchInput,
 } from './part-records';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { OldPartDisposition, PartDeclarationStatus, PART_EVIDENCE_TYPES, Role, ServiceOrderStatus, EvidenceType } from '../../shared/enums';
+import { PartDeclarationStatus, PART_EVIDENCE_TYPES, Role, ServiceOrderStatus, EvidenceType } from '../../shared/enums';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 
 type Actor = { id: string; role: string };
 
-export interface PatchPartDeclarationInput {
-  serial?: string | null;
-  noSerial?: boolean;
-  noOldPart?: boolean;
-  noOldPartReason?: string | null;
-  oldPartDisposition?: OldPartDisposition | null;
-  receiptAmountVnd?: number | null;
-}
+export type PatchPartDeclarationInput = PartPatchInput;
 
 const LOCKED = 'Hồ sơ linh kiện đã khóa';
 
@@ -55,20 +48,17 @@ export class PartRecordsService {
     return out;
   }
 
+  /** Parts swapped during warranty visits, kept as history next to the ones now installed. */
+  async replacedByOrder(orderIds: string[]): Promise<Map<string, PartDeclarationView[]>> {
+    const out = new Map<string, PartDeclarationView[]>();
+    if (!orderIds.length) return out;
+    const decls = await this.dataSource.manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(orderIds), status: PartDeclarationStatus.REPLACED }, order: { replacedAt: 'ASC' } });
+    for (const view of await this.views(this.dataSource.manager, decls)) out.set(view.serviceOrderId, [...(out.get(view.serviceOrderId) ?? []), view]);
+    return out;
+  }
+
   async patch(orderId: string, declId: string, input: PatchPartDeclarationInput, actor: Actor): Promise<PartDeclarationView> {
-    return this.edit(orderId, declId, actor, 'PART_RECORD_UPDATED', PartDeclarationStatus.APPROVED, decl => {
-      if (input.noSerial !== undefined) decl.noSerial = input.noSerial;
-      if (input.serial !== undefined) decl.serial = input.serial?.trim() || null;
-      if (decl.noSerial) decl.serial = null;
-      if (input.noOldPart !== undefined) decl.noOldPart = input.noOldPart;
-      if (input.noOldPartReason !== undefined) decl.noOldPartReason = input.noOldPartReason?.trim() || null;
-      if (input.oldPartDisposition !== undefined) decl.oldPartDisposition = input.oldPartDisposition;
-      if (decl.noOldPart) {
-        decl.oldPartDisposition = null;
-        if (!decl.noOldPartReason) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần ghi lý do không có linh kiện cũ');
-      } else decl.noOldPartReason = null;
-      if (input.receiptAmountVnd !== undefined) decl.receiptAmountVnd = input.receiptAmountVnd;
-    });
+    return this.edit(orderId, declId, actor, 'PART_RECORD_UPDATED', PartDeclarationStatus.APPROVED, decl => applyPartPatch(decl, input));
   }
 
   async install(orderId: string, declId: string, actor: Actor): Promise<PartDeclarationView> {
@@ -128,11 +118,16 @@ export class PartRecordsService {
     });
   }
 
-  private async photoCounts(manager: EntityManager, declId: string) {
+  async photoCounts(manager: EntityManager, declId: string) {
     const rows = await manager.createQueryBuilder(RepairEvidence, 'e').select('e.type', 'type').addSelect('COUNT(*)', 'n')
       .where('e.part_declaration_id = :declId', { declId }).groupBy('e.type').getRawMany<{ type: string; n: string }>();
     const n = (t: EvidenceType) => Number(rows.find(r => r.type === t)?.n ?? 0);
     return { old: n(EvidenceType.PART_OLD), new: n(EvidenceType.PART_NEW), installed: n(EvidenceType.PART_INSTALLED), receipt: n(EvidenceType.PART_RECEIPT) };
+  }
+
+  /** One record as the technician and customer read it, photos signed. */
+  async viewOf(manager: EntityManager, decl: OrderPartDeclaration): Promise<PartDeclarationView> {
+    return (await this.views(manager, [decl]))[0];
   }
 
   private async views(manager: EntityManager, decls: OrderPartDeclaration[], expiringPhotos = false): Promise<PartDeclarationView[]> {

@@ -65,6 +65,30 @@ export function computeMissing(
   return missing;
 }
 
+export interface PartPatchInput {
+  serial?: string | null;
+  noSerial?: boolean;
+  noOldPart?: boolean;
+  noOldPartReason?: string | null;
+  oldPartDisposition?: OldPartDisposition | null;
+  receiptAmountVnd?: number | null;
+}
+
+/** Applies the technician's serial, old-part and receipt details to a record; shared by the order and warranty flows. */
+export function applyPartPatch(decl: OrderPartDeclaration, input: PartPatchInput): void {
+  if (input.noSerial !== undefined) decl.noSerial = input.noSerial;
+  if (input.serial !== undefined) decl.serial = input.serial?.trim() || null;
+  if (decl.noSerial) decl.serial = null;
+  if (input.noOldPart !== undefined) decl.noOldPart = input.noOldPart;
+  if (input.noOldPartReason !== undefined) decl.noOldPartReason = input.noOldPartReason?.trim() || null;
+  if (input.oldPartDisposition !== undefined) decl.oldPartDisposition = input.oldPartDisposition;
+  if (decl.noOldPart) {
+    decl.oldPartDisposition = null;
+    if (!decl.noOldPartReason) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần ghi lý do không có linh kiện cũ');
+  } else decl.noOldPartReason = null;
+  if (input.receiptAmountVnd !== undefined) decl.receiptAmountVnd = input.receiptAmountVnd;
+}
+
 export const normalizeSerial = (s?: string | null): string => (s ?? '').trim().toUpperCase();
 
 export interface PartEvidenceView { id: string; type: string; mediaUrl: string; capturedAt: Date | null; createdAt: Date }
@@ -74,6 +98,7 @@ export interface PartDeclarationView {
   status: PartDeclarationStatus; serial: string | null; noSerial: boolean; noOldPart: boolean; noOldPartReason: string | null;
   oldPartDisposition: OldPartDisposition | null; receiptRequired: boolean; receiptAmountVnd: number | null;
   notUsedReason: string | null; installedAt: Date | null;
+  warrantyClaimId: string | null; replacesId: string | null; replacedById: string | null; replacedAt: Date | null;
   photos: { partOld: PartEvidenceView[]; partNew: PartEvidenceView[]; partInstalled: PartEvidenceView[]; partReceipt: PartEvidenceView[] };
   missing: PartMissing[];
 }
@@ -103,7 +128,8 @@ export async function toPartDeclarationViews(
       name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note,
       status: d.status, serial: d.serial, noSerial: d.noSerial, noOldPart: d.noOldPart, noOldPartReason: d.noOldPartReason,
       oldPartDisposition: d.oldPartDisposition, receiptRequired, receiptAmountVnd: d.receiptAmountVnd == null ? null : Number(d.receiptAmountVnd),
-      notUsedReason: d.notUsedReason, installedAt: d.installedAt, photos,
+      notUsedReason: d.notUsedReason, installedAt: d.installedAt,
+      warrantyClaimId: d.warrantyClaimId ?? null, replacesId: d.replacesId ?? null, replacedById: d.replacedById ?? null, replacedAt: d.replacedAt ?? null, photos,
       missing: d.status === PartDeclarationStatus.APPROVED
         ? computeMissing(d, { old: photos.partOld.length, new: photos.partNew.length, installed: photos.partInstalled.length, receipt: photos.partReceipt.length }, receiptRequired)
         : [],

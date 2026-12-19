@@ -65,4 +65,17 @@ export class OrderPartDeclaration extends BaseEntity {
 
   @Column({ name: 'installed_at', type: 'timestamptz', nullable: true })
   installedAt: Date | null;
+
+  /** Set on a part recorded during a warranty visit as the replacement of `replacesId`. */
+  @Column({ name: 'warranty_claim_id', type: 'uuid', nullable: true })
+  warrantyClaimId: string | null;
+
+  @Column({ name: 'replaces_id', type: 'uuid', nullable: true })
+  replacesId: string | null;
+
+  @Column({ name: 'replaced_by_id', type: 'uuid', nullable: true })
+  replacedById: string | null;
+
+  @Column({ name: 'replaced_at', type: 'timestamptz', nullable: true })
+  replacedAt: Date | null;
 }
