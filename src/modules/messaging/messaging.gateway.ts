@@ -53,6 +53,7 @@ export const CHAT_EVENTS = {
   BOOKING_UPDATED: 'booking:updated',
   INVITATION_UPDATED: 'invitation:updated',
   NOTIFICATION_NEW: 'notification:new',
+  SUPPORT_CASE_UPDATED: 'support-case:updated',
   WALLET_UPDATED: 'wallet:updated',
   REALTIME_RESYNC: 'realtime:resync',
 } as const;

@@ -5,10 +5,11 @@ export const SUPPORT_CASE_CONTACT_SOURCES = ['customer_call', 'technician_call',
 export type SupportCaseContactSource = (typeof SUPPORT_CASE_CONTACT_SOURCES)[number];
 
 /**
- * Types a manager may open from an order. Types with their own workflow stay out: a stop or replacement case unlocks
- * resolve-interruption (reassign or close the order), and delay, matching and cash cases are opened by the system.
+ * Types a manager may open from an order. Replacement intake is validated under the order locks;
+ * delay, matching and cash cases retain their dedicated workflows.
  */
 export const MANAGER_OPENABLE_CASE_TYPES = [
+  SupportCaseType.TECHNICIAN_REPLACEMENT,
   SupportCaseType.ARRIVAL_ABNORMAL,
   SupportCaseType.CANCELLATION_REVIEW,
   SupportCaseType.PARTS_DISPUTE,

@@ -58,6 +58,31 @@ function setup(rows: Record<string, unknown[]> = {}) {
 const ORDER_ROW = { id: ORDER, status: 'en_route', booking_id: BOOKING, customer_id: CUSTOMER, technician_ids: [TECH] };
 
 describe('groupChanges', () => {
+  it('coalesces case-only changes separately from orders and notifications', () => {
+    const batch = groupChanges([{ t: 'support_cases', id: 'case-1' }, { t: 'support_cases', id: 'case-1' }]);
+    expect([...batch.supportCases]).toEqual(['case-1']);
+    expect(batch.orders.size).toBe(0);
+    expect(batch.notifications.size).toBe(0);
+  });
+
+  it('sends only a case identifier/version to permitted readers, excluding parties on internal delay cases', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn() };
+    const dataSource = { query: vi.fn(async (sql: string) => sql.includes('FROM support_cases')
+      ? [
+        { id: 'public-case', customer_id: 'customer', technician_id: 'old-technician', case_type: 'other', workflow_version: 2 },
+        { id: 'internal-case', customer_id: 'customer', technician_id: 'old-technician', case_type: 'technician_delay', workflow_version: 3 },
+      ] : [{ id: 'allowed', role: 'service_manager' }, { id: 'denied', role: 'service_manager' }]) };
+    const rbac = { hasPermission: vi.fn(async (_role: string, _permission: string, id: string) => id === 'allowed') };
+    const listener = new RealtimeChangeListener(dataSource as never, gateway as never, undefined, rbac as never);
+    await listener.publish(groupChanges([{ t: 'support_cases', id: 'public-case' }, { t: 'support_cases', id: 'internal-case' }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(2);
+    const [publicCall, internalCall] = gateway.emitToUsers.mock.calls;
+    expect([...publicCall[0]]).toEqual(['allowed', 'customer', 'old-technician']);
+    expect([...internalCall[0]]).toEqual(['allowed']);
+    expect(publicCall[1]).toBe(CHAT_EVENTS.SUPPORT_CASE_UPDATED);
+    expect(Object.keys(publicCall[2]).sort()).toEqual(['at', 'caseId', 'version']);
+  });
+
   it('turns rows into one entry per order with the kinds of change, and keeps a position move apart', () => {
     const batch = groupChanges([
       { t: 'order_status_history', op: 'insert', id: 'h1', so: ORDER },

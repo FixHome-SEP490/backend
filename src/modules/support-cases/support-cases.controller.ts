@@ -198,8 +198,9 @@ export class SupportCasesController {
   })
   async findAll(
     @Query() query: QuerySupportCasesDto,
+    @CurrentUser() actor: SupportCaseActor,
   ): Promise<{ data: SupportCaseSummaryDto[]; meta: PaginationMeta }> {
-    const result = await this.supportCasesService.findAll(query);
+    const result = await this.supportCasesService.findAll(query, actor);
     return {
       data: result.data,
       meta: {

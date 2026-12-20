@@ -187,7 +187,9 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     await expect(close('NOT_REBOOKED', 5)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     await h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER);
     await expect(close('REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    await expect(close('NOT_REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     h.supportCase.rebookServiceOrderId = 'order-2';
+    await expect(close('NOT_REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     const closed = await close('REBOOKED', 6);
     expect(closed.receipt).toMatchObject({ kind: 'REBOOK_CASE_CLOSED', outcome: SupportCaseStatus.RESOLVED, caseVersion: 7 });
     expect(h.supportCase).toMatchObject({ status: SupportCaseStatus.RESOLVED, resolutionCode: 'rebooked_after_consent' });
@@ -205,7 +207,7 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     expect(await h.service.workbenchView(h.manager as never, h.supportCase as never, { id: 'manager-2', role: Role.SERVICE_MANAGER }, true))
       .toMatchObject({ canProposeRebook: false, canWithdrawProposal: false, canCloseRebook: false, rebookProposal: { status: 'PENDING' } });
     await h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER);
-    expect(await view()).toMatchObject({ canCloseRebook: true, nextAction: 'FOLLOW_UP_REBOOK' });
+    expect(await view()).toMatchObject({ canCloseRebook: false, nextAction: 'FOLLOW_UP_REBOOK' });
     h.supportCase.rebookServiceOrderId = 'order-2';
     expect(await view()).toMatchObject({ rebookServiceOrderId: 'order-2', nextAction: 'CONFIRM_AND_CLOSE' });
     const blocked = setup({ closeAllowed: false });

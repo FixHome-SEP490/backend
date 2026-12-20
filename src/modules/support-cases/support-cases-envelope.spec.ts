@@ -81,7 +81,7 @@ describe('Support case single-resource envelope', () => {
 
   it('keeps the paginated list shape unchanged', async () => {
     const { controller } = makeController();
-    const result = await controller.findAll({ page: 1, limit: 20 } as any);
+    const result = await controller.findAll({ page: 1, limit: 20 } as any, { id: 'manager-1', role: 'service_manager' });
     expect(result).toHaveProperty('data');
     expect(result).toHaveProperty('meta');
     expect(Array.isArray(result.data)).toBe(true);
