@@ -1,12 +1,30 @@
-# Cập nhật quyền và static checks 20/12/2026
+# Cập nhật gate 20/12/2026 23:58 (hoang_sm_r2, sau merge dev 982b97e)
 
-Thông tin dưới đây thay thế trạng thái quyền/kiểm tra của lượt code-only trước. User đã cho phép static checks, commit/push và PR vào dev qua gate. Typecheck/lint/git diff --check: PASS ở cả hai repo (Backend 11 warnings/0 errors; Web 0 warnings). Đã sửa TS2554 tại support-cases-envelope.spec.ts bằng actor hợp lệ, không nới signature. Runtime tests chưa chạy local. Fetch mới: Backend origin/dev đi trước HEAD 4 commit, Web không lệch. Merge/release BLOCKED: migration 1798600000000 chưa có PG evidence và integration release được kiểm chứng trước preflight từ chối pending migration; merge dev sẽ tự deploy. Không sửa hoặc bỏ gate. Chuẩn bị commit/push và draft PR để review; trạng thái remote xem kết quả phiên làm việc.
+Thay thế các dòng "TEST NOT RUN / CODE ONLY" bên dưới cho phần Backend. Chỉ kiểm tĩnh và unit (không Docker, không PG cục bộ, không đọc .env, không chạm DB dùng chung).
+
+| Phép kiểm | Kết quả thật |
+| --- | --- |
+| `npm run lint` | PASS: 0 lỗi, 10 cảnh báo |
+| typecheck `tsc --noEmit` (gồm test/) | PASS |
+| `npm test` (unit) | PASS: 356 file đạt, 8 bỏ qua; 4113 test đạt, 68 bỏ qua |
+| `npm run build` | PASS |
+| test/context-doc.spec.ts | PASS 2/2 |
+| `npm run test:e2e`, gate `SM_R2_ISOLATED_PG=1` | NOT RUN local, để CI chạy |
+
+Unit đỏ trước khi sửa (6 test, 3 file), nguyên nhân và cách sửa:
+- rebook-proposal.spec: điều kiện chung gọi thêm tham số `consentFlow=true` (F01). Sửa assertion.
+- support-cases-manager.spec (3 test): setHold chuyển sang transaction, khóa order rồi case NOWAIT, audit strict, 55P03 thành 409 (F04). Viết lại test theo API mới, kèm các ca từ chối.
+- rebook-consent-reads.spec (2 test): ca đã đóng trả `VIEW_NEW_ORDER` cho khách khi có đơn mới (F03); draft đọc ca consent bằng `findOne` có khóa. Sửa assertion kèm ca đối chứng (KTV, không có link, DECLINED), thêm test thứ tự khóa Booking → ServiceOrder → SupportCase.
+
+Migration 1798600000000-SupportCaseChangeNotify: đã thêm `src/database/support-case-change-notify-dev-release.ts` (cờ `SUPPORT_CASE_CHANGE_NOTIFY_DEV_RELEASE=1`, advisory lock, ghi ledger, kiểm 1 function, 7 trigger, không cấp EXECUTE cho PUBLIC) và bước deploy trong ci.yml ngay sau D02, trước KYC. Replay e2e loại migration này (bảng chat không có trong DB replay). Trước chỉ thị bỏ Docker đã thử up/down/up và chạy script 2 lần trên PG docker cô lập: đều đạt, không có flag thì script từ chối. Bằng chứng chính thức vẫn là CI.
+
+LISTEN/NOTIFY (đọc code): listener dùng `pg.Client` riêng, nối lại với backoff 1–30 giây, heartbeat 20 giây, cảnh báo cổng 6543, lỗi chỉ ghi log không làm sập app. Cổng DB của DEV NOT VERIFIED (nằm trong .env); nếu DEV đi qua pooler 6543 thì không nhận event, Web vẫn đọc bù khi focus/reconnect.
 
 # FixHome SM F01–F08 — bàn giao CODE ONLY
 
 ## 1. Kết quả và phạm vi
 
-Đã sửa code Backend/Web theo bộ 00–12 và các chỉ thị ghi đè của người dùng. **TEST NOT RUN; runtime/UAT/PG/Mobile NOT VERIFIED.** Không merge vào dev, deploy, auto-merge, đổi workspace hoặc tạo nhánh/worktree mới. Thay đổi đang ở working tree, chưa commit/push; không kích hoạt CI thay người dùng.
+Đã sửa code Backend/Web theo bộ 00–12 và các chỉ thị ghi đè của người dùng. **Backend: unit/lint/typecheck/build PASS (xem đầu file); runtime/UAT/PG/Mobile NOT VERIFIED.** Không merge vào dev, deploy hay auto-merge. Code đã commit/push lên hoang_sm_r2; CI của PR chạy e2e/PG.
 
 | Repo | Nhánh/checkpoint sau cập nhật dev | Bản bàn giao |
 | --- | --- | --- |
@@ -44,15 +62,15 @@ Lỗi liền kề đã sửa khi rà: customer stop tái dùng ca phải vẫn g
 | --- | --- | --- |
 | git diff --check, hai repo | PASS | exit 0, chỉ whitespace tracked diff |
 | Diagnostics editor, 5 file trọng điểm | NOT VERIFIED | tool trả không có lỗi; không thay compiler/full-project validation |
-| lint/typecheck/build | NOT VERIFIED | Không chạy trong lượt code-only |
-| unit/component/context-doc/PG/E2E | NOT VERIFIED | TEST NOT RUN theo chỉ thị; test source mới/cập nhật chưa chạy |
+| lint/typecheck/build | PASS (Backend) | Xem bảng cập nhật gate ở đầu file |
+| unit/context-doc (Backend) | PASS | 4113 test đạt; PG/E2E NOT RUN local, để CI |
 | Browser 390px/keyboard/reconnect/UAT | NOT VERIFIED | Không mở ứng dụng hoặc dùng dữ liệu thật |
 | Mobile/native, docs repo | NOT VERIFIED | Ngoài phạm vi chỉnh sửa |
-| CI/DEV/health/migration | NOT VERIFIED | Không push, merge vào dev, deploy hay apply migration |
+| CI/DEV/health/migration | NOT VERIFIED | Đã push hoang_sm_r2; chưa merge dev, chưa deploy, chưa áp migration trên DB dùng chung |
 
 ## 5. Migration, tương thích và bước người dùng tự kiểm
 
-Thêm [migration 1798600000000](src/database/migrations/1798600000000-SupportCaseChangeNotify.ts): chỉ trigger/function tín hiệu, không thêm dữ liệu nghiệp vụ. **MIGRATION NOT RUN**; chưa sửa release whitelist. Muốn kiểm realtime phải review/apply trên DB cô lập qua workflow được phép; không chạy migration runner trực tiếp vào shared DB. Backend cũ thiếu event vẫn có focus/reconnect/manual fallback; field capability thiếu được Web xử lý không cấp quyền. Không thay dependency/env/port hay cấu hình Docker. Rollback source/migration chỉ theo review và chỉ thị riêng; migration down gỡ trigger/function, không xóa hồ sơ.
+Thêm [migration 1798600000000](src/database/migrations/1798600000000-SupportCaseChangeNotify.ts): chỉ trigger/function tín hiệu, không thêm dữ liệu nghiệp vụ. Chưa áp dụng trên DB dùng chung; đã có script dev-release và bước deploy trong ci.yml. Muốn kiểm realtime phải review/apply trên DB cô lập qua workflow được phép; không chạy migration runner trực tiếp vào shared DB. Backend cũ thiếu event vẫn có focus/reconnect/manual fallback; field capability thiếu được Web xử lý không cấp quyền. Không thay dependency/env/port hay cấu hình Docker. Rollback source/migration chỉ theo review và chỉ thị riêng; migration down gỡ trigger/function, không xóa hồ sơ.
 
 Chủ dự án tự chạy gate repo và matrix 05: legacy solo trước consent không ghi; pending/decline không đổi order; pause/owner/version sai bị từ chối; intake cạnh tranh; accept/confirm/close/link trên PG; Admin → owner chốt/gỡ giữ; chat hai vai/unowned unread/A→B→A; booking-only/pinned ngoài trang đầu; follow-up ở lịch sử. ACCEPTED chưa có đơn mới được giữ mở theo chính sách bảo thủ trong 02, không tự timeout/hủy lịch. Nếu cần chốt nguồn đã hết hạn, cần chính sách riêng, chưa mở thao tác mới.
 

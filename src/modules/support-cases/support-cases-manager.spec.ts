@@ -96,6 +96,27 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
   return { service, supportRepository, txRepo, queryBuilder, auditLogService, notifications, orderRepository };
 };
 
+/**
+ * setHold runs in one transaction: order lock, then the case with NOWAIT (a command already holding the case makes it a
+ * retryable conflict instead of an inverse wait), checks under the lock, one write and a strict audit in the same tx.
+ */
+const holdHarness = (caseOverrides: Partial<SupportCase> = {}, orderOverrides: Record<string, unknown> = {}) => {
+  const f = makeService(makeCase(caseOverrides));
+  const supportCase = makeCase(caseOverrides);
+  const order = { id: 'order-1', status: ServiceOrderStatus.UNDER_REPAIR, completedAt: null, ...orderOverrides };
+  const locks: string[] = [];
+  const tx = {
+    findOneBy: vi.fn(async () => supportCase),
+    findOne: vi.fn(async (entity: { name: string }, query: { lock?: { mode: string; onLocked?: string } }) => {
+      if (query.lock) locks.push(`${entity.name}:${query.lock.onLocked ?? 'wait'}`);
+      return entity.name === 'ServiceOrder' ? order : supportCase;
+    }),
+    update: vi.fn(async () => ({ affected: 1 })),
+  };
+  f.supportRepository.manager.transaction = vi.fn(async (cb: any) => cb(tx));
+  return { ...f, tx, locks };
+};
+
 describe('manager takes and holds a case', () => {
   it('moves OPEN to IN_REVIEW for the calling manager and audits it', async () => {
     const { service, supportRepository, auditLogService } = makeService();
@@ -123,10 +144,10 @@ describe('manager takes and holds a case', () => {
   });
 
   it('rejects a stale hold version before any write or audit', async () => {
-    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 1 }));
+    const f = holdHarness({ assignedManagerId: SM.id, workflowVersion: 1, status: SupportCaseStatus.IN_REVIEW });
     await expect(f.service.setHold('case-1', false, SM, 0)).rejects.toBeInstanceOf(ConflictException);
-    expect(f.supportRepository.update).not.toHaveBeenCalled();
-    expect(f.auditLogService.log).not.toHaveBeenCalled();
+    expect(f.tx.update).not.toHaveBeenCalled();
+    expect(f.auditLogService.logWithManagerStrict).not.toHaveBeenCalled();
   });
 
   it('requires an integer hold version at the API boundary and accepts zero', async () => {
@@ -137,34 +158,53 @@ describe('manager takes and holds a case', () => {
     expect(await validate(Object.assign(new SetSupportCaseHoldDto(), { hold: true, expectedVersion: 0 }))).toEqual([]);
   });
 
-  it('updates a hold against the version read and never audits a lost update', async () => {
-    const f = makeService(makeCase({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW }));
-    f.supportRepository.update.mockResolvedValueOnce({ affected: 0 });
-    await expect(f.service.setHold('case-1', true, SM, 4)).rejects.toBeInstanceOf(ConflictException);
-    expect(f.supportRepository.update).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'case-1', assignedManagerId: SM.id, workflowVersion: 4 }),
-      expect.objectContaining({ holdCompletion: true }),
-    );
-    expect(f.auditLogService.log).not.toHaveBeenCalled();
+  it('updates a hold against the version read under the order and case locks, and never waits on a busy case', async () => {
+    const f = holdHarness({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW });
+    await f.service.setHold('case-1', true, SM, 4);
+    expect(f.locks).toEqual(['ServiceOrder:wait', 'SupportCase:nowait']);
+    expect(f.tx.update).toHaveBeenCalledWith(SupportCase, 'case-1', { holdCompletion: true, workflowVersion: 5 });
+
+    // Another command holds the case: a retryable conflict, no write and no audit of a lost update.
+    const busy = holdHarness({ assignedManagerId: SM.id, workflowVersion: 4, status: SupportCaseStatus.IN_REVIEW });
+    busy.tx.findOne.mockImplementation(async (entity: { name: string }) => {
+      if (entity.name === 'ServiceOrder') return { id: 'order-1', status: ServiceOrderStatus.UNDER_REPAIR, completedAt: null };
+      throw Object.assign(new Error('could not obtain lock'), { driverError: { code: '55P03' } });
+    });
+    await expect(busy.service.setHold('case-1', true, SM, 4)).rejects.toBeInstanceOf(ConflictException);
+    expect(busy.tx.update).not.toHaveBeenCalled();
+    expect(busy.auditLogService.logWithManagerStrict).not.toHaveBeenCalled();
   });
 
-  it('holds and releases completion only for an unresolved case linked to an order', async () => {
-    const ok = makeService();
+  it('holds and releases completion only for an unresolved, owned case linked to an unfinished order', async () => {
+    const owned = { assignedManagerId: SM.id, status: SupportCaseStatus.IN_REVIEW };
+    const ok = holdHarness(owned);
     await ok.service.setHold('case-1', true, SM, 0);
-    expect(ok.supportRepository.update).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'case-1', workflowVersion: 0 }),
-      expect.objectContaining({ holdCompletion: true, workflowVersion: expect.any(Function) }),
-    );
-    expect(ok.auditLogService.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_HOLD_COMPLETION' }));
+    expect(ok.tx.update).toHaveBeenCalledWith(SupportCase, 'case-1', { holdCompletion: true, workflowVersion: 1 });
+    expect(ok.auditLogService.logWithManagerStrict).toHaveBeenCalledWith(ok.tx, expect.objectContaining({ action: 'SUPPORT_CASE_HOLD_COMPLETION' }));
 
-    await ok.service.setHold('case-1', false, SM, 0);
-    expect(ok.auditLogService.log).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'SUPPORT_CASE_RELEASE_COMPLETION' }));
+    const release = holdHarness({ ...owned, holdCompletion: true });
+    await release.service.setHold('case-1', false, SM, 0);
+    expect(release.auditLogService.logWithManagerStrict).toHaveBeenLastCalledWith(release.tx,
+      expect.objectContaining({ action: 'SUPPORT_CASE_RELEASE_COMPLETION' }));
 
-    const noOrder = makeService(makeCase({ serviceOrderId: null }));
+    const noOrder = holdHarness({ ...owned, serviceOrderId: null });
     await expect(noOrder.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(BadRequestException);
 
-    const closed = makeService(makeCase({ status: SupportCaseStatus.RESOLVED }));
-    await expect(closed.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(ConflictException);
+    for (const refused of [
+      holdHarness({ ...owned, status: SupportCaseStatus.RESOLVED }),
+      holdHarness({ status: SupportCaseStatus.OPEN, assignedManagerId: null }),
+      holdHarness({ ...owned, assignedManagerId: 'sm-2' }),
+      holdHarness(owned, { status: ServiceOrderStatus.COMPLETED, completedAt: new Date() }),
+      holdHarness(owned, { status: ServiceOrderStatus.CANCELLED }),
+    ]) {
+      await expect(refused.service.setHold('case-1', true, SM, 0)).rejects.toBeInstanceOf(ConflictException);
+      expect(refused.tx.update).not.toHaveBeenCalled();
+      expect(refused.auditLogService.logWithManagerStrict).not.toHaveBeenCalled();
+    }
+    // Releasing a hold on a finished order stays possible: it only lifts the guard.
+    const finished = holdHarness({ ...owned, holdCompletion: true }, { status: ServiceOrderStatus.COMPLETED, completedAt: new Date() });
+    await finished.service.setHold('case-1', false, SM, 0);
+    expect(finished.tx.update).toHaveBeenCalledWith(SupportCase, 'case-1', { holdCompletion: false, workflowVersion: 1 });
   });
 });
 

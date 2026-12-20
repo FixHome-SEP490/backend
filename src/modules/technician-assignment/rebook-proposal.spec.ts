@@ -122,7 +122,8 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     await propose(h);
     expect(h.proposals[0]).toMatchObject({ previousTechnicianId: 'tech-7' });
     expect(h.supportCase.technicianId).toBeNull();
-    expect(h.assignments.interruptionOptions).toHaveBeenCalledWith(h.manager, expect.objectContaining({ technicianId: 'tech-7' }), expect.anything(), expect.anything());
+    // FINAL F01: the consent path reads the shared conditions with consentFlow, so the legacy guard never blocks it.
+    expect(h.assignments.interruptionOptions).toHaveBeenCalledWith(h.manager, expect.objectContaining({ technicianId: 'tech-7' }), expect.anything(), expect.anything(), true);
   });
 
   it('declining leaves the order, the technician and money as they are', async () => {
