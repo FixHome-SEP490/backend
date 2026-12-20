@@ -68,6 +68,10 @@ export class WarrantyVisit extends BaseEntity {
   @Column({ name: 'faulty_quantities', type: 'jsonb', nullable: true })
   faultyQuantities: Record<string, number> | null;
 
+  /** covered_part: the part records of the original job the technician says are faulty; each must be replaced before the re-service is reported done. */
+  @Column({ name: 'faulty_part_ids', type: 'jsonb', nullable: true })
+  faultyPartIds: string[] | null;
+
   /** Seal and serial seen at the warranty visit for each part installed on the original job. */
   @Column({ name: 'part_checks', type: 'jsonb', nullable: true })
   partChecks: Array<{ declarationId: string; sealStatus: PartSealStatus; observedSerial: string | null; serialMatches: boolean | null; photoRef: string }> | null;

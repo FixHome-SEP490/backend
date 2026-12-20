@@ -48,6 +48,8 @@ import {
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
+import { WarrantyPartReplacementService } from './warranty-part-replacement.service';
+import { CreatePartReplacementDto, PartReplacementPhotoDto, PatchPartDeclarationDto } from './part-records.dto';
 import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
 
 class QueryMyWarrantyClaimsDto {
@@ -74,6 +76,7 @@ export class WarrantyClaimsTechnicianController {
   constructor(
     private readonly service: WarrantyClaimsTechnicianService,
     private readonly proof: WarrantyVisitProofService,
+    private readonly replacements: WarrantyPartReplacementService,
   ) {}
 
   @Get('mine')
@@ -256,5 +259,67 @@ export class WarrantyClaimsTechnicianController {
     @Req() req: Req,
   ) {
     return { data: await this.service.complete(claimId, dto, req.user) };
+  }
+  @Post(':claimId/part-replacements')
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Technician: start the record of a part swapped during the visit; the old record is kept and marked replaced once the new one is installed' })
+  async startReplacement(@Param('claimId', ParseUUIDPipe) claimId: string, @Body() dto: CreatePartReplacementDto, @Req() req: Req) {
+    return { data: await this.replacements.create(claimId, req.user, dto) };
+  }
+
+  @Post(':claimId/part-replacements/:declId/evidence')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 4 } }))
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Technician: photo of the removed part (part_old), the new part (part_new) or the installed part (part_installed)' })
+  async replacementPhoto(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('declId', ParseUUIDPipe) declId: string,
+    @Body() body: PartReplacementPhotoDto,
+    @Req() req: Req,
+    @UploadedFile() file?: EvidenceFile,
+  ) {
+    return { data: await this.replacements.uploadPhoto(claimId, declId, req.user, body, file) };
+  }
+
+  @Delete(':claimId/part-replacements/:declId/evidence/:evidenceId')
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: delete a photo of an unfinished replacement record' })
+  async deleteReplacementPhoto(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('declId', ParseUUIDPipe) declId: string,
+    @Param('evidenceId', ParseUUIDPipe) evidenceId: string,
+    @Req() req: Req,
+  ) {
+    return { data: await this.replacements.deletePhoto(claimId, declId, evidenceId, req.user) };
+  }
+
+  @Post(':claimId/part-replacements/:declId/install')
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: serial and old-part details, then finish the record (409 PART_RECORD_INCOMPLETE otherwise); the replaced record turns replaced' })
+  async installReplacement(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('declId', ParseUUIDPipe) declId: string,
+    @Body() dto: PatchPartDeclarationDto,
+    @Req() req: Req,
+  ) {
+    return { data: await this.replacements.install(claimId, declId, req.user, dto) };
+  }
+
+  @Delete(':claimId/part-replacements/:declId')
+  @RequirePermission('evidence:upload')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: drop an unfinished replacement record; the old part stays installed' })
+  async discardReplacement(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('declId', ParseUUIDPipe) declId: string,
+    @Req() req: Req,
+  ) {
+    await this.replacements.discard(claimId, declId, req.user);
+    return { data: { success: true } };
   }
 }

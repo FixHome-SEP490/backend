@@ -196,6 +196,9 @@ export class WarrantyClaimsManagerService {
     if (!covered && !reasonCode) throw invalid('Cần chọn lý do không bảo hành.');
     if (!covered && !dto.customerNote) throw invalid('Cần nhập nội dung giải thích gửi cho khách hàng.');
     if (final !== proposed && !dto.overrideReason) throw invalid('Cần ghi lý do khi đổi kết luận của kỹ thuật viên.');
+    if (final === WarrantyInspectionResult.COVERED_PART && !visit.faultyPartIds?.length) {
+      throw invalid('Kết luận lỗi linh kiện cần kỹ thuật viên chọn linh kiện bị lỗi.');
+    }
 
     // The decision is one commit.
     await this.dataSource.transaction(async (tx) => {
@@ -204,7 +207,6 @@ export class WarrantyClaimsManagerService {
         ? await resolveCoveredLines(tx, claim, {
             result: final,
             coveredCoverageIds: dto.coveredCoverageIds ?? (final === proposed ? claim.coveredCoverageIds : null),
-            faultyInvoiceItemIds: visit.faultyInvoiceItemIds,
           })
         : null;
       const updated = await tx.getRepository(WarrantyClaim).update(

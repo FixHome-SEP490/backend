@@ -55,6 +55,7 @@ export function toCustomerClaimView(
   visit?: WarrantyVisit | null,
   proof?: WarrantyCustomerProofDto | null,
   partRecords?: PartDeclarationView[],
+  replacedPartRecords?: PartDeclarationView[],
 ): WarrantyClaimViewDto {
   // The lines the technician found faulty are the technician's proposal until a manager has decided: the customer reads them only then.
   const decided = DECIDED.has(claim.status);
@@ -63,7 +64,7 @@ export function toCustomerClaimView(
     coveredCoverageIds: decided ? claim.coveredCoverageIds ?? [] : [],
     visitCheckedInAt: visit?.checkedInAt ?? null,
   };
-  const withProof = { ...(proof !== undefined ? { ...view, proof } : view), ...(partRecords ? { originalPartRecords: partRecords } : {}) };
+  const withProof = { ...(proof !== undefined ? { ...view, proof } : view), ...(partRecords ? { originalPartRecords: partRecords } : {}), ...(replacedPartRecords ? { replacedPartRecords } : {}) };
   if (!visit || !claim.finalResult || !DECIDED.has(claim.status)) return withProof;
   return {
     ...withProof,
@@ -74,6 +75,7 @@ export function toCustomerClaimView(
       evidenceRefs: visit.evidenceRefs ?? null,
       reServiceNotes: visit.reServiceNotes ?? null,
       reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
+      faultyPartIds: visit.faultyPartIds ?? null,
       checkedInAt: visit.checkedInAt ?? null,
       completedAt: visit.completedAt ?? null,
     },
@@ -96,6 +98,7 @@ export function toVisitView(visit: WarrantyVisit, proof?: WarrantyVisitProofDto 
     evidenceRefs: visit.evidenceRefs ?? null,
     faultyInvoiceItemIds: visit.faultyInvoiceItemIds ?? null,
     faultyQuantities: visit.faultyQuantities ?? null,
+    faultyPartIds: visit.faultyPartIds ?? null,
     reServiceNotes: visit.reServiceNotes ?? null,
     reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
     completedAt: visit.completedAt ?? null,
