@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-20 05:13 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-20 19:34 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -615,6 +615,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-20 19:34 (UTC+7) | Hgnv11 | dev | `GET /service-orders/:id/part-declarations` trả thêm linh kiện `replaced` (lịch sử thay); kết luận bảo hành của khách có `inspection.faultyPartIds`. Không migration.
 - 2026-12-20 05:13 (UTC+7) | Hgnv11 | dev | Bật lại `covered_part` (PO 20/12/2026): `faultyPartIds`, tự duyệt, chặn hoàn tất tới khi thay linh kiện, `not_covered` luôn cần ảnh; migration 1798700000000 chưa chạy trên DB dùng chung.
 - 2026-12-20 03:43 (UTC+7) | Hgnv11 | dev | Thêm hồ sơ linh kiện thay trong lượt bảo hành (trạng thái `replaced`, route `part-replacements`, `replacedPartRecords`); migration đã chạy trên DB dùng chung.
 - 2026-12-19 09:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | Sửa CI e2e đỏ sau merge R2: FinanceService inject SupportCasesService bằng forwardRef (vòng import, thứ tự nạp đổi do rebook-proposal.controller).
@@ -654,4 +655,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-12 21:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r5-orders-be | Thêm bảng đơn chỉ đọc, lọc dịch vụ và khoảng ngày ICT trên máy chủ.
 - 2026-12-12 19:33 (UTC+7) | Hgnv11 | dev | Phát sinh chọn từ danh mục: endpoint extra-labor-options, giá do máy chủ quyết định, dòng tự nhập không bắt buộc ảnh; migration 1796300000000 chưa chạy.
 - 2026-12-12 16:30 (UTC+7) | Codex | fixhome-sm-r4-matching-be | Ghi hợp đồng API matching chỉ đọc và giới hạn dữ liệu candidate chưa được method hiện tại cung cấp.
-- 2026-12-12 16:21 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-dashboard-kyc-be | Đồng bộ cam kết ĐKT, giới hạn kinh nghiệm và snapshot ngày sinh với luồng SM hiện hành. Giữ hai migration rollback lịch sử. Migration phát hành ĐKT và preflight KYC thật còn chờ.

@@ -30,11 +30,11 @@ export class PartRecordsService {
     private readonly evidenceStorage: OrderEvidenceStorage,
   ) {}
 
-  /** Approved, installed and not-used parts of the order; staff may also ask for the declared ones (?all=true). */
+  /** Approved, installed, replaced and not-used parts of the order; staff may also ask for the declared ones (?all=true). */
   async list(orderId: string, actor: Actor, all = false, expiringPhotos = false): Promise<PartDeclarationView[]> {
     await authorizeOrder(this.dataSource.manager, orderId, actor);
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
-    const statuses = all && staff ? Object.values(PartDeclarationStatus) : [PartDeclarationStatus.APPROVED, PartDeclarationStatus.INSTALLED, PartDeclarationStatus.NOT_USED];
+    const statuses = all && staff ? Object.values(PartDeclarationStatus) : [PartDeclarationStatus.APPROVED, PartDeclarationStatus.INSTALLED, PartDeclarationStatus.REPLACED, PartDeclarationStatus.NOT_USED];
     const decls = await this.dataSource.manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, status: In(statuses) }, order: { createdAt: 'ASC' } });
     return this.views(this.dataSource.manager, decls, all && staff && expiringPhotos);
   }

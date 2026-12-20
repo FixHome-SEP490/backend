@@ -135,6 +135,9 @@ export class WarrantyInspectionResultDto {
   @ApiPropertyOptional({ type: [String], nullable: true })
   reServiceEvidenceRefs: string[] | null;
 
+  @ApiPropertyOptional({ type: [String], nullable: true, description: 'Installed parts the technician named as faulty' })
+  faultyPartIds: string[] | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   checkedInAt: Date | null;
 

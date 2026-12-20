@@ -75,6 +75,7 @@ export function toCustomerClaimView(
       evidenceRefs: visit.evidenceRefs ?? null,
       reServiceNotes: visit.reServiceNotes ?? null,
       reServiceEvidenceRefs: visit.reServiceEvidenceRefs ?? null,
+      faultyPartIds: visit.faultyPartIds ?? null,
       checkedInAt: visit.checkedInAt ?? null,
       completedAt: visit.completedAt ?? null,
     },
