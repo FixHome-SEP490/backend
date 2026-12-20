@@ -4,7 +4,8 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import type { AuditLogService } from '../audit-log/audit-log.service';
-import { Role, SupportCaseStatus } from '../../shared/enums';
+import { Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
+import { hasOnsiteInterruption } from '../service-orders/onsite-interruption';
 import type { OpenCaseFromOrderDto } from './dto/open-case-from-order.dto';
 import { SupportCase } from './entities/support-case.entity';
 import { SupportCaseIntakeReceipt, type SupportCaseIntakeOutcome } from './entities/support-case-intake-receipt.entity';
@@ -72,13 +73,16 @@ export async function openCaseFromOrder(
       if (!reference) throw new NotFoundException('Service order not found');
       const booking = await tx.findOne(Booking, { where: { id: reference.bookingId }, lock: { mode: 'pessimistic_write' } });
       if (!booking) throw new NotFoundException('Service order not found');
-      const order = await tx.findOneBy(ServiceOrder, { id: dto.serviceOrderId });
+      const order = await tx.findOne(ServiceOrder, { where: { id: dto.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
       if (!order || order.bookingId !== booking.id) throw new ConflictException('Đơn đã thay đổi. Vui lòng tải lại.');
       // Read again under the lock: a retry may have committed while this one waited.
       const again = await replayOf(tx, dto, actor);
       if (again) return again;
+      const replacement = dto.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT;
+      const scope = { serviceOrderId: order.id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) };
       const open = await tx.findOne(SupportCase, {
-        where: { serviceOrderId: order.id, caseType: dto.caseType, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+        where: replacement ? [{ ...scope, caseType: dto.caseType }, { ...scope, requestIntent: 'stop_or_replace' }]
+          : { ...scope, caseType: dto.caseType },
         order: { createdAt: 'ASC' },
       });
       if (open) {
@@ -86,6 +90,11 @@ export async function openCaseFromOrder(
         return { caseId: open.id, reusedReason: 'open_case' as const };
       }
       const assignment = await tx.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true });
+      if (replacement && (booking.visitGroupId || !assignment || order.completionRequestedAt || order.completedAt
+        || ![ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status)
+        || await hasOnsiteInterruption(tx, order.id))) {
+        throw new ConflictException('Đơn không còn đủ điều kiện mở yêu cầu đổi kỹ thuật viên. Vui lòng xem hồ sơ hỗ trợ hiện có.');
+      }
       const isUrgent = dto.isUrgent === true;
       const created = await tx.save(SupportCase, tx.create(SupportCase, {
         caseType: dto.caseType, status: SupportCaseStatus.OPEN,
@@ -95,7 +104,7 @@ export async function openCaseFromOrder(
         reason: dto.reason.trim(), description: dto.description?.trim() || null,
         resolutionCode: null, resolutionReason: null, evidenceRefs: null, resolvedAt: null,
         isUrgent, respondBy: respondByFor(order.status, isUrgent),
-        holdCompletion: false, requestIntent: null, workflowVersion: 0,
+        holdCompletion: false, requestIntent: replacement && order.status === ServiceOrderStatus.UNDER_REPAIR ? 'stop_or_replace' : null, workflowVersion: 0,
         contactSource: dto.contactSource, requestId: dto.requestId,
       }));
       await writeReceipt(tx, dto, actor, created.id, 'created');

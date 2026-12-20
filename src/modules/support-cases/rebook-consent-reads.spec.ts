@@ -33,9 +33,15 @@ describe('progress of a consented rebook (contract §1.5)', () => {
       expect(`${label}: ${read(Role.CUSTOMER)}`).toBe(`${label}: ${customer}`);
       expect(`${label}: ${read(Role.TECHNICIAN)}`).toBe(`${label}: ${technician}`);
     }
-    const closed = mineProgress({ ...inReview, status: SupportCaseStatus.RESOLVED, resolutionCode: 'rebooked_after_consent' },
-      Role.CUSTOMER, false, consent('ACCEPTED', { rebookServiceOrderId: 'order-2' }));
-    expect(closed).toEqual({ waitingOn: 'none', nextStep: 'VIEW_RESULT' });
+    // FINAL F03/COM-02: a closed case keeps the server-linked new order for its customer only; the replaced technician
+    // never gets it, and a closed case without a linked order is only a result.
+    const closedCase = { ...inReview, status: SupportCaseStatus.RESOLVED, resolutionCode: 'rebooked_after_consent' };
+    const linked = consent('ACCEPTED', { rebooked: true, rebookServiceOrderId: 'order-2' });
+    expect(mineProgress(closedCase, Role.CUSTOMER, false, linked)).toEqual({ waitingOn: 'none', nextStep: 'VIEW_NEW_ORDER' });
+    expect(mineProgress(closedCase, Role.TECHNICIAN, false, linked)).toEqual({ waitingOn: 'none', nextStep: 'VIEW_RESULT' });
+    expect(mineProgress(closedCase, Role.CUSTOMER, false, consent('ACCEPTED'))).toEqual({ waitingOn: 'none', nextStep: 'VIEW_RESULT' });
+    expect(mineProgress({ ...closedCase, status: SupportCaseStatus.REJECTED }, Role.CUSTOMER, false, consent('DECLINED')))
+      .toEqual({ waitingOn: 'none', nextStep: 'VIEW_RESULT' });
   });
 });
 
@@ -95,7 +101,7 @@ describe('linking the new order to the consented case (B03)', () => {
 });
 
 describe('the rebook draft for an order stopped on consent (B03)', () => {
-  function draft(caseTechnicianId: string | null) {
+  function draft(caseTechnicianId: string | null, lockSources = false) {
     const booking = { id: 'booking-1', customerId: 'customer-1', status: BookingStatus.CANCELLED, visitGroupId: null,
       serviceId: 'service-1', addressId: null, description: 'Máy lạnh chảy nước', quantity: 1 };
     const rows: Record<string, (where: Row) => unknown> = {
@@ -107,20 +113,32 @@ describe('the rebook draft for an order stopped on consent (B03)', () => {
         ? { id: 'case-1', bookingId: booking.id, technicianId: caseTechnicianId, status: SupportCaseStatus.IN_REVIEW } : null,
       Service: () => ({ id: 'service-1', isActive: true }),
     };
+    const locks: string[] = [];
     const manager = {
       findOneBy: vi.fn(async (entity: { name: string }, where: Row) => rows[entity.name]?.(where) ?? null),
+      findOne: vi.fn(async (entity: { name: string }, query: { where: Row; lock?: unknown }) => {
+        if (query.lock) locks.push(entity.name);
+        return rows[entity.name]?.(query.where) ?? null;
+      }),
       find: vi.fn(async () => []),
     };
-    return buildInterruptionDraft(manager as never, 'booking-1', { id: 'customer-1', role: Role.CUSTOMER });
+    return { locks, result: buildInterruptionDraft(manager as never, 'booking-1', { id: 'customer-1', role: Role.CUSTOMER }, lockSources) };
   }
 
   it('builds from the open case and excludes the technician the proposal recorded', async () => {
-    const result = await draft(null);
-    expect(result.items).toEqual([expect.objectContaining({ sourceCaseId: 'case-1', previousTechnicianId: 'tech-7' })]);
+    const { result, locks } = draft(null);
+    expect((await result).items).toEqual([expect.objectContaining({ sourceCaseId: 'case-1', previousTechnicianId: 'tech-7' })]);
+    expect(locks).toEqual([]);
+  });
+
+  it('confirming locks the old booking, its order and the consented case (FINAL F03), in that order', async () => {
+    const { result, locks } = draft(null, true);
+    expect((await result).items).toEqual([expect.objectContaining({ sourceCaseId: 'case-1' })]);
+    expect(locks).toEqual(['Booking', 'ServiceOrder', 'SupportCase']);
   });
 
   it('refuses when the case names another technician than the proposal', async () => {
-    await expect(draft('tech-1')).rejects.toThrow();
+    await expect(draft('tech-1').result).rejects.toThrow();
   });
 });
 

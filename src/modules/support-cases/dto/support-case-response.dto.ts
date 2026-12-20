@@ -113,6 +113,8 @@ export class SupportCaseCashSettlementContextDto {
 }
 
 export class SupportCaseSummaryDto {
+  @ApiPropertyOptional({ description: 'Unread participant messages for the authenticated staff reader across both case channels.' })
+  unreadMessageCount?: number;
   @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'C06: the closed case this follow-up continues; null otherwise.' })
   parentCaseId?: string | null;
 
