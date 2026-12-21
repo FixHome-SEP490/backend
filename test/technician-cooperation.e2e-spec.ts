@@ -1,7 +1,8 @@
 /**
  * V3 C isolated PostgreSQL gate (technician stops cooperating, asks to come back). Runs the real services on two
  * independent connection pools against a throwaway database created on the CI PostgreSQL with EVERY migration applied:
- *  1. migrations: five tables with RLS, three config keys (exit off, reserve 0, no real hold), two permissions;
+ *  1. migrations: five tables with RLS, three config keys (exit off, reserve 0, no real hold), two permissions, and the
+ *     migration's own grant replayed once the seeded roles exist (as on DEV): exactly three role/permission pairs;
  *  2. exit first, work after: a work-handing transaction that locks the User row and asks technicianEligibility is refused;
  *     the warranty hand-over list leaves the technician out;
  *  3. work first, exit after: a job taken while the exit waits on the User lock makes the preview stale; the next preview
@@ -142,8 +143,32 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       (SELECT value FROM system_configs WHERE key = 'wallet.technician_cooperation_security_reserve_vnd') AS amount,
       (SELECT value FROM system_configs WHERE key = 'technician.cooperation_reserve_live') AS live,
       (SELECT count(*)::int FROM role_permissions rp JOIN roles r ON r.id = rp.role_id JOIN permissions p ON p.id = rp.permission_id
-         WHERE p.code LIKE 'technician_cooperation:%') AS grants`);
-    expect(row).toEqual({ rls: 5, amount: '0', live: 'off', grants: 3 });
+         WHERE p.code LIKE 'technician_cooperation:%') AS grants,
+      (SELECT count(*)::int FROM permissions WHERE code LIKE 'technician_cooperation:%') AS permissions`);
+    // Roles come from seed-rbac, not from migrations: a fresh database has none yet, so the grant finds no role here.
+    expect(row).toEqual({ rls: 5, amount: '0', live: 'off', grants: 0, permissions: 2 });
+
+    // DEV already holds the seeded system roles. Recreate that state, then replay the migration itself (idempotent)
+    // so the assertion covers the migration's own grant and not the seed's.
+    await dbA.query(`INSERT INTO roles (code, name, is_system) VALUES ('service_manager', 'Service Manager', true), ('admin', 'Admin', true)
+      ON CONFLICT (code) DO NOTHING`);
+    const migration = dbA.migrations.find((m: Any) => m.name === 'TechnicianCooperationPermissions1798800000002');
+    expect(migration).toBeDefined();
+    const runner = dbA.createQueryRunner();
+    try {
+      await migration!.up(runner);
+      await migration!.up(runner);
+    } finally {
+      await runner.release();
+    }
+    const pairs = await dbA.query(`SELECT r.code AS role, p.code AS permission FROM role_permissions rp
+      JOIN roles r ON r.id = rp.role_id JOIN permissions p ON p.id = rp.permission_id
+      WHERE p.code LIKE 'technician_cooperation:%' ORDER BY 1, 2`);
+    expect(pairs).toEqual([
+      { role: 'admin', permission: 'technician_cooperation:read' },
+      { role: 'service_manager', permission: 'technician_cooperation:decide' },
+      { role: 'service_manager', permission: 'technician_cooperation:read' },
+    ]);
   });
 
   it('exit first, work after: eligibility under the User lock refuses, and the warranty hand-over list leaves the technician out', async () => {
