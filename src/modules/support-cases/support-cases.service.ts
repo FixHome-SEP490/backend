@@ -500,6 +500,10 @@ export class SupportCasesService {
         serviceOrderId: query.serviceOrderId,
       });
     }
+    if (query.bookingId) {
+      // Narrows the reader's own cases only (the owner column above stays); never widens to other parties of the booking.
+      qb.andWhere('supportCase.bookingId = :bookingId', { bookingId: query.bookingId });
+    }
     qb.orderBy('supportCase.createdAt', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);

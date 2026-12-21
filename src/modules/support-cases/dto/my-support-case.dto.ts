@@ -32,6 +32,12 @@ export class QueryMySupportCasesDto extends PaginationDto {
   @IsOptional()
   @IsUUID('4')
   serviceOrderId?: string;
+
+  /** V3: the reader's cases of one booking (a booking without an order yet included); still only the reader's own cases. */
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  bookingId?: string;
 }
 
 /** Actor-safe view: no manager or creator identifiers. */
