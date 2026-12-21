@@ -70,8 +70,8 @@ hoặc `{ "state": "hidden" }` (vai không có quyền đọc nguồn đó). Kh�
 | Key | Đếm | Ẩn khi | Nhấp mở |
 |---|---|---|---|
 | `unreadThreads` | Số **kênh** (không phải số tin) có `unreadCount > 0` trên toàn tập hộp thư | — | `/console/support?tab=inbox` + lọc Chưa đọc |
-| `actionableCases` | Ca phân biệt: `open` chưa ai nhận; hoặc của chính SM ở `open`/`in_review`. Loại: ca kết thúc, ca của SM khác, ca đang chờ Admin (`resolutionCode = escalate_admin`), ca có đề nghị đặt lại `PENDING` chờ khách. Ca Admin đã trả lời (`admin_responded`) **có** tính, vì SM chủ ca chốt. | thiếu `support:resolve` | Hồ sơ đã lọc / mở ca |
-| `pendingProfileReviews` | Hồ sơ ở bước `profile_review` của đúng hàng chờ trang Duyệt hồ sơ. `unavailable` nếu danh sách nguồn chạm trần 200 (không còn chính xác). | — | `/console/admin/profile-reviews` |
+| `actionableCases` | Số **ca** “Đến lượt bạn” theo vị ngữ chung V4b (mục B1c): cùng điều kiện với `GET /support/cases?actionable=true`, đếm trên toàn tập trước paging. | thiếu `support:resolve` | `/console/support?tab=cases&scope=actionable` |
+| `pendingProfileReviews` | Hồ sơ ở bước `profile_review` của đúng hàng chờ trang Duyệt hồ sơ. `unavailable` nếu danh sách nguồn chạm trần 200 (không còn chính xác); khi đó **không** trộn mục của nguồn này vào `items`. | — | `/console/admin/profile-reviews` |
 | `pendingReturns` | Yêu cầu `REQUESTED` của đợt nghỉ đang hiệu lực (`EXITED`, `current_episode_id` khớp). Không tính `NEEDS_INFO`, đã quyết, đợt cũ. | thiếu `technician_cooperation:read` | `/console/directory/technicians?tab=cooperation` |
 
 ```json
@@ -97,11 +97,45 @@ hoặc `{ "state": "hidden" }` (vai không có quyền đọc nguồn đó). Kh�
 }
 ```
 
-- `items` tối đa 12, chỉ từ các nguồn không bị `hidden`/`unavailable`. Thứ tự: quá hạn → hạn gần (`dueAt` = `respondBy`
-  của ca) → chờ lâu nhất (`updatedAt` tăng dần) → id.
-- `reason` của ca: `Chưa có người phụ trách`, `Bạn đang phụ trách`, `Quản trị viên đã trả lời, chờ bạn chốt`.
+- `items` tối đa 12, chỉ từ các nguồn không bị `hidden`/`unavailable`. Thứ tự: quá hạn → hạn gần → chờ lâu nhất
+  (`updatedAt` tăng dần) → id. `dueAt` của ca: giờ gọi lại còn hiệu lực của chính SM nếu có, nếu không là `respondBy`.
+- `reason` của ca: xem bảng B1c. Số đếm và 12 mục của ca lấy trong **một** câu lệnh (cùng snapshot).
 - `label` dùng mã đơn nếu có `order:read_related`, nếu không thì mã ca `#XXXXXXXX`.
 - KPI Tổng quan cũ giữ nguyên, không lấy từ endpoint này.
+
+## B1c · “Đến lượt bạn” (V4b) · vị ngữ chung và `GET /support/cases?actionable=true`
+
+Một vị ngữ duy nhất (`src/modules/support-cases/support-case-actionable.ts`) cho số đếm `actionableCases`, các mục ca trong
+`items` và bộ lọc danh sách. Chỉ đọc, không migration, không quyền mới.
+
+**Phạm vi:** ca `open` chưa ai nhận, hoặc ca `open`/`in_review` do chính SM (actor lấy từ phiên) phụ trách. Không bao giờ có ca
+kết thúc hay ca của SM khác. Trong phạm vi, ca được đếm theo thứ tự ưu tiên:
+
+| Thứ tự | Điều kiện | `reason` | Đếm |
+|---|---|---|---|
+| 1 | Chưa ai nhận (`open`) | Chưa có người phụ trách | Có |
+| 2 | Gọi lại đến hạn: lấy cuộc gọi **mới nhất của từng bên** (`recorded_at` giảm dần, `id` phá hòa); bên nào có `CALLBACK_REQUESTED` do **chính SM này** ghi và `callback_at ≤ now` | Đến hạn gọi lại | Có (chỉ là lý do gọi, không cấp quyền đóng ca) |
+| 3 | Đang chờ Admin (`resolutionCode = escalate_admin`) | — | Không |
+| 4 | Được giao nhưng còn `open` | Được giao cho bạn, chưa bắt đầu xử lý | Có |
+| 5 | Admin đã trả lời (`admin_responded`) | Quản trị viên đã trả lời, chờ bạn chốt | Có |
+| 6 | Phương án hiệu lực (mới nhất theo `proposed_at`, như workbench) `PENDING` — chờ khách quyết định | — | Không |
+| 7 | `ACCEPTED` **và** `rebook_service_order_id` trỏ tới đơn có thật **và** đơn của ca không bị tạm dừng an toàn | Đã có đơn mới, xác nhận và đóng hồ sơ | Có |
+| 8 | `ACCEPTED` khác (khách chưa chọn lịch / chờ thợ nhận / đang tạm dừng) | — | Không |
+| 9 | `DECLINED` | Khách chưa đồng ý phương án, liên hệ lại khách | Có |
+| 10 | Còn lại (không phương án, hoặc phương án mới nhất `INVALIDATED`) | Bạn đang phụ trách | Có |
+
+Gọi lại sau một cuộc gọi mới hơn cùng bên (bất kỳ kết quả) thì hết hiệu lực. Gọi lại tương lai hoặc do SM khác ghi không làm
+ca được đếm. Không suy hạn gọi lại từ `respondBy`.
+
+**`GET /support/cases?actionable=true`** (route cũ, thêm tham số):
+- Parse boolean chặt: `true`/`1` → bật; `false`/`0` hoặc vắng → **hành vi cũ**, không echo; giá trị khác (kể cả rỗng) → 400.
+- Chỉ SM có `support:read_all` **và** `support:resolve`; Admin hoặc SM thiếu `support:resolve` → 403 (không âm thầm trả toàn bộ).
+- Kết hợp AND với các bộ lọc cũ; lọc trước paging nên `meta.total` = số đếm `actionableCases` (cùng thời điểm).
+- Khi đã áp: `meta.appliedScope: "actionable"`. Web chỉ hiển thị dưới nhãn “Đến lượt bạn” khi thấy echo này.
+
+```json
+{ "success": true, "data": [ … ], "meta": { "page": 1, "limit": 20, "total": 7, "totalPages": 1, "appliedScope": "actionable" } }
+```
 
 ## B2 · POST /service-orders/board/phone-lookup
 
@@ -159,5 +193,6 @@ Body **tùy chọn** (client cũ gửi rỗng vẫn chạy như trước):
 
 - Unit: `src/modules/support-cases/sm-console-v4.spec.ts`, `src/modules/service-orders/order-phone-lookup.spec.ts`.
 - Native PG (CI, cờ `SM_CONSOLE_V4_ISOLATED_PG=1`): `test/sm-console-v4.e2e-spec.ts` — hàng hộp thư/phân trang khi trùng giờ,
-  unread và tổng hợp, tìm SĐT 0/+84/84 và thợ đã rời đơn, hai SM nhận cùng ca với version 0, version cũ → 409.
+  unread và tổng hợp, tìm SĐT 0/+84/84 và thợ đã rời đơn, hai SM nhận cùng ca với version 0, version cũ → 409; V4b: số đếm,
+  12 mục và `actionable=true` khớp từng ca (chờ khách/lịch/thợ/Admin không đếm, gọi lại mới nhất từng bên, đơn mới thật).
 - Không migration, không index mới, không dev-release.

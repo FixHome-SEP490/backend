@@ -1,5 +1,6 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
+import { actionableCasesSql } from './support-case-actionable';
 import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
@@ -686,10 +687,22 @@ export class SupportCasesService {
   async findAll(
     query: QuerySupportCasesDto,
     actor?: SupportCaseActor,
-  ): Promise<{ data: SupportCaseSummaryDto[]; total: number }> {
+  ): Promise<{ data: SupportCaseSummaryDto[]; total: number; appliedScope?: 'actionable' }> {
     const page = query?.page ?? 1;
     const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
     const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+
+    // V4b B1: the same predicate as the work-summary counter, applied before paging; the actor is the session's.
+    const actionable = query?.actionable === true;
+    if (actionable) {
+      const rbac = this.moduleRef.get(RbacService, { strict: false });
+      const [canRead, canResolve] = actor?.role === Role.SERVICE_MANAGER && actor.id ? await Promise.all([
+        rbac.hasPermission(actor.role, 'support:read_all', actor.id), rbac.hasPermission(actor.role, 'support:resolve', actor.id),
+      ]) : [false, false];
+      if (!canRead || !canResolve) throw new ForbiddenException('Service manager case read and write required');
+      qb.andWhere(`supportCase.id IN (SELECT w.id FROM (${actionableCasesSql(':actionableActor', 'CAST(:actionableNow AS timestamptz)')}) w)`,
+        { actionableActor: actor!.id, actionableNow: new Date().toISOString() });
+    }
 
     if (query?.stopOrReplace === true) {
       qb.andWhere(
@@ -783,6 +796,7 @@ export class SupportCasesService {
         ...(actor ? { unreadMessageCount: unread.get(supportCase.id) ?? 0 } : {}),
       })),
       total,
+      ...(actionable ? { appliedScope: 'actionable' as const } : {}),
     };
   }
 

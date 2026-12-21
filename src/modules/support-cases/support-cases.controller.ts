@@ -212,6 +212,8 @@ export class SupportCasesController {
         limit: query.limit,
         total: result.total,
         totalPages: Math.ceil(result.total / query.limit),
+        // V4b B1: echoed only when the "Đến lượt bạn" scope was applied, so a client never labels the full list as it.
+        ...(result.appliedScope ? { appliedScope: result.appliedScope } : {}),
       },
     };
   }

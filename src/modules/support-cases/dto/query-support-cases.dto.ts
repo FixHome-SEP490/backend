@@ -39,6 +39,14 @@ export class QuerySupportCasesDto extends PaginationDto {
   @IsBoolean()
   overdue?: boolean;
 
+  @ApiPropertyOptional({
+    description: 'V4b: only the cases that are the signed-in service manager\'s work now (the work-summary counter, same rule). Service manager with support:resolve only; "false" or absent keeps the full list.',
+  })
+  @IsOptional()
+  @Transform(queryFlag)
+  @IsBoolean()
+  actionable?: boolean;
+
   @ApiPropertyOptional({ enum: SupportCaseStatus })
   @IsOptional()
   @IsEnum(SupportCaseStatus)

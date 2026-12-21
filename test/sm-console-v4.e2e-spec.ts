@@ -6,7 +6,10 @@
  *  2. work summary: unread threads across every page; actionable cases exclude other managers', terminal and admin-waiting cases;
  *  3. exact phone lookup: 0 / +84 / 84 forms, customer of the order's booking, current technician only (never one who stepped
  *     off), one row per order before paging;
- *  4. taking a case: two managers at once with expectedVersion 0, one wins and the other gets 409; a stale version is 409.
+ *  4. taking a case: two managers at once with expectedVersion 0, one wins and the other gets 409; a stale version is 409;
+ *  5. V4b "Đến lượt bạn": the counter, its items and GET /support/cases?actionable=true agree case by case; cases only
+ *     waiting on a customer decision, a new schedule/technician or an admin never count; a callback counts from the
+ *     latest call per side and only for the manager who asked for it; REBOOKED needs a real new order.
  * Written for CI; never connects to a shared or remote database.
  */
 import 'reflect-metadata';
@@ -85,6 +88,7 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     for (const [key, db] of [['A', dbA], ['B', dbB]] as const) {
       const svc = Object.assign(Object.create(SupportCasesService.prototype), {
         supportCaseRepository: db.getRepository(E.SupportCase), auditLogService: new AuditLogService(db.getRepository(E.AuditLog)),
+        serviceOrderRepository: db.getRepository(E.ServiceOrder), moduleRef,
       });
       svc.findById = async (id: string) => ({ id });
       S[`cases${key}`] = svc;
@@ -230,5 +234,101 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     const stale = await supportCase({ customerId: customer.id, workflowVersion: 2 });
     await expect(S.casesA.startReview(stale.id, { id: smA.id, role: Role.SERVICE_MANAGER }, 1)).rejects.toMatchObject({ status: 409 });
     await S.casesA.startReview(stale.id, { id: smA.id, role: Role.SERVICE_MANAGER }, 2);
+  }, 120000);
+
+  it('V4b: one actionable predicate for the counter, the 12 items and the actionable list', async () => {
+    const smC = await user(Role.SERVICE_MANAGER, 'sm-c');
+    const smD = await user(Role.SERVICE_MANAGER, 'sm-d');
+    const customer = await user(Role.CUSTOMER, 'customer-c');
+    const tech = await user(Role.TECHNICIAN, 'tech-c');
+    const source = await order(customer, new Date('2026-12-21T02:00:00Z'));
+    const fresh = await order(customer, new Date('2026-12-21T03:00:00Z'));
+    const C = { id: smC.id, role: Role.SERVICE_MANAGER };
+    const now = Date.now();
+    const at = (minutes: number) => new Date(now + minutes * 60000);
+
+    const mine = (over: Record<string, unknown> = {}) => supportCase({ customerId: customer.id, technicianId: tech.id,
+      serviceOrderId: source.id, bookingId: source.booking.id, assignedManagerId: smC.id, status: SupportCaseStatus.IN_REVIEW, ...over });
+    const proposal = (caseId: string, status: string, proposedAt: Date, extra: Record<string, unknown> = {}) => dbA.query(
+      `INSERT INTO support_case_rebook_proposals (case_id, service_order_id, booking_id, customer_id, previous_technician_id, status,
+         public_reason, proposed_by, proposed_at, propose_command_id, propose_fingerprint, invalidated_reason)
+       VALUES ($1, $2, $3, $4, $5, $6, 'Synthetic proposal', $7, $8, gen_random_uuid(), repeat('a', 64), $9)`,
+      [caseId, source.id, source.booking.id, customer.id, tech.id, status, smC.id, proposedAt, extra.invalidatedReason ?? null]);
+    const call = (caseId: string, party: string, outcome: string, recordedAt: Date, by: string, callbackAt: Date | null = null) => dbA.query(
+      `INSERT INTO support_case_contact_attempts (case_id, party, outcome, callback_at, recorded_by, recorded_at, command_id, command_fingerprint)
+       VALUES ($1, $2, $3, $4, $5, $6, gen_random_uuid(), repeat('b', 64))`, [caseId, party, outcome, callbackAt, by, recordedAt]);
+
+    // Counted for C.
+    const rebooked = await mine({ rebookServiceOrderId: fresh.id });
+    await proposal(rebooked.id, 'ACCEPTED', at(-60));
+    const declined = await mine();
+    await proposal(declined.id, 'DECLINED', at(-60));
+    const withdrawn = await mine();
+    await proposal(withdrawn.id, 'DECLINED', at(-120));
+    await proposal(withdrawn.id, 'INVALIDATED', at(-60), { invalidatedReason: 'MANAGER_WITHDREW' });
+    const adminDueCallback = await mine({ resolutionCode: 'escalate_admin' });
+    await call(adminDueCallback.id, 'customer', 'CALLBACK_REQUESTED', at(-90), smC.id, at(-5));
+    const adminAnswered = await mine({ resolutionCode: 'admin_responded' });
+    const pendingDueCallback = await mine();
+    await proposal(pendingDueCallback.id, 'PENDING', at(-60));
+    await call(pendingDueCallback.id, 'technician', 'CALLBACK_REQUESTED', at(-90), smC.id, at(-1));
+    const assignedOpen = await mine({ status: SupportCaseStatus.OPEN });
+    const counted = new Map<string, string>([
+      [rebooked.id, 'Đã có đơn mới, xác nhận và đóng hồ sơ'], [declined.id, 'Khách chưa đồng ý phương án, liên hệ lại khách'],
+      [withdrawn.id, 'Bạn đang phụ trách'], [adminDueCallback.id, 'Đến hạn gọi lại'],
+      [adminAnswered.id, 'Quản trị viên đã trả lời, chờ bạn chốt'], [pendingDueCallback.id, 'Đến hạn gọi lại'],
+      [assignedOpen.id, 'Được giao cho bạn, chưa bắt đầu xử lý'],
+    ]);
+
+    // Not counted for C: only waiting on someone else, another manager's, closed, or a callback that is not due/not C's.
+    const pending = await mine();
+    await proposal(pending.id, 'PENDING', at(-60));
+    const acceptedNoOrder = await mine();
+    await proposal(acceptedNoOrder.id, 'ACCEPTED', at(-60));
+    const adminWaiting = await mine({ resolutionCode: 'escalate_admin' });
+    const replaced = await mine();
+    await proposal(replaced.id, 'PENDING', at(-60));
+    await call(replaced.id, 'customer', 'CALLBACK_REQUESTED', at(-90), smC.id, at(-10));
+    await call(replaced.id, 'customer', 'REACHED', at(-30), smC.id);
+    const future = await mine();
+    await proposal(future.id, 'PENDING', at(-60));
+    await call(future.id, 'customer', 'CALLBACK_REQUESTED', at(-30), smC.id, at(120));
+    const othersCallback = await mine();
+    await proposal(othersCallback.id, 'PENDING', at(-60));
+    await call(othersCallback.id, 'customer', 'CALLBACK_REQUESTED', at(-30), smD.id, at(-5));
+    const ofD = await mine({ assignedManagerId: smD.id });
+    const closed = await mine({ status: SupportCaseStatus.RESOLVED, resolvedAt: at(-10), resolutionCode: 'resolved_by_manager',
+      resolutionReason: 'Synthetic closed case' });
+    const excluded = [pending, acceptedNoOrder, adminWaiting, replaced, future, othersCallback, ofD, closed].map(item => item.id);
+
+    const summary = await S.inbox.workSummary(C);
+    const list = await S.casesA.findAll({ actionable: true, page: 1, limit: 100 }, C);
+    expect(list.appliedScope).toBe('actionable');
+    // Same predicate, same set: the counter equals the list's total over every page.
+    expect(summary.counters.actionableCases).toEqual({ state: 'ok', count: list.total });
+    const listed = new Set(list.data.map((row: Any) => row.id));
+    for (const id of counted.keys()) expect(listed.has(id)).toBe(true);
+    for (const id of excluded) expect(listed.has(id)).toBe(false);
+    // Everything else listed is an unclaimed open case, which any manager may take.
+    const others = [...listed].filter(id => !counted.has(id as string));
+    const unclaimed = await dbA.query(`SELECT id FROM support_cases WHERE id = ANY($1::uuid[])
+      AND assigned_manager_id IS NULL AND status::text = 'open'`, [others]);
+    expect(unclaimed).toHaveLength(others.length);
+    // The items explain each case with its own reason; a due callback carries the callback time, not respond_by.
+    const reasons = new Map(summary.items.filter((i: Any) => i.kind === 'SUPPORT_CASE').map((i: Any) => [i.refs.caseId, i]));
+    for (const [id, reason] of counted) if (reasons.has(id)) expect((reasons.get(id) as Any).reason).toBe(reason);
+    if (reasons.has(adminDueCallback.id)) expect((reasons.get(adminDueCallback.id) as Any).dueAt).toBe(at(-5).toISOString());
+    // Paging never changes the total; "false" keeps the old list without the echo.
+    const page2 = await S.casesA.findAll({ actionable: true, page: 2, limit: 2 }, C);
+    expect(page2.total).toBe(list.total);
+    const full = await S.casesA.findAll({ actionable: false, page: 1, limit: 1 }, C);
+    expect(full.appliedScope).toBeUndefined();
+    expect(full.total).toBeGreaterThan(list.total);
+    // D sees its own case and none of C's.
+    const ofDList = await S.casesA.findAll({ actionable: true, page: 1, limit: 100 }, { id: smD.id, role: Role.SERVICE_MANAGER });
+    const dIds = new Set(ofDList.data.map((row: Any) => row.id));
+    expect(dIds.has(ofD.id)).toBe(true);
+    for (const id of counted.keys()) expect(dIds.has(id)).toBe(false);
+    expect(Number((await dbA.query('SELECT count(*)::int AS n FROM support_case_chat_reads WHERE user_id = $1', [smC.id]))[0].n)).toBe(0);
   }, 120000);
 });
