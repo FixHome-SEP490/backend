@@ -667,4 +667,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-13 11:05 (UTC+7) | hoangtruong01 | hoang_ĐKT | Siết truy cập workspace kỹ thuật viên theo duyệt hồ sơ cuối, giữ nguyên đăng ký và xét duyệt.
 - 2026-12-13 07:15 (UTC+7) | Codex | fixhome-sm-r7-integration-be | Đối chiếu checkpoint SM với nguồn dev, giữ hợp đồng đăng ký kỹ thuật viên và lịch sử thay đổi của hai bên.
 - 2026-12-13 02:18 (UTC+7) | Codex | fixhome-sm-r6-support-be | Thêm tìm kiếm và sắp xếp ổn định cho hàng đợi bảo hành.
-- 2026-12-13 02:12 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r02-reconcile-dec13-be | Đồng bộ danh mục công phát sinh và tên migration ĐKT từ dev. Giữ replay rollback lịch sử và kiểm cột price_source ở schema E2E riêng.
