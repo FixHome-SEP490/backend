@@ -104,6 +104,11 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
   'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
   'auth.require_phone_verified':        { type: 'int', min: 0, max: 1 },
+  // V3 C (decisions 21/12/2026): exit can be switched on; the reserve is display only. Real money stays off until
+  // D01–D03 are settled, so the live flag accepts only 'off' for now.
+  'technician.cooperation_exit_enabled': { type: 'enum', enumValues: ['off', 'on'] },
+  'wallet.technician_cooperation_security_reserve_vnd': { type: 'bigint', min: 0, max: 100000000 },
+  'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off'] },
 };
 
 /**
@@ -127,6 +132,12 @@ const KEY_EFFECT: Record<
   'office.visit_days_ahead': { status: 'ACTIVE', evidence: null },
   'office.min_notice_hours': { status: 'ACTIVE', evidence: null },
   'auth.require_phone_verified': { status: 'ACTIVE', evidence: null },
+  'technician.cooperation_exit_enabled': { status: 'ACTIVE', evidence: null },
+  'wallet.technician_cooperation_security_reserve_vnd': { status: 'ACTIVE', evidence: null },
+  'technician.cooperation_reserve_live': {
+    status: 'NOT_IMPLEMENTED',
+    evidence: 'Real holding is coded behind this flag but locked to off until D01–D03 are settled; the reserve is display only.',
+  },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,

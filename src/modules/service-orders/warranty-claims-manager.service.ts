@@ -123,8 +123,11 @@ export class WarrantyClaimsManagerService {
           AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM technician_skills s WHERE s.technician_id = p.id AND s.service_id = $2::uuid AND s.is_active AND s.verification_status = 'verified'))
           AND ($3::uuid IS NULL OR u.id <> $3::uuid)
           AND ($4::uuid IS NULL OR u.id <> $4::uuid)
+          -- V3 C02: a technician who stopped cooperating gets no other technician's claim; the order's own technician still may.
+          AND (NOT EXISTS (SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = u.id AND tc.state = 'EXITED')
+            OR ($5::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $5::uuid AND ta.technician_id = u.id)))
         ORDER BY u.full_name ASC LIMIT 200`,
-      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null],
+      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null, claim?.serviceOrderId ?? null],
     ) as Array<{ id: string; fullName: string }>;
     return rows;
   }
@@ -153,6 +156,17 @@ export class WarrantyClaimsManagerService {
     let advance = 0;
 
     await this.claimRepo.manager.transaction(async (tx) => {
+      // V3 C02: the chosen technician's User row is locked (shared) before the check, so an exit confirmation
+      // (User FOR UPDATE) and this assignment serialize. Only a claim of another technician's order is refused.
+      await tx.getRepository(User).findOne({ where: { id: technician.id }, lock: { mode: 'pessimistic_read' } });
+      const exited = await tx.query(
+        `SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = $1 AND tc.state = 'EXITED'
+           AND NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $2 AND ta.technician_id = $1)`,
+        [technician.id, claim.serviceOrderId],
+      ) as unknown[];
+      if (exited?.length) {
+        throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận yêu cầu bảo hành mới.');
+      }
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
         {

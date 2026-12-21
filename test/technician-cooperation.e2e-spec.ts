@@ -1,0 +1,225 @@
+/**
+ * V3 C isolated PostgreSQL gate (technician stops cooperating, asks to come back). Runs the real services on two
+ * independent connection pools against a throwaway database created on the CI PostgreSQL with EVERY migration applied:
+ *  1. migrations: five tables with RLS, three config keys (exit off, reserve 0, no real hold), two permissions;
+ *  2. exit first, work after: a work-handing transaction that locks the User row and asks technicianEligibility is refused;
+ *     the warranty hand-over list leaves the technician out;
+ *  3. work first, exit after: a job taken while the exit waits on the User lock makes the preview stale; the next preview
+ *     counts it and the confirmation succeeds with it as an old obligation;
+ *  4. receipt replay, and two concurrent confirmations with different request ids (one exit only);
+ *  5. two managers deciding the same return request at once: one wins, the other gets COOPERATION_VERSION_CHANGED.
+ * Written for CI; never connects to a shared or remote database.
+ */
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode } from '../src/shared/enums';
+
+const runtimeRequire = createRequire(resolve('package.json'));
+const load = (path: string) => runtimeRequire(`./dist/${path}`);
+const enabled = process.env.TECHNICIAN_COOPERATION_ISOLATED_PG === '1';
+
+type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
+const codeOf = (error: unknown) => (error as { response?: { code?: string } })?.response?.code ?? (error as { message?: string })?.message;
+
+describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate', () => {
+  const database = `fixhome_coop_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  let admin: Client;
+  let dbA: DataSource;
+  let dbB: DataSource;
+  let probe: Client;
+  const E: Record<string, Any> = {};
+  const S: Record<string, Any> = {};
+  const credentials = {
+    host: process.env.DATABASE_HOST || '127.0.0.1',
+    port: Number(process.env.DATABASE_PORT || 5432),
+    user: process.env.DATABASE_USER || 'postgres',
+    password: process.env.DATABASE_PASSWORD || 'postgres',
+  };
+
+  beforeAll(async () => {
+    if (!['127.0.0.1', 'localhost'].includes(credentials.host) || process.env.DATABASE_SSL === 'true') {
+      throw new Error('Refusing technician cooperation PG gate outside a disposable localhost/CI PostgreSQL');
+    }
+    if (['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'].some(key => Boolean(process.env[key]))) {
+      throw new Error('Refusing technician cooperation PG gate when external Supabase configuration is present');
+    }
+    admin = new Client({ ...credentials, database: process.env.DATABASE_NAME || 'fixhome' });
+    await admin.connect();
+    await admin.query(`CREATE DATABASE "${database}"`);
+    const options = {
+      type: 'postgres' as const, ...credentials, username: credentials.user, database, synchronize: false, logging: false,
+      entities: [resolve('dist/**/*.entity.js')],
+    };
+    dbA = await new DataSource({ ...options, migrations: [resolve('dist/database/migrations/*.js')], migrationsTransactionMode: 'each' })
+      .initialize();
+    await dbA.runMigrations();
+    dbB = await new DataSource(options).initialize();
+    probe = new Client({ ...credentials, database });
+    await probe.connect();
+
+    Object.assign(E, {
+      User: load('modules/users/entities/user.entity.js').User,
+      Category: load('modules/categories/entities/category.entity.js').ServiceCategory,
+      Service: load('modules/services/entities/service.entity.js').Service,
+      Address: load('modules/users/entities/address.entity.js').Address,
+      Booking: load('modules/bookings/entities/booking.entity.js').Booking,
+      ServiceOrder: load('modules/service-orders/entities/service-order.entity.js').ServiceOrder,
+      Assignment: load('modules/service-orders/entities/technician-assignment.entity.js').TechnicianAssignment,
+      AuditLog: load('modules/audit-log/entities/audit-log.entity.js').AuditLog,
+      WarrantyClaim: load('modules/service-orders/entities/warranty-claim.entity.js').WarrantyClaim,
+      WarrantyVisit: load('modules/service-orders/entities/warranty-visit.entity.js').WarrantyVisit,
+      Cooperation: load('modules/technician-cooperation/entities/technician-cooperation.entity.js').TechnicianCooperation,
+      Episode: load('modules/technician-cooperation/entities/technician-exit-episode.entity.js').TechnicianExitEpisode,
+      Reserve: load('modules/technician-cooperation/entities/technician-security-reserve.entity.js').TechnicianSecurityReserve,
+    });
+    const { AuditLogService } = load('modules/audit-log/audit-log.service.js');
+    const { TechnicianCooperationService } = load('modules/technician-cooperation/technician-cooperation.service.js');
+    for (const [key, db] of [['A', dbA], ['B', dbB]] as const) {
+      S[`coop${key}`] = new TechnicianCooperationService(db, new AuditLogService(db.getRepository(E.AuditLog)));
+    }
+    S.eligibility = load('modules/bookings/technician-eligibility.js');
+    const { WarrantyClaimsManagerService } = load('modules/service-orders/warranty-claims-manager.service.js');
+    S.warranty = new WarrantyClaimsManagerService(dbA.getRepository(E.WarrantyClaim), dbA.getRepository(E.WarrantyVisit),
+      dbA.getRepository(E.User), null, null, null, dbA, null);
+    await dbA.query(`UPDATE system_configs SET value = 'on' WHERE key = 'technician.cooperation_exit_enabled'`);
+  }, 300000);
+
+  afterAll(async () => {
+    await probe?.end().catch(() => undefined);
+    if (dbB?.isInitialized) await dbB.destroy();
+    if (dbA?.isInitialized) await dbA.destroy();
+    if (admin) {
+      await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => undefined);
+      await admin.end().catch(() => undefined);
+    }
+  }, 60000);
+
+  async function lockWaiters(count: number): Promise<void> {
+    for (let i = 0; i < 200; i++) {
+      const [{ n }] = (await probe.query(
+        "SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'", [database])).rows;
+      if (n >= count) return;
+      await new Promise(done => setTimeout(done, 25));
+    }
+    throw new Error(`Expected ${count} lock waiter(s)`);
+  }
+
+  async function user(role: Role, name: string): Promise<Any> {
+    return dbA.getRepository(E.User).save({ email: `${name}-${randomUUID()}@coop.invalid`, passwordHash: 'synthetic', fullName: `Synthetic ${name}`,
+      role, status: AccountStatus.ACTIVE, isActive: true });
+  }
+
+  /** An accepted order of a new customer, not yet assigned. */
+  async function order(): Promise<Any> {
+    const customer = await user(Role.CUSTOMER, 'customer');
+    const category = await dbA.getRepository(E.Category).save({ name: 'Synthetic', code: `CAT-${randomUUID()}`, isActive: true });
+    const service = await dbA.getRepository(E.Service).save({ name: 'Synthetic repair', code: `SVC-${randomUUID()}`, categoryId: category.id,
+      isActive: true, pricingMode: ServicePricingMode.FIXED_PRICE, fixedPrice: 0 });
+    const address = await dbA.getRepository(E.Address).save({ userId: customer.id, line1: 'Synthetic', province: 'Hà Nội', district: 'Ba Đình',
+      lat: 21.03, lng: 105.85 });
+    const booking = await dbA.getRepository(E.Booking).save({ customerId: customer.id, serviceId: service.id, addressId: address.id,
+      serviceNameSnapshot: service.name, description: 'Synthetic', status: BookingStatus.MATCHED, bookingMode: 'scheduled', slot: 'morning',
+      latitudeSnapshot: 21.03, longitudeSnapshot: 105.85, preferredStartAt: new Date('2030-10-15T01:00:00Z'),
+      preferredEndAt: new Date('2030-10-15T05:00:00Z'), pricingModeSnapshot: ServicePricingMode.FIXED_PRICE, fixedUnitPriceSnapshot: 0 });
+    return dbA.getRepository(E.ServiceOrder).save({ bookingId: booking.id, code: `COOP-${randomUUID().slice(0, 8)}`,
+      status: ServiceOrderStatus.ACCEPTED, paymentStatus: PaymentStatus.UNPAID });
+  }
+
+  const exitNow = async (technicianId: string, svc = S.coopA, requestId = randomUUID()) => {
+    const preview = await svc.preview(technicianId, { reasonCode: 'TEMPORARY_BREAK' });
+    return svc.confirm(technicianId, { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId });
+  };
+
+  it('migrations: five tables with RLS, safe config defaults and the two permissions', async () => {
+    const [row] = await dbA.query(`SELECT
+      (SELECT count(*)::int FROM pg_class WHERE relrowsecurity AND relname IN ('technician_cooperations','technician_exit_previews',
+         'technician_exit_episodes','technician_security_reserves','technician_return_requests')) AS rls,
+      (SELECT value FROM system_configs WHERE key = 'wallet.technician_cooperation_security_reserve_vnd') AS amount,
+      (SELECT value FROM system_configs WHERE key = 'technician.cooperation_reserve_live') AS live,
+      (SELECT count(*)::int FROM role_permissions rp JOIN roles r ON r.id = rp.role_id JOIN permissions p ON p.id = rp.permission_id
+         WHERE p.code LIKE 'technician_cooperation:%') AS grants`);
+    expect(row).toEqual({ rls: 5, amount: '0', live: 'off', grants: 3 });
+  });
+
+  it('exit first, work after: eligibility under the User lock refuses, and the warranty hand-over list leaves the technician out', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-exit-first');
+    const { receipt, replayed } = await exitNow(technician.id);
+    expect(replayed).toBe(false);
+    expect(receipt.receiptNo).toMatch(/^EXIT-\d{4}-\d{6}$/);
+    expect(receipt.reserve).toMatchObject({ state: 'NONE', amountVnd: 0, live: false, quoteStatus: 'NOT_APPLIED' });
+    const result = await dbB.transaction(async (manager: Any) => {
+      await manager.findOne(E.User, { where: { id: technician.id }, lock: { mode: 'pessimistic_read' } });
+      return S.eligibility.technicianEligibility(manager, technician.id, { id: randomUUID(), visitGroupId: null });
+    });
+    expect(result).toEqual({ eligible: false, reason: S.eligibility.COOPERATION_EXITED_REASON });
+    expect((await S.warranty.eligibleTechnicians()).map((r: Any) => r.id)).not.toContain(technician.id);
+  }, 60000);
+
+  it('work first, exit after: the job taken during the exit makes the preview stale, then counts as an old obligation', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-work-first');
+    const work = await order();
+    const preview = await S.coopA.preview(technician.id, { reasonCode: 'CHANGE_JOB' });
+    expect(preview.obligations).toMatchObject({ activeOrders: 0 });
+    // A work-handing transaction holds the User row (shared), as accept/assign do, and takes the job.
+    const taker = new Client({ ...credentials, database });
+    await taker.connect();
+    await taker.query('BEGIN');
+    await taker.query('SELECT 1 FROM users WHERE id = $1 FOR SHARE', [technician.id]);
+    const confirming = S.coopB.confirm(technician.id, { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId: randomUUID() })
+      .catch((error: unknown) => error);
+    await lockWaiters(1);
+    await taker.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [work.id, technician.id]);
+    await taker.query('COMMIT');
+    await taker.end();
+    expect(codeOf(await confirming)).toBe('COOPERATION_PREVIEW_STALE');
+    expect(await dbA.getRepository(E.Episode).countBy({ technicianId: technician.id })).toBe(0);
+    const { receipt } = await exitNow(technician.id, S.coopB);
+    expect(receipt.obligationsAtConfirm).toMatchObject({ activeOrders: 1 });
+    // The old job is untouched: still assigned and accepted.
+    expect(await dbA.getRepository(E.Assignment).countBy({ serviceOrderId: work.id, technicianId: technician.id, isActive: true })).toBe(1);
+  }, 60000);
+
+  it('one requestId is one receipt; two different confirmations at once make one exit', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-replay');
+    const preview = await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' });
+    const requestId = randomUUID();
+    const dto = (id: string) => ({ previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId: id });
+    const [a, b] = await Promise.all([S.coopA.confirm(technician.id, dto(requestId)), S.coopB.confirm(technician.id, dto(requestId))]
+      .map((p: Promise<Any>) => p.catch((error: unknown) => error)));
+    // The second waits on the User lock, then finds the first's receipt: same receipt, nothing new.
+    expect(a.receipt.receiptNo).toBe(b.receipt.receiptNo);
+    expect([a.replayed, b.replayed].sort()).toEqual([false, true]);
+    expect((await S.coopA.confirm(technician.id, dto(requestId))).replayed).toBe(true);
+
+    const other = await user(Role.TECHNICIAN, 'tech-double');
+    const p1 = await S.coopA.preview(other.id, { reasonCode: 'TEMPORARY_BREAK' });
+    const results = await Promise.all([
+      S.coopA.confirm(other.id, { previewId: p1.previewId, acceptedPolicyVersion: p1.policyVersion, requestId: randomUUID() }),
+      S.coopB.confirm(other.id, { previewId: p1.previewId, acceptedPolicyVersion: p1.policyVersion, requestId: randomUUID() }),
+    ].map((p: Promise<Any>) => p.catch((error: unknown) => error)));
+    expect(results.filter((r: Any) => r?.receipt)).toHaveLength(1);
+    expect(results.map(codeOf).filter(Boolean)).toEqual(['COOPERATION_ALREADY_EXITED']);
+    expect(await dbA.getRepository(E.Episode).countBy({ technicianId: other.id })).toBe(1);
+  }, 60000);
+
+  it('two managers decide one return request at once: one wins, the other reloads', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-return');
+    const [sm1, sm2] = await Promise.all([user(Role.SERVICE_MANAGER, 'sm1'), user(Role.SERVICE_MANAGER, 'sm2')]);
+    await exitNow(technician.id);
+    const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    const decide = (svc: Any, sm: Any, decision: string) => svc.decide(request.id,
+      { decision, publicNote: decision === 'APPROVE' ? undefined : 'Cần bổ sung giấy tờ.', expectedVersion: request.version, commandId: randomUUID() },
+      { id: sm.id, role: Role.SERVICE_MANAGER }).catch((error: unknown) => error);
+    const [one, two] = await Promise.all([decide(S.coopA, sm1, 'APPROVE'), decide(S.coopB, sm2, 'REJECT')]);
+    const winners = [one, two].filter((r: Any) => r?.request);
+    expect(winners).toHaveLength(1);
+    expect([one, two].map(codeOf).filter(Boolean)).toEqual(['COOPERATION_VERSION_CHANGED']);
+    const cooperation = await dbA.getRepository(E.Cooperation).findOneByOrFail({ technicianId: technician.id });
+    expect(cooperation.state).toBe(winners[0].request.status === 'APPROVED' ? 'ACTIVE' : 'EXITED');
+  }, 60000);
+});

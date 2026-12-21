@@ -1,3 +1,4 @@
+import { heldReserveTotal } from '../technician-cooperation/cooperation-reads';
 import {
   Injectable,
   Logger,
@@ -120,7 +121,9 @@ export class WalletService {
     );
     const balance = Number(wallet.balance);
     const availableBalance = balance - pendingWithdrawal;
-    const withdrawableBalance = Math.max(availableBalance - minimumBalance, 0);
+    // V3 C03: a held security reserve only lowers what can be withdrawn; the job minimum stays as it is (D03).
+    const securityReserveHeld = await heldReserveTotal(this.walletRepo.manager, technicianId);
+    const withdrawableBalance = Math.max(availableBalance - minimumBalance - securityReserveHeld, 0);
     const eligibleForJobs = balance >= minimumBalance;
 
     return {
@@ -132,6 +135,7 @@ export class WalletService {
       minimumBalance,
       minimumWithdrawal: MIN_WITHDRAWAL_AMOUNT,
       availableBalance,
+      securityReserveHeld,
       withdrawableBalance,
       eligibleForJobs,
     };

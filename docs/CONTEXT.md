@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-21 10:17 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
+> Cập nhật lần cuối: 2026-12-21 10:42 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -310,6 +310,7 @@ Response thành công `{ success, statusCode, message, data, meta? }`; lỗi `{ 
 
 - SM F01–F08: queue staff có unreadMessageCount (tính batch theo người đọc); workbench thêm canCloseAfterAdmin, thiếu field nghĩa là không cấp action. Event /chat support-case:updated chỉ { caseId, version, at }, nguồn PostgreSQL NOTIFY sau commit; participant theo chủ case (không phát ca technician_delay), staff active có support:read_all theo RBAC hiện có. Web gộp event, đọc lại đúng case/card ghim; focus/reconnect đọc bù. Migration 1798600000000-SupportCaseChangeNotify (1 function + 7 trigger AFTER, payload chỉ id) chưa áp dụng trên DB dùng chung; deploy DEV chạy `dist/database/support-case-change-notify-dev-release.js` (cờ `SUPPORT_CASE_CHANGE_NOTIFY_DEV_RELEASE=1`) ngay sau bước D02; replay e2e loại migration này. Listener dùng kết nối riêng (không qua pool), tự nối lại và heartbeat; cổng pooler 6543 không nhận NOTIFY, Web vẫn đọc bù khi focus/reconnect. Không đổi env/dependency/port. Consumer Mobile/docs repo chưa cập nhật trong scope này: NOT VERIFIED.
 - SM V3 A01: `rebookProposal.canAccept` của khách đọc cùng policy với lệnh accept (tạm dừng an toàn, KTV/SM đổi, điều kiện legacy), thêm `acceptUnavailableReason` (công khai, client cũ bỏ qua); `canDecline` độc lập. Bảng vai trò → thao tác → version → mã lỗi ở `docs/SM-R2-HOP-DONG-GIAI-DOAN-2.md` mục A01; fixture DTO khử riêng tư ở `docs/fixtures/sm-v3-mine-case.fixtures.json`.
+- V3 C KTV dừng hợp tác / xin quay lại (hợp đồng đầy đủ: `docs/V3-C-HOP-TAC-KTV.md`): module `technician-cooperation`, route `technicians/me/cooperation*` (KTV: xem, `exit-preview`, `exit-confirm` có `requestId` + biên nhận, `return-requests`) và `service-manager/technician-cooperation*` (đọc `technician_cooperation:read` SM/Admin; duyệt `technician_cooperation:decide` chỉ SM, `expectedVersion` + `commandId`). Mã 409 `COOPERATION_*`, `TECHNICIAN_COOPERATION_EXITED`. C02: `technicianEligibility` (đơn và bulk) chặn KTV `EXITED`, trừ `keepingExistingOrder`; SM mời chủ động khóa User trước khi kiểm; SM gán bảo hành loại KTV đã dừng trừ thợ gốc của đơn. Ví thêm `securityReserveHeld` (trừ vào số rút được, không vào mức tối thiểu nhận việc, D03). Cờ `technician.cooperation_exit_enabled=off`, `wallet.technician_cooperation_security_reserve_vnd=0`, `technician.cooperation_reserve_live=off` (Admin chỉ chọn được off tới khi chốt D01–D03). Migration 1798800000000/1/2 qua `technician-cooperation-dev-release.ts` (bước ci.yml trước KYC); PG gate `test/technician-cooperation.e2e-spec.ts` chạy ở CI.
 - SM V3: `GET /support/cases/mine` nhận thêm `bookingId` (UUID, chỉ thu hẹp trong các ca của chính người đọc, gồm lịch chưa có đơn). Sự kiện `support-case:updated` tới mọi staff active có `support:read_all` bất kể ca đã có người nhận hay chưa (tin chat đầu tiên trước khi nhận cũng phát, trigger gửi `case_id`), cộng khách/KTV của ca (trừ `technician_delay`).
 
 - `GET /service-manager/warranty-claims` nhận thêm tham số `search` tối đa 100 ký tự để tìm theo mã đơn, tiền tố ID hồ sơ, khách của booking, dịch vụ snapshot và thợ đang phụ trách. Kết hợp bộ lọc hiện có trước khi tính tổng và phân trang, sắp xếp `submittedAt DESC, id DESC`. Kiểm QueryBuilder thật trên PGlite đã đạt. PostgreSQL DEV và tích hợp Web CHƯA KIỂM CHỨNG.
@@ -521,6 +522,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
+- V3 C còn mở: D02 (thiếu số dư / lệnh rút chờ khi giữ thật, hiện `OWNER_REVIEW`), D04 (adapter nghĩa vụ chính thức Booking/Warranty, tranh chấp; hiện job nền quét `obligations_cleared_at`, chưa gắn sự kiện sau commit), D05 (lời văn điều khoản `policyVersion 2026-12`, thời gian lưu). Giữ tiền thật khóa ở `off`. PG gate C chưa chạy ở máy (chỉ CI).
 
 - F01–F08 lượt 20/12/2026: TEST NOT RUN theo chỉ thị người dùng (gồm context-doc); lint/typecheck/build/PG race/UAT/runtime NOT VERIFIED. Chưa commit/push/merge/deploy, không cập nhật release whitelist. Chủ dự án tự chạy kiểm thử trên môi trường cô lập, review migration và chỉ tích hợp/phát hành khi có chỉ thị mới. ACCEPTED chưa có đơn mới không cung cấp NOT_REBOOKED vì chưa có chính sách kết thúc nguồn lịch; không đặt timeout hoặc backfill lịch sử.
 Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa được giao hoặc do mình phụ trách; lệnh kết luận kiểm tra `workflowVersion` khi client gửi `expectedVersion` (bắt buộc khi chuyển lên Admin). `POST /support/cases/:id/hold` yêu cầu `expectedVersion` nguyên không âm từ bản đọc của client, kể cả 0. Thiếu version trả 400; hồ sơ đã đổi, đã kết thúc hoặc do quản lý khác phụ trách trả 409 mà không cập nhật hay ghi audit giữ/bỏ giữ.
@@ -623,6 +625,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-21 10:42 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V3 C backend: dừng hợp tác 2 bước + biên nhận, xin quay lại, SM duyệt; chặn nhận việc mới (eligibility + 2 GAP); khoản bảo đảm chỉ hiển thị; 3 migration 17988000000xx + dev-release + bước CI; PG gate viết sẵn cho CI.
 - 2026-12-21 10:17 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3: lọc ca của tôi theo `bookingId`; ghi rõ người nhận `support-case:updated` khi ca chưa có người nhận. Không migration.
 - 2026-12-21 10:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3 A01: canAccept theo policy lệnh accept, test hồi quy version 0/stale/tranh chấp/phương án rút, bảng hợp đồng và fixture Web/Mobile. Không migration.
 - 2026-12-20 23:58 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM FINAL: thêm script + bước deploy DEV cho migration 1798600000000-SupportCaseChangeNotify, loại khỏi replay e2e; cập nhật unit test theo hành vi FINAL (giữ hoàn tất trong giao dịch, consent khóa ca, link đơn mới cho khách).
@@ -662,4 +665,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-13 02:18 (UTC+7) | Codex | fixhome-sm-r6-support-be | Thêm tìm kiếm và sắp xếp ổn định cho hàng đợi bảo hành.
 - 2026-12-13 02:12 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r02-reconcile-dec13-be | Đồng bộ danh mục công phát sinh và tên migration ĐKT từ dev. Giữ replay rollback lịch sử và kiểm cột price_source ở schema E2E riêng.
 - 2026-12-12 22:50 (UTC+7) | Hgnv11 | dev | Ảnh đính kèm của phát sinh lưu tham chiếu và ký lại khi đọc, kiểm tra thuộc đơn và thuộc thợ; không đổi schema.
-- 2026-12-12 22:06 (UTC+7) | Codex | fixhome-sm-r5-orders-be | Bổ sung truy xuất tài chính theo hóa đơn và URL ảnh linh kiện có thời hạn cho staff.
