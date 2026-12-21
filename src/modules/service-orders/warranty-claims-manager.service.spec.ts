@@ -194,7 +194,7 @@ describe('manager assign', () => {
 
     expect(claimTx.update).toHaveBeenCalledWith(
       { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED },
-      { technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null, customerSlotRequired: false },
+      { technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null, unfixableReportedAt: null, unfixableNote: null, unfixableEvidenceRefs: null, customerSlotRequired: false },
     );
     expect(visitTx.update).toHaveBeenCalledWith(
       expect.objectContaining({ warrantyClaimId: 'claim-1' }),
@@ -227,7 +227,7 @@ describe('manager assign', () => {
   });
 
   it('refuses a claim past inspection, a non-technician, and a lost race', async () => {
-    const past = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }) });
+    const past = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER }) });
     await expect(past.service.assign('claim-1', { technicianId: 'tech-2' }, SM)).rejects.toMatchObject({
       response: { code: ErrorCodes.CONFLICT },
     });
@@ -404,7 +404,19 @@ describe('manager review of a decline or missed response', () => {
 });
 
 describe('manager close: the item could not be fixed', () => {
-  const inProgress = () => makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: 'sm-1' });
+  it('refuses a refund before another technician has tried', async () => {
+    const first = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, handoverCount: 0, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: 'sm-1' }) });
+    await expect(first.service.close('claim-1', { outcome: 'unfixed', note: 'Thợ báo không sửa được.' }, SM)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    expect(first.cost.settleUnfixed).not.toHaveBeenCalled();
+  });
+
+  it('lets the manager hand a claim the technician reported unfixable to another technician, and clears the report', async () => {
+    const h = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, unfixableReportedAt: new Date() }) });
+    await h.service.assign('claim-1', { technicianId: 'tech-2' }, SM);
+    expect(h.claimTx.update).toHaveBeenCalledWith({ id: 'claim-1', status: WarrantyClaimStatus.IN_PROGRESS }, expect.objectContaining({ unfixableReportedAt: null, status: WarrantyClaimStatus.SUBMITTED }));
+  });
+
+  const inProgress = () => makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, handoverCount: 1, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: 'sm-1' });
 
   it('refunds the customer wallet, charges the original technician, costs reputation in one commit', async () => {
     const { service, claimRepo, cost, decisionTx, notifier } = makeService({ claim: inProgress() });

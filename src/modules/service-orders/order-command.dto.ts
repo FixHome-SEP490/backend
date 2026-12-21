@@ -1,6 +1,6 @@
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EvidenceType, ServiceOrderStatus } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
 
@@ -42,6 +42,10 @@ export class EvidenceDto {
 export class CompletionRequestDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã hoàn tất công việc', description: 'Optional technician note. AFTER evidence and required approvals must exist; this does not mark the order paid.' })
   @IsOptional() @IsString() @MaxLength(2000) completionNote?: string;
+}
+export class HandoverUpdateRequestDto {
+  @ApiProperty({ minLength: 10, maxLength: 1000, example: 'Thiếu tụ điện đã thay', description: 'What is missing or wrong in the declared parts; the technician updates them and hands over again.' })
+  @IsString() @MinLength(10) @MaxLength(1000) note: string;
 }
 export class CompletionConfirmationDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã kiểm tra kết quả sửa chữa', description: 'Optional customer feedback about completed work.' })

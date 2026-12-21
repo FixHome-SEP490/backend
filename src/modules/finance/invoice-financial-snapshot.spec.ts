@@ -269,3 +269,23 @@ describe('frozen invoice financial components before other labor deductions', ()
     ).toThrow();
   });
 });
+
+describe('warranty-operations fee on declared parts (PO 21/12/2026)', () => {
+  // Labour 500.000 + parts 200.000: the customer pays 700.000; the 1,5% fee (3.000) comes out of the technician's share.
+  const withParts = {
+    shippingPolicyVersion: 'LEGACY_100_0', shippingFee: 0, customerShippingShare: 0, technicianShippingShare: 0,
+    laborTotal: 500_000, commissionAmount: 50_000, partsTotal: 200_000, fixHomePartsTotal: 0, technicianPartsTotal: 200_000,
+    technicianPartWarrantyFeeTotal: 0, partsWarrantyOpsFee: 3_000, grandTotal: 700_000,
+  };
+
+  it('keeps the fee out of the grand total and takes it from the technician payout', () => {
+    expect(readInvoiceFinancialSnapshot(withParts)).toMatchObject({
+      grandTotal: 700_000, platformDue: 53_000, netLabor: 450_000, nonlabor: 197_000, technicianPayout: 647_000,
+    });
+  });
+
+  it('reads invoices from before the fee existed as having none', () => {
+    const { partsWarrantyOpsFee: _fee, ...old } = withParts;
+    expect(readInvoiceFinancialSnapshot(old)).toMatchObject({ platformDue: 50_000, technicianPayout: 650_000 });
+  });
+});

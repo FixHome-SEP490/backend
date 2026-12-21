@@ -50,7 +50,7 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role, EvidenceType } from '../../shared/enums';
 import { TravelStatsQueryDto } from './dto/travel-stats-query.dto';
-import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
+import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, HandoverUpdateRequestDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
 import { ServiceOrdersService } from './service-orders.service';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -455,6 +455,23 @@ export class ServiceOrdersController {
       req.user,
     );
     return { data: order };
+  }
+
+  @Post('service-orders/:id/handover/request-update')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Customer asks the technician to update the declared parts before paying',
+    description: 'Needs a handover not yet paid and no payment started. Reopens the handover; the technician updates the parts and hands over again, which reissues the invoice.',
+  })
+  async requestHandoverUpdate(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: HandoverUpdateRequestDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.serviceOrdersService.requestHandoverUpdate(id, body.note, req.user) };
   }
 
   @Post('service-orders/:id/confirm-completion')

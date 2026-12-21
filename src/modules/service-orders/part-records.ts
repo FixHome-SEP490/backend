@@ -97,6 +97,8 @@ export interface PartDeclarationView {
   name: string; brandModel: string | null; quantity: number; source: PartDeclarationSource; referencePriceVnd: number; note: string | null;
   status: PartDeclarationStatus; serial: string | null; noSerial: boolean; noOldPart: boolean; noOldPartReason: string | null;
   oldPartDisposition: OldPartDisposition | null; receiptRequired: boolean; receiptAmountVnd: number | null;
+  /** The price is part of the invoice total (false for records from before 21/12/2026 and warranty replacements). */
+  billed: boolean;
   notUsedReason: string | null; installedAt: Date | null;
   warrantyClaimId: string | null; replacesId: string | null; replacedById: string | null; replacedAt: Date | null;
   photos: { partOld: PartEvidenceView[]; partNew: PartEvidenceView[]; partInstalled: PartEvidenceView[]; partReceipt: PartEvidenceView[] };
@@ -128,6 +130,7 @@ export async function toPartDeclarationViews(
       name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note,
       status: d.status, serial: d.serial, noSerial: d.noSerial, noOldPart: d.noOldPart, noOldPartReason: d.noOldPartReason,
       oldPartDisposition: d.oldPartDisposition, receiptRequired, receiptAmountVnd: d.receiptAmountVnd == null ? null : Number(d.receiptAmountVnd),
+      billed: !!d.billed && !d.warrantyClaimId,
       notUsedReason: d.notUsedReason, installedAt: d.installedAt,
       warrantyClaimId: d.warrantyClaimId ?? null, replacesId: d.replacesId ?? null, replacedById: d.replacedById ?? null, replacedAt: d.replacedAt ?? null, photos,
       missing: d.status === PartDeclarationStatus.APPROVED
@@ -137,7 +140,12 @@ export async function toPartDeclarationViews(
   }));
 }
 
-/** Declares parts next to a quotation or extra-cost request. Reference prices are never added to any total. */
+/** What the customer pays for the declared parts: customer-supplied ones are free (PO 21/12/2026). */
+export function declaredPartsTotal(inputs?: PartDeclarationInput[]): number {
+  return (inputs ?? []).reduce((v, i) => v + (i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0)), 0);
+}
+
+/** Declares parts next to a quotation or extra-cost request. The prices are billed with the labour once the parts are installed (PO 21/12/2026). */
 export async function savePartDeclarations(
   manager: EntityManager, serviceOrderId: string,
   link: { quotationId: string } | { additionalCostRequestId: string },
@@ -149,7 +157,7 @@ export async function savePartDeclarations(
     quotationId: 'quotationId' in link ? link.quotationId : null,
     additionalCostRequestId: 'additionalCostRequestId' in link ? link.additionalCostRequestId : null,
     name: i.name.trim(), brandModel: i.brandModel?.trim() || null, quantity: i.quantity, source: i.source,
-    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0), note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED,
+    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0), note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED, billed: true,
   })));
 }
 

@@ -18,7 +18,9 @@ const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number;
     findOneBy: vi.fn(async (entity: { name: string }) => entities[entity.name] ?? null),
     findOne: vi.fn(async (entity: { name: string }) => {
       if (entity.name === 'Invoice') {
-        return { id: 'inv-1', paymentStatus: options.paid === false ? PaymentStatus.UNPAID : PaymentStatus.PAID, grandTotal: String(options.grandTotal ?? 500_000) };
+        return { id: 'inv-1', paymentStatus: options.paid === false ? PaymentStatus.UNPAID : PaymentStatus.PAID, grandTotal: String(options.grandTotal ?? 500_000),
+          laborTotal: '300000', commissionRateSnapshot: '0.1000', commissionAmount: '30000', partsTotal: '200000', technicianPartsTotal: '200000',
+          fixHomePartsTotal: '0', shippingFee: '0', partsWarrantyOpsFee: '3000', partsWarrantyOpsRateSnapshot: '0.0150' };
       }
       if (entity.name === 'TechnicianAssignment') return { technicianId: 'tech-1' };
       return entities[entity.name] ?? null;
@@ -41,35 +43,33 @@ const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number;
 };
 
 describe('settleUnfixed', () => {
-  it('refunds the customer wallet and charges the original technician the same amount, defaulting to the covered line', async () => {
+  it('refunds everything the customer paid and charges the original technician only what they received', async () => {
     const { service, manager, walletService, customerWallet } = make();
 
     const refund = await service.settleUnfixed(manager, CLAIM);
 
-    expect(refund).toBe(300_000);
+    expect(refund).toBe(500_000);
     expect(customerWallet.apply).toHaveBeenCalledWith(manager, expect.objectContaining({
-      userId: 'customer-1', type: 'refund', amount: 300_000, idempotencyKey: 'REFUND:WARRANTY_claim-1', referenceId: 'order-1',
+      userId: 'customer-1', type: 'refund', amount: 500_000, idempotencyKey: 'REFUND:WARRANTY_claim-1', referenceId: 'order-1',
     }));
     // The technician who did the job pays, not the one who failed the re-service.
     expect(walletService.getOrCreateWallet).toHaveBeenCalledWith('tech-1', manager);
     expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
-      walletId: 'wallet-of-tech-1', type: WalletTransactionType.ADJUSTMENT, debit: true, amount: 300_000,
+      walletId: 'wallet-of-tech-1', type: WalletTransactionType.ADJUSTMENT, debit: true, amount: 467_000, // 300.000 labour less 10% + 200.000 parts less 1,5%; FixHome bears 33.000
       allowNegative: true, idempotencyKey: 'WARRANTY_CHARGE:claim-1:UNFIXED', referenceType: 'WARRANTY_CLAIM', referenceId: 'claim-1',
     }));
   });
 
-  it('defaults to the lines the technician found faulty, and still reads the line of a claim filed before claims were order-level', async () => {
-    const sum = make();
-    sum.manager.find.mockImplementation(async (entity: { name: string }) => (
-      entity.name === 'WarrantyCoverage' ? [{ id: 'cov-1', invoiceItemId: 'line-1' }, { id: 'cov-2', invoiceItemId: 'line-2' }]
-        : entity.name === 'InvoiceItem' ? [{ id: 'line-1', lineTotal: '300000' }, { id: 'line-2', lineTotal: '50000' }] : []));
-    expect(await sum.service.settleUnfixed(sum.manager, { ...CLAIM, coveredCoverageIds: ['cov-1', 'cov-2'] })).toBe(350_000);
+  it('defaults to what is still unrefunded and never charges the technician more than their payout', async () => {
+    const part = make({ refunded: 200_000 });
+    expect(await part.service.settleUnfixed(part.manager, CLAIM)).toBe(300_000);
+    // The first 200.000 of the invoice were refunded already (net 180.000), so this one takes the rest of the 467.000.
+    expect(part.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ amount: 287_000 }));
 
-    const legacy = make();
-    expect(await legacy.service.settleUnfixed(legacy.manager, { ...CLAIM, warrantyCoverageId: 'cov-1', coveredCoverageIds: null })).toBe(300_000);
-
-    const none = make();
-    await expect(none.service.settleUnfixed(none.manager, { ...CLAIM, coveredCoverageIds: null })).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    const labourOnly = make();
+    expect(await labourOnly.service.settleUnfixed(labourOnly.manager, CLAIM, 200_000)).toBe(200_000);
+    // The owner's example: the customer gets 200.000 back, the technician is debited the 180.000 they received.
+    expect(labourOnly.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ amount: 180_000 }));
   });
 
   it('refunds the amount the manager chose and keeps the coverage when only part of the invoice is refunded', async () => {
@@ -101,9 +101,6 @@ describe('settleUnfixed', () => {
       const bad = make();
       await expect(bad.service.settleUnfixed(bad.manager, CLAIM, amount)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
     }
-
-    const noLine = make({ line: null });
-    await expect(noLine.service.settleUnfixed(noLine.manager, CLAIM)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
 
     const funded = make({ funded: true });
     await expect(funded.service.settleUnfixed(funded.manager, CLAIM)).rejects.toThrow();
@@ -198,5 +195,23 @@ describe('handover money', () => {
     const none = make();
     expect(await none.service.payReplacement(none.manager, { ...handed, handoverCount: 0 }, 'work')).toBe(0);
     expect(none.walletService.mutateBalance).not.toHaveBeenCalled();
+  });
+
+  it('pays the new technician the parts too; the old technician funds it first and FixHome bears the rest', async () => {
+    const handed = { ...claim, technicianId: 'tech-2', handoverCount: 1, coveredCoverageIds: null };
+    const m = make();
+    m.manager.findOne = vi.fn(async (e: { name: string }) => (e.name === 'Invoice' ? { id: 'inv-1', laborTotal: '300000' } : null));
+    // The new part cost 250.000 and replaces a 200.000 part; the labour advance charged at handover was 100.000.
+    m.manager.query = vi.fn(async (sql: string) => (sql.includes('SELECT from_technician_id') ? [{ from_technician_id: 'tech-1', advance_amount: '100000' }] : []));
+    m.manager.find = vi.fn(async (e: { name: string; }, o?: any) => (e.name === 'OrderPartDeclaration'
+      ? (o?.where?.warrantyClaimId ? [{ id: 'new-1', referencePriceVnd: '250000', replacesId: 'old-1' }] : [{ id: 'old-1', referencePriceVnd: '200000' }]) : []));
+
+    // Labour 300.000 (the cap is 500.000) + parts 250.000 are paid to the new technician.
+    expect(await m.service.payReplacement(m.manager, handed, 'work')).toBe(550_000);
+    expect(m.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ walletId: 'wallet-of-tech-2', amount: 550_000, idempotencyKey: 'WARRANTY_PAYOUT:claim-1' }));
+    // The old technician pays the old part's price (the lower of the two), not the extra 50.000.
+    expect(m.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ walletId: 'wallet-of-tech-1', debit: true, amount: 200_000, idempotencyKey: 'WARRANTY_PARTS_CHARGE:claim-1' }));
+    // 550.000 paid - 100.000 advance - 200.000 old part = 250.000 borne by FixHome.
+    expect(m.manager.query).toHaveBeenCalledWith(expect.stringContaining('platform_covered_amount'), ['claim-1', 'tech-2', 250_000]);
   });
 });

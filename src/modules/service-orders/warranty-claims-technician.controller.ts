@@ -42,6 +42,7 @@ import {
   CompleteWarrantyReServiceDto,
   ProposeWarrantyInspectionDto,
   ReportWarrantyUnavailableDto,
+  ReportWarrantyUnfixableDto,
   StaffWarrantyClaimDto,
   UpdateWarrantyLocationDto,
   WarrantyEvidenceDto,
@@ -120,6 +121,19 @@ export class WarrantyClaimsTechnicianController {
     @Req() req: Req,
   ) {
     return { data: await this.service.reschedule(claimId, dto, req.user) };
+  }
+
+  @Post(':claimId/report-unfixable')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Technician: report that the item cannot be fixed; a manager hands the claim to another technician before any refund' })
+  @ApiNotFoundResponse({ description: 'Claim is not assigned to the caller' })
+  @ApiConflictResponse({ description: 'Claim is not inspected or in progress, or a report is already pending' })
+  async reportUnfixable(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Body() dto: ReportWarrantyUnfixableDto,
+    @Req() req: Req,
+  ) {
+    return { data: await this.service.reportUnfixable(claimId, dto, req.user) };
   }
 
   @Post(':claimId/report-unavailable')
@@ -273,7 +287,7 @@ export class WarrantyClaimsTechnicianController {
   @RequirePermission('evidence:upload')
   @HttpCode(HttpStatus.CREATED)
   @ApiConsumes('multipart/form-data')
-  @ApiOperation({ summary: 'Technician: photo of the removed part (part_old), the new part (part_new) or the installed part (part_installed)' })
+  @ApiOperation({ summary: 'Technician: photo of the removed part (part_old), the new part (part_new), the installed part (part_installed) or the purchase receipt (part_receipt, required once the claim was handed to another technician)' })
   async replacementPhoto(
     @Param('claimId', ParseUUIDPipe) claimId: string,
     @Param('declId', ParseUUIDPipe) declId: string,

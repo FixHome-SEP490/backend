@@ -8,7 +8,7 @@ const GROUP_ID = '33333333-3333-4333-8333-333333333333';
 const OTHER_ORDER = '44444444-4444-4444-8444-444444444444';
 const OTHER_INVOICE = '55555555-5555-4555-8555-555555555555';
 
-function repo(overrides: Record<string, unknown> = {}) { return { find: vi.fn().mockResolvedValue([]), findOne: vi.fn().mockResolvedValue(null), findOneBy: vi.fn().mockResolvedValue(null), ...overrides }; }
+function repo(overrides: Record<string, unknown> = {}) { return { find: vi.fn().mockResolvedValue([]), findOne: vi.fn().mockResolvedValue(null), findOneBy: vi.fn().mockResolvedValue(null), manager: { query: vi.fn().mockResolvedValue([]), getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) }, ...overrides }; }
 function queryBuilder(rows: unknown[]) {
   const calls: Array<[string, unknown]> = [];
   const qb: any = {};

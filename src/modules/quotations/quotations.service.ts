@@ -34,7 +34,7 @@ import { Service } from '../services/entities/service.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { extraLaborOptions } from './extra-labor-options';
-import { approvePartDeclarations, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
+import { approvePartDeclarations, declaredPartsTotal, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
 export { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
 type Actor = { id: string; role: string };
 const EVIDENCE_REF = 'cloudinary://evidence/';
@@ -66,7 +66,8 @@ export class QuotationsService {
     return { days, max: await maxLaborWarrantyDays(manager) };
   }
 
-  private async validateItems<T extends CreateCostItemDto>(manager: EntityManager, items: T[], labor: LaborWarrantyRule): Promise<T[]> {
+  private async validateItems<T extends CreateCostItemDto>(manager: EntityManager, items: T[], labor: LaborWarrantyRule, allowEmpty = false): Promise<T[]> {
+    if (!items?.length && allowEmpty) return [];
     if (!items?.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'At least one cost item required');
     const validated: T[] = [];
     for (const input of items) {
@@ -92,7 +93,7 @@ export class QuotationsService {
     return validated;
   }
 
-  /** Rows as the apps read them: with the parts declared next to each. Reference prices stay out of every total. */
+  /** Rows as the apps read them: with the parts declared next to each. */
   private async withParts<T extends { id: string }>(manager: EntityManager, key: 'quotationId' | 'additionalCostRequestId', rows: T[]): Promise<Array<T & { partDeclarations: PartDeclarationView[] }>> {
     const byId = await loadDeclarationViews(manager, key, rows.map(r => r.id), await loadPartConfig(this.configService));
     return rows.map(r => Object.assign(r, { partDeclarations: byId.get(r.id) ?? [] }));
@@ -108,7 +109,7 @@ export class QuotationsService {
       if (dto.items?.some(i => i.serviceId)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Báo giá không chọn dịch vụ từ danh mục phát sinh');
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
-      const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0);
+      const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0) + declaredPartsTotal(dto.partDeclarations);
       // Parts are agreed outside FixHome, so labor is the only money here: it may not be set below the service's own floor.
       const floor = Number((await manager.findOneBy(Service, { id: booking.serviceId }))?.minPrice ?? 0);
       if (floor > 0 && laborTotal < floor) {
@@ -265,10 +266,11 @@ export class QuotationsService {
     if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await manager.findOneBy(Invoice, { serviceOrderId: order.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
     if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Reason required');
     const picked = await this.resolveExtraItems(manager, order, dto, actor);
-    const items = await this.validateItems(manager, picked, await this.laborWarranty(manager, order, actor.id));
+    // An extra request may carry only parts (PO 21/12/2026): their prices are billed with the labour.
+    const items = await this.validateItems(manager, picked, await this.laborWarranty(manager, order, actor.id), !!dto.partDeclarations?.length);
     const evidenceUrls = await this.evidenceRefs(manager, order, dto.evidenceUrls, actor);
     const labor = items.filter(i=>i.type===CostItemType.LABOR).reduce((v,i)=>v+i.quantity*i.unitPrice,0);
-    const parts = items.filter(i=>i.type===CostItemType.PARTS_EQUIPMENT).reduce((v,i)=>v+i.quantity*i.unitPrice,0);
+    const parts = items.filter(i=>i.type===CostItemType.PARTS_EQUIPMENT).reduce((v,i)=>v+i.quantity*i.unitPrice,0) + declaredPartsTotal(dto.partDeclarations);
     const ttl = await this.configService.getInt('additional_cost.approval_ttl_minutes',60);
     const cost = await manager.save(AdditionalCostRequest, manager.create(AdditionalCostRequest, {
       serviceOrderId: order.id,

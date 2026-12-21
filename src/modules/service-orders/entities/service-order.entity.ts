@@ -65,6 +65,13 @@ export class ServiceOrder extends BaseEntity {
   @Column({ name: 'completion_requested_at', type: 'timestamptz', nullable: true })
   completionRequestedAt?: Date | null;
 
+  /** The customer asked the technician to update the declared parts before paying; the handover is reopened. */
+  @Column({ name: 'handover_update_requested_at', type: 'timestamptz', nullable: true })
+  handoverUpdateRequestedAt?: Date | null;
+
+  @Column({ name: 'handover_update_note', type: 'text', nullable: true })
+  handoverUpdateNote?: string | null;
+
   @Column({ name: 'completion_note', type: 'text', nullable: true })
   completionNote?: string | null;
 

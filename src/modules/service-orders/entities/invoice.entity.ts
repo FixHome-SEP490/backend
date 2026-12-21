@@ -28,6 +28,13 @@ export class Invoice extends BaseEntity {
   @Column({ name: 'technician_part_warranty_fee_total', type: 'bigint', default: 0 })
   technicianPartWarrantyFeeTotal: number;
 
+  // PO 21/12/2026: fee on declared parts, withheld from the technician's payout, never added to grandTotal.
+  @Column({ name: 'parts_warranty_ops_fee', type: 'bigint', default: 0 })
+  partsWarrantyOpsFee: number;
+
+  @Column({ name: 'parts_warranty_ops_rate_snapshot', type: 'numeric', precision: 5, scale: 4, default: 0 })
+  partsWarrantyOpsRateSnapshot: number;
+
   @Column({ name: 'shipping_fee', type: 'bigint', default: 0 })
   shippingFee: number;
 

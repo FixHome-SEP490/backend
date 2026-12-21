@@ -4,6 +4,7 @@ import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
   CostItemType,
+  PartDeclarationStatus,
   PaymentStatus,
   WalletTransactionType,
   WarrantyStatus,
@@ -20,9 +21,22 @@ import { InvoiceItem } from './entities/invoice-item.entity';
 import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
+import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 
 const REFERENCE = 'WARRANTY_CLAIM';
+
+/**
+ * What the technician received for the first `refunded` VND of an invoice, refunding labour first and then parts:
+ * labour minus commission, parts minus the warranty-operations fee, never above their payout (PO 21/12/2026).
+ */
+export function technicianShareOfRefund(invoice: Pick<Invoice, 'laborTotal' | 'commissionRateSnapshot' | 'partsWarrantyOpsRateSnapshot' | 'grandTotal' | 'commissionAmount' | 'partsWarrantyOpsFee' | 'fixHomePartsTotal' | 'shippingFee'>, refunded: number): number {
+  const labor = Number(invoice.laborTotal);
+  const payout = Number(invoice.grandTotal) - Number(invoice.commissionAmount) - Number(invoice.partsWarrantyOpsFee ?? 0) - Number(invoice.fixHomePartsTotal) - Number(invoice.shippingFee ?? 0);
+  const share = Math.round(Math.min(refunded, labor) * (1 - Number(invoice.commissionRateSnapshot)))
+    + Math.round(Math.max(0, refunded - labor) * (1 - Number(invoice.partsWarrantyOpsRateSnapshot ?? 0)));
+  return Math.max(0, Math.min(share, payout));
+}
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 
 /**
@@ -39,9 +53,10 @@ export class WarrantyCostService {
   ) {}
 
   /**
-   * The item could not be fixed in time: refund the customer wallet, charge the original
-   * technician the same amount (the wallet may go negative; the minimum balance still gates new
-   * jobs) and void the coverage when the whole invoice has been refunded. Returns the refund.
+   * Neither technician could fix the item: refund the customer wallet (by default everything still unrefunded of what the
+   * customer paid, parts included since they pay once), charge the original technician only what they received for that part
+   * of the invoice (after commission and the warranty-operations fee, never more than their payout; the wallet may go
+   * negative) and void the coverage when the whole invoice has been refunded. FixHome bears the rest. Returns the refund.
    */
   async settleUnfixed(manager: EntityManager, claim: WarrantyClaim, requestedAmount?: number): Promise<number> {
     const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
@@ -49,15 +64,10 @@ export class WarrantyCostService {
     if (!order || !invoice || invoice.paymentStatus !== PaymentStatus.PAID) throw invalid('Đơn chưa thanh toán nên không có tiền để hoàn.');
     await assertNoFundedVoucherRefund(manager, invoice.id);
 
-    // What the claim is worth: the lines the technician found faulty (a claim filed before claims were order-level keeps its own line).
-    const lineIds = claim.coveredCoverageIds?.length ? claim.coveredCoverageIds : claim.warrantyCoverageId ? [claim.warrantyCoverageId] : [];
-    const coverages = lineIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(lineIds) } }) : [];
-    const itemIds = coverages.map((c) => c.invoiceItemId).filter((id): id is string => !!id);
-    const covered = itemIds.length ? await manager.find(InvoiceItem, { where: { id: In(itemIds) } }) : [];
-    const amount = requestedAmount ?? covered.reduce((sum, line) => sum + Number(line.lineTotal), 0);
     const total = Number(invoice.grandTotal);
-    if (!Number.isSafeInteger(amount) || amount <= 0) throw invalid('Nhập số tiền hoàn lớn hơn 0.');
     const already = await this.customerWallet.refundedForOrder(manager, order.id);
+    const amount = requestedAmount ?? total - already;
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw invalid('Nhập số tiền hoàn lớn hơn 0.');
     if (already + amount > total) {
       throw invalid(`Tổng tiền hoàn vượt số khách đã trả (${total.toLocaleString('vi-VN')} ₫, đã hoàn ${already.toLocaleString('vi-VN')} ₫).`);
     }
@@ -73,12 +83,16 @@ export class WarrantyCostService {
     const original = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id }, order: { assignedAt: 'DESC' } });
     const chargedTechnicianId = original?.technicianId ?? claim.technicianId;
     if (chargedTechnicianId) {
-      const wallet = await this.walletService.getOrCreateWallet(chargedTechnicianId, manager);
-      await this.walletService.mutateBalance({
-        walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount,
-        referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `WARRANTY_CHARGE:${claim.id}:UNFIXED`,
-        description: `Hoàn tiền khách do bảo hành không khắc phục được đơn #${order.code}`, allowNegative: true, manager,
-      });
+      // The refund covers labour first, then parts; the technician is charged only their net share of each.
+      const charge = technicianShareOfRefund(invoice, already + amount) - technicianShareOfRefund(invoice, already);
+      if (charge > 0) {
+        const wallet = await this.walletService.getOrCreateWallet(chargedTechnicianId, manager);
+        await this.walletService.mutateBalance({
+          walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount: charge,
+          referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `WARRANTY_CHARGE:${claim.id}:UNFIXED`,
+          description: `Hoàn tiền khách do bảo hành không khắc phục được đơn #${order.code}`, allowNegative: true, manager,
+        });
+      }
     }
     if (already + amount >= total) {
       await manager.update(WarrantyCoverage, { serviceOrderId: order.id }, { status: WarrantyStatus.VOIDED });
@@ -160,17 +174,59 @@ export class WarrantyCostService {
    */
   async payReplacement(manager: EntityManager, claim: WarrantyClaim, kind: 'work' | 'visit'): Promise<number> {
     if (!claim.technicianId || (claim.handoverCount ?? 0) < 1) return 0;
-    const amount = kind === 'work' ? await this.laborOf(manager, claim, true) : await this.config.getInt('warranty.replacement_visit_fee', 100000);
+    const labour = kind === 'work' ? await this.laborOf(manager, claim, true) : await this.config.getInt('warranty.replacement_visit_fee', 100000);
+    // The new technician also gets the price of the parts they bought and documented (PO 21/12/2026).
+    const replacements = kind === 'work'
+      ? await manager.find(OrderPartDeclaration, { where: { warrantyClaimId: claim.id, status: PartDeclarationStatus.INSTALLED } })
+      : [];
+    const parts = replacements.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
+    const amount = labour + parts;
     if (amount <= 0) return 0;
     const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
     const wallet = await this.walletService.getOrCreateWallet(claim.technicianId, manager);
     await this.walletService.mutateBalance({
       walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount,
       referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `${kind === 'work' ? 'WARRANTY_PAYOUT' : 'WARRANTY_VISIT'}:${claim.id}`,
-      description: kind === 'work' ? `Tiền công bảo hành thay thế đơn #${order?.code ?? ''}` : `Phí đi lại bảo hành không thuộc bảo hành đơn #${order?.code ?? ''}`,
+      description: kind === 'work' ? `Tiền công${parts > 0 ? ' và linh kiện' : ''} bảo hành thay thế đơn #${order?.code ?? ''}` : `Phí đi lại bảo hành không thuộc bảo hành đơn #${order?.code ?? ''}`,
       allowNegative: true, manager,
     });
+    await this.fundFromOriginalTechnician(manager, claim, order?.code ?? '', amount, replacements);
     return amount;
+  }
+
+  /**
+   * What the new technician was paid comes first from the original technician (the labour advance taken at handover, plus
+   * the old part's price up to the new part's); FixHome bears the rest and it is recorded on the handover (PO 21/12/2026).
+   */
+  private async fundFromOriginalTechnician(manager: EntityManager, claim: WarrantyClaim, orderCode: string, paid: number, replacements: OrderPartDeclaration[]): Promise<void> {
+    const rows = await manager.query(
+      `SELECT from_technician_id, advance_amount FROM warranty_handovers
+        WHERE warranty_claim_id = $1 AND to_technician_id = $2 AND charged AND refunded_at IS NULL ORDER BY sequence DESC LIMIT 1`,
+      [claim.id, claim.technicianId],
+    ) as Array<{ from_technician_id: string | null; advance_amount: string }>;
+    const handover = rows[0];
+    let collected = handover ? Number(handover.advance_amount) : 0;
+    const oldIds = replacements.map((d) => d.replacesId).filter((id): id is string => !!id);
+    if (handover?.from_technician_id && oldIds.length) {
+      const olds = await manager.find(OrderPartDeclaration, { where: { id: In(oldIds) } });
+      const oldPrice = olds.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
+      const newPrice = replacements.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
+      const charge = Math.min(oldPrice, newPrice);
+      if (charge > 0) {
+        const wallet = await this.walletService.getOrCreateWallet(handover.from_technician_id, manager);
+        await this.walletService.mutateBalance({
+          walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount: charge,
+          referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `WARRANTY_PARTS_CHARGE:${claim.id}`,
+          description: `Thu tiền linh kiện bảo hành giao cho kỹ thuật viên khác, đơn #${orderCode}`, allowNegative: true, manager,
+        });
+        collected += charge;
+      }
+    }
+    await manager.query(
+      `UPDATE warranty_handovers SET platform_covered_amount = $3
+        WHERE warranty_claim_id = $1 AND to_technician_id = $2 AND sequence = (SELECT max(sequence) FROM warranty_handovers WHERE warranty_claim_id = $1 AND to_technician_id = $2)`,
+      [claim.id, claim.technicianId, Math.max(0, paid - collected)],
+    );
   }
 
   /** A manager confirmed the technician did not meet the warranty duty. One event per claim and cause. */

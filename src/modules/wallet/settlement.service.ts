@@ -115,7 +115,9 @@ export class SettlementService {
         const alreadyPaid = paidDues
           .filter((due) => !String(due.paymentReference ?? '').startsWith('SETTLED_VIA_WALLET'))
           .reduce((sum, due) => sum + Number(due.dueAmount || 0), 0);
-        const platformFee = Math.max(0, commissionAmount + fixHomeParts + shippingFee - alreadyPaid);
+        // The warranty-operations fee on declared parts is withheld too (PO 21/12/2026).
+        const partsOpsFee = Number(invoice.partsWarrantyOpsFee || 0);
+        const platformFee = Math.max(0, commissionAmount + fixHomeParts + shippingFee + partsOpsFee - alreadyPaid);
 
         if (platformFee > 0) {
           await this.walletService.mutateBalance({
@@ -136,13 +138,14 @@ export class SettlementService {
       } else {
         // ONLINE PAYMENT FLOW:
         // FixHome holds 100% of customer funds.
-        // Technician Net Earning = GrandTotal - Commission - FixHomeParts - ShippingFee
+        // Technician Net Earning = GrandTotal - Commission - FixHomeParts - ShippingFee - PartsWarrantyOpsFee
         const grandTotal = Number(invoice.grandTotal);
         const commissionAmount = Number(invoice.commissionAmount || 0);
         const fixHomeParts = Number(invoice.fixHomePartsTotal || 0);
         const shippingFee = Number(invoice.shippingFee || 0);
+        const partsOpsFee = Number(invoice.partsWarrantyOpsFee || 0);
         const technicianNetEarning =
-          grandTotal - commissionAmount - fixHomeParts - shippingFee;
+          grandTotal - commissionAmount - fixHomeParts - shippingFee - partsOpsFee;
 
         if (technicianNetEarning > 0) {
           await this.walletService.mutateBalance({
