@@ -5,6 +5,7 @@ import { Role, SupportCaseStatus } from '../../shared/enums';
 import { VN_FROM, VN_TO, foldVietnamese } from '../technicians/admin-technicians.service';
 import { RbacService } from '../rbac/rbac.service';
 import { ProfileReviewService } from '../technician-office-visits/profile-review.service';
+import { ACTIONABLE_WORK_REASONS, actionableCasesSql, type ActionableWork } from './support-case-actionable';
 import { SUPPORT_CHAT_PREVIEW_LENGTH } from './chat/support-case-chat.policy';
 import type { SupportChatChannel, SupportChatSenderRole } from './entities/support-case-message.entity';
 import type { SupportInboxQueryDto } from './dto/support-inbox.dto';
@@ -195,7 +196,9 @@ export class SupportInboxService {
     ]);
     const counter = (value: { count: number } | null | undefined): WorkCounter =>
       value === undefined ? { state: 'hidden' } : value === null ? { state: 'unavailable' } : { state: 'ok', count: value.count };
-    const items = [...(cases?.items ?? []), ...(reviews?.items ?? []), ...(returns?.items ?? [])]
+    // A capped source is `unavailable`: its items are not exact either, so none of them enter the 12.
+    const reviewItems = reviews && !reviews.capped ? reviews.items : [];
+    const items = [...(cases?.items ?? []), ...reviewItems, ...(returns?.items ?? [])]
       .sort(compareWorkItems)
       .slice(0, WORK_SUMMARY_MAX_ITEMS);
     return {
@@ -218,41 +221,31 @@ export class SupportInboxService {
   }
 
   /**
-   * Distinct cases this manager can act on now: open and nobody holds them yet, or held by them and not waiting
-   * only on someone else (an admin answer still pending, a customer still deciding a rebook proposal). Closed
-   * cases and cases of other managers never count.
+   * Distinct cases that are this manager's work now (support-case-actionable.ts): the same predicate as
+   * `GET /support/cases?actionable=true`, counted over the whole set and read at one `now`.
    */
-  private async actionableCases(actor: SupportInboxActor, orders: boolean): Promise<{ count: number; items: WorkItem[] }> {
-    const predicate = `
-      FROM support_cases c
-      LEFT JOIN service_orders o ON o.id = c.service_order_id
-      WHERE c.status::text IN ('${SupportCaseStatus.OPEN}', '${SupportCaseStatus.IN_REVIEW}')
-        AND c.resolution_code IS DISTINCT FROM 'escalate_admin'
-        AND ((c.assigned_manager_id IS NULL AND c.status::text = '${SupportCaseStatus.OPEN}') OR c.assigned_manager_id = $1)
-        AND NOT EXISTS (SELECT 1 FROM support_case_rebook_proposals rp WHERE rp.case_id = c.id AND rp.status = 'PENDING')`;
-    const [countRows, rows] = await Promise.all([
-      this.dataSource.query(`SELECT count(DISTINCT c.id)::int AS total ${predicate}`, [actor.id]) as Promise<Array<{ total: number }>>,
-      this.dataSource.query(
-        `SELECT c.id, c.service_order_id, c.assigned_manager_id, c.resolution_code, c.respond_by, c.updated_at, o.code AS order_code
-         ${predicate}
-         ORDER BY c.respond_by ASC NULLS LAST, c.updated_at ASC, c.id ASC
-         LIMIT ${WORK_SUMMARY_MAX_ITEMS}`, [actor.id]) as Promise<Array<Record<string, unknown>>>,
-    ]);
+  private async actionableCases(actor: SupportInboxActor, orders: boolean, now = new Date()): Promise<{ count: number; items: WorkItem[] }> {
+    const work = actionableCasesSql('$1', '$2::timestamptz');
+    const params = [actor.id, now.toISOString()];
+    // One statement, so the count and the items come from the same snapshot.
+    const rows: Array<Record<string, unknown>> = await this.dataSource.query(
+      `SELECT w.id, w.service_order_id, w.work, w.due_at, w.updated_at, o.code AS order_code, count(*) OVER ()::int AS total
+       FROM (${work}) w LEFT JOIN service_orders o ON o.id = w.service_order_id
+       ORDER BY w.due_at ASC NULLS LAST, w.updated_at ASC, w.id ASC
+       LIMIT ${WORK_SUMMARY_MAX_ITEMS}`, params);
     const items = rows.map((row): WorkItem => {
       const caseId = String(row.id);
       const code = orders && row.order_code ? String(row.order_code) : `#${caseId.slice(0, 8).toUpperCase()}`;
-      const reason = !row.assigned_manager_id ? 'Chưa có người phụ trách'
-        : row.resolution_code === 'admin_responded' ? 'Quản trị viên đã trả lời, chờ bạn chốt' : 'Bạn đang phụ trách';
       return {
         kind: 'SUPPORT_CASE',
         refs: { caseId, serviceOrderId: (row.service_order_id as string | null) ?? null },
         label: `Hỗ trợ · ${code}`,
-        reason,
-        dueAt: iso(row.respond_by),
+        reason: ACTIONABLE_WORK_REASONS[row.work as ActionableWork] ?? ACTIONABLE_WORK_REASONS.OWNED,
+        dueAt: iso(row.due_at),
         updatedAt: iso(row.updated_at),
       };
     });
-    return { count: Number(countRows[0]?.total ?? 0), items };
+    return { count: Number(rows[0]?.total ?? 0), items };
   }
 
   /** The same queue as the profile review page, counted on the stage where a manager decides. */

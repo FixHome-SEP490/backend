@@ -8,6 +8,8 @@ import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
 import { Role, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { StartReviewDto } from './dto';
+import { QuerySupportCasesDto } from './dto/query-support-cases.dto';
+import { ACTIONABLE_WORK_REASONS, actionableCasesSql } from './support-case-actionable';
 import { SupportInboxQueryDto } from './dto/support-inbox.dto';
 import { SupportCase } from './entities/support-case.entity';
 import { SupportCasesController } from './support-cases.controller';
@@ -100,6 +102,7 @@ const inboxService = (opts: {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params });
       if (opts.fail && opts.fail.test(sql)) throw new Error('boom');
+      if (/count\(\*\) OVER \(\)/.test(sql)) return (opts.rows ?? []).map(r => ({ ...r, total: opts.total ?? 0 }));
       if (/count\(/.test(sql) && !/SELECT c\.id AS case_id/.test(sql)) return [{ total: opts.total ?? 0 }];
       return opts.rows ?? [];
     }),
@@ -232,8 +235,8 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
   it('counts every source across the whole set and returns short items', async () => {
     const { service, queries } = inboxService({
       total: 4,
-      rows: [{ id: 'case-9', service_order_id: 'order-9', assigned_manager_id: null, resolution_code: null,
-        respond_by: new Date('2026-12-21T01:00:00Z'), updated_at: new Date('2026-12-20T01:00:00Z'), order_code: 'FH-3012' }],
+      rows: [{ id: 'case-9', service_order_id: 'order-9', work: 'UNCLAIMED',
+        due_at: new Date('2026-12-21T01:00:00Z'), updated_at: new Date('2026-12-20T01:00:00Z'), order_code: 'FH-3012' }],
       profileList: [
         { technicianId: 't-1', fullName: 'KTV Một', identityVerifiedAt: '2026-12-19T00:00:00.000Z', stage: 'profile_review' },
         { technicianId: 't-2', fullName: 'KTV Hai', identityVerifiedAt: '2026-12-19T00:00:00.000Z', stage: 'visit_scheduled' },
@@ -249,11 +252,12 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
     expect(summary.items[0]).toEqual({ kind: 'SUPPORT_CASE', refs: { caseId: 'case-9', serviceOrderId: 'order-9' },
       label: 'Hỗ trợ · FH-3012', reason: 'Chưa có người phụ trách', dueAt: '2026-12-21T01:00:00.000Z', updatedAt: '2026-12-20T01:00:00.000Z' });
     expect(summary.items.length).toBeLessThanOrEqual(12);
-    const actionable = queries.find(q => /resolution_code IS DISTINCT FROM 'escalate_admin'/.test(q.sql))!;
+    const actionable = queries.find(q => /scoped\.work IS NOT NULL/.test(q.sql))!;
     // Unclaimed open cases, or this manager's own; never terminal, other managers', or only waiting on others.
     expect(actionable.sql).toMatch(/c\.assigned_manager_id IS NULL AND c\.status::text = 'open'\) OR c\.assigned_manager_id = \$1/);
-    expect(actionable.sql).toMatch(/rp\.status = 'PENDING'/);
-    expect(actionable.sql).toMatch(/count\(DISTINCT c\.id\)/);
+    // Count and items in one statement over the whole set, at one bound time.
+    expect(actionable.sql).toMatch(/count\(\*\) OVER \(\)::int AS total/);
+    expect(actionable.params).toEqual([SM.id, expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/)]);
     const returns = queries.find(q => /technician_return_requests/.test(q.sql))!;
     expect(returns.sql).toMatch(/rr\.status = 'REQUESTED'/);
     expect(returns.sql).toMatch(/tc\.state = 'EXITED' AND tc\.current_episode_id = rr\.episode_id/);
@@ -289,5 +293,150 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
       item('e', null, null), item('b', '2026-12-25T00:00:00Z', '2026-12-02T00:00:00Z'),
     ].sort(compareWorkItems).map(i => i.refs.caseId);
     expect(sorted).toEqual(['a', 'b', 'c', 'd', 'e']);
+  });
+});
+
+// ------------------------------------------------------------------------------------------ V4b B1 actionable
+
+describe('V4b B1: one "Đến lượt bạn" predicate', () => {
+  const sql = actionableCasesSql('$1', '$2::timestamptz');
+  const branch = (work: string) => new RegExp(`THEN '${work}'`);
+
+  it('scopes to open unclaimed cases or the actor\'s own open/in-review cases, nothing terminal or of another manager', () => {
+    expect(sql).toMatch(/c\.status::text IN \('open', 'in_review'\)/);
+    expect(sql).toMatch(/\(c\.assigned_manager_id IS NULL AND c\.status::text = 'open'\) OR c\.assigned_manager_id = \$1/);
+    expect(sql).toMatch(/WHERE scoped\.work IS NOT NULL/);
+    expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b/i);
+  });
+
+  it('does not count cases only waiting on an admin, a customer decision, a new schedule or a technician', () => {
+    expect(sql).toMatch(/WHEN c\.resolution_code = 'escalate_admin' THEN NULL/);
+    expect(sql).toMatch(/WHEN lp\.status = 'PENDING' THEN NULL/);
+    // Accepted without a real new order: the customer still picks a time or the technician still takes it.
+    expect(sql).toMatch(/WHEN lp\.status = 'ACCEPTED' THEN NULL/);
+    // The proposal in force is the latest one, as the workbench reads it; an invalidated latest one means none.
+    expect(sql).toMatch(/ORDER BY rp\.proposed_at DESC, rp\.id DESC LIMIT 1/);
+  });
+
+  it('marks REBOOKED only with an order that exists and no open safety pause on the case order', () => {
+    expect(sql).toMatch(/LEFT JOIN service_orders nro ON nro\.id = c\.rebook_service_order_id/);
+    expect(sql).toMatch(/lp\.status = 'ACCEPTED' AND nro\.id IS NOT NULL AND NOT EXISTS \(SELECT 1 FROM support_case_safety_pauses sp/);
+    expect(sql.indexOf("THEN 'REBOOKED'")).toBeLessThan(sql.indexOf("WHEN lp.status = 'ACCEPTED' THEN NULL"));
+  });
+
+  it('takes the callback from the latest call per side, only the actor\'s own request, due at the bound time', () => {
+    expect(sql).toMatch(/SELECT DISTINCT ON \(a\.party\)/);
+    expect(sql).toMatch(/ORDER BY a\.party, a\.recorded_at DESC, a\.id DESC/);
+    expect(sql).toMatch(/last\.outcome = 'CALLBACK_REQUESTED' AND last\.callback_at IS NOT NULL AND last\.recorded_by = \$1/);
+    expect(sql).toMatch(/cb\.due_at <= \$2::timestamptz THEN 'CALLBACK_DUE'/);
+    // A due callback is a reason to call even while an admin is reviewing; it grants nothing else.
+    expect(sql.indexOf("THEN 'CALLBACK_DUE'")).toBeLessThan(sql.indexOf("'escalate_admin' THEN NULL"));
+    // Its deadline is the callback, never the case-wide respond_by.
+    expect(sql).toMatch(/WHEN c\.assigned_manager_id IS NOT NULL AND cb\.due_at IS NOT NULL THEN cb\.due_at ELSE c\.respond_by/);
+  });
+
+  it('has one Vietnamese reason per kind of work', () => {
+    for (const work of ['UNCLAIMED', 'ASSIGNED_OPEN', 'CALLBACK_DUE', 'ADMIN_RESPONDED', 'REBOOKED', 'CUSTOMER_DECLINED', 'OWNED']) {
+      expect(sql).toMatch(work === 'OWNED' ? /ELSE 'OWNED'/ : branch(work));
+      expect(ACTIONABLE_WORK_REASONS[work as keyof typeof ACTIONABLE_WORK_REASONS]).toBeTruthy();
+    }
+  });
+
+  it('work-summary items carry the reason of each row and its due time', async () => {
+    const { service } = inboxService({
+      total: 3,
+      rows: [
+        { id: 'case-a', service_order_id: null, work: 'CALLBACK_DUE', due_at: new Date('2026-12-21T02:00:00Z'), updated_at: null, order_code: null },
+        { id: 'case-b', service_order_id: 'order-b', work: 'REBOOKED', due_at: null, updated_at: null, order_code: 'FH-1' },
+        { id: 'case-c', service_order_id: null, work: 'CUSTOMER_DECLINED', due_at: null, updated_at: null, order_code: null },
+      ],
+    });
+    const summary = await service.workSummary(SM);
+    expect(summary.counters.actionableCases).toEqual({ state: 'ok', count: 3 });
+    const cases = summary.items.filter(i => i.kind === 'SUPPORT_CASE');
+    expect(cases.map(i => [i.refs.caseId, i.reason, i.dueAt])).toEqual([
+      ['case-a', 'Đến hạn gọi lại', '2026-12-21T02:00:00.000Z'],
+      ['case-b', 'Đã có đơn mới, xác nhận và đóng hồ sơ', null],
+      ['case-c', 'Khách chưa đồng ý phương án, liên hệ lại khách', null],
+    ]);
+    expect(cases[0].label).toBe('Hỗ trợ · #CASE-A');
+  });
+
+  it('keeps a capped profile review source out of the 12 items, without hiding the other sources', async () => {
+    const many = Array.from({ length: 200 }, (_, i) => ({ technicianId: `t-${i}`, fullName: 'KTV', identityVerifiedAt: null, stage: 'profile_review' }));
+    const { service } = inboxService({ profileList: many, total: 1,
+      rows: [{ id: 'case-1', service_order_id: null, work: 'OWNED', due_at: null, updated_at: null, order_code: null }] });
+    const summary = await service.workSummary(SM);
+    expect(summary.counters.pendingProfileReviews).toEqual({ state: 'unavailable' });
+    expect(summary.items.some(i => i.kind === 'PROFILE_REVIEW')).toBe(false);
+    expect(summary.items.some(i => i.kind === 'SUPPORT_CASE')).toBe(true);
+  });
+});
+
+const listService = (permissions: string[] = ['support:read_all', 'support:resolve']) => {
+  const qb = {
+    andWhere: vi.fn().mockReturnThis(), orderBy: vi.fn().mockReturnThis(), addOrderBy: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(), take: vi.fn().mockReturnThis(), getManyAndCount: vi.fn().mockResolvedValue([[], 7]),
+  };
+  const supportRepository = { createQueryBuilder: vi.fn(() => qb), manager: { query: vi.fn(), find: vi.fn().mockResolvedValue([]) } };
+  const rbac = { hasPermission: vi.fn(async (_role: string, code: string) => permissions.includes(code)) };
+  const moduleRef = { get: vi.fn(() => rbac) };
+  const service = new SupportCasesService(supportRepository as any, {} as any, { find: vi.fn().mockResolvedValue([]) } as any,
+    {} as any, {} as any, {} as any, { log: vi.fn() } as any, moduleRef as any);
+  return { service, qb };
+};
+
+describe('V4b B1: GET /support/cases?actionable=true', () => {
+  const parse = async (value: unknown) => {
+    const dto = plainToInstance(QuerySupportCasesDto, { actionable: value });
+    return { dto, errors: await validate(dto) };
+  };
+
+  it('parses the flag strictly: "false" is false, unknown text is a 400', async () => {
+    expect((await parse('true')).dto.actionable).toBe(true);
+    expect((await parse('1')).dto.actionable).toBe(true);
+    expect((await parse('false')).dto.actionable).toBe(false);
+    expect((await parse('0')).dto.actionable).toBe(false);
+    expect((await parse('yes')).errors.length).toBeGreaterThan(0);
+    expect((await parse('')).errors.length).toBeGreaterThan(0);
+    expect((await parse(undefined)).errors).toEqual([]);
+  });
+
+  it('applies the shared predicate before paging with the session actor and echoes the scope', async () => {
+    const { service, qb } = listService();
+    const result = await service.findAll(plainToInstance(QuerySupportCasesDto, { actionable: 'true', page: 2, limit: 10 }), SM);
+    const [where, params] = qb.andWhere.mock.calls.find(([text]) => /scoped\.work IS NOT NULL/.test(text))!;
+    expect(where).toMatch(/^supportCase\.id IN \(SELECT w\.id FROM \(/);
+    expect(where).toMatch(/c\.assigned_manager_id = :actionableActor/);
+    expect(params).toEqual({ actionableActor: SM.id, actionableNow: expect.any(String) });
+    expect(qb.skip).toHaveBeenCalledWith(10);
+    expect(result).toEqual(expect.objectContaining({ total: 7, appliedScope: 'actionable' }));
+  });
+
+  it('keeps the old list when the flag is false or absent', async () => {
+    for (const value of [undefined, 'false']) {
+      const { service, qb } = listService();
+      const result = await service.findAll(plainToInstance(QuerySupportCasesDto, value === undefined ? {} : { actionable: value }), SM);
+      expect(qb.andWhere.mock.calls.some(([text]) => /scoped\.work/.test(text))).toBe(false);
+      expect(result).not.toHaveProperty('appliedScope');
+    }
+  });
+
+  it('is refused to an admin, or a manager without support:resolve, and never silently widened', async () => {
+    const admin = listService();
+    await expect(admin.service.findAll(plainToInstance(QuerySupportCasesDto, { actionable: 'true' }), { id: 'admin-1', role: Role.ADMIN }))
+      .rejects.toThrow(ForbiddenException);
+    const readOnly = listService(['support:read_all']);
+    await expect(readOnly.service.findAll(plainToInstance(QuerySupportCasesDto, { actionable: 'true' }), SM)).rejects.toThrow(ForbiddenException);
+    expect(readOnly.qb.getManyAndCount).not.toHaveBeenCalled();
+  });
+
+  it('the controller echoes meta.appliedScope only when the service applied it', async () => {
+    const service = { findAll: vi.fn() };
+    const controller = new SupportCasesController(service as any, {} as any, {} as any);
+    service.findAll.mockResolvedValueOnce({ data: [], total: 0, appliedScope: 'actionable' });
+    expect((await controller.findAll({ page: 1, limit: 20 } as any, SM)).meta).toEqual({ page: 1, limit: 20, total: 0, totalPages: 0, appliedScope: 'actionable' });
+    service.findAll.mockResolvedValueOnce({ data: [], total: 0 });
+    expect((await controller.findAll({ page: 1, limit: 20 } as any, SM)).meta).toEqual({ page: 1, limit: 20, total: 0, totalPages: 0 });
   });
 });
