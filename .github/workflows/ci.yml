@@ -82,6 +82,16 @@ jobs:
           DATABASE_USER: postgres
           DATABASE_PASSWORD: postgres
           DATABASE_NAME: fixhome
+      - name: Isolated V4 SM Console PostgreSQL gate
+        # Fresh database with every migration: inbox rows and paging, unread and work summary, exact phone lookup, two managers taking one case.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/sm-console-v4.e2e-spec.ts
+        env:
+          SM_CONSOLE_V4_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Integration tests
         run: npm run test:e2e
         env:

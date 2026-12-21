@@ -3,7 +3,7 @@ import { ReviewCancellationDto } from './dto/review-cancellation.dto';
 import { RepairFailedDto } from './dto/repair-failed.dto';
 import { DelayDecisionDto, DelayNoticeDto, DelayReportDto } from './dto/delay-notice.dto';
 import { isValidIctCalendarDate } from './dto/order-list-query.dto';
-import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
+import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, OrderPhoneLookupDto, StrikeListQueryDto } from './dto/order-list-query.dto';
 import { PageSizeQueryDto } from '../../shared/dto/page-size-query.dto';
 import {
   Controller,
@@ -20,6 +20,7 @@ import {
   Req,
   HttpCode,
   HttpStatus,
+  Header,
   Optional,
   ForbiddenException,
   BadRequestException,
@@ -128,6 +129,31 @@ export class ServiceOrdersController {
       dateTo: query.dateTo,
     });
     return { data: result.data, meta: { total: result.total } };
+  }
+
+  @Post('service-orders/board/phone-lookup')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @RateClassOf('heavy')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'V4 B2: staff board, read-only exact lookup by the customer or current technician phone number' })
+  async phoneLookup(@Body() dto: OrderPhoneLookupDto) {
+    const result = await this.serviceOrdersService.phoneLookup({
+      phone: dto.phone,
+      match: dto.match,
+      page: dto.page,
+      limit: dto.pageSize,
+      status: dto.status,
+      statuses: dto.statuses,
+      serviceId: dto.serviceId,
+      dateField: dto.dateField,
+      dateFrom: dto.dateFrom,
+      dateTo: dto.dateTo,
+    });
+    return { data: result.data, meta: { total: result.total, page: result.page, pageSize: result.pageSize } };
   }
 
   @Get('service-orders/my/travel-stats')

@@ -2,7 +2,7 @@ import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
-import { Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { ReputationService } from '../reputation/reputation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { randomUUID } from 'crypto';
@@ -105,6 +105,22 @@ import { repairHistoryStatuses } from './repair-history-filter';
 import { checkOverrunRelease, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES, OVERRUN_RELEASE_WINDOW_KEY, type OverrunReleaseCheck } from './overrun-release';
 import { DELAY_DECISIONS, DELAY_NOTICE_MINUTES, type DelayDecision, type DelayNoticeDto, type DelayReasonCode, type DelayReportDto } from './dto/delay-notice.dto';
 import { ORDER_BOARD_DATE_FIELDS, type OrderBoardDateField, isValidIctCalendarDate } from './dto/order-list-query.dto';
+import {
+  CURRENT_TECHNICIAN_PHONE_SQL, CUSTOMER_PHONE_SQL, PHONE_DIGITS_SQL, PHONE_LOOKUP_MATCHES, canonicalLookupPhone, maskLookupPhone,
+  storedPhoneForms, type PhoneLookupMatch, type PhoneLookupRole,
+} from './order-phone-lookup';
+
+/** V4 B2: one board row found by phone. No raw number, address or profile data. */
+export interface PhoneLookupRow {
+  id: string;
+  code: string;
+  customerName: string | null;
+  currentTechnicianName: string | null;
+  status: ServiceOrderStatus;
+  scheduledAt: string | null;
+  matchedRoles: PhoneLookupRole[];
+  maskedPhone: string;
+}
 import { isCanonicalUuid } from '../../shared/validation/uuid.validators';
 import { VN_TIME_ZONE } from '../../shared/utils/vn-time';
 
@@ -594,7 +610,26 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }): Promise<{ data: ServiceOrder[]; total: number }> {
     const page = options.page || 1;
     const limit = Math.min(options.limit || 20, 100);
+    const qb = this.boardQuery(options);
+    qb.orderBy('o.createdAt', 'DESC')
+      .addOrderBy('o.id', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit);
 
+    const [data, total] = await qb.getManyAndCount();
+    return { data: await this.presentOrders(data, true), total };
+  }
+
+  /** The board's filters (status, service, ICT calendar days), shared by the list and the exact phone lookup. */
+  private boardQuery(options: {
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    search?: string;
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): SelectQueryBuilder<ServiceOrder> {
     const qb = this.orderRepo.createQueryBuilder('o');
 
     filterOrderList(qb, options);
@@ -619,14 +654,83 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         { dateTo: options.dateTo },
       );
     }
+    return qb;
+  }
 
-    qb.orderBy('o.createdAt', 'DESC')
+  /**
+   * V4 B2: staff board, read-only. Orders whose customer (through the order's own booking) or current technician
+   * (active assignment) has exactly this number. One row per order, counted before paging. The number is never
+   * logged or echoed, only masked.
+   */
+  async phoneLookup(options: {
+    phone: string;
+    match?: PhoneLookupMatch;
+    page?: number;
+    limit?: number;
+    status?: ServiceOrderStatus;
+    statuses?: ServiceOrderStatus[];
+    serviceId?: string;
+    dateField?: OrderBoardDateField;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ data: PhoneLookupRow[]; total: number; page: number; pageSize: number }> {
+    const canonical = canonicalLookupPhone(options.phone);
+    if (!canonical) throw new BadRequestException('Số điện thoại không hợp lệ. Nhập đủ một số điện thoại.');
+    const match = options.match ?? 'BOTH';
+    if (!PHONE_LOOKUP_MATCHES.includes(match)) throw new BadRequestException('Kiểu tìm không hợp lệ.');
+    const page = options.page || 1;
+    const limit = Math.min(options.limit || 20, 100);
+    // The board's filters (validated by the same DTO rules), never its text search.
+    const qb = this.boardQuery({ status: options.status, statuses: options.statuses, serviceId: options.serviceId,
+      dateField: options.dateField, dateFrom: options.dateFrom, dateTo: options.dateTo });
+    const clauses = [
+      ...(match !== 'CURRENT_TECHNICIAN' ? [CUSTOMER_PHONE_SQL] : []),
+      ...(match !== 'CUSTOMER' ? [CURRENT_TECHNICIAN_PHONE_SQL] : []),
+    ];
+    qb.andWhere(`(${clauses.join(' OR ')})`, { phoneForms: storedPhoneForms(canonical) })
+      .orderBy('o.createdAt', 'DESC')
       .addOrderBy('o.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
-
-    const [data, total] = await qb.getManyAndCount();
-    return { data: await this.presentOrders(data, true), total };
+    const [orders, total] = await qb.getManyAndCount();
+    if (!orders.length) return { data: [], total, page, pageSize: limit };
+    // One query for the page: names and which side matched, never the stored numbers themselves.
+    const rows: Array<{ id: string; customer_name: string | null; technician_name: string | null;
+      customer_match: boolean; technician_match: boolean }> = await this.dataSource.query(
+      `SELECT o.id,
+              cu.full_name AS customer_name,
+              tu.full_name AS technician_name,
+              (${PHONE_DIGITS_SQL('cu.phone_number')} = ANY($2::text[])) AS customer_match,
+              (${PHONE_DIGITS_SQL('tu.phone_number')} = ANY($2::text[])) AS technician_match
+         FROM service_orders o
+         JOIN bookings b ON b.id = o.booking_id
+         LEFT JOIN users cu ON cu.id = b.customer_id
+         LEFT JOIN LATERAL (SELECT ta.technician_id FROM technician_assignments ta
+                             WHERE ta.service_order_id = o.id AND ta.is_active = true
+                             ORDER BY ta.assigned_at DESC, ta.id DESC LIMIT 1) cur ON true
+         LEFT JOIN users tu ON tu.id = cur.technician_id
+        WHERE o.id = ANY($1::uuid[])`,
+      [orders.map(order => order.id), storedPhoneForms(canonical)],
+    );
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const masked = maskLookupPhone(canonical);
+    const data = orders.map((order): PhoneLookupRow => {
+      const row = byId.get(order.id);
+      const matchedRoles: PhoneLookupRole[] = [];
+      if (match !== 'CURRENT_TECHNICIAN' && row?.customer_match) matchedRoles.push('CUSTOMER');
+      if (match !== 'CUSTOMER' && row?.technician_match) matchedRoles.push('CURRENT_TECHNICIAN');
+      return {
+        id: order.id,
+        code: order.code,
+        customerName: row?.customer_name ?? null,
+        currentTechnicianName: row?.technician_name ?? null,
+        status: order.status,
+        scheduledAt: order.scheduledAt ? order.scheduledAt.toISOString() : null,
+        matchedRoles,
+        maskedPhone: masked,
+      };
+    });
+    return { data, total, page, pageSize: limit };
   }
 
   async findMyOrders(
