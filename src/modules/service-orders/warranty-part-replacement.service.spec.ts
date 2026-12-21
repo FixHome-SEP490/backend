@@ -94,4 +94,21 @@ describe('WarrantyPartReplacementService', () => {
     expect(s.manager.delete).toHaveBeenCalledWith(OrderPartDeclaration, { id: 'new' });
     expect(s.old.status).toBe('installed');
   });
+
+  it('needs the real price and a receipt before a replacement for a claim handed to another technician is finished', async () => {
+    const noPrice = setup({ claim: { handoverCount: 1 } as any });
+    noPrice.fresh.source = PartDeclarationSource.TECHNICIAN_BOUGHT;
+    await expect(noPrice.service.install('c1', 'new', tech, {})).rejects.toMatchObject({ status: 422 });
+
+    const noReceipt = setup({ claim: { handoverCount: 1 } as any });
+    noReceipt.fresh.source = PartDeclarationSource.TECHNICIAN_BOUGHT;
+    noReceipt.fresh.referencePriceVnd = 250_000;
+    await expect(noReceipt.service.install('c1', 'new', tech, {})).rejects.toMatchObject({ status: 409, response: { code: 'PART_RECORD_INCOMPLETE' } });
+
+    const done = setup({ claim: { handoverCount: 1 } as any, photos: { part_receipt: 1 } });
+    done.fresh.source = PartDeclarationSource.TECHNICIAN_BOUGHT;
+    done.fresh.referencePriceVnd = 250_000;
+    done.fresh.receiptAmountVnd = 250_000;
+    expect((await done.service.install('c1', 'new', tech, {})).status).toBe('installed');
+  });
 });

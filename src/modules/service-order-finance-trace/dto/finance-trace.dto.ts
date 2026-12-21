@@ -27,6 +27,9 @@ export interface FinanceTraceInvoiceDto {
   fixHomePartsTotal: NullableVnd;
   technicianPartsTotal: NullableVnd;
   technicianPartWarrantyFeeTotal: NullableVnd;
+  /** Withheld from the technician's payout, never part of grandTotal (PO 21/12/2026). */
+  partsWarrantyOpsFee: NullableVnd;
+  partsWarrantyOpsRateSnapshot: number | null;
   shippingFee: NullableVnd;
   shippingPolicyVersion: 'LEGACY_100_0' | 'W3_70_30_V1' | null;
   customerShippingShare: NullableVnd;
@@ -126,6 +129,8 @@ export interface FinanceTraceWalletTransactionDto {
   type: WalletTransactionType | null;
   amount: NullableVnd;
   source: 'service_order' | 'voucher_funding';
+  /** From the balance before and after: the amount itself is always positive. */
+  direction: 'credit' | 'debit' | null;
   referenceType?: 'SERVICE_ORDER' | 'VOUCHER_FUNDING';
   referenceId?: string;
   createdAt: NullableIsoDate;
@@ -134,7 +139,32 @@ export interface FinanceTraceWalletTransactionDto {
 export interface FinanceTraceRefundWalletDto {
   id: string;
   amount: NullableVnd;
+  /** Set when the refund came from a warranty claim that could not be fixed. */
+  warrantyClaimId: string | null;
   createdAt: NullableIsoDate;
+}
+
+export type FinanceTraceWarrantyMoneyKind = 'handover_advance' | 'handover_refund' | 'replacement_payout' | 'replacement_visit' | 'unfixed_charge' | 'parts_charge';
+
+export interface FinanceTraceWarrantyDto {
+  claims: Array<{
+    id: string;
+    status: string | null;
+    handoverCount: number | null;
+    refundAmount: NullableVnd;
+    handovers: Array<{ sequence: number | null; advanceAmount: NullableVnd; charged: boolean; refundedAt: NullableIsoDate; /** What FixHome bore of the replacement technician's pay. */ platformCoveredAmount: NullableVnd }>;
+    walletTransactions: Array<{ id: string; kind: FinanceTraceWarrantyMoneyKind | null; direction: 'credit' | 'debit' | null; amount: NullableVnd; createdAt: NullableIsoDate }>;
+  }>;
+}
+
+/** A declared part and whether its price is in the invoice total. */
+export interface FinanceTracePartDto {
+  id: string;
+  name: string;
+  status: string | null;
+  referencePriceVnd: NullableVnd;
+  billed: boolean;
+  warrantyClaimId: string | null;
 }
 
 export interface FinanceTraceSupportRefundDto {
@@ -183,6 +213,8 @@ export class FinanceTraceDto {
   @ApiProperty() dues: { commissionDues: FinanceTraceCommissionDueDto[]; platformDues: FinanceTracePlatformDueDto[] };
   @ApiProperty() technicianWalletTransactions: FinanceTraceWalletTransactionDto[];
   @ApiProperty() refunds: { totalRefundedVnd: null; customerWalletTransactions: FinanceTraceRefundWalletDto[]; supportCasesAvailable: boolean; supportCases: FinanceTraceSupportRefundDto[] };
+  @ApiProperty() warranty: FinanceTraceWarrantyDto;
+  @ApiProperty() parts: FinanceTracePartDto[];
   @ApiProperty() voucherFunding: { available: boolean; link: FinanceTraceVoucherLinkDto | null; entries: FinanceTraceVoucherEntryDto[] };
   @ApiProperty() dataAvailability: { voucherLedgerAvailable: boolean };
 }

@@ -2529,7 +2529,7 @@ export class FinanceService {
   private async assertNoChargeIntegrity(manager: EntityManager, invoice: Invoice, order: ServiceOrder, booking: Booking): Promise<void> {
     const fail = () => { throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn chưa khớp chi phí đã duyệt. Vui lòng liên hệ FixHome để kiểm tra.'); };
     for (const value of [invoice.grandTotal, invoice.laborTotal, invoice.partsTotal, invoice.fixHomePartsTotal,
-      invoice.technicianPartsTotal, invoice.technicianPartWarrantyFeeTotal, invoice.shippingFee, invoice.commissionAmount]) {
+      invoice.technicianPartsTotal, invoice.technicianPartWarrantyFeeTotal, invoice.shippingFee, invoice.commissionAmount, invoice.partsWarrantyOpsFee ?? 0]) {
       if (value == null || this.requireWholeVnd(value, 'Invoice snapshot') !== 0) fail();
     }
     const persistedItems = await manager.find(InvoiceItem, { where: { invoiceId: invoice.id } });

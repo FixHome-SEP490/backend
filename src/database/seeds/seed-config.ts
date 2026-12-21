@@ -28,6 +28,7 @@ export const CONFIG_SEED: ConfigSeedItem[] = [
   { key: 'evidence.before.min_count', value: '1', valueType: 'int', description: 'Minimum BEFORE evidence photos required' },
   { key: 'evidence.after.min_count', value: '1', valueType: 'int', description: 'Minimum AFTER evidence photos required' },
   { key: 'parts.receipt_required_from_vnd', value: '500000', valueType: 'int', description: 'Linh kiện kỹ thuật viên mua hộ có giá tham khảo từ mức này phải có ảnh hóa đơn và số tiền trên hóa đơn' },
+  { key: 'parts.warranty_ops_fee_bps', value: '150', valueType: 'int', description: 'Phí vận hành bảo hành thu trên tiền linh kiện, trừ vào tiền kỹ thuật viên nhận (150 = 1,5%)' },
   { key: 'parts.markup_flag_pct', value: '30', valueType: 'int', description: 'Giá tham khảo cao hơn hóa đơn quá tỷ lệ % này thì gắn cờ cho quản lý dịch vụ' },
   { key: 'parts.reference_ratio_flag', value: '3', valueType: 'int', description: 'Tổng giá linh kiện cao hơn tiền công quá số lần này thì gắn cờ cho quản lý dịch vụ' },
   { key: 'parts.customer_paid_mismatch_pct', value: '10', valueType: 'int', description: 'Số tiền linh kiện khách báo đã trả lệch với khai báo quá tỷ lệ % này thì gắn cờ cho quản lý dịch vụ' },

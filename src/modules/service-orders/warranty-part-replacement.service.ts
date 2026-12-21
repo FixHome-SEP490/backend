@@ -79,7 +79,7 @@ export class WarrantyPartReplacementService {
     body: { type: EvidenceType; capturedAt?: string }, file?: EvidenceFile,
   ): Promise<PartDeclarationView> {
     this.evidenceStorage.validate(file);
-    if (!PART_EVIDENCE_TYPES.includes(body.type) || body.type === EvidenceType.PART_RECEIPT) throw invalid('Loại ảnh linh kiện không hợp lệ.');
+    if (!PART_EVIDENCE_TYPES.includes(body.type)) throw invalid('Loại ảnh linh kiện không hợp lệ.');
     if (body.capturedAt && new Date(body.capturedAt) > new Date()) throw invalid('Evidence timestamp cannot be in the future');
     const check = async (manager: EntityManager) => {
       const claim = await this.guard(manager, claimId, technician);
@@ -127,7 +127,10 @@ export class WarrantyPartReplacementService {
       const decl = await this.openRecord(manager, claim, declId);
       applyPartPatch(decl, input);
       const photos = await this.partRecords.photoCounts(manager, decl.id);
-      const missing = computeMissing(decl, photos, receiptRequiredFor(decl, await loadPartConfig(this.configService)));
+      // A claim handed to another technician is paid for the part from the old technician's wallet and FixHome, so the new part needs its real price and receipt (PO 21/12/2026).
+      const paidByFixHome = (claim.handoverCount ?? 0) >= 1 && decl.source !== PartDeclarationSource.CUSTOMER_SUPPLIED;
+      if (paidByFixHome && !(Number(decl.referencePriceVnd) > 0)) throw invalid('Nhập giá linh kiện thay thế để được thanh toán.');
+      const missing = computeMissing(decl, photos, paidByFixHome || receiptRequiredFor(decl, await loadPartConfig(this.configService)));
       if (missing.length) throw new BusinessException(ErrorCodes.PART_RECORD_INCOMPLETE, 'Hồ sơ linh kiện chưa đủ', { missing });
       const old = await manager.findOne(OrderPartDeclaration, { where: { id: decl.replacesId as string }, lock: { mode: 'pessimistic_write' } });
       if (!old || old.status !== PartDeclarationStatus.INSTALLED) throw new BusinessException(ErrorCodes.CONFLICT, 'Linh kiện cũ không còn ở trạng thái đã lắp.');

@@ -20,6 +20,7 @@ import {
   CompleteWarrantyReServiceDto,
   ProposeWarrantyInspectionDto,
   ReportWarrantyUnavailableDto,
+  ReportWarrantyUnfixableDto,
   StaffWarrantyClaimDto,
 } from './dto/warranty-claim.dto';
 import { SYSTEM_FLAGS } from './warranty-claim.mapper';
@@ -138,6 +139,33 @@ export class WarrantyClaimsTechnicianService {
     await this.notifier.toManagers(
       'Kỹ thuật viên báo không đến được',
       'Kỹ thuật viên báo chưa thể thực hiện yêu cầu bảo hành. Vui lòng xem lý do và quyết định.',
+      'WARRANTY_TECHNICIAN_UNAVAILABLE',
+      claim.serviceOrderId,
+    );
+    return this.viewOf(claim.id);
+  }
+
+  /**
+   * The item cannot be fixed (PO 21/12/2026): say why. Nothing is refunded; the manager hands the claim to another
+   * technician first, and refunds only when that one cannot fix it either.
+   */
+  async reportUnfixable(claimId: string, dto: ReportWarrantyUnfixableDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
+    const claim = await this.claimRepo.findOne({ where: { id: claimId } });
+    if (!claim || claim.technicianId !== technician.id) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    if (claim.status !== WarrantyClaimStatus.INSPECTED && claim.status !== WarrantyClaimStatus.IN_PROGRESS) {
+      throw conflict('Chỉ báo không khắc phục được sau khi đã kiểm tra.');
+    }
+    if (claim.unfixableReportedAt) throw conflict('Bạn đã báo, đang chờ quản lý xử lý.');
+    const note = dto.note.trim();
+    if (note.length < 10 || !dto.evidenceRefs.length) throw invalid('Cần mô tả lý do và đính kèm ít nhất một ảnh.');
+    const updated = await this.claimRepo.update(
+      { id: claim.id, status: claim.status, technicianId: technician.id },
+      { unfixableReportedAt: new Date(), unfixableNote: note, unfixableEvidenceRefs: dto.evidenceRefs },
+    );
+    if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+    await this.notifier.toManagers(
+      'Kỹ thuật viên báo không khắc phục được',
+      'Kỹ thuật viên báo không khắc phục được yêu cầu bảo hành. Vui lòng giao cho kỹ thuật viên khác trước khi xét hoàn tiền.',
       'WARRANTY_TECHNICIAN_UNAVAILABLE',
       claim.serviceOrderId,
     );

@@ -68,6 +68,7 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'evidence.after.min_count':           { type: 'int', min: 0, max: 10 },
   'parts.receipt_required_from_vnd':    { type: 'int', min: 0, max: 100000000 },
   'parts.markup_flag_pct':              { type: 'int', min: 0, max: 1000 },
+  'parts.warranty_ops_fee_bps':         { type: 'int', min: 0, max: 500 },
   'parts.reference_ratio_flag':         { type: 'int', min: 1, max: 100 },
   'parts.customer_paid_mismatch_pct':   { type: 'int', min: 0, max: 1000 },
   'evidence.max_file_mb':               { type: 'int', min: 1, max: 50 },
@@ -193,6 +194,7 @@ const KEY_EFFECT: Record<
   // ACTIVE: part records (part-records.ts)
   'parts.receipt_required_from_vnd': { status: 'ACTIVE', evidence: null },
   'parts.markup_flag_pct': { status: 'ACTIVE', evidence: null },
+  'parts.warranty_ops_fee_bps': { status: 'ACTIVE', evidence: null },
   'parts.reference_ratio_flag': { status: 'ACTIVE', evidence: null },
   'parts.customer_paid_mismatch_pct': { status: 'ACTIVE', evidence: null },
   // TO_WIRE: KYC DTO still hard-codes 10 MB limit; no BusinessConfigService read found

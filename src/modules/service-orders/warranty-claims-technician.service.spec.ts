@@ -253,6 +253,23 @@ describe('technician warranty commands', () => {
     await expect(before.service.reschedule('claim-1', { scheduledAt: '2020-01-01T00:00:00.000Z' }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
   });
 
+  it('reports the item cannot be fixed: records it for the manager, once, and only after the inspection', async () => {
+    const dto = { note: ' Mạch chính cháy, không còn linh kiện thay ', evidenceRefs: ['https://img.test/a.jpg'] };
+    const working = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }) });
+    await working.service.reportUnfixable('claim-1', dto, TECH);
+    expect(working.claimRepo.update).toHaveBeenCalledWith(
+      { id: 'claim-1', status: WarrantyClaimStatus.IN_PROGRESS, technicianId: TECH.id },
+      expect.objectContaining({ unfixableNote: 'Mạch chính cháy, không còn linh kiện thay', unfixableEvidenceRefs: ['https://img.test/a.jpg'], unfixableReportedAt: expect.any(Date) }),
+    );
+    expect(working.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1');
+
+    const early = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
+    await expect(early.service.reportUnfixable('claim-1', dto, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    const twice = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, unfixableReportedAt: new Date() }) });
+    await expect(twice.service.reportUnfixable('claim-1', dto, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    await expect(working.service.reportUnfixable('claim-1', { note: 'ngắn', evidenceRefs: [] }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+  });
+
   it('reports being unable to come: records the reason for a manager and tells no one else yet', async () => {
     const accepted = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
     await accepted.service.reportUnavailable('claim-1', { reason: 'sick', note: ' Ốm sốt cao, có giấy khám ', evidenceRefs: ['https://img.test/a.jpg'] }, TECH);

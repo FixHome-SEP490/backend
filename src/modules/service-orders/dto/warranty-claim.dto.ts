@@ -329,6 +329,24 @@ export class ReportWarrantyUnavailableDto {
   evidenceRefs: string[];
 }
 
+export class ReportWarrantyUnfixableDto {
+  @ApiProperty({ description: 'Why the item cannot be fixed, at least 10 characters' })
+  @IsString()
+  @Transform(trim)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  note: string;
+
+  @ApiProperty({ type: [String], description: 'One to three photos backing the report' })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(3)
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
+}
+
 export class CheckInWarrantyVisitDto {
   @ApiPropertyOptional()
   @IsOptional()
@@ -566,6 +584,15 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
 
   @ApiPropertyOptional({ nullable: true, description: 'What the technician wrote when reporting they cannot come' })
   declineNote?: string | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'When the technician reported the item cannot be fixed; the manager should hand the claim to another technician' })
+  unfixableReportedAt?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  unfixableNote?: string | null;
+
+  @ApiPropertyOptional({ type: [String], nullable: true })
+  unfixableEvidenceRefs?: string[] | null;
 
   @ApiPropertyOptional({ type: [String], nullable: true, description: 'Photos or documents attached to that reason' })
   declineEvidenceRefs?: string[] | null;

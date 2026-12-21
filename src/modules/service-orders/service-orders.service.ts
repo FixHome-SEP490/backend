@@ -7,7 +7,7 @@ import { ReputationService } from '../reputation/reputation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { randomUUID } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository, In, SelectQueryBuilder } from 'typeorm';
+import { DataSource, Repository, In, IsNull, SelectQueryBuilder } from 'typeorm';
 import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { OrderStatusHistory } from './entities/order-status-history.entity';
@@ -53,6 +53,7 @@ import {
   EvidenceType,
   PART_EVIDENCE_TYPES,
   PartDeclarationStatus,
+  PartSource,
   CancelActor,
   CompensationStatus,
   StrikeStatus,
@@ -1304,8 +1305,11 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (order.status !== ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Order must be UNDER_REPAIR');
       await this.assertCompletionReady(manager, order);
       if (order.completionRequestedAt) return order;
-      await this.generateInvoice(orderId, manager);
-      await manager.update(ServiceOrder, orderId, { completionRequestedAt: new Date(), completionNote: body.completionNote?.trim() || null });
+      // A handover the customer reopened: the unpaid invoice is reissued with the parts as they are now.
+      const reopened = order.handoverUpdateRequestedAt ? await manager.findOneBy(Invoice, { serviceOrderId: orderId }) : null;
+      await this.generateInvoice(orderId, manager, reopened ?? undefined);
+      await manager.update(ServiceOrder, orderId, { completionRequestedAt: new Date(), completionNote: body.completionNote?.trim() || null, ...(reopened ? { handoverUpdateRequestedAt: null, handoverUpdateNote: null } : {}) });
+      if (reopened) await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INVOICE_REISSUED', resourceType: 'invoice', resourceId: reopened.id });
       // A repaired device of a visit is charged with the visit's single payment.
       await recordVisitOutcome(manager, await manager.findOneByOrFail(Booking, { id: order.bookingId }), 'succeeded');
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_COMPLETION_REQUESTED', resourceType: 'service_order', resourceId: orderId });
@@ -1319,6 +1323,38 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+
+  /**
+   * The customer asks the technician to fix the declared parts before paying (PO 21/12/2026). Only while nothing has been
+   * paid or started: the handover reopens and the technician hands over again, which reissues the invoice.
+   */
+  async requestHandoverUpdate(orderId: string, note: string, actor: { id: string; role: string }): Promise<ServiceOrder> {
+    return this.dataSource.transaction(async manager => {
+      const order = await authorizeOrder(manager, orderId, actor, 'customer', true);
+      if (order.status !== ServiceOrderStatus.UNDER_REPAIR || !order.completionRequestedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ yêu cầu cập nhật khi kỹ thuật viên đã gửi bàn giao');
+      const invoice = await manager.findOneBy(Invoice, { serviceOrderId: orderId });
+      if (!invoice || invoice.paymentStatus !== PaymentStatus.UNPAID) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Hóa đơn đã thanh toán, không thể yêu cầu cập nhật');
+      const started = await manager.query(
+        `SELECT 1 FROM payments WHERE invoice_id = $1 AND status IN ('pending', 'verified')
+         UNION ALL SELECT 1 FROM cash_settlements WHERE service_order_id = $2
+         UNION ALL SELECT 1 FROM cash_payment_intents WHERE status IN ('pending', 'received') AND (scope_id = $2 OR allocation_snapshot::text LIKE $3)
+         UNION ALL SELECT 1 FROM voucher_payment_links WHERE scope_id = $2 OR allocation_snapshot::text LIKE $3 LIMIT 1`,
+        [invoice.id, orderId, `%${orderId}%`],
+      );
+      if (started.length) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đã bắt đầu thanh toán nên không thể yêu cầu cập nhật');
+      await manager.update(ServiceOrder, orderId, { completionRequestedAt: null, handoverUpdateRequestedAt: new Date(), handoverUpdateNote: note.trim() });
+      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'HANDOVER_UPDATE_REQUESTED', resourceType: 'service_order', resourceId: orderId, after: { note: note.trim() } });
+      const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
+      if (assignment?.technicianId && this.notificationsService) {
+        void this.notificationsService.createNotification({
+          userId: assignment.technicianId, title: 'Khách yêu cầu cập nhật linh kiện',
+          message: `Khách hàng đề nghị cập nhật linh kiện đơn #${order.code}: "${note.trim()}". Vui lòng cập nhật rồi gửi bàn giao lại.`,
+          type: 'HANDOVER_UPDATE_REQUESTED', referenceId: order.id, referenceType: 'SERVICE_ORDER',
+        });
+      }
+      return manager.findOneByOrFail(ServiceOrder, { id: orderId });
+    });
+  }
 
   async confirmCompletion(orderId: string, body: { feedback?: string; rating?: number; signatureUrl?: string }, actor: { id: string; role: string }): Promise<{ confirmation: CustomerServiceConfirmation; order: ServiceOrder }> {
     return this.dataSource.transaction(async manager => {
@@ -2558,12 +2594,19 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
+  /** The billed parts that were installed; `not_used` ones and warranty replacements are left out. */
+  private billedParts(manager: EntityManager, orderId: string): Promise<OrderPartDeclaration[]> {
+    return manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() }, order: { createdAt: 'ASC' } });
+  }
+
+  /** `reissue` replaces the figures of that unpaid invoice in place (handover update, PO 21/12/2026); otherwise one invoice per order. */
   private async generateInvoice(
     orderId: string,
     manager: EntityManager,
+    reissue?: Invoice,
   ): Promise<Invoice> {
     const existing = await manager.findOneBy(Invoice, { serviceOrderId: orderId });
-    if (existing) return existing;
+    if (existing && !reissue) return existing;
     const order = await manager.findOne(ServiceOrder, { where: { id: orderId } });
 
     const booking = order
@@ -2680,7 +2723,21 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
+    // Prices of the parts the technician declared and installed (PO 21/12/2026); a warranty replacement is never billed.
+    const billedParts = await this.billedParts(manager, orderId);
+    const declaredPartsTotal = billedParts.reduce((v, d) => v + Number(d.referencePriceVnd), 0);
+    technicianPartsTotal += declaredPartsTotal;
+    // A line per part keeps the invoice lines equal to its totals; 0 warranty days so no part warranty starts.
+    for (const d of billedParts) {
+      invoiceItems.push({
+        sourceType: 'PART_DECLARATION', sourceItemId: d.id, type: CostItemType.PARTS_EQUIPMENT,
+        description: d.name, quantity: 1, unitPrice: Number(d.referencePriceVnd), lineTotal: Number(d.referencePriceVnd),
+        warrantyDaysSnapshot: 0, partSource: PartSource.TECHNICIAN, partWarrantyOption: null, warrantyFee: null,
+      });
+    }
     const partsTotal = technicianPartsTotal;
+    const partsWarrantyOpsRate = declaredPartsTotal > 0 ? (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000 : 0;
+    const partsWarrantyOpsFee = Math.round(declaredPartsTotal * partsWarrantyOpsRate);
 
     // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
     const commissionBase = 'LABOR';
@@ -2690,6 +2747,20 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     const grandTotal = laborTotal + partsTotal;
 
+    if (reissue) {
+      // The immutability trigger lets an unpaid invoice change only inside this transaction-local flag.
+      await manager.query("SELECT set_config('app.invoice_reissue', 'on', true)");
+      await manager.delete(InvoiceItem, { invoiceId: reissue.id });
+      await manager.update(Invoice, reissue.id, {
+        laborTotal, partsTotal, fixHomePartsTotal: 0, technicianPartsTotal, technicianPartWarrantyFeeTotal: 0,
+        partsWarrantyOpsFee, partsWarrantyOpsRateSnapshot: partsWarrantyOpsRate, grandTotal, commissionRateSnapshot, commissionAmount, issuedAt: new Date(),
+      });
+      await manager.query("SELECT set_config('app.invoice_reissue', 'off', true)");
+      for (const item of invoiceItems) await manager.insert(InvoiceItem, { ...item, invoiceId: reissue.id });
+      await manager.update(ServiceOrder, orderId, { laborTotal, partsTotal, grandTotal });
+      return manager.findOneByOrFail(Invoice, { id: reissue.id });
+    }
+
     // Create invoice
     const invoice = manager.create(Invoice, {
       serviceOrderId: orderId,
@@ -2698,6 +2769,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       fixHomePartsTotal: 0,
       technicianPartsTotal,
       technicianPartWarrantyFeeTotal: 0,
+      partsWarrantyOpsFee,
+      partsWarrantyOpsRateSnapshot: partsWarrantyOpsRate,
       shippingFee: 0,
       shippingPolicyVersion: 'LEGACY_100_0',
       customerShippingShare: 0,

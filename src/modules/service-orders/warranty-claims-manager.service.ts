@@ -142,6 +142,7 @@ export class WarrantyClaimsManagerService {
       WarrantyClaimStatus.SUBMITTED,
       WarrantyClaimStatus.ACCEPTED,
       WarrantyClaimStatus.INSPECTED,
+      WarrantyClaimStatus.IN_PROGRESS,
     ]);
     const technician = await this.userRepo.findOne({
       where: { id: dto.technicianId, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true },
@@ -171,6 +172,7 @@ export class WarrantyClaimsManagerService {
         { id: claim.id, status: claim.status },
         {
           technicianId: technician.id, status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null,
+          unfixableReportedAt: null, unfixableNote: null, unfixableEvidenceRefs: null,
           // The session was chosen from the previous technician's calendar: the customer chooses again from the new one.
           customerSlotRequired: !!claim.preferredSlot,
         },
@@ -354,6 +356,8 @@ export class WarrantyClaimsManagerService {
       );
     }
     const unfixed = dto.outcome === 'unfixed';
+    // Refund is the last resort (PO 21/12/2026): another technician must have tried first.
+    if (unfixed && (claim.handoverCount ?? 0) < 1) throw invalid('Hãy giao yêu cầu cho kỹ thuật viên khác trước; chỉ hoàn tiền khi cả hai không khắc phục được.');
     const customerAgreed =
       claim.status === WarrantyClaimStatus.AWAITING_CUSTOMER && claim.customerResponse === 'agreed';
     if (!dto.note && (!customerAgreed || unfixed)) throw invalid('Cần nhập ghi chú khi đóng yêu cầu này.');
