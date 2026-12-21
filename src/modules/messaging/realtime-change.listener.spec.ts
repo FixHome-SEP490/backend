@@ -83,6 +83,25 @@ describe('groupChanges', () => {
     expect(Object.keys(publicCall[2]).sort()).toEqual(['at', 'caseId', 'version']);
   });
 
+  it('reaches every permitted staff reader on a case nobody has taken yet (first chat message before claim, V3 A03)', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn() };
+    const query = vi.fn(async (sql: string) => sql.includes('FROM support_cases')
+      ? [{ id: 'unowned-case', customer_id: 'customer', technician_id: null, case_type: 'quality', workflow_version: 0, assigned_manager_id: null }]
+      : [{ id: 'sm-a', role: 'service_manager' }, { id: 'sm-b', role: 'service_manager' }, { id: 'admin-1', role: 'admin' }]);
+    const rbac = { hasPermission: vi.fn(async () => true) };
+    const listener = new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never);
+    // The message trigger sends the case id (NEW.case_id), the same notice as a change of the case row.
+    await listener.publish(groupChanges([{ t: 'support_cases', id: 'unowned-case' }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(1);
+    const [recipients, event, payload] = gateway.emitToUsers.mock.calls[0];
+    expect([...recipients]).toEqual(['sm-a', 'sm-b', 'admin-1', 'customer']);
+    expect(event).toBe(CHAT_EVENTS.SUPPORT_CASE_UPDATED);
+    expect(payload).toMatchObject({ caseId: 'unowned-case', version: 0 });
+    // Recipients never depend on the case owner: the case query does not read the assigned manager at all.
+    const caseSql = query.mock.calls.map(([sql]) => sql).find((sql) => sql.includes('FROM support_cases'))!;
+    expect(caseSql).not.toContain('assigned_manager');
+  });
+
   it('turns rows into one entry per order with the kinds of change, and keeps a position move apart', () => {
     const batch = groupChanges([
       { t: 'order_status_history', op: 'insert', id: 'h1', so: ORDER },

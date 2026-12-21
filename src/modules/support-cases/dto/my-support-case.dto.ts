@@ -14,8 +14,12 @@ export class MyRebookProposalDto {
   @ApiProperty() publicReason: string;
   @ApiProperty({ format: 'date-time' }) proposedAt: Date;
   @ApiProperty({ format: 'date-time', nullable: true }) decidedAt: Date | null;
-  @ApiProperty() canAccept: boolean;
-  @ApiProperty() canDecline: boolean;
+  @ApiProperty({ description: 'Same conditions as the accept command (safety pause, hold, technician still on the order); the command re-checks.' })
+  canAccept: boolean;
+  @ApiProperty({ description: 'Independent of canAccept: a pending proposal can always be declined while the case is open.' })
+  canDecline: boolean;
+  @ApiPropertyOptional({ nullable: true, description: 'Public reason when the proposal is pending but cannot be accepted right now; the old order is unchanged.' })
+  acceptUnavailableReason?: string | null;
 }
 
 export class QueryMySupportCasesDto extends PaginationDto {
@@ -28,6 +32,12 @@ export class QueryMySupportCasesDto extends PaginationDto {
   @IsOptional()
   @IsUUID('4')
   serviceOrderId?: string;
+
+  /** V3: the reader's cases of one booking (a booking without an order yet included); still only the reader's own cases. */
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  bookingId?: string;
 }
 
 /** Actor-safe view: no manager or creator identifiers. */

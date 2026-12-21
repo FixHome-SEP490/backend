@@ -150,6 +150,25 @@ export class RebookProposalService {
     };
   }
 
+  /**
+   * A01: the customer's canAccept, from the same conditions accept checks under its locks, read here without locks.
+   * Returns the ids of the PENDING proposals the customer may accept now (safety pause, hold-free eligibility, owner
+   * and order binding). The command still checks everything again; decline stays independent of this.
+   */
+  async acceptableProposalIds(manager: EntityManager, items: Array<{ supportCase: SupportCase; proposal: SupportCaseRebookProposal }>): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for (const { supportCase, proposal } of items) {
+      if (proposal.status !== 'PENDING' || supportCase.status !== SupportCaseStatus.IN_REVIEW || !supportCase.serviceOrderId
+        || supportCase.assignedManagerId !== proposal.proposedBy || proposal.serviceOrderId !== supportCase.serviceOrderId) continue;
+      const order = await manager.findOneBy(ServiceOrder, { id: supportCase.serviceOrderId });
+      const booking = order && await manager.findOneBy(Booking, { id: order.bookingId });
+      if (!order || !booking || booking.visitGroupId || proposal.bookingId !== booking.id || booking.customerId !== supportCase.customerId
+        || proposal.customerId !== supportCase.customerId || (supportCase.bookingId != null && supportCase.bookingId !== booking.id)) continue;
+      if (await this.eligibility(manager, supportCase, booking, order, proposal.previousTechnicianId, false)) ids.add(proposal.id);
+    }
+    return ids;
+  }
+
   private receipt(kind: RebookReceiptKind, commandId: string, item: SupportCase, version: number, proposal: SupportCaseRebookProposal | null,
     at: Date, extra: Partial<RebookReceipt> = {}): RebookReceipt {
     return { commandId, kind, caseId: item.id, outcome: proposal?.status ?? item.status, caseVersion: version, at: at.toISOString(),
