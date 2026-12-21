@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-20 23:58 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
+> Cập nhật lần cuối: 2026-12-21 10:09 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -309,6 +309,7 @@ Response thành công `{ success, statusCode, message, data, meta? }`; lỗi `{ 
 ## 5. Hợp đồng với repo khác
 
 - SM F01–F08: queue staff có unreadMessageCount (tính batch theo người đọc); workbench thêm canCloseAfterAdmin, thiếu field nghĩa là không cấp action. Event /chat support-case:updated chỉ { caseId, version, at }, nguồn PostgreSQL NOTIFY sau commit; participant theo chủ case (không phát ca technician_delay), staff active có support:read_all theo RBAC hiện có. Web gộp event, đọc lại đúng case/card ghim; focus/reconnect đọc bù. Migration 1798600000000-SupportCaseChangeNotify (1 function + 7 trigger AFTER, payload chỉ id) chưa áp dụng trên DB dùng chung; deploy DEV chạy `dist/database/support-case-change-notify-dev-release.js` (cờ `SUPPORT_CASE_CHANGE_NOTIFY_DEV_RELEASE=1`) ngay sau bước D02; replay e2e loại migration này. Listener dùng kết nối riêng (không qua pool), tự nối lại và heartbeat; cổng pooler 6543 không nhận NOTIFY, Web vẫn đọc bù khi focus/reconnect. Không đổi env/dependency/port. Consumer Mobile/docs repo chưa cập nhật trong scope này: NOT VERIFIED.
+- SM V3 A01: `rebookProposal.canAccept` của khách đọc cùng policy với lệnh accept (tạm dừng an toàn, KTV/SM đổi, điều kiện legacy), thêm `acceptUnavailableReason` (công khai, client cũ bỏ qua); `canDecline` độc lập. Bảng vai trò → thao tác → version → mã lỗi ở `docs/SM-R2-HOP-DONG-GIAI-DOAN-2.md` mục A01; fixture DTO khử riêng tư ở `docs/fixtures/sm-v3-mine-case.fixtures.json`.
 
 - `GET /service-manager/warranty-claims` nhận thêm tham số `search` tối đa 100 ký tự để tìm theo mã đơn, tiền tố ID hồ sơ, khách của booking, dịch vụ snapshot và thợ đang phụ trách. Kết hợp bộ lọc hiện có trước khi tính tổng và phân trang, sắp xếp `submittedAt DESC, id DESC`. Kiểm QueryBuilder thật trên PGlite đã đạt. PostgreSQL DEV và tích hợp Web CHƯA KIỂM CHỨNG.
 - `GET /service-orders/:id/finance-trace` yêu cầu cả `order:read_related` và `invoice:read_related` trước và sau khi đọc. Chỉ trả phân bổ khớp đơn và hóa đơn, giữ số tiền lượt nhóm riêng. `GET /service-orders/:id/part-declarations?all=true&photoAccess=expiring` cấp URL ảnh ký hết hạn sau 300 giây cho SM/Admin theo MIME đã lưu. Bản ghi thiếu định dạng tin cậy không có URL xem.
@@ -621,6 +622,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-21 10:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3 A01: canAccept theo policy lệnh accept, test hồi quy version 0/stale/tranh chấp/phương án rút, bảng hợp đồng và fixture Web/Mobile. Không migration.
 - 2026-12-20 23:58 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM FINAL: thêm script + bước deploy DEV cho migration 1798600000000-SupportCaseChangeNotify, loại khỏi replay e2e; cập nhật unit test theo hành vi FINAL (giữ hoàn tất trong giao dịch, consent khóa ca, link đơn mới cho khách).
 - 2026-12-20 19:34 (UTC+7) | Hgnv11 | dev | `GET /service-orders/:id/part-declarations` trả thêm linh kiện `replaced` (lịch sử thay); kết luận bảo hành của khách có `inspection.faultyPartIds`. Không migration.
 - 2026-12-20 05:13 (UTC+7) | Hgnv11 | dev | Bật lại `covered_part` (PO 20/12/2026): `faultyPartIds`, tự duyệt, chặn hoàn tất tới khi thay linh kiện, `not_covered` luôn cần ảnh; migration 1798700000000 chưa chạy trên DB dùng chung.
@@ -660,4 +662,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-12 22:50 (UTC+7) | Hgnv11 | dev | Ảnh đính kèm của phát sinh lưu tham chiếu và ký lại khi đọc, kiểm tra thuộc đơn và thuộc thợ; không đổi schema.
 - 2026-12-12 22:06 (UTC+7) | Codex | fixhome-sm-r5-orders-be | Bổ sung truy xuất tài chính theo hóa đơn và URL ảnh linh kiện có thời hạn cho staff.
 - 2026-12-12 21:11 (UTC+7) | Nguyen Hoai Anh | fixhome-sm-r5-orders-be | Thêm bảng đơn chỉ đọc, lọc dịch vụ và khoảng ngày ICT trên máy chủ.
-- 2026-12-12 19:33 (UTC+7) | Hgnv11 | dev | Phát sinh chọn từ danh mục: endpoint extra-labor-options, giá do máy chủ quyết định, dòng tự nhập không bắt buộc ảnh; migration 1796300000000 chưa chạy.

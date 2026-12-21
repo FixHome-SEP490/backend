@@ -510,7 +510,9 @@ export class SupportCasesService {
       cases);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id))), total };
+    const acceptable = await this.acceptableProposals(cases, actor, consent);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id),
+      acceptable)), total };
   }
 
   async findMineById(
@@ -527,8 +529,20 @@ export class SupportCasesService {
       [supportCase]);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
+    const acceptable = await this.acceptableProposals([supportCase], actor, consent);
     return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
-      followUp.has(supportCase.id));
+      followUp.has(supportCase.id), acceptable);
+  }
+
+  /** A01: only for the customer's pending proposals; the same policy the accept command runs (read without locks). */
+  private async acceptableProposals(cases: SupportCase[], actor: SupportCaseActor, consent: Map<string, RebookConsentState>): Promise<Set<string>> {
+    if (actor.role !== Role.CUSTOMER) return new Set();
+    const items = cases.flatMap(supportCase => {
+      const state = consent.get(supportCase.id);
+      return state?.status === 'PENDING' && supportCase.status === SupportCaseStatus.IN_REVIEW ? [{ supportCase, proposal: state.proposal }] : [];
+    });
+    if (!items.length) return new Set();
+    return this.moduleRef.get(RebookProposalService, { strict: false }).acceptableProposalIds(this.supportCaseRepository.manager, items);
   }
 
   /**
@@ -618,7 +632,7 @@ export class SupportCasesService {
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
-    consent: RebookConsentState | null = null, canFollowUp = false): MySupportCaseDto {
+    consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set()): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -654,7 +668,10 @@ export class SupportCasesService {
       rebookProposal: customer && consent ? {
         id: consent.proposal.id, status: consent.status, version: consent.proposal.version,
         publicReason: consent.proposal.publicReason, proposedAt: consent.proposal.proposedAt, decidedAt: consent.proposal.decidedAt ?? null,
-        canAccept: open && consent.status === 'PENDING', canDecline: open && consent.status === 'PENDING',
+        canAccept: open && consent.status === 'PENDING' && acceptable.has(consent.proposal.id),
+        canDecline: open && consent.status === 'PENDING',
+        acceptUnavailableReason: open && consent.status === 'PENDING' && !acceptable.has(consent.proposal.id)
+          ? 'FixHome đang kiểm tra lại đơn này. Đơn hiện tại chưa thay đổi; bạn vẫn có thể từ chối phương án.' : null,
       } : null,
       rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
       parentCaseId: supportCase.parentCaseId ?? null,
