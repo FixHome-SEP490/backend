@@ -1213,15 +1213,25 @@ export class SupportCasesService {
   }
 
   /** Manager takes the case: OPEN becomes IN_REVIEW and the manager is recorded. */
-  async startReview(id: string, actor: SupportCaseActor): Promise<SupportCaseDetailDto> {
+  async startReview(id: string, actor: SupportCaseActor, expectedVersion?: number): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
+    if (expectedVersion !== undefined && (!Number.isInteger(expectedVersion) || expectedVersion < 0)) {
+      throw new BadRequestException('expectedVersion must be a non-negative integer');
+    }
+    // One atomic compare-and-set: of two managers taking the same case only one row update succeeds.
+    // V4 B3: with expectedVersion (0 included) the case must also be exactly the version the client read.
     const updated = await this.supportCaseRepository.update(
-      { id, status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(actor.id)) },
+      {
+        id, status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(actor.id)),
+        ...(expectedVersion !== undefined ? { workflowVersion: expectedVersion } : {}),
+      },
       { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: actor.id, workflowVersion: () => '"workflow_version" + 1' },
     );
     if (updated.affected !== 1) {
       await this.findById(id); // 404 when missing
-      throw new ConflictException('Support case is no longer waiting for review');
+      throw new ConflictException(expectedVersion !== undefined
+        ? 'Hồ sơ vừa thay đổi. Kiểm tra trạng thái mới trước khi thao tác lại.'
+        : 'Support case is no longer waiting for review');
     }
     await this.auditLogService.log({
       actorUserId: actor.id,
