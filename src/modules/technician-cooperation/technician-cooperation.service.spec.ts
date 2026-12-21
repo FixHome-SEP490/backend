@@ -245,3 +245,17 @@ describe('V3 C04 reconcile', () => {
     expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
   });
 });
+
+describe('V3 C manager list', () => {
+  it('puts paging in meta (the response envelope keeps only data and meta) and filters safely', async () => {
+    const h = harness();
+    h.manager.query.mockImplementationOnce(async () => [{ total: 21 }])
+      .mockImplementationOnce(async () => [{ technicianId: TECH, reserveAmountVnd: '0', returnVersion: 2, returnStatus: 'REQUESTED' }]);
+    const result = await h.service.list({ state: 'EXITED', returnStatus: 'REQUESTED', search: '50%_a', page: 2, limit: 20 });
+    expect(result).toEqual({ data: [{ technicianId: TECH, reserveAmountVnd: 0, returnVersion: 2, returnStatus: 'REQUESTED' }],
+      meta: { total: 21, page: 2, limit: 20, totalPages: 2 } });
+    const [sql, params] = h.manager.query.mock.calls[1];
+    expect(sql).toContain('e.ended_at IS NULL');
+    expect(params).toEqual(['REQUESTED', '%50\\%\\_a%', 20, 20]);
+  });
+});

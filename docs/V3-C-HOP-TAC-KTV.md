@@ -76,7 +76,7 @@ Khi yêu cầu ở trạng thái `NEEDS_INFO`, KTV trả lời bằng cách gử
 
 | Route | Quyền | Ghi chú |
 |---|---|---|
-| `GET /service-manager/technician-cooperation?state=EXITED\|RETURNED&returnStatus=NONE\|REQUESTED\|NEEDS_INFO\|APPROVED\|REJECTED&search&page&limit` | `technician_cooperation:read` (SM, Admin) | Mỗi KTV một dòng, là lần dừng mới nhất. Trả `{data, total, page, limit, totalPages}`. |
+| `GET /service-manager/technician-cooperation?state=EXITED\|RETURNED&returnStatus=NONE\|REQUESTED\|NEEDS_INFO\|APPROVED\|REJECTED&search&page&limit` | `technician_cooperation:read` (SM, Admin) | Mỗi KTV một dòng, là lần dừng mới nhất. Trả `{data, meta: {total, page, limit, totalPages}}`. |
 | `GET /service-manager/technician-cooperation/:technicianId` | `technician_cooperation:read` | Chỉ đọc. Gồm các lần dừng (biên nhận + khoản bảo đảm), mọi yêu cầu quay lại kèm `internalNote` và `decidedBy`, và nghĩa vụ hiện tại. |
 | `POST /service-manager/technician-cooperation/return-requests/:id/decision` | `technician_cooperation:decide` (chỉ SM) | Body `{decision: APPROVE\|REJECT\|NEEDS_INFO, publicNote?, internalNote?, expectedVersion, commandId: UUIDv4}`. `publicNote` 5–1000 ký tự, bắt buộc với REJECT và NEEDS_INFO. Trả `{data: ReturnRequest, meta: {replayed}}`. |
 

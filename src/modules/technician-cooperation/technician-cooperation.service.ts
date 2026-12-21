@@ -276,7 +276,8 @@ export class TechnicianCooperationService {
     return {
       data: rows.map((r) => ({ ...r, reserveAmountVnd: r.reserveAmountVnd == null ? null : Number(r.reserveAmountVnd),
         returnVersion: r.returnVersion == null ? null : Number(r.returnVersion) })),
-      total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)),
+      // The response interceptor keeps only data and meta of an envelope, so paging goes in meta (like the other lists).
+      meta: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) },
     };
   }
 
