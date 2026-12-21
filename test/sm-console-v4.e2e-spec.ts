@@ -208,7 +208,9 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     // Another manager's cursor is theirs alone.
     expect((await S.inbox.workSummary({ id: smB.id, role: Role.SERVICE_MANAGER })).counters.unreadThreads).toEqual({ state: 'ok', count: 3 });
     await supportCase({ customerId: customer.id, assignedManagerId: smB.id, status: SupportCaseStatus.IN_REVIEW });
-    await supportCase({ customerId: customer.id, status: SupportCaseStatus.RESOLVED });
+    // A closed case carries its resolution time (chk_support_cases_terminal_resolution).
+    await supportCase({ customerId: customer.id, status: SupportCaseStatus.RESOLVED, resolvedAt: new Date('2026-12-21T05:00:00Z'),
+      resolutionCode: 'resolved_by_manager', resolutionReason: 'Synthetic closed case' });
     await supportCase({ customerId: customer.id, assignedManagerId: smA.id, status: SupportCaseStatus.IN_REVIEW, resolutionCode: 'escalate_admin' });
     const before = (await S.inbox.workSummary({ id: smA.id, role: Role.SERVICE_MANAGER })).counters.actionableCases;
     // Mine (both), and the unclaimed open ones: customerOnly, empty, delay. Not B's, not resolved, not waiting on admin.
