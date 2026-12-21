@@ -79,6 +79,22 @@ export const ErrorCodes = {
   /** The commandId was already used with different content. */
   SUPPORT_COMMAND_REUSED: 'SUPPORT_COMMAND_REUSED',
 
+  // Technician cooperation (V3 C)
+  /** technician.cooperation_exit_enabled is off: no new exit can start. */
+  COOPERATION_EXIT_DISABLED: 'COOPERATION_EXIT_DISABLED',
+  /** The exit preview expired or what it showed changed; preview again. */
+  COOPERATION_PREVIEW_STALE: 'COOPERATION_PREVIEW_STALE',
+  /** The technician has already stopped cooperating. */
+  COOPERATION_ALREADY_EXITED: 'COOPERATION_ALREADY_EXITED',
+  /** A return request is already open for this exit, or there is no exit to return from. */
+  COOPERATION_RETURN_OPEN: 'COOPERATION_RETURN_OPEN',
+  /** The return request changed since it was read (expectedVersion) or is already decided. */
+  COOPERATION_VERSION_CHANGED: 'COOPERATION_VERSION_CHANGED',
+  /** The requestId/commandId was already used with different content. */
+  COOPERATION_COMMAND_REUSED: 'COOPERATION_COMMAND_REUSED',
+  /** A path that hands out new work met a technician who stopped cooperating. */
+  TECHNICIAN_COOPERATION_EXITED: 'TECHNICIAN_COOPERATION_EXITED',
+
   // Media
   /** A video of the problem is longer than a minute (PO 18/10/2026). */
   VIDEO_TOO_LONG: 'VIDEO_TOO_LONG',
@@ -123,6 +139,13 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.SUPPORT_CASE_NOT_OWNER]: 409,
   [ErrorCodes.SUPPORT_ACTION_UNAVAILABLE]: 409,
   [ErrorCodes.SUPPORT_COMMAND_REUSED]: 409,
+  [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
+  [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
+  [ErrorCodes.COOPERATION_ALREADY_EXITED]: 409,
+  [ErrorCodes.COOPERATION_RETURN_OPEN]: 409,
+  [ErrorCodes.COOPERATION_VERSION_CHANGED]: 409,
+  [ErrorCodes.COOPERATION_COMMAND_REUSED]: 409,
+  [ErrorCodes.TECHNICIAN_COOPERATION_EXITED]: 409,
   [ErrorCodes.PART_DECLARATION_LOCKED]: 409,
   [ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM]: 422,
   [ErrorCodes.CHECKIN_OUT_OF_GEOFENCE]: 422,

@@ -20,7 +20,8 @@ const matches = (row: Row, where: Row | Row[] | undefined) =>
  * command wrote and, more often, that a refused command wrote nothing.
  */
 function setup(options: { technicianId?: string | null; assignedTo?: string; group?: boolean; closeAllowed?: boolean;
-  owner?: string; status?: SupportCaseStatus; escalated?: boolean } = {}) {
+  owner?: string; status?: SupportCaseStatus; escalated?: boolean; version?: number } = {}) {
+  const flags = { paused: false };
   const booking = { id: 'booking-1', customerId: CUSTOMER.id, visitGroupId: options.group ? 'group-1' : null, status: 'matched' };
   const order = { id: 'order-1', bookingId: booking.id, code: 'FH-1', status: ServiceOrderStatus.UNDER_REPAIR,
     laborTotal: 100, partsTotal: 0, grandTotal: 100 };
@@ -28,7 +29,7 @@ function setup(options: { technicianId?: string | null; assignedTo?: string; gro
     technicianId: options.technicianId === undefined ? 'tech-1' : options.technicianId,
     caseType: SupportCaseType.MID_JOB_INTERRUPTION, requestIntent: 'stop_or_replace',
     status: options.status ?? SupportCaseStatus.IN_REVIEW, assignedManagerId: options.owner ?? MANAGER.id,
-    resolutionCode: options.escalated ? 'escalate_admin' : null, workflowVersion: 4, rebookServiceOrderId: null };
+    resolutionCode: options.escalated ? 'escalate_admin' : null, workflowVersion: options.version ?? 4, rebookServiceOrderId: null };
   const assignment = { id: 'assignment-1', serviceOrderId: order.id, technicianId: options.assignedTo ?? 'tech-1', isActive: true };
   const proposals: Row[] = [];
   const audits: Row[] = [];
@@ -47,7 +48,7 @@ function setup(options: { technicianId?: string | null; assignedTo?: string; gro
     findOneBy: vi.fn(async (entity: { name: string }, where: Row) => one(entity.name, where)),
     find: vi.fn(async (entity: { name: string }, query: { where?: Row | Row[] }) =>
       entity.name === 'SupportCaseRebookProposal' ? proposals.filter(row => matches(row, query?.where)) : []),
-    count: vi.fn(async () => 0),
+    count: vi.fn(async (entity: { name: string }) => (entity.name === 'SupportCaseSafetyPause' && flags.paused ? 1 : 0)),
     create: vi.fn((_entity: unknown, values: Row) => values),
     save: vi.fn(async (entity: { name: string }, values: Row) => {
       writes.push(['save', entity.name, values]);
@@ -71,7 +72,7 @@ function setup(options: { technicianId?: string | null; assignedTo?: string; gro
   const rbac = { hasPermission: vi.fn(async () => true) };
   const dataSource = { manager, transaction: (fn: (m: typeof manager) => unknown) => fn(manager) };
   const service = new RebookProposalService(dataSource as never, audit as never, assignments as never, { get: () => rbac } as never);
-  return { service, manager, writes, supportCase, order, assignment, proposals, assignments };
+  return { service, manager, writes, supportCase, order, assignment, proposals, assignments, flags };
 }
 
 const propose = (h: ReturnType<typeof setup>, version = 4) =>
@@ -122,7 +123,8 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     await propose(h);
     expect(h.proposals[0]).toMatchObject({ previousTechnicianId: 'tech-7' });
     expect(h.supportCase.technicianId).toBeNull();
-    expect(h.assignments.interruptionOptions).toHaveBeenCalledWith(h.manager, expect.objectContaining({ technicianId: 'tech-7' }), expect.anything(), expect.anything());
+    // FINAL F01: the consent path reads the shared conditions with consentFlow, so the legacy guard never blocks it.
+    expect(h.assignments.interruptionOptions).toHaveBeenCalledWith(h.manager, expect.objectContaining({ technicianId: 'tech-7' }), expect.anything(), expect.anything(), true);
   });
 
   it('declining leaves the order, the technician and money as they are', async () => {
@@ -187,7 +189,9 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     await expect(close('NOT_REBOOKED', 5)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     await h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER);
     await expect(close('REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    await expect(close('NOT_REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     h.supportCase.rebookServiceOrderId = 'order-2';
+    await expect(close('NOT_REBOOKED', 6)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     const closed = await close('REBOOKED', 6);
     expect(closed.receipt).toMatchObject({ kind: 'REBOOK_CASE_CLOSED', outcome: SupportCaseStatus.RESOLVED, caseVersion: 7 });
     expect(h.supportCase).toMatchObject({ status: SupportCaseStatus.RESOLVED, resolutionCode: 'rebooked_after_consent' });
@@ -205,11 +209,90 @@ describe('rebook proposal (SM R2 B01/B03)', () => {
     expect(await h.service.workbenchView(h.manager as never, h.supportCase as never, { id: 'manager-2', role: Role.SERVICE_MANAGER }, true))
       .toMatchObject({ canProposeRebook: false, canWithdrawProposal: false, canCloseRebook: false, rebookProposal: { status: 'PENDING' } });
     await h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER);
-    expect(await view()).toMatchObject({ canCloseRebook: true, nextAction: 'FOLLOW_UP_REBOOK' });
+    expect(await view()).toMatchObject({ canCloseRebook: false, nextAction: 'FOLLOW_UP_REBOOK' });
     h.supportCase.rebookServiceOrderId = 'order-2';
     expect(await view()).toMatchObject({ rebookServiceOrderId: 'order-2', nextAction: 'CONFIRM_AND_CLOSE' });
     const blocked = setup({ closeAllowed: false });
     expect(await blocked.service.workbenchView(blocked.manager as never, blocked.supportCase as never, MANAGER, true))
       .toMatchObject({ canProposeRebook: false });
+  });
+});
+
+describe('A01 contract freeze: versions, contention and capability parity', () => {
+  const WITHDRAW = '4fad9c7b-7b99-4b7d-9b7d-4d4e3e4fb055';
+  const OTHER = '5abe0d8c-8caa-4c8e-8c8e-5e5f4f5a0166';
+  const acceptable = async (h: ReturnType<typeof setup>) =>
+    h.service.acceptableProposalIds(h.manager as never, h.proposals.map(proposal => ({ supportCase: h.supportCase, proposal })) as never);
+
+  it('treats case version 0 as a real version, not a missing one', async () => {
+    const h = setup({ version: 0 });
+    const { receipt } = await propose(h, 0);
+    expect(receipt).toMatchObject({ kind: 'REBOOK_PROPOSED', caseVersion: 1, proposalVersion: 1 });
+    const stale = setup({ version: 0 });
+    await expect(propose(stale, 1)).rejects.toMatchObject({ response: { code: 'SUPPORT_CASE_VERSION_CHANGED' } });
+    expect(stale.writes).toEqual([]);
+  });
+
+  it('lets only one of two commands sent with the same case version through; the loser writes nothing', async () => {
+    const h = setup();
+    await propose(h, 4);
+    const before = h.writes.length;
+    await expect(h.service.propose('case-1', { commandId: OTHER, expectedVersion: 4, publicReason: REASON }, MANAGER))
+      .rejects.toMatchObject({ response: { code: 'SUPPORT_CASE_VERSION_CHANGED' } });
+    expect(h.writes).toHaveLength(before);
+    expect(h.proposals).toHaveLength(1);
+  });
+
+  it('lets only one customer decision through for the same proposal version, and the old order stays as the winner left it', async () => {
+    const h = setup();
+    const { receipt } = await propose(h);
+    await h.service.decline('case-1', receipt.proposalId!, { commandId: ids.decline, expectedVersion: 1 }, CUSTOMER);
+    const before = h.writes.length;
+    await expect(h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER))
+      .rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    expect(h.writes).toHaveLength(before);
+    expect(h.order.status).toBe(ServiceOrderStatus.UNDER_REPAIR);
+    expect(h.assignment.isActive).toBe(true);
+  });
+
+  it('refuses both decisions on a withdrawn proposal and a stale withdraw, writing nothing', async () => {
+    const h = setup();
+    const { receipt } = await propose(h);
+    await expect(h.service.withdraw('case-1', receipt.proposalId!, { commandId: WITHDRAW, expectedVersion: 4 }, MANAGER))
+      .rejects.toMatchObject({ response: { code: 'SUPPORT_CASE_VERSION_CHANGED' } });
+    await h.service.withdraw('case-1', receipt.proposalId!, { commandId: WITHDRAW, expectedVersion: 5 }, MANAGER);
+    const before = h.writes.length;
+    for (const decide of [
+      () => h.service.accept('case-1', receipt.proposalId!, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER),
+      () => h.service.decline('case-1', receipt.proposalId!, { commandId: ids.decline, expectedVersion: 1 }, CUSTOMER),
+    ]) await expect(decide()).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    expect(h.writes).toHaveLength(before);
+    expect(h.order.status).toBe(ServiceOrderStatus.UNDER_REPAIR);
+    expect(await acceptable(h)).toEqual(new Set());
+  });
+
+  it('reads canAccept from the accept policy: a safety pause, a changed technician or owner turns it off while decline still works', async () => {
+    const h = setup();
+    const { receipt } = await propose(h);
+    const id = receipt.proposalId!;
+    expect(await acceptable(h)).toEqual(new Set([id]));
+    h.flags.paused = true;
+    expect(await acceptable(h)).toEqual(new Set());
+    const before = h.writes.length;
+    await expect(h.service.accept('case-1', id, { commandId: ids.accept, expectedVersion: 1 }, CUSTOMER))
+      .rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    expect(h.writes).toHaveLength(before);
+    h.flags.paused = false;
+    expect(await acceptable(h)).toEqual(new Set([id]));
+    h.assignment.technicianId = 'tech-2';
+    expect(await acceptable(h)).toEqual(new Set());
+    h.assignment.technicianId = 'tech-1';
+    h.supportCase.assignedManagerId = 'manager-2';
+    expect(await acceptable(h)).toEqual(new Set());
+    h.supportCase.assignedManagerId = MANAGER.id;
+    h.flags.paused = true;
+    const declined = await h.service.decline('case-1', id, { commandId: ids.decline, expectedVersion: 1 }, CUSTOMER);
+    expect(declined.receipt).toMatchObject({ kind: 'REBOOK_DECLINED', proposalVersion: 2 });
+    expect(await acceptable(h)).toEqual(new Set());
   });
 });

@@ -7,8 +7,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * A customer may ask the technician to update the declared parts at handover; the unpaid invoice is then reissued in
  * place, which the immutability trigger allows only inside a transaction that sets `app.invoice_reissue`.
  */
-export class PartsInInvoice1798800000000 implements MigrationInterface {
-  name = 'PartsInInvoice1798800000000';
+export class PartsInInvoice1798800000003 implements MigrationInterface {
+  name = 'PartsInInvoice1798800000003';
 
   public async up(q: QueryRunner): Promise<void> {
     await q.query(`INSERT INTO "system_configs" ("key", "value", "value_type", "description") VALUES

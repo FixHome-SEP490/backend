@@ -72,6 +72,16 @@ jobs:
           DATABASE_USER: postgres
           DATABASE_PASSWORD: postgres
           DATABASE_NAME: fixhome
+      - name: Isolated V3 C technician cooperation PostgreSQL gate
+        # Fresh database with every migration; real services on two pools: exit vs work in both orders, receipt replay, two managers deciding.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/technician-cooperation.e2e-spec.ts
+        env:
+          TECHNICIAN_COOPERATION_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Integration tests
         run: npm run test:e2e
         env:
@@ -168,6 +178,10 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SAFETY_PAUSES_DEV_RELEASE=1 backend node dist/database/support-case-safety-pauses-dev-release.js
             # D02 admin responses: one new table (RLS on, Data API roles revoked) and the support:admin_respond grant to admin.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_ADMIN_RESPONSES_DEV_RELEASE=1 backend node dist/database/support-case-admin-responses-dev-release.js
+            # F07 support case change notices: one trigger function + seven AFTER triggers (NOTIFY after commit, ids only); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CHANGE_NOTIFY_DEV_RELEASE=1 backend node dist/database/support-case-change-notify-dev-release.js
+            # V3 C technician cooperation: five new tables (RLS on, Data API roles revoked), three config keys (exit off, reserve 0, no real hold) and two permissions; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_COOPERATION_DEV_RELEASE=1 backend node dist/database/technician-cooperation-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js

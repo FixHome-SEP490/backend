@@ -31,6 +31,7 @@ import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { HealthModule } from './modules/health/health.module';
 import { TechnicianVerificationsModule } from './modules/technician-verifications/technician-verifications.module';
 import { TechnicianOfficeVisitsModule } from './modules/technician-office-visits/technician-office-visits.module';
+import { TechnicianCooperationModule } from './modules/technician-cooperation/technician-cooperation.module';
 import { CustomerVerificationsModule } from './modules/customer-verifications/customer-verifications.module';
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
@@ -91,6 +92,7 @@ import { FinanceTraceModule } from './modules/service-order-finance-trace/financ
     HealthModule,
     TechnicianVerificationsModule,
     TechnicianOfficeVisitsModule,
+    TechnicianCooperationModule,
     CustomerVerificationsModule,
     TechnicianSkillVerificationsModule,
     SupportCasesModule,

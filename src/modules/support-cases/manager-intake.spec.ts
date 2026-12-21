@@ -209,10 +209,12 @@ describe('open-from-order request body', () => {
 
   it('accepts a complete body and trims the reason', async () => {
     await expect(validate({ ...body(), isUrgent: true })).resolves.toMatchObject({ reason: 'Khách gọi báo máy vẫn chảy nước', isUrgent: true });
+    await expect(validate(body({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT })))
+      .resolves.toMatchObject({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT });
   });
 
   it('refuses case types with their own workflow, unknown sources, short reasons and a missing command id', async () => {
-    for (const caseType of [SupportCaseType.MID_JOB_INTERRUPTION, SupportCaseType.TECHNICIAN_REPLACEMENT, SupportCaseType.TECHNICIAN_DELAY,
+    for (const caseType of [SupportCaseType.MID_JOB_INTERRUPTION, SupportCaseType.TECHNICIAN_DELAY,
       SupportCaseType.MATCHING_EXHAUSTED, SupportCaseType.CASH_MISMATCH, SupportCaseType.CASH_NON_RESPONSE]) {
       await expect(validate({ ...body(), caseType })).rejects.toBeDefined();
     }

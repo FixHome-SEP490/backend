@@ -56,6 +56,7 @@ describe('WithdrawalPayoutService', () => {
   let wallet: { id: string; technicianId: string; balance: number };
   let ledger: any[];
   let withdrawals: any[];
+  let heldReserve: number;
   let bankAccount: typeof ACCOUNT | null;
   let provider: {
     name: 'mock';
@@ -76,6 +77,7 @@ describe('WithdrawalPayoutService', () => {
     ledger.filter((tx) => tx.type === type);
 
   beforeEach(() => {
+    heldReserve = 0;
     wallet = { id: WALLET_ID, technicianId: TECH_ID, balance: START_BALANCE };
     ledger = [];
     withdrawals = [];
@@ -181,6 +183,8 @@ describe('WithdrawalPayoutService', () => {
     };
 
     const manager = {
+      // V3 C03: the held security reserve read under the wallet lock (none unless a test sets it).
+      query: vi.fn(async (sql: string) => (/technician_security_reserves/.test(sql) ? [{ total: heldReserve }] : [])),
       getRepository: (entity: { name?: string }) => {
         if (entity?.name === 'Wallet') return walletRepo;
         if (entity?.name === 'WalletTransaction') return txRepo;
@@ -538,6 +542,15 @@ describe('WithdrawalPayoutService', () => {
       expect(result.status).toBe(WithdrawalStatus.SUCCESS);
     });
 
+    it('V3 C03: keeps a held security reserve on top of the minimum (the balance itself is untouched)', async () => {
+      heldReserve = 150_000;
+      // 850k − 200k minimum − 150k reserve: 500k is the ceiling.
+      await expect(service.withdraw(TECH_ID, 500_001)).rejects.toThrow('khoản bảo đảm 150.000');
+      nothingMoved();
+      const result = await service.withdraw(TECH_ID, 500_000);
+      expect(result.status).toBe(WithdrawalStatus.SUCCESS);
+    });
+
     it('holds the 10.000 ₫ minimum even when the DTO is bypassed', async () => {
       await expect(service.withdraw(TECH_ID, 9_999)).rejects.toThrow('tối thiểu');
       await expect(service.withdraw(TECH_ID, 10_000.5)).rejects.toThrow(BusinessException);
@@ -568,6 +581,7 @@ describe('WithdrawalPayoutService', () => {
       (service as any).dataSource.transaction = vi.fn(async (fn: any) =>
         original(async (manager: any) =>
           fn({
+            query: manager.query,
             getRepository: (entity: any) => {
               const repo = manager.getRepository(entity);
               if (entity?.name !== 'Wallet') return repo;

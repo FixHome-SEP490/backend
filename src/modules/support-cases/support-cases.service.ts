@@ -11,6 +11,8 @@ import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-u
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
+import { assertGenericRebookClosureAllowed } from './rebook-closure';
+import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
@@ -200,9 +202,30 @@ export class SupportCasesService {
       const order = await manager.findOne(ServiceOrder, { where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
       if (!order || order.bookingId !== booking.id) throw new ForbiddenException('Order not found or access denied');
       const existing = await manager.findOne(SupportCase, {
-        where: { serviceOrderId: orderId, requestIntent: 'stop_or_replace', status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+        where: [
+          { serviceOrderId: orderId, requestIntent: 'stop_or_replace', status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+          { serviceOrderId: orderId, caseType: SupportCaseType.TECHNICIAN_REPLACEMENT, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+        ],
+        order: { createdAt: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
       });
-      if (existing) return existing;
+      if (existing) {
+        if (!existing.holdCompletion) {
+          if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) {
+            throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
+          }
+          await manager.update(SupportCase, existing.id, {
+            holdCompletion: true, workflowVersion: existing.workflowVersion + 1,
+          });
+          await this.auditLogService.logWithManagerStrict(manager, {
+            actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_STOP_REPLACE_REQUEST',
+            resourceType: 'support_case', resourceId: existing.id,
+            before: { holdCompletion: false }, after: { holdCompletion: true, reused: true },
+          });
+          return { ...existing, holdCompletion: true, workflowVersion: existing.workflowVersion + 1 };
+        }
+        return existing;
+      }
       if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) {
         throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
       }
@@ -394,7 +417,7 @@ export class SupportCasesService {
     }
 
     const isUrgent = dto.isUrgent ?? false;
-    const created = await this.openCase({
+    const input: OpenSupportCaseInput = {
       caseType: dto.caseType,
       reason: dto.reason,
       description: dto.description ?? null,
@@ -407,7 +430,32 @@ export class SupportCasesService {
       assignedManagerId: null,
       isUrgent,
       respondBy: respondByFor(orderStatus, isUrgent),
-    });
+    };
+    let reused = false;
+    const created = dto.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT && contextOrder
+      ? await this.supportCaseRepository.manager.transaction(async manager => {
+        // Serialize participant intake with manager intake and customer stop requests.
+        const lockedBooking = await manager.findOne(Booking, { where: { id: contextOrder.bookingId }, lock: { mode: 'pessimistic_write' } });
+        const lockedOrder = await manager.findOne(ServiceOrder, { where: { id: contextOrder.id }, lock: { mode: 'pessimistic_write' } });
+        const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: contextOrder.id, isActive: true } });
+        if (!lockedBooking || !lockedOrder || lockedOrder.bookingId !== lockedBooking.id
+          || assignment?.technicianId !== actor.id || lockedOrder.completionRequestedAt
+          || !allowedCaseTypes({ role: Role.TECHNICIAN, orderStatus: lockedOrder.status }).includes(dto.caseType)) {
+          throw new ConflictException('Đơn hoặc người phụ trách đã thay đổi. Vui lòng tải lại.');
+        }
+        const scope = { serviceOrderId: lockedOrder.id, status: In(OPEN_CASE_STATUSES) };
+        const existing = await manager.findOne(SupportCase, { where: [
+          { ...scope, caseType: SupportCaseType.TECHNICIAN_REPLACEMENT },
+          { ...scope, requestIntent: 'stop_or_replace' },
+        ], order: { createdAt: 'ASC' } });
+        if (existing) {
+          if (existing.technicianId !== actor.id) throw new ConflictException('Đơn đã có hồ sơ cần quản lý kiểm tra.');
+          reused = true;
+          return existing;
+        }
+        return this.openCase({ ...input, bookingId: lockedBooking.id }, manager);
+      }) : await this.openCase(input);
+    if (reused) return created;
     await this.notifyManagers(
       isUrgent ? 'Khiếu nại cần xử lý ngay' : 'Có khiếu nại mới',
       isUrgent
@@ -452,17 +500,23 @@ export class SupportCasesService {
         serviceOrderId: query.serviceOrderId,
       });
     }
+    if (query.bookingId) {
+      // Narrows the reader's own cases only (the owner column above stays); never widens to other parties of the booking.
+      qb.andWhere('supportCase.bookingId = :bookingId', { bookingId: query.bookingId });
+    }
     qb.orderBy('supportCase.createdAt', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    // A proposal only shapes an open case in review (contract §1.5); a closed case reads VIEW_RESULT.
+    // Terminal cases retain their authorized new-order link, without reopening proposal actions.
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
-      cases.filter((c) => c.status === SupportCaseStatus.IN_REVIEW));
+      cases);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id))), total };
+    const acceptable = await this.acceptableProposals(cases, actor, consent);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id),
+      acceptable)), total };
   }
 
   async findMineById(
@@ -476,11 +530,23 @@ export class SupportCasesService {
       throw new NotFoundException(`Support case ${id} not found`);
     }
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
-      supportCase.status === SupportCaseStatus.IN_REVIEW ? [supportCase] : []);
+      [supportCase]);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
+    const acceptable = await this.acceptableProposals([supportCase], actor, consent);
     return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
-      followUp.has(supportCase.id));
+      followUp.has(supportCase.id), acceptable);
+  }
+
+  /** A01: only for the customer's pending proposals; the same policy the accept command runs (read without locks). */
+  private async acceptableProposals(cases: SupportCase[], actor: SupportCaseActor, consent: Map<string, RebookConsentState>): Promise<Set<string>> {
+    if (actor.role !== Role.CUSTOMER) return new Set();
+    const items = cases.flatMap(supportCase => {
+      const state = consent.get(supportCase.id);
+      return state?.status === 'PENDING' && supportCase.status === SupportCaseStatus.IN_REVIEW ? [{ supportCase, proposal: state.proposal }] : [];
+    });
+    if (!items.length) return new Set();
+    return this.moduleRef.get(RebookProposalService, { strict: false }).acceptableProposalIds(this.supportCaseRepository.manager, items);
   }
 
   /**
@@ -570,7 +636,7 @@ export class SupportCasesService {
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
-    consent: RebookConsentState | null = null, canFollowUp = false): MySupportCaseDto {
+    consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set()): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -606,7 +672,10 @@ export class SupportCasesService {
       rebookProposal: customer && consent ? {
         id: consent.proposal.id, status: consent.status, version: consent.proposal.version,
         publicReason: consent.proposal.publicReason, proposedAt: consent.proposal.proposedAt, decidedAt: consent.proposal.decidedAt ?? null,
-        canAccept: open && consent.status === 'PENDING', canDecline: open && consent.status === 'PENDING',
+        canAccept: open && consent.status === 'PENDING' && acceptable.has(consent.proposal.id),
+        canDecline: open && consent.status === 'PENDING',
+        acceptUnavailableReason: open && consent.status === 'PENDING' && !acceptable.has(consent.proposal.id)
+          ? 'FixHome đang kiểm tra lại đơn này. Đơn hiện tại chưa thay đổi; bạn vẫn có thể từ chối phương án.' : null,
       } : null,
       rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
       parentCaseId: supportCase.parentCaseId ?? null,
@@ -616,6 +685,7 @@ export class SupportCasesService {
 
   async findAll(
     query: QuerySupportCasesDto,
+    actor?: SupportCaseActor,
   ): Promise<{ data: SupportCaseSummaryDto[]; total: number }> {
     const page = query?.page ?? 1;
     const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
@@ -697,10 +767,20 @@ export class SupportCasesService {
     const orders = orderIds.length
       ? await this.serviceOrderRepository.find({ where: { id: In(orderIds) }, select: { id: true, code: true } }) : [];
     const codes = new Map(orders.map(order => [order.id, order.code]));
+    // One bounded query for the page, including ownerless cases; never load each chat thread.
+    const unreadRows: Array<{ case_id: string; count: string }> = actor && cases.length
+      ? await this.supportCaseRepository.manager.query(`
+        SELECT m.case_id, count(*)::text AS count FROM support_case_messages m
+        LEFT JOIN support_case_chat_reads r ON r.case_id = m.case_id AND r.channel = m.channel AND r.user_id = $2
+        WHERE m.case_id = ANY($1::uuid[]) AND m.sender_role <> 'manager'
+          AND (r.last_read_at IS NULL OR m.created_at > r.last_read_at)
+        GROUP BY m.case_id`, [cases.map(item => item.id), actor.id]) : [];
+    const unread = new Map(unreadRows.map(row => [row.case_id, Number(row.count)]));
     return {
       data: cases.map((supportCase) => ({
         ...this.toSummaryDto(supportCase, supportCase.serviceOrderId ? codes.get(supportCase.serviceOrderId) ?? null : null),
         groupIncident: correlations.get(supportCase.id) ?? null,
+        ...(actor ? { unreadMessageCount: unread.get(supportCase.id) ?? 0 } : {}),
       })),
       total,
     };
@@ -743,7 +823,9 @@ export class SupportCasesService {
     const safety = await this.moduleRef.get(SafetyPauseService, { strict: false }).workbenchView(manager, item, actor, canResolve);
     // D02: the admin's answer and, for the owner, the step to close or escalate again (contract §2).
     const answer = await this.moduleRef.get(AdminResponseService, { strict: false }).workbenchView(manager, item, actor);
-    return { ...base, ...rebook, ...contact, ...safety, ...answer };
+    const canCloseAfterAdmin = canResolve && canCloseAdminIncident(item, actor.id) && !safety.safetyPause
+      && !['PENDING', 'ACCEPTED'].includes(rebook.rebookProposal?.status ?? '');
+    return { ...base, ...rebook, ...contact, ...safety, ...answer, canCloseAfterAdmin };
   }
 
   async findById(id: string): Promise<SupportCaseDetailDto> {
@@ -816,6 +898,14 @@ export class SupportCasesService {
           throw new ConflictException('Support case is already terminal');
         }
         this.assertReviewOwner(supportCase, actor);
+        await assertGenericRebookClosureAllowed(manager, id);
+        if (supportCase.reasonClass || supportCase.interruptionCommandId) {
+          if (!canCloseAdminIncident(supportCase, actor.id) || resolutionCode !== 'no_action'
+            || finalStatus !== SupportCaseStatus.RESOLVED || dto.amount !== undefined || dto.liableParty !== undefined
+            || dto.grossRefundVnd !== undefined || dto.expectedVersion === undefined) {
+            throw new ConflictException('Cần gỡ giữ và ghi kết quả công khai, không thực hiện quyết định tiền hoặc thay đổi đơn từ hồ sơ này.');
+          }
+        }
         if (dto.expectedVersion !== undefined && supportCase.workflowVersion !== dto.expectedVersion) {
           throw new ConflictException('Hồ sơ đã thay đổi. Vui lòng tải lại trước khi kết luận.');
         }
@@ -1153,38 +1243,37 @@ export class SupportCasesService {
     expectedVersion: number,
   ): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
-    const supportCase = await this.supportCaseRepository.findOneBy({ id });
-    if (!supportCase) throw new NotFoundException(`Support case ${id} not found`);
-    if (!supportCase.serviceOrderId) {
-      throw new BadRequestException('Only a case linked to a service order can hold its completion');
-    }
-    if (
-      supportCase.status !== SupportCaseStatus.OPEN &&
-      supportCase.status !== SupportCaseStatus.IN_REVIEW
-    ) {
-      throw new ConflictException('Support case is already terminal');
-    }
-    this.assertReviewOwner(supportCase, actor);
-    if (supportCase.workflowVersion !== expectedVersion) {
-      throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
-    }
-    const updated = await this.supportCaseRepository.update(
-      {
-        id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
-        assignedManagerId: supportCase.assignedManagerId ?? IsNull(),
-        workflowVersion: expectedVersion,
-      },
-      { holdCompletion: hold, workflowVersion: () => '"workflow_version" + 1' },
-    );
-    if (updated.affected !== 1) throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
-    await this.auditLogService.log({
-      actorUserId: actor.id,
-      actorRole: actor.role,
-      action: hold ? 'SUPPORT_CASE_HOLD_COMPLETION' : 'SUPPORT_CASE_RELEASE_COMPLETION',
-      resourceType: 'support_case',
-      resourceId: id,
-      before: { holdCompletion: supportCase.holdCompletion },
-      after: { holdCompletion: hold },
+    await this.supportCaseRepository.manager.transaction(async manager => {
+      const reference = await manager.findOneBy(SupportCase, { id });
+      if (!reference) throw new NotFoundException('Support case not found');
+      if (!reference.serviceOrderId) throw new BadRequestException('Only an order case can hold completion');
+      // Same order -> case lock order as safety pause and completion. Never lock a new booking here.
+      const order = await manager.findOne(ServiceOrder, { where: { id: reference.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
+      // Legacy settlement commands may already hold this case before taking the order.
+      // Fail with a retryable conflict instead of waiting on that inverse edge while holding the order.
+      const supportCase = await manager.findOne(SupportCase, { where: { id }, lock: { mode: 'pessimistic_write', onLocked: 'nowait' } });
+      if (!supportCase || !order || supportCase.serviceOrderId !== order.id
+        || !OPEN_CASE_STATUSES.includes(supportCase.status)) throw new ConflictException('Hồ sơ không còn xử lý được.');
+      this.assertReviewOwner(supportCase, actor);
+      if (supportCase.assignedManagerId !== actor.id || supportCase.workflowVersion !== expectedVersion) {
+        throw new ConflictException('Hồ sơ đã thay đổi hoặc không do bạn phụ trách. Vui lòng tải lại.');
+      }
+      if (hold && (order.completedAt || ![ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status))) {
+        throw new ConflictException('Đơn đã kết thúc, không thể giữ hoàn tất.');
+      }
+      await manager.update(SupportCase, id, { holdCompletion: hold, workflowVersion: expectedVersion + 1 });
+      await this.auditLogService.logWithManagerStrict(manager, {
+        actorUserId: actor.id, actorRole: actor.role,
+        action: hold ? 'SUPPORT_CASE_HOLD_COMPLETION' : 'SUPPORT_CASE_RELEASE_COMPLETION',
+        resourceType: 'support_case', resourceId: id,
+        before: { holdCompletion: supportCase.holdCompletion }, after: { holdCompletion: hold },
+      });
+    }).catch((failure: unknown) => {
+      const error = failure as { driverError?: { code?: string }; code?: string };
+      if ((error.driverError?.code ?? error.code) === '55P03') {
+        throw new ConflictException('Hồ sơ đang được cập nhật. Vui lòng tải lại trước khi đổi giữ hoàn tất.');
+      }
+      throw failure;
     });
     return this.findById(id);
   }

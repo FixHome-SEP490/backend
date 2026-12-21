@@ -22,6 +22,7 @@ import { MessagingService } from '../messaging/messaging.service';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
@@ -36,6 +37,7 @@ import { ServiceOrderStateMachine } from '../service-orders/service-order-state-
 import { closeOrderForRebook } from './close-for-rebook';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
 import { assertNoSafetyPauseOnCase } from '../support-cases/safety-pause';
+import { assertGenericRebookClosureAllowed } from '../support-cases/rebook-closure';
 import { InterruptionAction, ResolveInterruptionDto } from './resolve-interruption.dto';
 import { EntityManager } from 'typeorm';
 import { assertNoOnsiteInterruption, hasOnsiteInterruption } from '../service-orders/onsite-interruption';
@@ -61,7 +63,10 @@ export class TechnicianAssignmentService {
   ) {}
 
   /** Also read by the consented rebook (B01): the same CLOSE_FOR_REBOOK conditions, never a looser copy. */
-  async interruptionOptions(manager: EntityManager, supportCase: SupportCase, booking: Booking, order: ServiceOrder) {
+  async interruptionOptions(manager: EntityManager, supportCase: SupportCase, booking: Booking, order: ServiceOrder, consentFlow = false) {
+    const consentInForce = !consentFlow && await manager.count(SupportCaseRebookProposal, {
+      where: { caseId: supportCase.id, status: In(['PENDING', 'ACCEPTED']) },
+    }) > 0;
     const onsiteInterruption = await hasOnsiteInterruption(manager, order.id);
     const scopeId = booking.visitGroupId ?? order.id;
     const activeAssignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true } });
@@ -90,6 +95,7 @@ export class TechnicianAssignmentService {
       || (supportCase.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT
         && supportCase.requestIntent !== 'stop_or_replace' && order.status === ServiceOrderStatus.EN_ROUTE);
     const common = [
+      ...(consentInForce ? ['REBOOK_CONSENT_IN_FORCE'] : []),
       ...(onsiteInterruption ? ['VERIFIED_ONSITE_INTERRUPTION'] : []),
       ...(!active ? ['CASE_NOT_ACTIVE'] : []),
       ...(!phaseAllowed ? ['ORDER_NOT_UNDER_REPAIR'] : []),
@@ -105,14 +111,16 @@ export class TechnicianAssignmentService {
     // order closes at 0 đ with no invoice; the approved quote stays as recorded (immutable).
     // Invoice, payment, voucher and parts custody still block.
     const direct = [...common, ...(approvedQuote ? ['APPROVED_QUOTE'] : []), ...(booking.visitGroupId ? ['VISIT_GROUP_CHILD'] : [])];
-    const close = [...common, ...(openQuote ? ['OPEN_QUOTE'] : [])];
+    const close = [...common, ...(openQuote ? ['OPEN_QUOTE'] : []),
+      ...(!consentFlow && !booking.visitGroupId && !onsiteInterruption && active ? ['CUSTOMER_CONSENT_REQUIRED'] : [])];
     return { caseId: supportCase.id, caseStatus: supportCase.status, caseVersion: supportCase.workflowVersion,
       serviceOrderId: order.id, visitGroupId: booking.visitGroupId ?? null, requestIntent: supportCase.requestIntent ?? null,
       flags, actions: {
         DIRECT_REASSIGN_SOLO: { allowed: direct.length === 0, reasons: direct },
         CLOSE_FOR_REBOOK: { allowed: close.length === 0, reasons: close },
-        REJECT_REQUEST: { allowed: active && !onsiteInterruption,
-          reasons: onsiteInterruption ? ['VERIFIED_ONSITE_INTERRUPTION'] : active ? [] : ['CASE_NOT_ACTIVE'] },
+        REJECT_REQUEST: { allowed: active && !onsiteInterruption && !consentInForce,
+          reasons: [...(onsiteInterruption ? ['VERIFIED_ONSITE_INTERRUPTION'] : active ? [] : ['CASE_NOT_ACTIVE']),
+            ...(consentInForce ? ['REBOOK_CONSENT_IN_FORCE'] : [])] },
       } };
   }
 
@@ -180,10 +188,12 @@ export class TechnicianAssignmentService {
       if (supportCase.workflowVersion !== dto.expectedCaseVersion) throw new ConflictException('Support case version changed');
       // D01: every decision here closes the case, and a case is never closed over its safety pause.
       await assertNoSafetyPauseOnCase(manager, supportCase.id);
+      await assertGenericRebookClosureAllowed(manager, supportCase.id);
       const options = await this.interruptionOptions(manager, supportCase, booking, order);
       const decision = options.actions[dto.action];
       if (!decision.allowed) {
         const explanations: Record<string, string> = {
+          CUSTOMER_CONSENT_REQUIRED: 'cần gửi phương án và chờ khách đồng ý trước khi đóng đơn',
           CASE_NOT_ACTIVE: 'hồ sơ không còn mở', ORDER_NOT_UNDER_REPAIR: 'đơn không còn đang sửa',
           COMPLETION_REQUESTED: 'thợ đã yêu cầu hoàn tất', INVOICE_EXISTS: 'đã có hóa đơn',
           ASSIGNMENT_CHANGED: 'kỹ thuật viên đang phụ trách đã thay đổi',

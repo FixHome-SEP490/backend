@@ -49,6 +49,8 @@ describe('WalletService', () => {
     };
 
     mockWalletRepo = {
+      // V3 C03: held security reserves (none here).
+      manager: { query: vi.fn(async () => [{ total: 0 }]) },
       findOne: vi.fn().mockImplementation(async ({ where }) => {
         if (where?.technicianId === storedWallet.technicianId || where?.id === storedWallet.id) {
           return { ...storedWallet };
@@ -191,6 +193,15 @@ describe('WalletService', () => {
       expect(summary.minimumBalance).toBe(200000);
       expect(summary.availableBalance).toBe(850000);
       expect(summary.withdrawableBalance).toBe(650000); // 850k - 200k
+      expect(summary.eligibleForJobs).toBe(true);
+    });
+
+    it('V3 C03: shows a held security reserve apart and only lowers what can be withdrawn (D03: not the job minimum)', async () => {
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ total: '150000' }]);
+      const summary = await service.getWalletSummary('tech-uuid-1');
+      expect(summary.securityReserveHeld).toBe(150000);
+      expect(summary.withdrawableBalance).toBe(500000); // 850k - 200k - 150k
+      expect(summary.balance).toBe(850000);
       expect(summary.eligibleForJobs).toBe(true);
     });
 

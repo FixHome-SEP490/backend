@@ -102,6 +102,17 @@ describe('SupportCasesService own-case reads', () => {
     );
   });
 
+  it('narrows the reader\'s own cases to one booking, without dropping the owner filter (V3)', async () => {
+    const customer = makeService();
+    await customer.service.findMine(
+      { id: CUSTOMER_ID, role: Role.CUSTOMER },
+      Object.assign(new QueryMySupportCasesDto(), { bookingId: 'booking-1' }),
+    );
+    expect(customer.queryBuilder.where).toHaveBeenCalledWith('supportCase.customerId = :actorId', { actorId: CUSTOMER_ID });
+    expect(customer.queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.bookingId = :bookingId', { bookingId: 'booking-1' });
+    expect(customer.queryBuilder.andWhere).toHaveBeenCalledTimes(2);
+  });
+
   it('returns an actor-safe view without manager, creator or internal code', async () => {
     const { service } = makeService();
     const result = await service.findMine(

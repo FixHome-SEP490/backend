@@ -1,0 +1,47 @@
+/** V3 C: technician stops cooperating and may ask to come back (docs: SM-V3-2112 C, decisions 21/12/2026). */
+
+export const EXIT_REASON_CODES = ['TEMPORARY_BREAK', 'CHANGE_JOB', 'OTHER'] as const;
+export type ExitReasonCode = typeof EXIT_REASON_CODES[number];
+
+/** Version of the exit terms the technician reads at step 1 and accepts at step 2. D05 (wording, retention) is still open. */
+export const COOPERATION_POLICY_VERSION = '2026-12';
+export const EXIT_PREVIEW_TTL_MS = 15 * 60_000;
+
+export const COOPERATION_CONFIG_KEYS = {
+  exitEnabled: 'technician.cooperation_exit_enabled',
+  reserveAmount: 'wallet.technician_cooperation_security_reserve_vnd',
+  reserveLive: 'technician.cooperation_reserve_live',
+} as const;
+
+export interface ExitConfigSnapshot {
+  exitEnabled: boolean;
+  reserveAmountVnd: number;
+  reserveLive: boolean;
+  /** system_configs.updated_at of each key read (audit only; not part of the fingerprint). */
+  updatedAt: Record<string, string | null>;
+}
+
+/** Old obligations at one moment. Counts are null when they could not be read: never treated as clear. */
+export interface ObligationSnapshot {
+  activeOrders: number;
+  activeWarranties: number;
+  openClaims: number;
+  observedAt: string;
+}
+
+/**
+ * The reserve as shown at step 1 and kept on the receipt.
+ * NOT_APPLIED: reserve_live off or amount 0 (display only, "Chưa áp dụng").
+ * QUOTED: live, wallet read; `sufficient` says whether it would be HELD or go to OWNER_REVIEW.
+ * UNKNOWN: live but the wallet could not be read ("Chưa xác minh").
+ */
+export interface ReserveQuote {
+  status: 'NOT_APPLIED' | 'QUOTED' | 'UNKNOWN';
+  amountVnd: number;
+  live: boolean;
+  balanceVnd: number | null;
+  pendingWithdrawalVnd: number | null;
+  minimumBalanceVnd: number | null;
+  spendableVnd: number | null;
+  sufficient: boolean | null;
+}

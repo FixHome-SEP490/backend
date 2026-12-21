@@ -16,7 +16,8 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
-import { assertNoSafetyPauseOnCase } from '../support-cases/safety-pause';
+import { assertNoSafetyPauseOnCase, isSafetyPaused } from '../support-cases/safety-pause';
+import { rebookClosureOutcome } from '../support-cases/rebook-closure';
 import { closeOrderForRebook, SUPPORT_REBOOK_CONSENT_REASON } from './close-for-rebook';
 import { TechnicianAssignmentService } from './technician-assignment.service';
 
@@ -93,13 +94,13 @@ export class RebookProposalService {
    */
   private async eligibility(manager: EntityManager, supportCase: SupportCase, booking: Booking, order: ServiceOrder,
     expectedTechnicianId: string | undefined, lock: boolean) {
-    if (booking.visitGroupId) return null;
+    if (booking.visitGroupId || await isSafetyPaused(manager, order.id)) return null;
     const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true },
       ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!assignment) return null;
     const technicianId = supportCase.technicianId ?? assignment.technicianId;
     if (assignment.technicianId !== technicianId || (expectedTechnicianId && technicianId !== expectedTechnicianId)) return null;
-    const options = await this.assignments.interruptionOptions(manager, { ...supportCase, technicianId } as SupportCase, booking, order);
+    const options = await this.assignments.interruptionOptions(manager, { ...supportCase, technicianId } as SupportCase, booking, order, true);
     if (!options.actions.CLOSE_FOR_REBOOK.allowed
       || !ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.CANCELLED, Role.SERVICE_MANAGER)) return null;
     return { assignment, technicianId };
@@ -128,7 +129,8 @@ export class RebookProposalService {
         && !!await this.eligibility(manager, supportCase, booking, order, undefined, false);
     }
     const canWithdrawProposal = owner && inForce?.status === 'PENDING';
-    const canCloseRebook = owner && (inForce?.status === 'ACCEPTED' || inForce?.status === 'DECLINED');
+    const canCloseRebook = owner && !!rebookClosureOutcome(inForce?.status, supportCase.rebookServiceOrderId)
+      && (!supportCase.serviceOrderId || !await isSafetyPaused(manager, supportCase.serviceOrderId));
     const nextAction = !owner || !inForce ? null
       : inForce.status === 'PENDING' ? 'WAIT_CUSTOMER_DECISION'
         : inForce.status === 'DECLINED' ? 'CONTACT_AFTER_DECLINE'
@@ -146,6 +148,25 @@ export class RebookProposalService {
       canProposeRebook, canWithdrawProposal, canCloseRebook,
       ...(nextAction ? { nextAction, reason: reasons[nextAction], canEscalate: false } : {}),
     };
+  }
+
+  /**
+   * A01: the customer's canAccept, from the same conditions accept checks under its locks, read here without locks.
+   * Returns the ids of the PENDING proposals the customer may accept now (safety pause, hold-free eligibility, owner
+   * and order binding). The command still checks everything again; decline stays independent of this.
+   */
+  async acceptableProposalIds(manager: EntityManager, items: Array<{ supportCase: SupportCase; proposal: SupportCaseRebookProposal }>): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for (const { supportCase, proposal } of items) {
+      if (proposal.status !== 'PENDING' || supportCase.status !== SupportCaseStatus.IN_REVIEW || !supportCase.serviceOrderId
+        || supportCase.assignedManagerId !== proposal.proposedBy || proposal.serviceOrderId !== supportCase.serviceOrderId) continue;
+      const order = await manager.findOneBy(ServiceOrder, { id: supportCase.serviceOrderId });
+      const booking = order && await manager.findOneBy(Booking, { id: order.bookingId });
+      if (!order || !booking || booking.visitGroupId || proposal.bookingId !== booking.id || booking.customerId !== supportCase.customerId
+        || proposal.customerId !== supportCase.customerId || (supportCase.bookingId != null && supportCase.bookingId !== booking.id)) continue;
+      if (await this.eligibility(manager, supportCase, booking, order, proposal.previousTechnicianId, false)) ids.add(proposal.id);
+    }
+    return ids;
   }
 
   private receipt(kind: RebookReceiptKind, commandId: string, item: SupportCase, version: number, proposal: SupportCaseRebookProposal | null,
@@ -344,16 +365,16 @@ export class RebookProposalService {
       this.assertOwner(supportCase, actor, dto.expectedVersion);
       if (supportCase.status !== SupportCaseStatus.IN_REVIEW) unavailable();
       await assertNoSafetyPauseOnCase(manager, caseId);
+      if (supportCase.serviceOrderId && await isSafetyPaused(manager, supportCase.serviceOrderId)) unavailable('Đơn đang tạm giữ bước hoàn tất vì an toàn.');
       const proposals = await manager.find(SupportCaseRebookProposal, { where: { caseId }, lock: { mode: 'pessimistic_write' } });
       const live = proposals.filter(item => item.status !== 'INVALIDATED');
-      // NOT_REBOOKED closes an accepted proposal the customer did not follow up, or a declined one; REBOOKED needs the
-      // new order linked. A proposal still waiting for the customer is withdrawn first, not closed over.
-      if (!live.some(item => item.status === 'ACCEPTED' || item.status === 'DECLINED')) unavailable('Hồ sơ chưa có phương án được khách trả lời.');
-      if (dto.outcome === 'REBOOKED' && !supportCase.rebookServiceOrderId) unavailable('Chưa có kỹ thuật viên nhận lịch hẹn đặt lại.');
-      const now = new Date();
-      for (const pending of live.filter(item => item.status === 'PENDING')) {
-        await manager.update(SupportCaseRebookProposal, pending.id, { status: 'INVALIDATED', invalidatedReason: 'CASE_CLOSED', version: pending.version + 1 });
+      const latest = live.sort((a, b) => b.proposedAt.getTime() - a.proposedAt.getTime())[0];
+      if (live.some(item => item.status === 'PENDING')
+        || (live.some(item => item.status === 'ACCEPTED') && dto.outcome !== 'REBOOKED')
+        || rebookClosureOutcome(latest?.status, supportCase.rebookServiceOrderId) !== dto.outcome) {
+        unavailable('Chưa đủ điều kiện chốt kết quả đặt lại. Vui lòng theo dõi phản hồi khách và đơn mới.');
       }
+      const now = new Date();
       const version = caseVersion(supportCase) + 1;
       const resolutionCode = REBOOK_CLOSED_CODES[dto.outcome];
       // Its own close: the generic resolve has money branches this case must never reach.

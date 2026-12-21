@@ -12,7 +12,7 @@ import { BookingInvitationGroup } from '../bookings/entities/booking-invitation-
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { technicianEligibility } from '../bookings/technician-eligibility';
+import { COOPERATION_EXITED_REASON, technicianEligibility } from '../bookings/technician-eligibility';
 import { mirrorGroupStatus } from '../bookings/visit-group-guard';
 import { ensureBookingConversation } from '../messaging/ensure-conversation';
 import { MessagingService } from '../messaging/messaging.service';
@@ -702,13 +702,20 @@ export class ServiceManagerMatchingService {
         if (dto.technicianId === target.customerId) {
           throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE, 'Không thể mời chính khách hàng làm kỹ thuật viên.');
         }
+        // V3 C02: lock the technician's User row (shared) before eligibility, like every other work-handing path, so an
+        // exit confirmation (User FOR UPDATE) and this invitation serialize: either the exit wins and the technician is
+        // ineligible here, or the invitation wins and is an old obligation counted by the exit.
+        const lockedTechnician = await manager.findOne(User, { where: { id: dto.technicianId }, lock: { mode: 'pessimistic_read' } });
         if (requirePhoneVerified) {
-          const techUser = await manager.findOneBy(User, { id: dto.technicianId });
+          const techUser = lockedTechnician;
           if (!techUser?.isPhoneVerified) {
             throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE, 'Kỹ thuật viên chưa xác thực số điện thoại.');
           }
         }
         const eligibility = await technicianEligibility(manager, dto.technicianId, lead);
+        if (eligibility.reason === COOPERATION_EXITED_REASON) {
+          throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận việc mới.');
+        }
         if (!eligibility.eligible) {
           throw new BusinessException(
             ErrorCodes.TECHNICIAN_NOT_ELIGIBLE,

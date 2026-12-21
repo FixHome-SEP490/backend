@@ -63,8 +63,10 @@ export async function buildInterruptionDraft(manager: EntityManager, anchorId: s
       const consent = booking.visitGroupId ? null : await manager.findOneBy(SupportCaseRebookProposal, {
         bookingId: sourceId, serviceOrderId: order.id, customerId: actor.id, status: 'ACCEPTED' });
       if (consent) {
-        const consentCase = await manager.findOneBy(SupportCase, {
-          id: consent.caseId, serviceOrderId: order.id, customerId: actor.id, status: SupportCaseStatus.IN_REVIEW });
+        const consentCase = await manager.findOne(SupportCase, {
+          where: { id: consent.caseId, serviceOrderId: order.id, customerId: actor.id, status: SupportCaseStatus.IN_REVIEW },
+          ...(lockSources ? { lock: { mode: 'pessimistic_write' as const } } : {}),
+        });
         if (!consentCase || (consentCase.bookingId != null && consentCase.bookingId !== sourceId)
           || (consentCase.technicianId != null && consentCase.technicianId !== consent.previousTechnicianId)) deny();
         sourceCase = consentCase!;
