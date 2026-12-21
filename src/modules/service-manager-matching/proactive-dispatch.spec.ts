@@ -15,7 +15,7 @@ import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { CreateProactiveInvitationDto } from './dto/create-proactive-invitation.dto';
 import { ServiceManagerMatchingService, SM_PROACTIVE_INVITATION_ACTION } from './service-manager-matching.service';
 
-vi.mock('../bookings/technician-eligibility', () => ({ technicianEligibility: vi.fn() }));
+vi.mock('../bookings/technician-eligibility', () => ({ technicianEligibility: vi.fn(), COOPERATION_EXITED_REASON: 'Technician has stopped cooperating' }));
 
 const SM_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const SM_2_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -143,6 +143,10 @@ function createHarness(init?: Partial<InMemoryState>) {
           if (entity === BookingInvitationGroup) {
             const g = state.groups.get(opts.where.id) ?? null;
             return g && g.bookingId === opts.where.bookingId ? g : null;
+          }
+          if (entity === User) {
+            if (opts.lock) state.lockLog.push(`user:${opts.where.id}`);
+            return { id: opts.where.id, isPhoneVerified: state.techPhoneVerified, status: AccountStatus.ACTIVE, isActive: true };
           }
           if (entity === AuditLog) {
             const matches = state.audits.filter(
@@ -559,7 +563,8 @@ describe('R4.42 POST /units/:unitId/invitations transactional proactive dispatch
     const noticePayload = JSON.stringify(h.notificationsService.createNotification.mock.calls[0]);
     expect(noticePayload).not.toContain('Khách hàng yêu cầu hỗ trợ gấp');
     // Verify lock order: customer before booking.
-    expect(h.state.lockLog).toEqual([`customer:${CUST_ID}`, `booking:${BOOKING_ID}`]);
+    // V3 C02: the technician's User row is locked last, after the booking (Booking → User).
+    expect(h.state.lockLog).toEqual([`customer:${CUST_ID}`, `booking:${BOOKING_ID}`, `user:${TECH_ID}`]);
   });
 
   it('takes over MATCHING booking: cancels ONLY competing customer PENDING/STANDBY, preserves terminal DECLINED/EXPIRED history, monotonic priorityOrder', async () => {
@@ -680,6 +685,19 @@ describe('R4.42 POST /units/:unitId/invitations transactional proactive dispatch
     expect(h.notificationsService.createNotification).not.toHaveBeenCalled();
   });
 
+  it('V3 C02: locks the technician (Booking then User) before eligibility and refuses one who stopped cooperating with 409', async () => {
+    const h = createHarness();
+    vi.mocked(technicianEligibility).mockResolvedValueOnce({ eligible: false, reason: 'Technician has stopped cooperating' });
+    const err = await h.service
+      .createProactiveInvitation(SM_ID, BOOKING_ID, { technicianId: TECH_ID, reason: 'Mời thợ đã dừng hợp tác', requestId: REQ_ID_1 })
+      .catch(e => e);
+    expect(err.getResponse()).toMatchObject({ code: ErrorCodes.TECHNICIAN_COOPERATION_EXITED });
+    expect(err.getStatus()).toBe(409);
+    const userLock = h.state.lockLog.indexOf(`user:${TECH_ID}`);
+    expect(userLock).toBeGreaterThan(h.state.lockLog.indexOf(`booking:${BOOKING_ID}`));
+    expect(h.state.invitations.size).toBe(0);
+  });
+
   it('rejects existing service_orders (even cancelled), ineligible/suspended technician with 409 (never 403), and rolls back everything if strict audit fails', async () => {
     const h = createHarness();
     h.state.orders.push({ id: 'so-cancelled', bookingId: BOOKING_ID, status: 'cancelled' });
@@ -775,6 +793,7 @@ describe('R4.42 POST /units/:unitId/invitations transactional proactive dispatch
       `visit_group:${VISIT_GROUP_ID}`,
       `booking:${BOOKING_ID}`,
       `booking:${SIBLING_ID}`,
+      `user:${TECH_ID}`,
     ]);
   });
 

@@ -93,6 +93,9 @@ const PERMISSIONS: [string, string, string, string][] = [
   ['support:read_all', 'support', 'read_all', 'Read all support cases'],
   ['support:resolve', 'support', 'resolve', 'Resolve support cases'],
   ['support:admin_respond', 'support', 'admin_respond', 'Answer an escalated support case'],
+  // Technician cooperation (V3 C)
+  ['technician_cooperation:read', 'technician_cooperation', 'read', 'Read technician exits and return requests'],
+  ['technician_cooperation:decide', 'technician_cooperation', 'decide', 'Decide technician return requests'],
   // Dashboard
   ['dashboard:read_own', 'dashboard', 'read_own', 'Read own dashboard'],
   ['dashboard:read_operational', 'dashboard', 'read_operational', 'Read operational dashboard'],
@@ -164,6 +167,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'config:read',
     'audit:read',
     'support:read_all', 'support:resolve',
+    'technician_cooperation:read', 'technician_cooperation:decide',
     'dashboard:read_operational',
   ],
   admin: [
@@ -190,6 +194,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'config:read', 'config:update',
     'audit:read',
     'support:read_all', 'support:admin_respond',
+    'technician_cooperation:read',
     'dashboard:read_operational', 'dashboard:read_system',
   ],
 };

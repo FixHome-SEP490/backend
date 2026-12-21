@@ -1,0 +1,438 @@
+import { createHash } from 'crypto';
+import { ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { DataSource, In, IsNull, type EntityManager } from 'typeorm';
+import { BusinessException } from '../../common/exceptions/business.exception';
+import { ErrorCodes } from '../../shared/constants';
+import { Role } from '../../shared/enums';
+import { AuditLogService } from '../audit-log/audit-log.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { User } from '../users/entities/user.entity';
+import { Wallet } from '../wallet/entities/wallet.entity';
+import type { CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
+import { obligationsClear, quoteReserve, readCooperationConfig, readObligations } from './cooperation-reads';
+import { COOPERATION_POLICY_VERSION, EXIT_PREVIEW_TTL_MS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
+import { TechnicianCooperation } from './entities/technician-cooperation.entity';
+import { TechnicianExitEpisode } from './entities/technician-exit-episode.entity';
+import { TechnicianExitPreview } from './entities/technician-exit-preview.entity';
+import { TechnicianReturnRequest } from './entities/technician-return-request.entity';
+import { TechnicianSecurityReserve, type ReserveState } from './entities/technician-security-reserve.entity';
+
+type Actor = { id: string; role: string };
+
+const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const fail = (code: keyof typeof ErrorCodes, message: string): never => { throw new BusinessException(ErrorCodes[code], message); };
+const OPEN_RETURN: TechnicianReturnRequest['status'][] = ['REQUESTED', 'NEEDS_INFO'];
+
+/**
+ * What decides whether a confirmation still means what the technician saw: the reason, the terms, the config values (not
+ * their timestamps), the obligation counts (not when they were read) and the reserve outcome (not the exact balance).
+ */
+const meaningOf = (technicianId: string, reasonCode: string, reasonText: string | null, policyVersion: string,
+  config: ExitConfigSnapshot, obligations: ObligationSnapshot, quote: ReserveQuote) => sha({
+  technicianId, reasonCode, reasonText, policyVersion,
+  config: { exitEnabled: config.exitEnabled, reserveAmountVnd: config.reserveAmountVnd, reserveLive: config.reserveLive },
+  obligations: { o: obligations.activeOrders, w: obligations.activeWarranties, c: obligations.openClaims },
+  reserve: { status: quote.status, amount: quote.amountVnd, sufficient: quote.sufficient },
+});
+
+export interface ExitReceiptDto {
+  episodeId: string;
+  receiptNo: string;
+  confirmedAt: string;
+  reasonCode: string;
+  reasonText: string | null;
+  policyVersion: string;
+  obligationsAtConfirm: ObligationSnapshot;
+  obligationsClearedAt: string | null;
+  endedAt: string | null;
+  reserve: { state: ReserveState; amountVnd: number; live: boolean; quoteStatus: ReserveQuote['status']; heldAt: string | null; releasedAt: string | null } | null;
+}
+
+export interface ReturnRequestView {
+  id: string;
+  episodeId: string;
+  status: TechnicianReturnRequest['status'];
+  reason: string;
+  publicNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+  version: number;
+}
+
+/**
+ * V3 C (approved 21/12/2026). A technician stops cooperating in two steps (preview, then confirm with a server receipt)
+ * and may ask to come back; a service manager decides. From the confirmation on, no path hands the technician new work
+ * (technicianEligibility). Old orders, warranties and chats go on. The security reserve is display only unless
+ * technician.cooperation_reserve_live is on, and is never deducted. Lock order of every write: User → cooperation →
+ * Wallet → reserve/request; the work-handing paths lock User before eligibility, so a confirmation and an accept serialize.
+ */
+@Injectable()
+export class TechnicianCooperationService {
+  private readonly logger = new Logger(TechnicianCooperationService.name);
+
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly auditLogService: AuditLogService,
+    @Optional() private readonly notifications?: NotificationsService,
+  ) {}
+
+  // ── Technician ────────────────────────────────────────────────────────────
+
+  /** State, current receipt, return request and what the app may offer. Readable whatever the flags. */
+  async getMine(technicianId: string) {
+    const manager = this.dataSource.manager;
+    const config = await readCooperationConfig(manager);
+    const cooperation = await manager.findOneBy(TechnicianCooperation, { technicianId });
+    const state = cooperation?.state ?? 'ACTIVE';
+    const episodes = await manager.find(TechnicianExitEpisode, { where: { technicianId }, order: { confirmedAt: 'DESC' }, take: 20 });
+    const current = cooperation?.currentEpisodeId ? episodes.find((e) => e.id === cooperation.currentEpisodeId) ?? null : null;
+    const request = current ? await manager.findOne(TechnicianReturnRequest, { where: { episodeId: current.id }, order: { createdAt: 'DESC' } }) : null;
+    let currentObligations: ObligationSnapshot | null = null;
+    if (current) {
+      try { currentObligations = await readObligations(manager, technicianId); } catch (error) {
+        this.logger.warn(`obligation read failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const openRequest = !!request && OPEN_RETURN.includes(request.status);
+    return {
+      state,
+      version: cooperation?.version ?? 0,
+      policyVersion: COOPERATION_POLICY_VERSION,
+      exitEnabled: config.exitEnabled,
+      canStartExit: config.exitEnabled && state === 'ACTIVE',
+      canRequestReturn: state === 'EXITED' && !!current && (!request || request.status === 'REJECTED' || request.status === 'NEEDS_INFO'),
+      currentReceipt: current ? await this.receiptOf(manager, current) : null,
+      currentObligations,
+      returnRequest: request ? this.requestView(request) : null,
+      hasOpenReturnRequest: openRequest,
+      pastReceipts: episodes.filter((e) => e.id !== current?.id)
+        .map((e) => ({ episodeId: e.id, receiptNo: e.receiptNo, confirmedAt: e.confirmedAt.toISOString(), endedAt: e.endedAt?.toISOString() ?? null })),
+    };
+  }
+
+  /** Step 1: what happens if the technician stops now. No effect; expires after 15 minutes. */
+  async preview(technicianId: string, dto: ExitPreviewDto) {
+    const manager = this.dataSource.manager;
+    const config = await readCooperationConfig(manager);
+    if (!config.exitEnabled) fail('COOPERATION_EXIT_DISABLED', 'Chức năng dừng hợp tác chưa mở.');
+    if ((await manager.findOneBy(TechnicianCooperation, { technicianId }))?.state === 'EXITED') {
+      fail('COOPERATION_ALREADY_EXITED', 'Bạn đã dừng hợp tác trước đó.');
+    }
+    const reasonText = dto.reasonText?.trim() || null;
+    const obligations = await readObligations(manager, technicianId);
+    const wallet = config.reserveLive && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
+    const quote = await quoteReserve(manager, technicianId, config, wallet);
+    const now = new Date();
+    const preview = await manager.save(TechnicianExitPreview, manager.create(TechnicianExitPreview, {
+      technicianId, reasonCode: dto.reasonCode, reasonText, policyVersion: COOPERATION_POLICY_VERSION,
+      configSnapshot: config, obligationSnapshot: obligations, reserveQuote: quote,
+      fingerprint: meaningOf(technicianId, dto.reasonCode, reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote),
+      expiresAt: new Date(now.getTime() + EXIT_PREVIEW_TTL_MS),
+    }));
+    return {
+      previewId: preview.id, expiresAt: preview.expiresAt.toISOString(), policyVersion: COOPERATION_POLICY_VERSION,
+      reasonCode: dto.reasonCode, reasonText, obligations, reserve: this.publicQuote(quote),
+    };
+  }
+
+  /**
+   * Step 2: the technician confirms. One requestId = one receipt (resent: same receipt, replayed). A preview that expired
+   * or no longer means the same (a job accepted in between, a config change) is refused: preview again.
+   */
+  async confirm(technicianId: string, dto: ExitConfirmDto): Promise<{ receipt: ExitReceiptDto; replayed: boolean }> {
+    const requestFingerprint = sha({ technicianId, previewId: dto.previewId, policy: dto.acceptedPolicyVersion });
+    return this.dataSource.transaction(async (manager) => {
+      const user = await manager.findOne(User, { where: { id: technicianId }, lock: { mode: 'pessimistic_write' } });
+      if (!user || user.role !== Role.TECHNICIAN) throw new ForbiddenException('Technician account required');
+      const prior = await manager.findOneBy(TechnicianExitEpisode, { requestId: dto.requestId });
+      if (prior) {
+        if (prior.technicianId !== technicianId || prior.requestFingerprint !== requestFingerprint) {
+          fail('COOPERATION_COMMAND_REUSED', 'Mã yêu cầu đã được dùng cho một thao tác khác.');
+        }
+        return { replayed: true, receipt: await this.receiptOf(manager, prior) };
+      }
+      const cooperation = await this.lockCooperation(manager, technicianId);
+      if (cooperation.state === 'EXITED') fail('COOPERATION_ALREADY_EXITED', 'Bạn đã dừng hợp tác trước đó.');
+      const config = await readCooperationConfig(manager);
+      if (!config.exitEnabled) fail('COOPERATION_EXIT_DISABLED', 'Chức năng dừng hợp tác chưa mở.');
+      const preview = await manager.findOneBy(TechnicianExitPreview, { id: dto.previewId });
+      const now = new Date();
+      if (!preview || preview.technicianId !== technicianId || preview.expiresAt <= now
+        || preview.policyVersion !== COOPERATION_POLICY_VERSION || dto.acceptedPolicyVersion !== COOPERATION_POLICY_VERSION) {
+        fail('COOPERATION_PREVIEW_STALE', 'Bản xem trước đã hết hạn. Vui lòng xem lại trước khi xác nhận.');
+      }
+      const wallet = config.reserveLive && config.reserveAmountVnd > 0
+        ? await manager.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } }) : null;
+      const obligations = await readObligations(manager, technicianId, now);
+      const quote = await quoteReserve(manager, technicianId, config, wallet);
+      if (meaningOf(technicianId, preview!.reasonCode, preview!.reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote) !== preview!.fingerprint) {
+        fail('COOPERATION_PREVIEW_STALE', 'Thông tin đã thay đổi so với bản xem trước. Vui lòng xem lại trước khi xác nhận.');
+      }
+      const [{ seq }] = await manager.query(`SELECT nextval('technician_exit_receipt_seq')::bigint AS seq`) as Array<{ seq: string }>;
+      const receiptNo = `EXIT-${now.getUTCFullYear()}-${String(seq).padStart(6, '0')}`;
+      const episode = await manager.save(TechnicianExitEpisode, manager.create(TechnicianExitEpisode, {
+        technicianId, previewId: preview!.id, requestId: dto.requestId, requestFingerprint,
+        reasonCode: preview!.reasonCode, reasonText: preview!.reasonText, policyVersion: COOPERATION_POLICY_VERSION,
+        configSnapshot: config, obligationSnapshot: obligations, receiptNo, confirmedAt: now,
+        obligationsClearedAt: null, endedAt: null, endedByReturnRequestId: null,
+      }));
+      // Live and enough to spare: HELD. Live and short: OWNER_REVIEW (no debt, never blocks the exit, D02). Otherwise NONE.
+      const reserveState: ReserveState = quote.status === 'NOT_APPLIED' ? 'NONE'
+        : quote.status === 'QUOTED' && quote.sufficient ? 'HELD' : 'OWNER_REVIEW';
+      await manager.save(TechnicianSecurityReserve, manager.create(TechnicianSecurityReserve, {
+        episodeId: episode.id, technicianId, walletId: wallet?.id ?? null, state: reserveState, amountVnd: quote.amountVnd, quote,
+        heldAt: reserveState === 'HELD' ? now : null, releasedAt: null, releaseReason: null, version: 0,
+      }));
+      const version = cooperation.version + 1;
+      await manager.update(TechnicianCooperation, { technicianId }, { state: 'EXITED', currentEpisodeId: episode.id, version });
+      await this.auditLogService.logWithManagerStrict(manager, { actorUserId: technicianId, actorRole: Role.TECHNICIAN,
+        action: 'TECHNICIAN_COOPERATION_EXITED', resourceType: 'technician_cooperation', resourceId: technicianId,
+        before: { state: 'ACTIVE', version: cooperation.version },
+        after: { state: 'EXITED', version, episodeId: episode.id, receiptNo, requestId: dto.requestId, obligations, reserveState, reserveAmountVnd: quote.amountVnd } });
+      return { replayed: false, receipt: await this.receiptOf(manager, episode) };
+    });
+  }
+
+  /** A receipt the technician owns (after logging in again). */
+  async receipt(technicianId: string, episodeId: string): Promise<ExitReceiptDto> {
+    const episode = await this.dataSource.manager.findOneBy(TechnicianExitEpisode, { id: episodeId });
+    if (!episode || episode.technicianId !== technicianId) throw new NotFoundException('Không tìm thấy biên nhận');
+    return this.receiptOf(this.dataSource.manager, episode);
+  }
+
+  /**
+   * Ask to come back on the current exit. One open request per exit; a request a manager sent back (NEEDS_INFO) is
+   * answered by sending again, which reopens it with the new reason. A rejected one can be followed by a new request.
+   */
+  async requestReturn(technicianId: string, dto: ReturnRequestDto): Promise<{ request: ReturnRequestView; replayed: boolean }> {
+    const reason = dto.reason.trim();
+    const fingerprint = sha({ technicianId, reason });
+    return this.dataSource.transaction(async (manager) => {
+      await manager.findOne(User, { where: { id: technicianId }, lock: { mode: 'pessimistic_write' } });
+      const prior = await manager.findOneBy(TechnicianReturnRequest, { requestId: dto.requestId });
+      if (prior) {
+        if (prior.technicianId !== technicianId || prior.requestFingerprint !== fingerprint) {
+          fail('COOPERATION_COMMAND_REUSED', 'Mã yêu cầu đã được dùng cho một thao tác khác.');
+        }
+        return { replayed: true, request: this.requestView(prior) };
+      }
+      const cooperation = await this.lockCooperation(manager, technicianId);
+      if (cooperation.state !== 'EXITED' || !cooperation.currentEpisodeId) {
+        fail('COOPERATION_RETURN_OPEN', 'Bạn đang hợp tác với FixHome, không cần gửi yêu cầu quay lại.');
+      }
+      const open = await manager.findOne(TechnicianReturnRequest, {
+        where: { episodeId: cooperation.currentEpisodeId!, status: In(OPEN_RETURN) }, lock: { mode: 'pessimistic_write' } });
+      if (open?.status === 'REQUESTED') fail('COOPERATION_RETURN_OPEN', 'Bạn đã gửi yêu cầu quay lại. Vui lòng chờ FixHome xem xét.');
+      let saved: TechnicianReturnRequest;
+      if (open) {
+        const next = { status: 'REQUESTED' as const, reason, requestId: dto.requestId, requestFingerprint: fingerprint, version: open.version + 1 };
+        await manager.update(TechnicianReturnRequest, { id: open.id }, next);
+        saved = { ...open, ...next, updatedAt: new Date() };
+      } else {
+        saved = await manager.save(TechnicianReturnRequest, manager.create(TechnicianReturnRequest, {
+          episodeId: cooperation.currentEpisodeId!, technicianId, requestId: dto.requestId, requestFingerprint: fingerprint,
+          status: 'REQUESTED', reason, publicNote: null, internalNote: null, decidedBy: null, decidedAt: null,
+          decisionCommandId: null, decisionFingerprint: null, version: 0,
+        }));
+      }
+      await this.auditLogService.logWithManagerStrict(manager, { actorUserId: technicianId, actorRole: Role.TECHNICIAN,
+        action: 'TECHNICIAN_RETURN_REQUESTED', resourceType: 'technician_return_request', resourceId: saved.id,
+        after: { episodeId: saved.episodeId, requestId: dto.requestId, resubmitted: !!open, version: saved.version } });
+      return { replayed: false, request: this.requestView(saved) };
+    });
+  }
+
+  // ── Service manager ───────────────────────────────────────────────────────
+
+  /** One row per technician (latest exit), newest first; filters by exit state and return request status. */
+  async list(query: CooperationListQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const params: unknown[] = [];
+    const where: string[] = [];
+    if (query.state === 'EXITED') where.push('e.ended_at IS NULL');
+    if (query.state === 'RETURNED') where.push('e.ended_at IS NOT NULL');
+    if (query.returnStatus === 'NONE') where.push('r.id IS NULL');
+    else if (query.returnStatus) { params.push(query.returnStatus); where.push(`r.status = $${params.length}`); }
+    if (query.search?.trim()) {
+      params.push(`%${query.search.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+      where.push(`(u.full_name ILIKE $${params.length} OR u.email ILIKE $${params.length} OR u.phone_number ILIKE $${params.length})`);
+    }
+    const base = `
+      FROM (SELECT DISTINCT ON (technician_id) * FROM technician_exit_episodes ORDER BY technician_id, confirmed_at DESC) e
+      JOIN users u ON u.id = e.technician_id
+      LEFT JOIN LATERAL (SELECT * FROM technician_return_requests rr WHERE rr.episode_id = e.id ORDER BY rr.created_at DESC LIMIT 1) r ON true
+      LEFT JOIN technician_security_reserves s ON s.episode_id = e.id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+    const [{ total }] = await this.dataSource.query(`SELECT count(*)::int AS total ${base}`, params) as Array<{ total: number }>;
+    const rows = await this.dataSource.query(
+      `SELECT e.technician_id AS "technicianId", u.full_name AS "fullName", e.id AS "episodeId", e.receipt_no AS "receiptNo",
+              e.confirmed_at AS "confirmedAt", e.ended_at AS "endedAt", e.reason_code AS "reasonCode",
+              e.obligation_snapshot AS "obligationsAtConfirm", e.obligations_cleared_at AS "obligationsClearedAt",
+              r.id AS "returnRequestId", r.status AS "returnStatus", r.created_at AS "returnRequestedAt", r.version AS "returnVersion",
+              s.state AS "reserveState", s.amount_vnd AS "reserveAmountVnd"
+       ${base} ORDER BY COALESCE(r.created_at, e.confirmed_at) DESC, e.id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, limit, (page - 1) * limit]) as Array<Record<string, unknown>>;
+    return {
+      data: rows.map((r) => ({ ...r, reserveAmountVnd: r.reserveAmountVnd == null ? null : Number(r.reserveAmountVnd),
+        returnVersion: r.returnVersion == null ? null : Number(r.returnVersion) })),
+      total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  /** Everything about one technician's exits, read only: episodes, reserves, return requests (with internal notes), live obligations. */
+  async detail(technicianId: string) {
+    const manager = this.dataSource.manager;
+    const user = await manager.findOne(User, { where: { id: technicianId }, select: { id: true, fullName: true, role: true } });
+    if (!user || user.role !== Role.TECHNICIAN) throw new NotFoundException('Không tìm thấy kỹ thuật viên');
+    const cooperation = await manager.findOneBy(TechnicianCooperation, { technicianId });
+    const episodes = await manager.find(TechnicianExitEpisode, { where: { technicianId }, order: { confirmedAt: 'DESC' } });
+    const requests = episodes.length ? await manager.find(TechnicianReturnRequest, { where: { episodeId: In(episodes.map((e) => e.id)) }, order: { createdAt: 'DESC' } }) : [];
+    let currentObligations: ObligationSnapshot | null = null;
+    try { currentObligations = await readObligations(manager, technicianId); } catch { currentObligations = null; }
+    return {
+      technicianId, fullName: user.fullName, state: cooperation?.state ?? 'ACTIVE', version: cooperation?.version ?? 0,
+      currentEpisodeId: cooperation?.currentEpisodeId ?? null, currentObligations,
+      episodes: await Promise.all(episodes.map(async (e) => ({
+        ...(await this.receiptOf(manager, e)),
+        returnRequests: requests.filter((r) => r.episodeId === e.id).map((r) => ({ ...this.requestView(r), internalNote: r.internalNote, decidedBy: r.decidedBy })),
+      }))),
+    };
+  }
+
+  /**
+   * A manager decides an open return request (REQUESTED, or NEEDS_INFO). APPROVE ends the exit and makes the technician
+   * ACTIVE again; KYC, suspensions and account status are untouched, old invitations do not come back and the reserve
+   * keeps its state (no automatic release, D03). Two managers at once: one wins, the other gets 409 and reloads.
+   */
+  async decide(requestId: string, dto: ReturnDecisionDto, actor: Actor): Promise<{ request: ReturnRequestView; replayed: boolean }> {
+    if (actor?.role !== Role.SERVICE_MANAGER) throw new ForbiddenException('Service manager required');
+    const publicNote = dto.publicNote?.trim() || null;
+    const internalNote = dto.internalNote?.trim() || null;
+    const fingerprint = sha({ requestId, decision: dto.decision, publicNote, internalNote });
+    const reference = await this.dataSource.manager.findOneBy(TechnicianReturnRequest, { id: requestId });
+    if (!reference) throw new NotFoundException('Không tìm thấy yêu cầu quay lại');
+    const outcome = await this.dataSource.transaction(async (manager) => {
+      await manager.findOne(User, { where: { id: reference.technicianId }, lock: { mode: 'pessimistic_write' } });
+      const prior = await manager.findOneBy(TechnicianReturnRequest, { decisionCommandId: dto.commandId });
+      if (prior) {
+        if (prior.id !== requestId || prior.decidedBy !== actor.id || prior.decisionFingerprint !== fingerprint) {
+          fail('COOPERATION_COMMAND_REUSED', 'Mã lệnh đã được dùng cho một thao tác khác.');
+        }
+        return { replayed: true, request: prior };
+      }
+      const cooperation = await this.lockCooperation(manager, reference.technicianId);
+      const request = await manager.findOne(TechnicianReturnRequest, { where: { id: requestId }, lock: { mode: 'pessimistic_write' } });
+      if (!request || request.version !== dto.expectedVersion || !OPEN_RETURN.includes(request.status)
+        || (request.status === 'NEEDS_INFO' && dto.decision === 'NEEDS_INFO')) {
+        fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu vừa được cập nhật hoặc đã được xử lý. Vui lòng tải lại.');
+      }
+      if (cooperation.state !== 'EXITED' || cooperation.currentEpisodeId !== request!.episodeId) {
+        fail('COOPERATION_VERSION_CHANGED', 'Lần dừng hợp tác này không còn hiệu lực. Vui lòng tải lại.');
+      }
+      const now = new Date();
+      const status = dto.decision === 'APPROVE' ? 'APPROVED' : dto.decision === 'REJECT' ? 'REJECTED' : 'NEEDS_INFO';
+      const next = { status: status as TechnicianReturnRequest['status'], publicNote, internalNote, decidedBy: actor.id, decidedAt: now,
+        decisionCommandId: dto.commandId, decisionFingerprint: fingerprint, version: request!.version + 1 };
+      await manager.update(TechnicianReturnRequest, { id: requestId }, next);
+      if (status === 'APPROVED') {
+        await manager.update(TechnicianExitEpisode, { id: request!.episodeId }, { endedAt: now, endedByReturnRequestId: requestId });
+        await manager.update(TechnicianCooperation, { technicianId: reference.technicianId },
+          { state: 'ACTIVE', currentEpisodeId: null, version: cooperation.version + 1 });
+      }
+      await this.auditLogService.logWithManagerStrict(manager, { actorUserId: actor.id, actorRole: actor.role,
+        action: `TECHNICIAN_RETURN_${status}`, resourceType: 'technician_return_request', resourceId: requestId,
+        before: { status: request!.status, version: request!.version },
+        after: { status, version: next.version, commandId: dto.commandId, episodeId: request!.episodeId, technicianId: reference.technicianId } });
+      return { replayed: false, request: { ...request!, ...next } };
+    });
+    if (!outcome.replayed) await this.notifyDecision(outcome.request);
+    return { replayed: outcome.replayed, request: this.requestView(outcome.request) };
+  }
+
+  // ── Reconciliation (C04) ─────────────────────────────────────────────────
+
+  /**
+   * Marks exits whose old obligations are all over (read successfully) and releases a HELD reserve exactly once. A read
+   * that fails leaves the exit as it is. Idempotent: run by the background job and safe to run again.
+   */
+  async reconcile(limit = 50, now = new Date()): Promise<{ cleared: number; released: number }> {
+    const pending = await this.dataSource.manager.find(TechnicianExitEpisode, {
+      where: { obligationsClearedAt: IsNull() }, order: { confirmedAt: 'ASC' }, take: limit });
+    let cleared = 0; let released = 0;
+    for (const episode of pending) {
+      try {
+        const done = await this.dataSource.transaction(async (manager) => {
+          const locked = await manager.findOne(TechnicianExitEpisode, { where: { id: episode.id }, lock: { mode: 'pessimistic_write' } });
+          if (!locked || locked.obligationsClearedAt) return null;
+          if (!obligationsClear(await readObligations(manager, locked.technicianId, now))) return null;
+          await manager.update(TechnicianExitEpisode, { id: locked.id }, { obligationsClearedAt: now });
+          const reserve = await manager.findOne(TechnicianSecurityReserve, { where: { episodeId: locked.id }, lock: { mode: 'pessimistic_write' } });
+          let releasedNow = false;
+          if (reserve?.state === 'HELD') {
+            await manager.update(TechnicianSecurityReserve, { id: reserve.id, state: 'HELD' },
+              { state: 'RELEASED', releasedAt: now, releaseReason: 'OBLIGATIONS_CLEARED', version: reserve.version + 1 });
+            releasedNow = true;
+          }
+          await this.auditLogService.logWithManagerStrict(manager, { actorUserId: null, actorRole: 'system',
+            action: 'TECHNICIAN_EXIT_OBLIGATIONS_CLEARED', resourceType: 'technician_exit_episode', resourceId: locked.id,
+            after: { technicianId: locked.technicianId, reserveReleased: releasedNow } });
+          return { releasedNow };
+        });
+        if (done) { cleared += 1; if (done.releasedNow) released += 1; }
+      } catch (error) {
+        this.logger.warn(`reconcile ${episode.id} skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return { cleared, released };
+  }
+
+  // ── helpers ───────────────────────────────────────────────────────────────
+
+  /** The technician's cooperation row, created ACTIVE if missing, then locked. The caller already holds the User lock. */
+  private async lockCooperation(manager: EntityManager, technicianId: string): Promise<TechnicianCooperation> {
+    await manager.query(
+      `INSERT INTO technician_cooperations (technician_id, state, version) VALUES ($1, 'ACTIVE', 0) ON CONFLICT (technician_id) DO NOTHING`,
+      [technicianId]);
+    const row = await manager.findOne(TechnicianCooperation, { where: { technicianId }, lock: { mode: 'pessimistic_write' } });
+    if (!row) throw new Error('Cooperation row missing after insert');
+    return row;
+  }
+
+  private async receiptOf(manager: EntityManager, e: TechnicianExitEpisode): Promise<ExitReceiptDto> {
+    const reserve = await manager.findOneBy(TechnicianSecurityReserve, { episodeId: e.id });
+    return {
+      episodeId: e.id, receiptNo: e.receiptNo, confirmedAt: e.confirmedAt.toISOString(), reasonCode: e.reasonCode,
+      reasonText: e.reasonText, policyVersion: e.policyVersion, obligationsAtConfirm: e.obligationSnapshot,
+      obligationsClearedAt: e.obligationsClearedAt?.toISOString() ?? null, endedAt: e.endedAt?.toISOString() ?? null,
+      reserve: reserve ? { state: reserve.state, amountVnd: Number(reserve.amountVnd), live: !!reserve.quote?.live,
+        quoteStatus: reserve.quote?.status ?? 'NOT_APPLIED', heldAt: reserve.heldAt?.toISOString() ?? null,
+        releasedAt: reserve.releasedAt?.toISOString() ?? null } : null,
+    };
+  }
+
+  private requestView(r: TechnicianReturnRequest): ReturnRequestView {
+    return { id: r.id, episodeId: r.episodeId, status: r.status, reason: r.reason, publicNote: r.publicNote,
+      createdAt: new Date(r.createdAt).toISOString(), decidedAt: r.decidedAt ? new Date(r.decidedAt).toISOString() : null, version: r.version };
+  }
+
+  /** The technician sees the reserve outcome, not the balance breakdown. */
+  private publicQuote(q: ReserveQuote) {
+    return { status: q.status, amountVnd: q.amountVnd, live: q.live, sufficient: q.sufficient };
+  }
+
+  private async notifyDecision(r: TechnicianReturnRequest): Promise<void> {
+    if (!this.notifications) return;
+    const text = r.status === 'APPROVED'
+      ? { title: 'Yêu cầu quay lại đã được duyệt', message: 'Bạn có thể nhận việc mới với FixHome như trước.' }
+      : r.status === 'REJECTED'
+        ? { title: 'Yêu cầu quay lại chưa được duyệt', message: r.publicNote ?? 'FixHome chưa duyệt yêu cầu quay lại của bạn.' }
+        : { title: 'FixHome cần bạn bổ sung thông tin', message: r.publicNote ?? 'Vui lòng bổ sung thông tin cho yêu cầu quay lại.' };
+    try {
+      await this.notifications.createNotification({ userId: r.technicianId, ...text, type: 'TECHNICIAN_RETURN_DECIDED',
+        referenceId: r.episodeId, referenceType: 'TECHNICIAN_COOPERATION' });
+    } catch (error) {
+      this.logger.warn(`return decision notice failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}

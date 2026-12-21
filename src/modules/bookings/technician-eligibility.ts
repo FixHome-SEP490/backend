@@ -17,6 +17,10 @@ import { Wallet } from '../wallet/entities/wallet.entity';
 import { SystemConfig } from '../system-config/entities/system-config.entity';
 import { groupServiceIds } from './visit-group-guard';
 import { InterruptionRebookSource } from './entities/interruption-rebook.entity';
+import { TechnicianCooperation } from '../technician-cooperation/entities/technician-cooperation.entity';
+
+/** Reason text of the C02 block; callers map it to TECHNICIAN_COOPERATION_EXITED where they surface codes. */
+export const COOPERATION_EXITED_REASON = 'Technician has stopped cooperating';
 
 type HeldOrderRow = { orderId: string; status: string; slot: string | null; mode: string | null; busyStart: Date | string | null; busyEnd: Date | string | null };
 
@@ -102,6 +106,8 @@ export async function loadEligibilityPreload(
  */
 export interface EligibilityBulk {
   withdrawn: Set<string>; declined: Set<string>; interrupted: Set<string>;
+  /** Technicians who stopped cooperating (V3 C02). */
+  exited: Set<string>;
   serviceIds: string[]; skills: Set<string>;
   dues: Set<string>; wallets: Map<string, number>; minBalance: number;
   addresses: Map<string, Address>; areas: Map<string, TechnicianServiceArea[]>; gpsFreshMinutes: number;
@@ -121,7 +127,7 @@ export async function loadEligibilityBulk(
   const windowOk = !!start && !!end && start < end;
   const arrivalStart = start ? new Date(Math.max(start.getTime(), Date.now())) : new Date();
   const serviceIds = await groupServiceIds(manager, booking);
-  const [withdrawn, declined, interrupted, skills, dues, wallets, minConfig, gpsConfig, addresses, areas, schedules, timeOff, held] = await Promise.all([
+  const [withdrawn, declined, interrupted, skills, dues, wallets, minConfig, gpsConfig, addresses, areas, schedules, timeOff, held, exited] = await Promise.all([
     manager.query(`SELECT DISTINCT c.actor_user_id AS id FROM cancellations c JOIN service_orders o ON o.id = c.service_order_id WHERE o.booking_id = $1 AND c.actor = 'technician'`, [booking.id]),
     manager.query(`SELECT DISTINCT technician_id AS id FROM booking_invitations WHERE booking_id = $1 AND status = 'declined'`, [booking.id]),
     manager.find(InterruptionRebookSource, { where: { targetBookingId: booking.id } }),
@@ -137,6 +143,7 @@ export async function loadEligibilityBulk(
       ? manager.createQueryBuilder(TechnicianTimeOff, 't').where('t.technicianId IN (:...profileIds)', { profileIds }).andWhere('t.startAt < :end AND t.endAt > :start', { start: arrivalStart, end }).getMany()
       : Promise.resolve([] as TechnicianTimeOff[]),
     heldOrdersFor(manager, userIds, undefined, booking.visitGroupId),
+    userIds.length ? manager.find(TechnicianCooperation, { where: { technicianId: In(userIds), state: 'EXITED' } }) : Promise.resolve([] as TechnicianCooperation[]),
   ]);
   const by = <T>(rows: T[], key: (row: T) => string) => {
     const map = new Map<string, T[]>();
@@ -151,6 +158,7 @@ export async function loadEligibilityBulk(
   }
   return {
     withdrawn: ids(withdrawn), declined: ids(declined), interrupted: new Set(interrupted.map((r: InterruptionRebookSource) => r.previousTechnicianId)),
+    exited: new Set((exited as TechnicianCooperation[]).map((r) => r.technicianId)),
     serviceIds, skills: new Set(skills.map((s) => `${s.technicianId}:${s.serviceId}`)),
     dues: new Set(dues.map((d) => d.technicianId)), wallets: new Map(wallets.map((w) => [w.technicianId, Number(w.balance)])),
     minBalance: minConfig ? Number(minConfig.value) : 200000,
@@ -221,6 +229,11 @@ export async function technicianEligibility(
   const preload = keeping ? options?.preload : bulk?.preloads.get(technicianId);
   const user = preload ? preload.user : await manager.findOneBy(User, { id: technicianId });
   if (!user || user.role !== Role.TECHNICIAN || user.status !== AccountStatus.ACTIVE) return fail('Technician account is not active');
+  // V3 C02: a technician who stopped cooperating takes no new work from any path. Keeping work already held (moving its
+  // window, the original technician's warranty) is an old obligation and is not blocked.
+  if (!keeping && (bulk ? bulk.exited.has(technicianId) : await manager.count(TechnicianCooperation, { where: { technicianId, state: 'EXITED' } }))) {
+    return fail(COOPERATION_EXITED_REASON);
+  }
   const profile = preload ? preload.profile : await manager.findOneBy(TechnicianProfile, { userId: technicianId });
   if (!profile || profile.verificationStatus !== VerificationStatus.VERIFIED) return fail('Technician is not verified');
   if (profile.workSuspendedUntil && profile.workSuspendedUntil > new Date()) return fail('Technician is unavailable or suspended');

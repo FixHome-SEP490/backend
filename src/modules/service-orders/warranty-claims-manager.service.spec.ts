@@ -51,8 +51,10 @@ const makeVisit = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?: unknown; queryRows?: unknown[][] } = {}) => {
+const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?: unknown; queryRows?: unknown[][]; exited?: boolean } = {}) => {
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
+  const userTx = { findOne: vi.fn().mockResolvedValue({ id: 'tech-2' }) };
+  const exitedQuery = vi.fn(async () => (options.exited ? [{ '?column?': 1 }] : []));
   const visitTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const rows = [...(options.queryRows ?? [])];
   const queryBuilder = {
@@ -71,7 +73,11 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     update: vi.fn().mockResolvedValue({ affected: 1 }),
     manager: {
       transaction: vi.fn(async (cb: any) =>
-        cb({ getRepository: (entity: { name: string }) => (entity.name === 'WarrantyVisit' ? visitTx : claimTx) }),
+        cb({
+          getRepository: (entity: { name: string }) => (entity.name === 'WarrantyVisit' ? visitTx : entity.name === 'User' ? userTx : claimTx),
+          // V3 C02: the exited check, run after the User lock.
+          query: exitedQuery,
+        }),
       ),
       query: vi.fn(async () => rows.shift() ?? []),
     },
@@ -105,7 +111,7 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     dataSource as any,
     cost as any,
   );
-  return { service, claimRepo, queryBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost };
+  return { service, claimRepo, queryBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost, userTx, exitedQuery };
 };
 
 describe('manager warranty queue', () => {
@@ -179,7 +185,10 @@ describe('eligible technicians', () => {
     const [sql, params] = (claimRepo.manager.query as any).mock.calls[2] as [string, unknown[]];
     expect(sql).toContain("verification_status = 'verified'");
     expect(sql).toContain('technician_skills');
-    expect(params).toEqual([300000, 'svc-1', 'tech-1', 'tech-9']);
+    expect(params).toEqual([300000, 'svc-1', 'tech-1', 'tech-9', 'order-1']);
+    // V3 C02: technicians who stopped are left out unless they worked on this order.
+    expect(sql).toContain("tc.state = 'EXITED'");
+    expect(sql).toContain('ta.service_order_id = $5::uuid');
     expect(result).toEqual([{ id: 'tech-2', fullName: 'Kỹ thuật viên B' }]);
   });
 });
@@ -224,6 +233,18 @@ describe('manager assign', () => {
     const { service, cost } = makeService({ claim: makeClaim({ technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
     await service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Có giấy nghỉ ốm hợp lệ.' }), SM);
     expect(cost.refundHandover).toHaveBeenCalledWith(expect.anything(), 'claim-1', 'tech-1');
+  });
+
+  it('V3 C02: refuses a technician who stopped cooperating, after locking the User row, and writes nothing', async () => {
+    const { service, claimTx, userTx, exitedQuery } = makeService({ exited: true }) as any;
+    await expect(service.assign('claim-1', { technicianId: 'tech-2' }, SM)).rejects.toMatchObject({
+      response: { code: ErrorCodes.TECHNICIAN_COOPERATION_EXITED },
+    });
+    expect(userTx.findOne).toHaveBeenCalledWith({ where: { id: 'tech-2' }, lock: { mode: 'pessimistic_read' } });
+    const [sql, params] = exitedQuery.mock.calls[0];
+    expect(sql).toContain('NOT EXISTS (SELECT 1 FROM technician_assignments ta');
+    expect(params).toEqual(['tech-2', 'order-1']);
+    expect(claimTx.update).not.toHaveBeenCalled();
   });
 
   it('refuses a claim past inspection, a non-technician, and a lost race', async () => {
