@@ -23,6 +23,9 @@ function harness() {
     config: { 'technician.cooperation_exit_enabled': 'on', 'wallet.technician_cooperation_security_reserve_vnd': '0', 'technician.cooperation_reserve_live': 'off' } as Record<string, string>,
     obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 },
     obligationFails: false,
+    /** V6: per technician and exit cutoff (params[3]); falls back to `obligations`. */
+    obligationsFor: null as null | ((technicianId: string, cutoff: Date | null) => { activeOrders: number; activeWarranties: number; openClaims: number }),
+    obligationCutoffs: [] as Array<Date | null>,
     pendingWithdrawal: 0, minimum: 200000, seq: 122,
     locks: [] as string[],
   };
@@ -41,7 +44,16 @@ function harness() {
       }
       if (sql.includes('"activeOrders"')) {
         if (state.obligationFails) throw new Error('timeout');
-        return [{ ...state.obligations }];
+        state.obligationCutoffs.push((params[3] as Date | null) ?? null);
+        return [{ ...(state.obligationsFor ? state.obligationsFor(params[0] as string, (params[3] as Date | null) ?? null) : state.obligations) }];
+      }
+      if (sql.includes('FROM technician_exit_episodes') && sql.includes('obligations_cleared_at IS NULL')) {
+        const key = (r: Row) => [+new Date(r.confirmedAt), String(r.id)] as const;
+        const after = params[0] ? [+new Date(params[0] as Date), String(params[1])] as const : null;
+        return tables.TechnicianExitEpisode.filter((r) => r.obligationsClearedAt == null)
+          .sort((a, b) => key(a)[0] - key(b)[0] || key(a)[1].localeCompare(key(b)[1]))
+          .filter((r) => !after || key(r)[0] > after[0] || (key(r)[0] === after[0] && key(r)[1] > after[1]))
+          .slice(0, params[2] as number).map((r) => ({ id: r.id, confirmedAt: r.confirmedAt }));
       }
       if (sql.includes('FROM withdrawal_requests')) return [{ total: state.pendingWithdrawal }];
       if (sql.includes("key = 'wallet.minimum_balance'")) return [{ value: String(state.minimum) }];
@@ -258,6 +270,52 @@ describe('V3 C04 reconcile', () => {
     expect(await h.service.reconcile()).toEqual({ cleared: 1, released: 1 });
     expect(h.tables.TechnicianSecurityReserve[0]).toMatchObject({ state: 'RELEASED', releaseReason: 'OBLIGATIONS_CLEARED', version: 1 });
     expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
+  });
+});
+
+describe('V6 COOP-02/03 reconcile queue and scope', () => {
+  const episode = (h: ReturnType<typeof harness>, i: number, technicianId = `t-${i}`) => {
+    const row = { id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, technicianId,
+      confirmedAt: new Date(Date.UTC(2026, 11, 1, 0, i)), obligationsClearedAt: null };
+    h.tables.TechnicianExitEpisode.push(row);
+    return row;
+  };
+
+  it('60 exits, the 50 oldest still busy: the newer ready ones are cleared on a later run, each exactly once', async () => {
+    const h = harness();
+    for (let i = 1; i <= 60; i += 1) episode(h, i);
+    // Only exits 51..60 have nothing left.
+    h.state.obligationsFor = (technicianId) => Number(technicianId.slice(2)) > 50
+      ? { activeOrders: 0, activeWarranties: 0, openClaims: 0 } : { activeOrders: 1, activeWarranties: 0, openClaims: 0 };
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 0, released: 0 }); // 1..50, all busy
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 10, released: 0 }); // 51..60, then wraps to the oldest
+    const cleared = h.tables.TechnicianExitEpisode.filter((r) => r.obligationsClearedAt);
+    expect(cleared.map((r) => r.technicianId).sort()).toEqual(Array.from({ length: 10 }, (_, k) => `t-${51 + k}`).sort());
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 0, released: 0 });
+    expect(h.audit.logWithManagerStrict.mock.calls.filter(([, e]) => e.action === 'TECHNICIAN_EXIT_OBLIGATIONS_CLEARED')).toHaveLength(10);
+  });
+
+  it('a failed read keeps the exit pending and the queue moves on', async () => {
+    const h = harness();
+    for (let i = 1; i <= 3; i += 1) episode(h, i);
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    h.state.obligationFails = true;
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 0, released: 0 });
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 0, released: 0 });
+    expect(h.tables.TechnicianExitEpisode.every((r) => r.obligationsClearedAt == null)).toBe(true);
+    h.state.obligationFails = false;
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 2, released: 0 });
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 1, released: 0 });
+  });
+
+  it('each exit is read with its own confirmation as the cutoff; the preview reads everything up to now', async () => {
+    const h = harness();
+    const e = episode(h, 7, TECH);
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    await h.service.reconcile(50);
+    expect(h.state.obligationCutoffs.at(-1)).toEqual(e.confirmedAt);
+    await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' }).catch(() => undefined);
+    expect(h.state.obligationCutoffs.at(-1)).toBeNull();
   });
 });
 

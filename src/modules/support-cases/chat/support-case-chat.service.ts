@@ -22,6 +22,7 @@ import {
 } from './support-case-chat.policy';
 import { technicianReplacedByConsent } from '../rebook-consent';
 import { SupportChatGateway } from './support-case-chat.gateway';
+import { MOVE_READ_CURSOR_SQL, unreadAfterCursor } from './read-cursor';
 
 export interface SupportChatMessageView {
   id: string;
@@ -172,7 +173,7 @@ export class SupportCaseChatService {
         ? manager.findOne(User, { where: { id: partyId }, select: { id: true, fullName: true } })
         : Promise.resolve(null),
     ]);
-    const unreadCount = await this.unreadFor(manager, supportCase.id, channel, !viewer.staff, mine?.lastReadAt ?? null);
+    const unreadCount = await this.unreadFor(manager, supportCase.id, channel, !viewer.staff, viewer.id);
     const replaced = channel === 'technician' && await technicianReplacedByConsent(manager, supportCase.id);
     const readOnlyReason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
     return {
@@ -195,20 +196,25 @@ export class SupportCaseChatService {
     };
   }
 
-  /** Messages from the other side newer than the reader's cursor. */
-  private unreadFor(
+  /**
+   * Messages from the other side after the reader's cursor (time, id), compared in SQL against the stored row so the
+   * timestamp keeps its microseconds. Same predicate as the inbox and the case list (unreadAfterCursor).
+   */
+  private async unreadFor(
     manager: EntityManager,
     caseId: string,
     channel: SupportChatChannel,
     readerIsParty: boolean,
-    lastReadAt: Date | null,
+    readerId: string,
   ): Promise<number> {
-    const qb = manager
-      .createQueryBuilder(SupportCaseMessage, 'm')
-      .where('m.case_id = :caseId AND m.channel = :channel', { caseId, channel })
-      .andWhere(readerIsParty ? "m.sender_role = 'manager'" : "m.sender_role <> 'manager'");
-    if (lastReadAt) qb.andWhere('m.created_at > :lastReadAt', { lastReadAt });
-    return qb.getCount();
+    const rows: Array<{ n: number | string }> = await manager.query(
+      `SELECT count(*)::int AS n FROM support_case_messages m
+         LEFT JOIN support_case_chat_reads r ON r.case_id = m.case_id AND r.channel = m.channel AND r.user_id = $3
+        WHERE m.case_id = $1 AND m.channel = $2 AND ${readerIsParty ? "m.sender_role = 'manager'" : "m.sender_role <> 'manager'"}
+          AND ${unreadAfterCursor('m', 'r')}`,
+      [caseId, channel, readerId],
+    );
+    return Number(rows[0]?.n ?? 0);
   }
 
   /** Newest first; `before` is the id of the oldest message already shown (exact keyset, no timestamp rounding). */
@@ -302,9 +308,8 @@ export class SupportCaseChatService {
         const recipient = viewer.staff ? supportChatParty(supportCase, channel) : supportCase.assignedManagerId ?? null;
         let notifyUserId: string | null = null;
         if (recipient) {
-          const read = await tx.findOneBy(SupportCaseChatRead, { caseId, channel, userId: recipient });
           // Only the first unread message notifies, so a burst does not become a burst of notifications.
-          const unread = await this.unreadFor(tx, caseId, channel, viewer.staff, read?.lastReadAt ?? null);
+          const unread = await this.unreadFor(tx, caseId, channel, viewer.staff, recipient);
           if (unread === 1) notifyUserId = recipient;
         }
         return { message, duplicate: false, supportCase, notifyUserId };
@@ -347,45 +352,39 @@ export class SupportCaseChatService {
     requested: string,
     actor: { id: string; role: string },
     throughMessageId?: string,
-  ): Promise<{ lastReadAt: Date }> {
+  ): Promise<{ lastReadAt: Date; lastReadMessageId: string | null }> {
     const viewer = toViewer(actor);
     const { supportCase, channels } = await this.access(this.dataSource.manager, caseId, viewer, requested);
     const channel = channels[0];
     // With `throughMessageId` the thread is read up to that message (the newest one the reader saw), never to the server clock:
     // a message that arrived but was not shown stays unread. Without it (older apps) the whole thread is read now.
-    let at = new Date();
     if (throughMessageId) {
-      const seen = await this.dataSource.manager.findOne(SupportCaseMessage, { where: { id: throughMessageId, caseId, channel } });
+      const seen = await this.dataSource.manager.findOne(SupportCaseMessage, { where: { id: throughMessageId, caseId, channel }, select: { id: true } });
       if (!seen) throw new NotFoundException(`Support case ${caseId} not found`);
-      at = seen.createdAt;
     }
-    const lastReadAt = await this.moveCursor(this.dataSource.manager, caseId, channel, viewer.id, at);
-    const payload = { caseId, channel, side: viewer.staff ? 'manager' : 'party', lastReadAt };
+    const { lastReadAt, lastReadMessageId } = await this.moveCursor(this.dataSource.manager, caseId, channel, viewer.id, throughMessageId ?? null);
+    const payload = { caseId, channel, side: viewer.staff ? 'manager' : 'party', lastReadAt, lastReadMessageId };
     this.gateway?.emitToCase(caseId, 'support-chat:read', payload);
     // The party sees "read" only from the manager holding the case, and their own other devices follow along.
     const partyId = supportChatParty(supportCase, channel);
     if (partyId && (!viewer.staff || viewer.id === supportCase.assignedManagerId)) {
       this.gateway?.emitToUser(partyId, 'support-chat:read', payload);
     }
-    return { lastReadAt };
+    return { lastReadAt, lastReadMessageId };
   }
 
-  /** Cursors only move forward. */
+  /** Cursors only move forward, by (time, message id). Through a message: set from that row; otherwise the server clock. */
   private async moveCursor(
     manager: EntityManager,
     caseId: string,
     channel: SupportChatChannel,
     userId: string,
-    at: Date,
-  ): Promise<Date> {
-    const rows: Array<{ last_read_at: Date }> = await manager.query(
-      `INSERT INTO support_case_chat_reads (case_id, channel, user_id, last_read_at) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (case_id, channel, user_id)
-       DO UPDATE SET last_read_at = GREATEST(support_case_chat_reads.last_read_at, EXCLUDED.last_read_at)
-       RETURNING last_read_at`,
-      [caseId, channel, userId, at],
-    );
-    return rows[0]?.last_read_at ?? at;
+    throughMessageId: string | null,
+  ): Promise<{ lastReadAt: Date; lastReadMessageId: string | null }> {
+    const now = new Date();
+    const rows: Array<{ last_read_at: Date; last_read_message_id: string | null }> = await manager.query(
+      MOVE_READ_CURSOR_SQL, [caseId, channel, userId, now, throughMessageId]);
+    return { lastReadAt: rows[0]?.last_read_at ?? now, lastReadMessageId: rows[0]?.last_read_message_id ?? null };
   }
 
   // ----------------------------------------------------------- after commit

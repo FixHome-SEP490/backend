@@ -35,19 +35,27 @@ export async function readCooperationConfig(manager: EntityManager): Promise<Exi
  * - orders: active assignments on orders still accepted, en route or under repair;
  * - warranties: orders whose last assignment is this technician with a coverage active and not past its date;
  * - claims: warranty claims held by this technician in an active status (a claim opened late still counts).
+ * V6 COOP-03: with `episodeConfirmedAt` the count is scoped to one exit: only orders this technician was assigned at or
+ * before that confirmation (no new work could be handed out after it). Work taken after a return is never mixed into
+ * an older exit; a claim opened late on one of those orders still counts. Without it: everything up to now (preview).
  * Any read error propagates: the caller never treats a failed read as clear.
  */
-export async function readObligations(manager: EntityManager, technicianId: string, now = new Date()): Promise<ObligationSnapshot> {
+export async function readObligations(manager: EntityManager, technicianId: string, now = new Date(),
+  episodeConfirmedAt: Date | null = null): Promise<ObligationSnapshot> {
   const [row] = await manager.query(
     `SELECT
        (SELECT count(*)::int FROM technician_assignments a JOIN service_orders o ON o.id = a.service_order_id
-         WHERE a.technician_id = $1 AND a.is_active AND o.status::text IN ('accepted', 'en_route', 'under_repair')) AS "activeOrders",
+         WHERE a.technician_id = $1 AND a.is_active AND o.status::text IN ('accepted', 'en_route', 'under_repair')
+           AND ($4::timestamptz IS NULL OR a.assigned_at <= $4::timestamptz)) AS "activeOrders",
        (SELECT count(DISTINCT c.service_order_id)::int FROM warranty_coverages c
-         WHERE c.status::text = 'active' AND c.expires_at > $2
-           AND (SELECT a.technician_id FROM technician_assignments a WHERE a.service_order_id = c.service_order_id
-                 ORDER BY a.assigned_at DESC LIMIT 1) = $1) AS "activeWarranties",
-       (SELECT count(*)::int FROM warranty_claims w WHERE w.technician_id = $1 AND w.status::text = ANY($3::text[])) AS "openClaims"`,
-    [technicianId, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
+         CROSS JOIN LATERAL (SELECT a.technician_id, a.assigned_at FROM technician_assignments a WHERE a.service_order_id = c.service_order_id
+                 ORDER BY a.assigned_at DESC LIMIT 1) last
+         WHERE c.status::text = 'active' AND c.expires_at > $2 AND last.technician_id = $1
+           AND ($4::timestamptz IS NULL OR last.assigned_at <= $4::timestamptz)) AS "activeWarranties",
+       (SELECT count(*)::int FROM warranty_claims w WHERE w.technician_id = $1 AND w.status::text = ANY($3::text[])
+           AND ($4::timestamptz IS NULL OR EXISTS (SELECT 1 FROM technician_assignments a WHERE a.service_order_id = w.service_order_id
+                 AND a.technician_id = $1 AND a.assigned_at <= $4::timestamptz))) AS "openClaims"`,
+    [technicianId, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES], episodeConfirmedAt],
   ) as Array<{ activeOrders: number; activeWarranties: number; openClaims: number }>;
   if (!row) throw new Error('Obligation read returned nothing');
   const count = (n: unknown) => {

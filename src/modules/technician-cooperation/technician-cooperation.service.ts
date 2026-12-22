@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
-import { DataSource, In, IsNull, type EntityManager } from 'typeorm';
+import { DataSource, In, type EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { Role } from '../../shared/enums';
@@ -89,7 +89,7 @@ export class TechnicianCooperationService {
     const request = current ? await manager.findOne(TechnicianReturnRequest, { where: { episodeId: current.id }, order: { createdAt: 'DESC' } }) : null;
     let currentObligations: ObligationSnapshot | null = null;
     if (current) {
-      try { currentObligations = await readObligations(manager, technicianId); } catch (error) {
+      try { currentObligations = await readObligations(manager, technicianId, new Date(), current.confirmedAt); } catch (error) {
         this.logger.warn(`obligation read failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
@@ -293,7 +293,11 @@ export class TechnicianCooperationService {
     const episodes = await manager.find(TechnicianExitEpisode, { where: { technicianId }, order: { confirmedAt: 'DESC' } });
     const requests = episodes.length ? await manager.find(TechnicianReturnRequest, { where: { episodeId: In(episodes.map((e) => e.id)) }, order: { createdAt: 'DESC' } }) : [];
     let currentObligations: ObligationSnapshot | null = null;
-    try { currentObligations = await readObligations(manager, technicianId); } catch { currentObligations = null; }
+    // V6 COOP-03: the current exit's own orders; an ACTIVE technician has none (null, not "clear").
+    const current = cooperation?.currentEpisodeId ? episodes.find((e) => e.id === cooperation.currentEpisodeId) ?? null : null;
+    if (current) {
+      try { currentObligations = await readObligations(manager, technicianId, new Date(), current.confirmedAt); } catch { currentObligations = null; }
+    }
     return {
       technicianId, fullName: user.fullName, state: cooperation?.state ?? 'ACTIVE', version: cooperation?.version ?? 0,
       currentEpisodeId: cooperation?.currentEpisodeId ?? null, currentObligations,
@@ -361,15 +365,14 @@ export class TechnicianCooperationService {
    * that fails leaves the exit as it is. Idempotent: run by the background job and safe to run again.
    */
   async reconcile(limit = 50, now = new Date()): Promise<{ cleared: number; released: number }> {
-    const pending = await this.dataSource.manager.find(TechnicianExitEpisode, {
-      where: { obligationsClearedAt: IsNull() }, order: { confirmedAt: 'ASC' }, take: limit });
+    const pending = await this.nextPendingEpisodes(limit);
     let cleared = 0; let released = 0;
     for (const episode of pending) {
       try {
         const done = await this.dataSource.transaction(async (manager) => {
           const locked = await manager.findOne(TechnicianExitEpisode, { where: { id: episode.id }, lock: { mode: 'pessimistic_write' } });
           if (!locked || locked.obligationsClearedAt) return null;
-          if (!obligationsClear(await readObligations(manager, locked.technicianId, now))) return null;
+          if (!obligationsClear(await readObligations(manager, locked.technicianId, now, locked.confirmedAt))) return null;
           await manager.update(TechnicianExitEpisode, { id: locked.id }, { obligationsClearedAt: now });
           const reserve = await manager.findOne(TechnicianSecurityReserve, { where: { episodeId: locked.id }, lock: { mode: 'pessimistic_write' } });
           let releasedNow = false;
@@ -392,6 +395,32 @@ export class TechnicianCooperationService {
   }
 
   // ── helpers ───────────────────────────────────────────────────────────────
+
+  /** Where the next reconcile run starts (keyset on confirmed_at, id). In memory: a restart starts again from the oldest. */
+  private reconcileAfter: { at: Date; id: string } | null = null;
+
+  /**
+   * V6 COOP-02: round robin over the exits not yet cleared, `limit` at a time, oldest first from where the last run
+   * stopped; past the end it wraps to the oldest. Exits that keep their obligations for a long time no longer hide newer
+   * ones that are ready. No schema change: the keyset is (confirmed_at, id).
+   */
+  private async nextPendingEpisodes(limit: number): Promise<Array<{ id: string; confirmedAt: Date }>> {
+    const page = (after: { at: Date; id: string } | null, take: number) => this.dataSource.manager.query(
+      `SELECT id, confirmed_at AS "confirmedAt" FROM technician_exit_episodes
+        WHERE obligations_cleared_at IS NULL
+          AND ($1::timestamptz IS NULL OR (confirmed_at, id) > ($1::timestamptz, $2::uuid))
+        ORDER BY confirmed_at ASC, id ASC LIMIT $3`,
+      [after?.at ?? null, after?.id ?? null, take]) as Promise<Array<{ id: string; confirmedAt: Date }>>;
+    const after = this.reconcileAfter;
+    const rows = await page(after, limit);
+    if (after && rows.length < limit) {
+      const seen = new Set(rows.map((r) => r.id));
+      rows.push(...(await page(null, limit)).filter((r) => !seen.has(r.id)).slice(0, limit - rows.length));
+    }
+    const last = rows.at(-1);
+    this.reconcileAfter = rows.length === limit && last ? { at: new Date(last.confirmedAt), id: last.id } : null;
+    return rows;
+  }
 
   /** The technician's cooperation row, created ACTIVE if missing, then locked. The caller already holds the User lock. */
   private async lockCooperation(manager: EntityManager, technicianId: string): Promise<TechnicianCooperation> {

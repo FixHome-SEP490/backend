@@ -9,11 +9,11 @@ import { ACTIONABLE_WORK_REASONS, actionableCasesSql, type ActionableWork } from
 import { SUPPORT_CHAT_PREVIEW_LENGTH } from './chat/support-case-chat.policy';
 import type { SupportChatChannel, SupportChatSenderRole } from './entities/support-case-message.entity';
 import type { SupportInboxQueryDto } from './dto/support-inbox.dto';
+import { unreadAfterCursor } from './chat/read-cursor';
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CASE_CODE = /^[0-9a-f]{8}$/i;
 /** The profile review list reads at most this many profiles; at the cap the count is not exact any more. */
-const PROFILE_REVIEW_LIST_CAP = 200;
 export const WORK_SUMMARY_MAX_ITEMS = 12;
 
 export interface SupportInboxActor { id: string; role: string }
@@ -40,7 +40,9 @@ export interface WorkItem {
   updatedAt: string | null;
 }
 
-interface ProfileReviewLike { list(): Promise<Array<{ technicianId: string; fullName: string; identityVerifiedAt: string | null; stage: string | null }>> }
+type ProfileReviewRowLike = { technicianId: string; fullName: string; identityVerifiedAt: string | null; stage: string | null };
+/** V6 WEB-02: the whole queue page by page (null past the scan limit), the same stage the web cards and filters use. */
+interface ProfileReviewLike { scanAll(): Promise<ProfileReviewRowLike[] | null> }
 
 const iso = (value: unknown): string | null => {
   if (value === null || value === undefined) return null;
@@ -120,7 +122,7 @@ export class SupportInboxService {
       CROSS JOIN LATERAL (
         SELECT count(*)::int AS n FROM support_case_messages u
          WHERE u.case_id = c.id AND u.channel = ch.channel AND u.sender_role <> 'manager'
-           AND (r.last_read_at IS NULL OR u.created_at > r.last_read_at)
+           AND ${unreadAfterCursor('u', 'r')}
       ) un
       LEFT JOIN users p ON p.id = ch.party_id
       LEFT JOIN service_orders o ON o.id = c.service_order_id
@@ -253,11 +255,13 @@ export class SupportInboxService {
     // The profile review page's own service is the one source of truth for its queue.
     const reviews = this.moduleRef?.get(ProfileReviewService, { strict: false }) as ProfileReviewLike | undefined;
     if (!reviews) throw new Error('ProfileReviewUnavailable');
-    const list = await reviews.list();
+    const list = await reviews.scanAll();
+    // Too large to count exactly: unavailable, never a low number.
+    if (!list) return { count: 0, capped: true, items: [] };
     const waiting = list.filter((item) => item.stage === 'profile_review');
     return {
       count: waiting.length,
-      capped: list.length >= PROFILE_REVIEW_LIST_CAP,
+      capped: false,
       items: waiting.map((item): WorkItem => ({
         kind: 'PROFILE_REVIEW',
         refs: { technicianId: item.technicianId },

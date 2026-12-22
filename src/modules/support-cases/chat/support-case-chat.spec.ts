@@ -11,6 +11,7 @@ import { SupportCaseMessage } from '../entities/support-case-message.entity';
 import { SupportCaseChatController } from './support-case-chat.controller';
 import { partyChannelFor, supportChatChannels, supportChatReadOnlyReason } from './support-case-chat.policy';
 import { SupportCaseChatService, supportChatNotice, toMessageView } from './support-case-chat.service';
+import { MOVE_READ_CURSOR_SQL, unreadAfterCursor } from './read-cursor';
 
 // NOT RUN in this change (static checks only); written to be run by CI.
 
@@ -116,7 +117,12 @@ function fakeDataSource(c: SupportCase | null, messages: SupportCaseMessage[] = 
       messages.push(saved);
       return saved;
     }),
-    query: vi.fn(async (_sql: string, params: unknown[]) => [{ last_read_at: params[3] }]),
+    // Unread count (the SQL compares the stored cursor): every message; cursor upsert: through a message, its own time.
+    query: vi.fn(async (sql: string, params: unknown[]) => {
+      if (sql.includes('count(*)')) return [{ n: messages.length }];
+      const seen = params[4] ? messages.find(m => m.id === params[4]) : null;
+      return [{ last_read_at: seen?.createdAt ?? params[3], last_read_message_id: seen?.id ?? null }];
+    }),
     createQueryBuilder: vi.fn(() => {
       const qb: any = {
         where: () => qb, andWhere: () => qb, orderBy: () => qb, addOrderBy: () => qb, take: () => qb,
@@ -220,8 +226,12 @@ describe('SupportCaseChatService.markRead', () => {
   it('moves the cursor to the newest message the reader saw, not to the server clock', async () => {
     const { service, manager } = make();
     const result = await service.markRead(CASE_ID, 'customer', SM, 'seen-1');
-    expect(result.lastReadAt).toEqual(seenAt);
-    expect(manager.query).toHaveBeenCalledWith(expect.any(String), [CASE_ID, 'customer', SM.id, seenAt]);
+    expect(result).toEqual({ lastReadAt: seenAt, lastReadMessageId: 'seen-1' });
+    // V6 CHAT-01: the cursor is set from the message row in SQL (time with microseconds, and its id), never a JS date.
+    const [sql, params] = manager.query.mock.calls.at(-1)!;
+    expect(params).toEqual([CASE_ID, 'customer', SM.id, expect.any(Date), 'seen-1']);
+    expect(sql).toContain('LEFT JOIN support_case_messages m ON m.id = $5::uuid');
+    expect(sql).toContain('last_read_message_id');
   });
 
   it('refuses a message of another thread as the same 404 as a missing case', async () => {
@@ -236,12 +246,13 @@ describe('SupportCaseChatService.markRead', () => {
     const before = Date.now();
     const result = await service.markRead(CASE_ID, 'customer', SM);
     expect(result.lastReadAt.getTime()).toBeGreaterThanOrEqual(before);
+    expect(result.lastReadMessageId).toBeNull();
   });
 
   it('does not count sending as reading the other side', async () => {
     const { service, manager } = make();
     await service.send(CASE_ID, 'customer', SM, { content: 'Chào chị', clientMessageId: 'c-9' });
-    expect(manager.query).not.toHaveBeenCalled();
+    expect(manager.query.mock.calls.filter(([sql]: [string]) => sql.includes('INSERT INTO support_case_chat_reads'))).toHaveLength(0);
   });
 });
 
@@ -265,5 +276,19 @@ describe('support case chat request contract', () => {
     expect(Reflect.getMetadata(PERMISSION_KEY, proto.messages)).toEqual(['support:read_all']);
     expect(Reflect.getMetadata(ROLES_KEY, proto.mineSend)).toEqual([Role.CUSTOMER, Role.TECHNICIAN]);
     expect(Reflect.getMetadata(PERMISSION_KEY, proto.mineSend)).toEqual(['order:read_related']);
+  });
+});
+
+describe('V6 CHAT-01 read cursor SQL', () => {
+  it('one predicate: later time, or the same time and a larger id when the cursor names a message', () => {
+    const sql = unreadAfterCursor('m', 'r');
+    expect(sql).toContain('r.last_read_at IS NULL');
+    expect(sql).toContain('m.created_at > r.last_read_at');
+    expect(sql).toContain('m.created_at = r.last_read_at AND r.last_read_message_id IS NOT NULL AND m.id > r.last_read_message_id');
+  });
+
+  it('moves only forward by (time, id); a NULL id ranks after every message of that instant', () => {
+    expect(MOVE_READ_CURSOR_SQL).toContain("COALESCE(EXCLUDED.last_read_message_id, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)");
+    expect(MOVE_READ_CURSOR_SQL.match(/THEN EXCLUDED\./g)).toHaveLength(2);
   });
 });

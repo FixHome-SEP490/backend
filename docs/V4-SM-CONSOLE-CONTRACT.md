@@ -198,10 +198,24 @@ Body **tùy chọn** (client cũ gửi rỗng vẫn chạy như trước):
 
 **Admin trả lời chưa chắc đủ điều kiện chốt.** `work-summary` và `GET /support/cases?actionable=true` chỉ dùng lý do "Quản trị viên đã trả lời, chờ bạn chốt" (`ADMIN_RESPONDED`) khi hồ sơ đóng được theo đúng điều kiện của `canCloseAfterAdmin`: không giữ hoàn tất, có lý do hoặc lệnh gián đoạn, không có phương án đang chờ hoặc đã đồng ý chưa có đơn, không có tạm dừng an toàn. Các trường hợp còn lại dùng lý do "Quản trị viên đã trả lời, xem kết quả" (`ADMIN_RESULT`): vẫn là việc của SM nhưng giao diện chỉ hiện "Xem kết quả", không hiện Chốt.
 
-## Kiểm thử
+## V6 · Con trỏ đã đọc (thời gian, id) và số đếm duyệt hồ sơ
+
+**CHAT-01, con trỏ đã đọc.** `support_case_chat_reads` thêm cột `last_read_message_id uuid NULL` (migration `1798900000000-SupportChatReadMessageId`, dev-release `support-chat-read-message-dev-release.ts`, bước ci.yml trước KYC).
+- Con trỏ là cặp `(last_read_at, last_read_message_id)`, đúng thứ tự liệt kê tin `(created_at, id)`. Tin chưa đọc là tin của bên kia xếp sau con trỏ. Chat (`unreadCount`), hộp thư (`unreadOnly`, số chưa đọc) và danh sách ca (`unreadMessageCount`) dùng chung một vị ngữ (`chat/read-cursor.ts`).
+- `throughMessageId`: con trỏ đặt từ chính dòng tin trong SQL (giữ micro giây). Hai tin cùng thời điểm: đọc tới tin đầu thì tin kia vẫn chưa đọc.
+- Không gửi body (app cũ): con trỏ = giờ máy chủ, `last_read_message_id = NULL` = mọi tin tới thời điểm đó. Dòng cũ có NULL giữ nguyên nghĩa.
+- Con trỏ chỉ tiến, so theo cặp. Phản hồi `POST …/read` và sự kiện `support-chat:read` thêm `lastReadMessageId` (có thể null).
+
+**WEB-02, hàng đợi duyệt hồ sơ.**
+- `GET /admin/technician-profile-reviews` không đổi khi không có tham số (200 dòng đầu). Thêm `?stage=<stage>` (giá trị như trường `stage` của mỗi dòng): đọc qua toàn hàng đợi theo trang và trả tối đa 200 dòng của đúng stage đó.
+- Mới `GET /admin/technician-profile-reviews/summary` → `{ state: 'ok', total, stages: { profile_review: n, visit_required: n, … } }` đếm toàn hàng đợi theo cùng stage mà thẻ và bộ lọc web dùng; hàng đợi quá 5.000 hồ sơ → `{ state: 'unavailable' }` (không trả số thấp giả).
+- `work-summary.counters.pendingProfileReviews` = số `stage = profile_review` trên toàn hàng đợi (không còn bị cắt ở 200); quá giới hạn quét → `unavailable` và không đưa mục duyệt hồ sơ vào 12 việc.
+
+
 
 - Unit: `src/modules/support-cases/sm-console-v4.spec.ts`, `src/modules/service-orders/order-phone-lookup.spec.ts`.
 - Native PG (CI, cờ `SM_CONSOLE_V4_ISOLATED_PG=1`): `test/sm-console-v4.e2e-spec.ts` — hàng hộp thư/phân trang khi trùng giờ,
   unread và tổng hợp, tìm SĐT 0/+84/84 và thợ đã rời đơn, hai SM nhận cùng ca với version 0, version cũ → 409; V4b: số đếm,
   12 mục và `actionable=true` khớp từng ca (chờ khách/lịch/thợ/Admin không đếm, gọi lại mới nhất từng bên, đơn mới thật).
-- Không migration, không index mới, không dev-release.
+- V4/V5 không có migration. V6 có một migration thêm cột nullable (CHAT-01), kèm dev-release và bước ci.yml.
+- PG V6 (CI): hai tin cùng micro giây, con trỏ không lùi, app cũ đọc cả thời điểm (`test/sm-console-v4.e2e-spec.ts`).

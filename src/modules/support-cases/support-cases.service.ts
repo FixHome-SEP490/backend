@@ -1,3 +1,4 @@
+import { unreadAfterCursor } from './chat/read-cursor';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
 import { actionableCasesSql } from './support-case-actionable';
@@ -786,7 +787,7 @@ export class SupportCasesService {
         SELECT m.case_id, count(*)::text AS count FROM support_case_messages m
         LEFT JOIN support_case_chat_reads r ON r.case_id = m.case_id AND r.channel = m.channel AND r.user_id = $2
         WHERE m.case_id = ANY($1::uuid[]) AND m.sender_role <> 'manager'
-          AND (r.last_read_at IS NULL OR m.created_at > r.last_read_at)
+          AND ${unreadAfterCursor('m', 'r')}
         GROUP BY m.case_id`, [cases.map(item => item.id), actor.id]) : [];
     const unread = new Map(unreadRows.map(row => [row.case_id, Number(row.count)]));
     return {

@@ -94,7 +94,8 @@ const inboxService = (opts: {
   total?: number;
   rows?: Array<Record<string, unknown>>;
   fail?: RegExp;
-  profileList?: Array<{ technicianId: string; fullName: string; identityVerifiedAt: string | null; stage: string | null }> | Error;
+  /** The whole queue; null = past the scan limit (unavailable). */
+  profileList?: Array<{ technicianId: string; fullName: string; identityVerifiedAt: string | null; stage: string | null }> | Error | null;
 } = {}) => {
   const queries: Query[] = [];
   const permissions = new Set(opts.permissions ?? ['user:read_all', 'order:read_related', 'support:resolve', 'technician_cooperation:read']);
@@ -109,9 +110,9 @@ const inboxService = (opts: {
   };
   const rbac = { hasPermission: vi.fn(async (_role: string, code: string) => permissions.has(code)) };
   const reviews = {
-    list: vi.fn(async () => {
+    scanAll: vi.fn(async () => {
       if (opts.profileList instanceof Error) throw opts.profileList;
-      return opts.profileList ?? [];
+      return opts.profileList === undefined ? [] : opts.profileList;
     }),
   };
   const moduleRef = {
@@ -279,10 +280,13 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
     expect((await failing.service.workSummary(SM)).counters.unreadThreads).toEqual({ state: 'unavailable' });
   });
 
-  it('marks the profile review count unavailable when its list reaches the page cap', async () => {
-    const many = Array.from({ length: 200 }, (_, i) => ({ technicianId: `t-${i}`, fullName: 'KTV', identityVerifiedAt: null, stage: 'profile_review' }));
+  it('V6 WEB-02: counts the whole queue past 200 rows on the stage the web filter uses; unavailable past the scan limit', async () => {
+    const many = Array.from({ length: 250 }, (_, i) => ({ technicianId: `t-${i}`, fullName: 'KTV', identityVerifiedAt: null,
+      stage: i % 5 === 0 ? 'visit_scheduled' : 'profile_review' }));
     const { service } = inboxService({ profileList: many });
-    expect((await service.workSummary(SM)).counters.pendingProfileReviews).toEqual({ state: 'unavailable' });
+    expect((await service.workSummary(SM)).counters.pendingProfileReviews).toEqual({ state: 'ok', count: 200 });
+    const { service: over } = inboxService({ profileList: null });
+    expect((await over.workSummary(SM)).counters.pendingProfileReviews).toEqual({ state: 'unavailable' });
   });
 
   it('orders items: overdue, nearest due, longest waiting, then id', () => {
@@ -373,8 +377,7 @@ describe('V4b B1: one "Đến lượt bạn" predicate', () => {
   });
 
   it('keeps a capped profile review source out of the 12 items, without hiding the other sources', async () => {
-    const many = Array.from({ length: 200 }, (_, i) => ({ technicianId: `t-${i}`, fullName: 'KTV', identityVerifiedAt: null, stage: 'profile_review' }));
-    const { service } = inboxService({ profileList: many, total: 1,
+    const { service } = inboxService({ profileList: null, total: 1,
       rows: [{ id: 'case-1', service_order_id: null, work: 'OWNED', due_at: null, updated_at: null, order_code: null }] });
     const summary = await service.workSummary(SM);
     expect(summary.counters.pendingProfileReviews).toEqual({ state: 'unavailable' });
