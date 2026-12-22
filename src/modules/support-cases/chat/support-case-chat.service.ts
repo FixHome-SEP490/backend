@@ -297,7 +297,6 @@ export class SupportCaseChatService {
           content: dto.content,
           clientMessageId: dto.clientMessageId,
         }));
-        await this.moveCursor(tx, caseId, channel, viewer.id, message.createdAt);
 
         // Manager writes reach the party; party writes reach the manager holding the case (none yet: nobody).
         const recipient = viewer.staff ? supportChatParty(supportCase, channel) : supportCase.assignedManagerId ?? null;
@@ -347,11 +346,20 @@ export class SupportCaseChatService {
     caseId: string,
     requested: string,
     actor: { id: string; role: string },
+    throughMessageId?: string,
   ): Promise<{ lastReadAt: Date }> {
     const viewer = toViewer(actor);
     const { supportCase, channels } = await this.access(this.dataSource.manager, caseId, viewer, requested);
     const channel = channels[0];
-    const lastReadAt = await this.moveCursor(this.dataSource.manager, caseId, channel, viewer.id, new Date());
+    // With `throughMessageId` the thread is read up to that message (the newest one the reader saw), never to the server clock:
+    // a message that arrived but was not shown stays unread. Without it (older apps) the whole thread is read now.
+    let at = new Date();
+    if (throughMessageId) {
+      const seen = await this.dataSource.manager.findOne(SupportCaseMessage, { where: { id: throughMessageId, caseId, channel } });
+      if (!seen) throw new NotFoundException(`Support case ${caseId} not found`);
+      at = seen.createdAt;
+    }
+    const lastReadAt = await this.moveCursor(this.dataSource.manager, caseId, channel, viewer.id, at);
     const payload = { caseId, channel, side: viewer.staff ? 'manager' : 'party', lastReadAt };
     this.gateway?.emitToCase(caseId, 'support-chat:read', payload);
     // The party sees "read" only from the manager holding the case, and their own other devices follow along.

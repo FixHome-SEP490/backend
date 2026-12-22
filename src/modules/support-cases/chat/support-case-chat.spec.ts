@@ -209,6 +209,42 @@ describe('SupportCaseChatService.send', () => {
   });
 });
 
+describe('SupportCaseChatService.markRead', () => {
+  const seenAt = new Date('2026-12-21T07:00:00.000Z');
+  const msg = (id: string, channel: string, createdAt: Date) => ({ id, caseId: CASE_ID, channel, senderRole: 'customer', createdAt }) as SupportCaseMessage;
+  const make = () => {
+    const f = fakeDataSource(openCase(), [msg('seen-1', 'customer', seenAt), msg('other-thread', 'technician', seenAt)]);
+    return { ...f, service: new SupportCaseChatService(f.dataSource, undefined, undefined) };
+  };
+
+  it('moves the cursor to the newest message the reader saw, not to the server clock', async () => {
+    const { service, manager } = make();
+    const result = await service.markRead(CASE_ID, 'customer', SM, 'seen-1');
+    expect(result.lastReadAt).toEqual(seenAt);
+    expect(manager.query).toHaveBeenCalledWith(expect.any(String), [CASE_ID, 'customer', SM.id, seenAt]);
+  });
+
+  it('refuses a message of another thread as the same 404 as a missing case', async () => {
+    const { service, manager } = make();
+    await expect(service.markRead(CASE_ID, 'customer', SM, 'other-thread')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.markRead(CASE_ID, 'customer', SM, 'nope')).rejects.toBeInstanceOf(NotFoundException);
+    expect(manager.query).not.toHaveBeenCalled();
+  });
+
+  it('still reads the whole thread now when an older app sends no message id', async () => {
+    const { service } = make();
+    const before = Date.now();
+    const result = await service.markRead(CASE_ID, 'customer', SM);
+    expect(result.lastReadAt.getTime()).toBeGreaterThanOrEqual(before);
+  });
+
+  it('does not count sending as reading the other side', async () => {
+    const { service, manager } = make();
+    await service.send(CASE_ID, 'customer', SM, { content: 'Chào chị', clientMessageId: 'c-9' });
+    expect(manager.query).not.toHaveBeenCalled();
+  });
+});
+
 describe('support case chat request contract', () => {
   const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
   const meta = { type: 'body' as const, metatype: SendSupportChatMessageDto };

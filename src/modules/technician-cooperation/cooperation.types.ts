@@ -1,10 +1,17 @@
+import { COOPERATION_TERMS } from './cooperation-terms';
+
+export { COOPERATION_TERMS };
+
 /** V3 C: technician stops cooperating and may ask to come back (docs: SM-V3-2112 C, decisions 21/12/2026). */
 
 export const EXIT_REASON_CODES = ['TEMPORARY_BREAK', 'CHANGE_JOB', 'OTHER'] as const;
 export type ExitReasonCode = typeof EXIT_REASON_CODES[number];
 
-/** Version of the exit terms the technician reads at step 1 and accepts at step 2. D05 (wording, retention) is still open. */
-export const COOPERATION_POLICY_VERSION = '2026-12';
+/**
+ * Version of the exit terms the technician reads at step 1 and accepts at step 2 (cooperation-terms.ts). Exits confirmed
+ * before V5 keep '2026-12' on their receipt. D05 (wording for real accounts, retention) is still open.
+ */
+export const COOPERATION_POLICY_VERSION = COOPERATION_TERMS.version;
 export const EXIT_PREVIEW_TTL_MS = 15 * 60_000;
 
 export const COOPERATION_CONFIG_KEYS = {

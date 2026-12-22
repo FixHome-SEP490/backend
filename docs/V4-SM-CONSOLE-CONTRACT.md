@@ -189,6 +189,15 @@ Body **tùy chọn** (client cũ gửi rỗng vẫn chạy như trước):
 - Web: khi 409 giữ nháp, tải lại case/workbench, **không** tự gửi lại.
 - Không đổi thợ, không đổi đơn.
 
+## V5 · Đánh dấu đã đọc, và Admin trả lời
+
+**Đã đọc theo tin cuối thực sự đã thấy.** `POST /support/cases/:id/chat/:channel/read` và `POST /support/cases/mine/:id/chat/read` nhận body tùy chọn `{ "throughMessageId": "<uuid>" }`.
+- Có `throughMessageId`: mốc đọc chỉ tiến tới giờ của tin đó, không tới giờ máy chủ. Tin đến sau đó hoặc chưa được hiển thị vẫn là chưa đọc. Tin phải thuộc đúng hồ sơ và đúng kênh, nếu không là 404 như hồ sơ không tồn tại. Mốc chỉ tăng, không lùi.
+- Không có body (app cũ): đọc cả kênh tới thời điểm hiện tại như trước.
+- Gửi tin không còn tự đánh dấu đã đọc tin của bên kia. Tin của chính mình không bao giờ tính là chưa đọc, nên số chưa đọc của người gửi không đổi.
+
+**Admin trả lời chưa chắc đủ điều kiện chốt.** `work-summary` và `GET /support/cases?actionable=true` chỉ dùng lý do "Quản trị viên đã trả lời, chờ bạn chốt" (`ADMIN_RESPONDED`) khi hồ sơ đóng được theo đúng điều kiện của `canCloseAfterAdmin`: không giữ hoàn tất, có lý do hoặc lệnh gián đoạn, không có phương án đang chờ hoặc đã đồng ý chưa có đơn, không có tạm dừng an toàn. Các trường hợp còn lại dùng lý do "Quản trị viên đã trả lời, xem kết quả" (`ADMIN_RESULT`): vẫn là việc của SM nhưng giao diện chỉ hiện "Xem kết quả", không hiện Chốt.
+
 ## Kiểm thử
 
 - Unit: `src/modules/support-cases/sm-console-v4.spec.ts`, `src/modules/service-orders/order-phone-lookup.spec.ts`.

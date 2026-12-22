@@ -31,3 +31,10 @@ export class ListSupportChatMessagesQueryDto {
   @IsUUID()
   before?: string;
 }
+
+/** Optional body of the read commands: with it, the thread is read only up to the newest message the reader actually saw. */
+export class MarkSupportChatReadDto {
+  @IsOptional()
+  @IsUUID()
+  throughMessageId?: string;
+}

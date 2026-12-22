@@ -9,8 +9,11 @@ import { SupportCaseStatus } from '../../shared/enums';
  * technician taking the new booking never counts. A callback the same manager asked for counts once its time has
  * come, from the latest call of each side (a later call replaces an earlier callback request); it is only a reason
  * to call, never a right to close. "Đã có đơn mới" needs the new order to exist, not just an accepted proposal.
+ * An admin answer is "chờ bạn chốt" only when the case can really be closed (the same rules as canCloseAdminIncident
+ * and the workbench: no hold, a reason or interruption on record, no proposal in flight, no safety pause); otherwise
+ * it is a result to read, never a Close.
  */
-export type ActionableWork = 'UNCLAIMED' | 'ASSIGNED_OPEN' | 'CALLBACK_DUE' | 'ADMIN_RESPONDED' | 'REBOOKED'
+export type ActionableWork = 'UNCLAIMED' | 'ASSIGNED_OPEN' | 'CALLBACK_DUE' | 'ADMIN_RESPONDED' | 'ADMIN_RESULT' | 'REBOOKED'
   | 'CUSTOMER_DECLINED' | 'OWNED';
 
 export const ACTIONABLE_WORK_REASONS: Record<ActionableWork, string> = {
@@ -18,6 +21,7 @@ export const ACTIONABLE_WORK_REASONS: Record<ActionableWork, string> = {
   ASSIGNED_OPEN: 'Được giao cho bạn, chưa bắt đầu xử lý',
   CALLBACK_DUE: 'Đến hạn gọi lại',
   ADMIN_RESPONDED: 'Quản trị viên đã trả lời, chờ bạn chốt',
+  ADMIN_RESULT: 'Quản trị viên đã trả lời, xem kết quả',
   REBOOKED: 'Đã có đơn mới, xác nhận và đóng hồ sơ',
   CUSTOMER_DECLINED: 'Khách chưa đồng ý phương án, liên hệ lại khách',
   OWNED: 'Bạn đang phụ trách',
@@ -39,7 +43,12 @@ export function actionableCasesSql(actor: string, now: string): string {
           WHEN cb.due_at IS NOT NULL AND cb.due_at <= ${now} THEN 'CALLBACK_DUE'
           WHEN c.resolution_code = 'escalate_admin' THEN NULL
           WHEN c.status::text = '${open}' THEN 'ASSIGNED_OPEN'
-          WHEN c.resolution_code = 'admin_responded' THEN 'ADMIN_RESPONDED'
+          WHEN c.resolution_code = 'admin_responded' AND NOT c.hold_completion
+            AND (c.reason_class IS NOT NULL OR c.interruption_command_id IS NOT NULL)
+            AND COALESCE(lp.status, '') NOT IN ('PENDING', 'ACCEPTED')
+            AND NOT EXISTS (SELECT 1 FROM support_case_safety_pauses sp
+              WHERE sp.service_order_id = c.service_order_id AND sp.released_at IS NULL) THEN 'ADMIN_RESPONDED'
+          WHEN c.resolution_code = 'admin_responded' THEN 'ADMIN_RESULT'
           WHEN lp.status = 'PENDING' THEN NULL
           WHEN lp.status = 'ACCEPTED' AND nro.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM support_case_safety_pauses sp
             WHERE sp.service_order_id = c.service_order_id AND sp.released_at IS NULL) THEN 'REBOOKED'
