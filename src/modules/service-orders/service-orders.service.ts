@@ -101,6 +101,8 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { isCompletionHeld } from '../support-cases/completion-hold';
 import { isSafetyPaused, SAFETY_PAUSE_SQL } from '../support-cases/safety-pause';
 import { VouchersService } from '../vouchers/vouchers.service';
+import { VoucherReservation } from '../vouchers/entities/voucher.entity';
+import { ReservationState } from '../vouchers/voucher.types';
 import { historicalOrderSummary, type HistoricalOrderSummary } from './historical-order-summary';
 import { repairHistoryStatuses } from './repair-history-filter';
 import { checkOverrunRelease, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES, OVERRUN_RELEASE_WINDOW_KEY, type OverrunReleaseCheck } from './overrun-release';
@@ -188,6 +190,8 @@ const awaitsTechnician = (order: ServiceOrder): boolean => [ServiceOrderStatus.A
 
 /** A paid order the sweep could not complete or settle is tried again after this long. */
 const PAID_SWEEP_RETRY_MS = 15 * 60_000;
+/** How long a reopened handover may wait for the technician before the invoice goes back to the customer. */
+const HANDOVER_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface DelayNoticeView { minutes: number; noticedAt: Date; decision: DelayDecision | null; reasonCode: string | null; /** The absolute end of the agreed wait; null until the customer chooses to wait. */ waitUntil: Date | null }
 /** A notice to send once the transaction that decided it has committed. */
@@ -208,17 +212,20 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ServiceOrdersService.name);
   private departureTimer: NodeJS.Timeout | null = null;
   private settlementTimer: NodeJS.Timeout | null = null;
+  private handoverUpdateTimer: NodeJS.Timeout | null = null;
   /** When a paid order that could not complete or settle may be tried again (in memory, per instance). */
   private readonly paidSweepRetryAt = new Map<string, number>();
 
   onModuleInit(): void {
     this.departureTimer = startBackgroundJob('departure sweep', this.logger, () => this.sweepDepartures());
     this.settlementTimer = startBackgroundJob('paid order sweep', this.logger, async () => { await this.sweepPaidOrders(); });
+    this.handoverUpdateTimer = startBackgroundJob('handover update sweep', this.logger, async () => { await this.sweepStaleHandoverUpdates(); });
   }
 
   onModuleDestroy(): void {
     if (this.departureTimer) clearInterval(this.departureTimer);
     if (this.settlementTimer) clearInterval(this.settlementTimer);
+    if (this.handoverUpdateTimer) clearInterval(this.handoverUpdateTimer);
   }
 
   constructor(
@@ -1345,6 +1352,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         [invoice.id, orderId, `%${orderId}%`],
       );
       if (started.length) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đã bắt đầu thanh toán nên không thể yêu cầu cập nhật');
+      // A voucher hold was priced on the invoice about to be reissued; release it so the customer re-applies on the new total.
+      await manager.update(VoucherReservation, { scopeId: orderId, state: ReservationState.RESERVED }, { state: ReservationState.RELEASED });
       await manager.update(ServiceOrder, orderId, { completionRequestedAt: null, handoverUpdateRequestedAt: new Date(), handoverUpdateNote: note.trim() });
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'HANDOVER_UPDATE_REQUESTED', resourceType: 'service_order', resourceId: orderId, after: { note: note.trim() } });
       const assignment = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
@@ -1357,6 +1366,53 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       }
       return manager.findOneByOrFail(ServiceOrder, { id: orderId });
     });
+  }
+
+  /**
+   * A reopened handover the technician never answered must not hold the customer's payment forever: after
+   * HANDOVER_UPDATE_TTL_MS the invoice is reissued with the parts as they are and the handover is sent again.
+   * A proposal still waiting for the customer is the customer's turn, so it is left alone.
+   * ponytail: fixed 24 h; make it a system_configs key if the PO wants it tunable.
+   */
+  async sweepStaleHandoverUpdates(limit = 20): Promise<number> {
+    const stale: Array<{ id: string }> = await this.dataSource.query(
+      `SELECT o.id FROM service_orders o
+        WHERE o.status::text = $1 AND o.completion_requested_at IS NULL
+          AND o.handover_update_requested_at < now() - ($2 * interval '1 millisecond')
+          AND NOT EXISTS (SELECT 1 FROM additional_cost_requests a WHERE a.service_order_id = o.id AND a.status::text = 'PENDING_APPROVAL')
+        ORDER BY o.handover_update_requested_at ASC LIMIT $3`,
+      [ServiceOrderStatus.UNDER_REPAIR, HANDOVER_UPDATE_TTL_MS, limit],
+    );
+    let expired = 0;
+    for (const { id } of stale) {
+      try {
+        const order = await this.dataSource.transaction(async manager => {
+          const current = await manager.findOne(ServiceOrder, { where: { id }, lock: { mode: 'pessimistic_write' } });
+          if (!current || current.status !== ServiceOrderStatus.UNDER_REPAIR || current.completionRequestedAt || !current.handoverUpdateRequestedAt) return null;
+          const invoice = await manager.findOneBy(Invoice, { serviceOrderId: id });
+          if (!invoice || invoice.paymentStatus !== PaymentStatus.UNPAID) return null;
+          await this.generateInvoice(id, manager, invoice);
+          await manager.update(ServiceOrder, id, { completionRequestedAt: new Date(), handoverUpdateRequestedAt: null, handoverUpdateNote: null });
+          await this.auditLogService.logWithManager(manager, { actorUserId: null, actorRole: 'system', action: 'HANDOVER_UPDATE_EXPIRED', resourceType: 'service_order', resourceId: id });
+          return current;
+        });
+        if (!order) continue;
+        expired += 1;
+        void this.notifyCustomerForOrder(id, 'Đơn đã sẵn sàng thanh toán',
+          `Kỹ thuật viên chưa cập nhật linh kiện đơn #${order.code} trong 24 giờ nên hóa đơn được giữ theo danh sách hiện tại. Bạn có thể kiểm tra và thanh toán, hoặc liên hệ hỗ trợ nếu còn thiếu sót.`, 'HANDOVER_UPDATE_EXPIRED');
+        const assignment = await this.dataSource.manager.findOneBy(TechnicianAssignment, { serviceOrderId: id, isActive: true });
+        if (assignment?.technicianId && this.notificationsService) {
+          void this.notificationsService.createNotification({
+            userId: assignment.technicianId, title: 'Yêu cầu cập nhật linh kiện đã hết hạn',
+            message: `Đơn #${order.code} đã chuyển sang bước thanh toán vì yêu cầu cập nhật linh kiện của khách quá 24 giờ chưa được xử lý.`,
+            type: 'HANDOVER_UPDATE_EXPIRED', referenceId: id, referenceType: 'SERVICE_ORDER',
+          });
+        }
+      } catch (error) {
+        this.logger.warn(`handover update expiry failed for order ${id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return expired;
   }
 
   async confirmCompletion(orderId: string, body: { feedback?: string; rating?: number; signatureUrl?: string }, actor: { id: string; role: string }): Promise<{ confirmation: CustomerServiceConfirmation; order: ServiceOrder }> {
@@ -2603,8 +2659,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const parts = (await this.billedParts(this.dataSource.manager, order.id)).reduce((v, d) => v + Number(d.referencePriceVnd), 0);
     const labor = Number(order.laborTotal);
     const commission = Math.round(labor * (await this.configService.getInt('commission.rate_bps', 1000)) / 10000);
-    const opsFee = Math.round(parts * (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000);
-    return { laborTotal: labor, partsTotal: parts, commissionAmount: commission, partsWarrantyOpsFee: opsFee, net: labor + parts - commission - opsFee };
+    const opsFeeBps = await this.configService.getInt('parts.warranty_ops_fee_bps', 150);
+    const opsFee = Math.round(parts * opsFeeBps / 10000);
+    return { laborTotal: labor, partsTotal: parts, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + parts - commission - opsFee };
   }
 
   /** technicianNetPreview() for a page of orders: the billed parts and the two rates are read once. */
@@ -2621,7 +2678,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const labor = Number(order.laborTotal);
       const commission = Math.round(labor * commissionBps / 10000);
       const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
-      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, net: labor + partsTotal - commission - opsFee });
+      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + partsTotal - commission - opsFee });
     }
     return out;
   }

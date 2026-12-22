@@ -4,6 +4,8 @@ import { ServiceOrder } from './entities/service-order.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { Invoice } from './entities/invoice.entity';
+import { VoucherReservation } from '../vouchers/entities/voucher.entity';
+import { ReservationState } from '../vouchers/voucher.types';
 import { PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode } from '../../shared/enums';
 
 // PO 21/12/2026: the customer may ask the technician to update the declared parts before paying; the handover reopens.
@@ -18,7 +20,7 @@ function harness(over: { order?: Partial<ServiceOrder>; invoice?: Partial<Invoic
     findOne: vi.fn(async (entity: unknown, opts?: any) => (entity === ServiceOrder ? order : entity === Booking ? (!opts?.where?.customerId || opts.where.customerId === 'c1' ? booking : null) : null)),
     findOneBy: vi.fn(async (entity: unknown, where?: any) => (entity === Booking ? (!where?.customerId || where.customerId === 'c1' ? booking : null) : entity === TechnicianAssignment ? { technicianId: 't1', isActive: true } : entity === Invoice ? invoice : null)),
     findOneByOrFail: vi.fn(async () => order),
-    update: vi.fn(async (_e: unknown, _id: unknown, patch: any) => { Object.assign(order, patch); }),
+    update: vi.fn(async (e: unknown, _id: unknown, patch: any) => { if (e === ServiceOrder) Object.assign(order, patch); }),
     query: vi.fn(async () => (over.started ? [{ '?column?': 1 }] : [])),
   };
   const notificationsService = { createNotification: vi.fn(async () => ({})) };
@@ -31,6 +33,38 @@ function harness(over: { order?: Partial<ServiceOrder>; invoice?: Partial<Invoic
 }
 const customer = { id: 'c1', role: Role.CUSTOMER };
 
+describe('sweepStaleHandoverUpdates', () => {
+  function sweepHarness(over: { order?: Partial<ServiceOrder>; invoice?: Partial<Invoice> | null } = {}) {
+    const h = harness({ order: { completionRequestedAt: null, handoverUpdateRequestedAt: new Date(0), handoverUpdateNote: 'Thiếu tụ', ...over.order } as any, invoice: over.invoice });
+    h.manager.findOne = vi.fn(async () => h.order);
+    (h.service as any).dataSource.query = vi.fn(async () => [{ id: 'o1' }]);
+    (h.service as any).generateInvoice = vi.fn(async () => ({}));
+    (h.service as any).logger = { warn: vi.fn() };
+    (h.service as any).notifyCustomerForOrder = vi.fn(async () => {});
+    return h;
+  }
+
+  it('reissues the invoice, sends the handover again and tells both sides', async () => {
+    const h = sweepHarness();
+    expect(await h.service.sweepStaleHandoverUpdates()).toBe(1);
+    expect((h.service as any).generateInvoice).toHaveBeenCalledWith('o1', h.manager, expect.objectContaining({ id: 'inv' }));
+    expect(h.manager.update).toHaveBeenCalledWith(ServiceOrder, 'o1', expect.objectContaining({ completionRequestedAt: expect.any(Date), handoverUpdateRequestedAt: null, handoverUpdateNote: null }));
+    expect(h.audit.logWithManager).toHaveBeenCalledWith(h.manager, expect.objectContaining({ action: 'HANDOVER_UPDATE_EXPIRED' }));
+    expect((h.service as any).notifyCustomerForOrder).toHaveBeenCalledWith('o1', expect.any(String), expect.any(String), 'HANDOVER_UPDATE_EXPIRED');
+    expect(h.notificationsService.createNotification).toHaveBeenCalledWith(expect.objectContaining({ userId: 't1', type: 'HANDOVER_UPDATE_EXPIRED' }));
+  });
+
+  it('leaves an order alone when the technician already handed over again or the invoice is paid', async () => {
+    const answered = sweepHarness({ order: { completionRequestedAt: new Date() } });
+    expect(await answered.service.sweepStaleHandoverUpdates()).toBe(0);
+    expect(answered.manager.update).not.toHaveBeenCalled();
+
+    const paid = sweepHarness({ invoice: { paymentStatus: PaymentStatus.PAID } });
+    expect(await paid.service.sweepStaleHandoverUpdates()).toBe(0);
+    expect(paid.manager.update).not.toHaveBeenCalled();
+  });
+});
+
 describe('requestHandoverUpdate', () => {
   it('reopens the handover, keeps the note, audits and tells the technician', async () => {
     const h = harness();
@@ -38,6 +72,12 @@ describe('requestHandoverUpdate', () => {
     expect(h.manager.update).toHaveBeenCalledWith(ServiceOrder, 'o1', expect.objectContaining({ completionRequestedAt: null, handoverUpdateNote: 'Thiếu tụ khởi động', handoverUpdateRequestedAt: expect.any(Date) }));
     expect(h.audit.logWithManager).toHaveBeenCalledWith(h.manager, expect.objectContaining({ action: 'HANDOVER_UPDATE_REQUESTED' }));
     expect(h.notificationsService.createNotification).toHaveBeenCalledWith(expect.objectContaining({ userId: 't1', type: 'HANDOVER_UPDATE_REQUESTED' }));
+  });
+
+  it('releases a voucher hold on the order so it is re-applied on the reissued total', async () => {
+    const h = harness();
+    await h.service.requestHandoverUpdate('o1', 'Thiếu tụ khởi động', customer);
+    expect(h.manager.update).toHaveBeenCalledWith(VoucherReservation, { scopeId: 'o1', state: ReservationState.RESERVED }, { state: ReservationState.RELEASED });
   });
 
   it('refuses when no handover was sent, the invoice is paid, or a payment has started', async () => {

@@ -1,6 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { CostItemType, PartDeclarationSource, PartSource, PartWarrantyOption } from '../../shared/enums';
 
 export class CreateCostItemDto {
@@ -58,8 +58,8 @@ export class PartDeclarationInputDto {
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
 }
 export class CreateQuotationDto {
-  @ApiProperty({ type: () => CreateCostItemDto, isArray: true, minItems: 1, maxItems: 100, description: 'Các dòng tiền công/linh kiện. Khách duyệt báo giá qua endpoint decision riêng.' })
-  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100) @ValidateNested({ each: true }) @Type(() => CreateCostItemDto) items: CreateCostItemDto[];
+  @ApiProperty({ type: () => CreateCostItemDto, isArray: true, maxItems: 100, description: 'Các dòng tiền công/linh kiện (tối thiểu 1; chỉ phát sinh có khai linh kiện mới được để trống). Khách duyệt báo giá qua endpoint decision riêng.' })
+  @IsArray() @ArrayMaxSize(100) @ValidateNested({ each: true }) @Type(() => CreateCostItemDto) items: CreateCostItemDto[];
   @ApiPropertyOptional({ maxLength: 5000, description: 'Ghi chú của thợ về báo giá.' })
   @IsOptional() @IsString() @MaxLength(5000) note?: string;
   @ApiPropertyOptional({ type: () => PartDeclarationInputDto, isArray: true, maxItems: 20, description: 'Linh kiện sẽ thay, khách và kỹ thuật viên thỏa thuận ngoài FixHome. Khách duyệt báo giá là duyệt luôn danh sách này.' })
