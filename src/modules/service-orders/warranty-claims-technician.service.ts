@@ -65,7 +65,14 @@ export class WarrantyClaimsTechnicianService {
   /** One claim of mine; a claim handed back or assigned to someone else is simply not found. */
   async getMine(claimId: string, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.claimRepo.findOne({ where: { id: claimId, technicianId: technician.id }, relations: ['technician'] });
-    if (!claim) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+    if (!claim) {
+      // A technician the claim was handed away from still reads it (and what it cost him), but no longer acts on it.
+      const past = await this.claimRepo.findOne({ where: { id: claimId }, relations: ['technician'] });
+      const held = past ? await this.claimRepo.manager.query(`SELECT 1 FROM warranty_handovers WHERE warranty_claim_id = $1 AND from_technician_id = $2 LIMIT 1`, [claimId, technician.id]) as unknown[] : [];
+      if (!past || !held.length) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
+      const [view] = await this.reader.toStaffViews([past], { hideFaceSimilarity: true });
+      return { ...view, reassignedAway: true };
+    }
     const [view] = await this.reader.toStaffViews([claim], { hideFaceSimilarity: true });
     return view;
   }
@@ -73,6 +80,21 @@ export class WarrantyClaimsTechnicianService {
   async accept(claimId: string, dto: AcceptWarrantyClaimDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.SUBMITTED);
     if (claim.customerSlotRequired) throw conflict('Đang chờ khách hàng chọn buổi hẹn mới.');
+    // A reason the technician gave is still being judged: he cannot take the claim and have the visit cancelled again.
+    if (claim.declineReview === 'pending' && claim.declineReasonCode && !SYSTEM_FLAGS.has(claim.declineReasonCode)) {
+      throw conflict('Bạn đã báo lý do, đang chờ quản lý xem xét.');
+    }
+    if (claim.preferredSlot && sessionPassed(claim)) {
+      // Nobody can accept a session that is over: the customer is asked to pick again instead of the claim waiting for an escalation.
+      const flagged = await this.claimRepo.update(
+        { id: claim.id, status: WarrantyClaimStatus.SUBMITTED, customerSlotRequired: false },
+        { customerSlotRequired: true, awaitingSince: new Date(), lastReminderAt: null, preferredDate: null, preferredSlot: null },
+      );
+      if (flagged.affected === 1) {
+        await this.notifier.toUser(claim.customerId, 'Bạn cần chọn lại buổi hẹn bảo hành', 'Buổi hẹn bạn chọn đã qua. Vui lòng chọn buổi hẹn mới, không tính vào lượt đổi lịch của bạn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId, claim.id);
+      }
+      throw conflict('Khung giờ khách chọn đã qua. Khách sẽ chọn lại buổi hẹn, bạn nhận được khi khách chọn xong.');
+    }
     // The customer chose the session from the technician's free calendar; the technician only confirms it.
     const scheduledAt = claim.preferredSlot ? chosenSession(claim) : futureTime(dto.scheduledAt ?? '');
     const proofRequired = this.proof.enforced;
@@ -102,9 +124,11 @@ export class WarrantyClaimsTechnicianService {
     await this.notifier.toUser(
       claim.customerId,
       'Kỹ thuật viên đã nhận yêu cầu bảo hành',
-      `Kỹ thuật viên hẹn kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
+      claim.preferredSlot
+        ? `Kỹ thuật viên đã nhận yêu cầu và sẽ đến kiểm tra trong buổi bạn chọn (${slotLabel(claim)}).`
+        : `Kỹ thuật viên hẹn kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
       'WARRANTY_CLAIM_ACCEPTED',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
   }
@@ -140,7 +164,7 @@ export class WarrantyClaimsTechnicianService {
       'Kỹ thuật viên báo không đến được',
       'Kỹ thuật viên báo chưa thể thực hiện yêu cầu bảo hành. Vui lòng xem lý do và quyết định.',
       'WARRANTY_TECHNICIAN_UNAVAILABLE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
   }
@@ -163,11 +187,15 @@ export class WarrantyClaimsTechnicianService {
       { unfixableReportedAt: new Date(), unfixableNote: note, unfixableEvidenceRefs: dto.evidenceRefs },
     );
     if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+    await this.notifier.toUser(
+      claim.customerId, 'Kỹ thuật viên báo chưa khắc phục được',
+      'FixHome sẽ giao kỹ thuật viên khác hoặc liên hệ bạn. Bạn chưa cần làm gì thêm.', 'WARRANTY_UNFIXABLE_REPORTED', claim.serviceOrderId, claim.id,
+    );
     await this.notifier.toManagers(
       'Kỹ thuật viên báo không khắc phục được',
       'Kỹ thuật viên báo không khắc phục được yêu cầu bảo hành. Vui lòng giao cho kỹ thuật viên khác trước khi xét hoàn tiền.',
       'WARRANTY_TECHNICIAN_UNAVAILABLE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
   }
@@ -185,7 +213,7 @@ export class WarrantyClaimsTechnicianService {
       'Lịch kiểm tra bảo hành đã đổi',
       `Kỹ thuật viên hẹn lại kiểm tra lúc ${scheduledAt.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}.`,
       'WARRANTY_VISIT_RESCHEDULED',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
   }
@@ -238,8 +266,7 @@ export class WarrantyClaimsTechnicianService {
     const partChecks = await this.partChecksOf(claim.serviceOrderId, dto);
     const faultyPartIds = await this.faultyPartsOf(claim.serviceOrderId, dto);
 
-    // A covered conclusion costs FixHome nothing (warranty is labour, done by the technician; parts are settled between customer and
-    // technician): the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
+    // A covered conclusion costs FixHome nothing (warranty is labour, done by the technician; parts are not warranted by FixHome: the technician bears them unless the claim was handed over): the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
     // (resolveCoveredLines already refused lines that are voided or were out of warranty when the claim was filed.)
     const auto = !notCovered && !claim.submittedAfterExpiry;
 
@@ -283,21 +310,21 @@ export class WarrantyClaimsTechnicianService {
         'Yêu cầu bảo hành được tự động duyệt',
         'Kỹ thuật viên kết luận thuộc phạm vi bảo hành: sửa lại miễn phí, không cần duyệt. Xem lại khi cần.',
         'WARRANTY_AUTO_APPROVED',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
       await this.notifier.toUser(
         claim.customerId,
         'Yêu cầu bảo hành được chấp nhận',
         'Kỹ thuật viên sẽ thực hiện bảo hành miễn phí cho bạn.',
         'WARRANTY_DECISION_MADE',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     } else {
       await this.notifier.toManagers(
         'Có đề xuất kết luận bảo hành cần duyệt',
         'Kỹ thuật viên đã kiểm tra và gửi đề xuất kết luận. Vui lòng xem xét.',
         'WARRANTY_PROPOSAL_READY',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     }
     return this.viewOf(claim.id);
@@ -305,6 +332,8 @@ export class WarrantyClaimsTechnicianService {
 
   async complete(claimId: string, dto: CompleteWarrantyReServiceDto, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.ownClaim(claimId, technician.id, WarrantyClaimStatus.IN_PROGRESS);
+    // Reported as unfixable: the manager hands it to another technician first. Completing now would leave nobody able to.
+    if (claim.unfixableReportedAt) throw conflict('Bạn đã báo không khắc phục được, hãy chờ quản lý giao kỹ thuật viên khác.');
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
     await this.proof.assertReadyForCompletion(visit);
     await this.assertFaultyPartsReplaced(claim.serviceOrderId, visit);
@@ -339,7 +368,7 @@ export class WarrantyClaimsTechnicianService {
       'Vui lòng xác nhận bảo hành đã hoàn tất',
       'Kỹ thuật viên báo đã xử lý xong. Hãy kiểm tra và xác nhận.',
       'WARRANTY_CUSTOMER_RESPONSE_NEEDED',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
   }
@@ -421,6 +450,17 @@ export class WarrantyClaimsTechnicianService {
 }
 
 /** Start of the session the customer chose, or ten minutes from now when it has already begun. */
+function sessionPassed(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): boolean {
+  const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
+  return !window || window.end.getTime() <= Date.now();
+}
+
+const SLOT_NAMES = { morning: 'sáng', afternoon: 'chiều', evening: 'tối' } as const;
+function slotLabel(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): string {
+  const [y, m, d] = String(claim.preferredDate).slice(0, 10).split('-');
+  return `${claim.preferredSlot ? SLOT_NAMES[claim.preferredSlot] : ''} ${d}/${m}/${y}`.trim();
+}
+
 function chosenSession(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): Date {
   const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
   if (!window || window.end.getTime() <= Date.now()) throw conflict('Khung giờ khách chọn đã qua, khách cần chọn lại.');

@@ -128,13 +128,16 @@ export class TechniciansService {
   /** Receiving jobs now, from the weekly schedule, the manual switch and time off (PO 08/10/2026). */
   async getMyAvailability(userId: string): Promise<AvailabilityNow> {
     const profile = await this.getMyProfile(userId, ['schedules', 'timeOffs']);
-    return availabilityNow({
+    const now = availabilityNow({
       manual: profile.isAvailable && profile.onboardingStatus === OnboardingStatus.APPROVED
         && profile.verificationStatus === VerificationStatus.VERIFIED
         && !(profile.workSuspendedUntil && profile.workSuspendedUntil > new Date()),
       schedules: profile.schedules ?? [],
       timeOff: (profile.timeOffs ?? []).map((t) => ({ startAt: t.startAt, endAt: t.endAt })),
     });
+    // PO 22/12/2026: barred from new jobs (warranty claims still arrive), so "receiving" stays as the schedule says.
+    const banned = profile.newJobBannedUntil && profile.newJobBannedUntil > new Date() ? profile.newJobBannedUntil : null;
+    return { ...now, newJobBannedUntil: banned };
   }
 
   /**

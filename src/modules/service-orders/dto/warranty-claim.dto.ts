@@ -58,8 +58,8 @@ export class CreateWarrantyClaimDto {
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   @NoUnsafeText({ message: 'Mô tả không được chứa ký tự điều khiển hay ký tự vô hình.' })
   @HasLetterOrDigit({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   description: string;
@@ -102,8 +102,8 @@ export class RespondWarrantyClaimDto {
   @ValidateIf((o: RespondWarrantyClaimDto) => o.decision === 'dispute' || o.note !== undefined)
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'note must contain at least 10 characters' })
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note?: string;
 }
 
@@ -258,6 +258,15 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
 
+  @ApiPropertyOptional({ description: 'Customer-facing views only: how many times a manager handed the claim to another technician' })
+  handoverCount?: number;
+
+  @ApiPropertyOptional({ description: 'Customer-facing views only: the technician reported the item cannot be fixed and a manager decides next' })
+  unfixableReview?: boolean;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Customer-facing views only: when a claim waiting for the customer answer closes by itself' })
+  customerResponseDeadline?: Date | null;
+
   @ApiPropertyOptional({ type: WarrantyCustomerProofDto, nullable: true })
   proof?: WarrantyCustomerProofDto | null;
 
@@ -315,8 +324,8 @@ export class ReportWarrantyUnavailableDto {
   @ApiProperty({ description: 'What happened, at least 10 characters' })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note: string;
 
   @ApiProperty({ type: [String], description: 'One to three photos or documents backing the reason (medical note, leave request, the other job...)' })
@@ -333,8 +342,8 @@ export class ReportWarrantyUnfixableDto {
   @ApiProperty({ description: 'Why the item cannot be fixed, at least 10 characters' })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note: string;
 
   @ApiProperty({ type: [String], description: 'One to three photos backing the report' })
@@ -418,7 +427,7 @@ export class WarrantyPartCheckDto {
 }
 
 export class ProposeWarrantyInspectionDto {
-  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers labour. covered_part: the fault is in a part, not caused by the customer; the technician names the parts and replaces them free of labour (parts are settled between customer and technician).' })
+  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers labour. covered_part: the fault is in a part, not caused by the customer; the technician names the parts and replaces them at no charge to the customer. FixHome warrants labour only, not parts.' })
   @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
   result: WarrantyInspectionResult;
 
@@ -430,8 +439,8 @@ export class ProposeWarrantyInspectionDto {
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   findings: string;
 
   @ApiPropertyOptional({ type: [String], description: 'Photo links; whether they are required is decided by the service (not_covered without field proof).' })
@@ -472,8 +481,8 @@ export class CompleteWarrantyReServiceDto {
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   notes: string;
 
   @ApiPropertyOptional({ type: [String] })
@@ -609,6 +618,15 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
 
+  @ApiPropertyOptional({ description: 'Technician reads only: the claim was handed to another technician; read-only' })
+  reassignedAway?: boolean;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Whole VND charged to the technician who did the order when the item could not be fixed (their net share of the refund)' })
+  technicianDebit?: number | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Since when the claim waits for the customer (answer or new session)' })
+  awaitingSince?: Date | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'The technician accepted but did not check in by the deadline' })
   noShowFlaggedAt?: Date | null;
 
@@ -644,6 +662,12 @@ export class QueryWarrantyClaimsDto extends PaginationDto {
   @IsCanonicalUuid()
   technicianId?: string;
 
+  @ApiPropertyOptional({ description: 'Only claims that wait for a manager: a conclusion to approve, a dispute, a decline to judge, an unfixable report, no technician or a locked one' })
+  @IsOptional()
+  @Transform(boolFromQuery)
+  @IsBoolean()
+  needsAction?: boolean;
+
   @ApiPropertyOptional({ enum: ['pending'], description: 'Only claims whose decline or missed response still waits for a manager' })
   @IsOptional()
   @IsIn(['pending'])
@@ -664,8 +688,8 @@ export class ReviewWarrantyDeclineDto {
   @ApiProperty()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note: string;
 }
 
@@ -684,16 +708,16 @@ export class ApproveWarrantyProposalDto {
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   customerNote?: string;
 
   @ApiPropertyOptional({ description: 'Required when the manager changes the technician proposal' })
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   overrideReason?: string;
 
   @ApiPropertyOptional({ type: [String], description: 'The warranty lines the claim covers; defaults to what the technician proposed' })
@@ -713,8 +737,8 @@ export class RejectWarrantyClaimDto {
   @ApiProperty({ description: 'Explanation shown to the customer' })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   customerNote: string;
 }
 
@@ -734,8 +758,8 @@ export class CloseWarrantyClaimDto {
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note?: string;
 }
 

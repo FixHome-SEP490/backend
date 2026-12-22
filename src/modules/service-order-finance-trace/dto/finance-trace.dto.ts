@@ -165,6 +165,8 @@ export interface FinanceTracePartDto {
   referencePriceVnd: NullableVnd;
   billed: boolean;
   warrantyClaimId: string | null;
+  /** Days the technician promises for the part (evidence only; FixHome warrants labour). */
+  warrantyDays: number | null;
 }
 
 export interface FinanceTraceSupportRefundDto {

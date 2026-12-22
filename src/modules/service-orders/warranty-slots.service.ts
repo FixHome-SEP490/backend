@@ -9,6 +9,7 @@ import { loadEligibilityPreload, technicianEligibility } from '../bookings/techn
 import { User } from '../users/entities/user.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { ServiceOrder } from './entities/service-order.entity';
+import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { authorizeOrder, type OrderActor } from './order-access';
 
 export interface WarrantySession {
@@ -54,7 +55,11 @@ export class WarrantySlotsService {
   async availableSessions(orderId: string, customer: OrderActor, days: number, excludeClaimId?: string): Promise<{ technicianId: string | null; sessions: WarrantySession[] }> {
     const manager = this.dataSource.manager;
     await authorizeOrder(manager, orderId, customer, 'customer');
-    const technicianId = await this.originalTechnicianId(manager, orderId);
+    // Re-picking a session of a claim: the calendar is the one of whoever holds the claim now (it may have been handed over).
+    const held = excludeClaimId
+      ? await manager.findOne(WarrantyClaim, { where: { id: excludeClaimId, serviceOrderId: orderId }, select: { id: true, technicianId: true } })
+      : null;
+    const technicianId = held?.technicianId ?? await this.originalTechnicianId(manager, orderId);
     const now = Date.now();
     const today = vnDate(new Date(now));
     const dayCount = Math.min(Math.max(days, 1), 30);

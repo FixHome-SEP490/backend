@@ -156,7 +156,7 @@ describe('T12 support case truth', () => {
   });
 
   it('reports a wallet refund executed only after the real command credits the wallet; failed command rolls back case and audit', async () => {
-    const f = fixture(SupportCaseType.PARTS_DISPUTE);
+    const f = fixture(SupportCaseType.WARRANTY_DISPUTE);
     const input = { ...command, resolutionCode: 'refund_to_wallet', amount: 10000 };
     const result = await f.service.resolveCase('case-1', input, SM);
     expect(f.state().walletBalance).toBe(10000);
@@ -164,7 +164,7 @@ describe('T12 support case truth', () => {
     expect(await f.service.findById('case-1')).toMatchObject({ resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED' });
     f.state().audits.length = 0;
     expect(await f.service.findById('case-1')).toMatchObject({ resolutionExecutionKind: 'EXECUTION_NOT_VERIFIED', needsManualAction: true });
-    const failed = fixture(SupportCaseType.PARTS_DISPUTE);
+    const failed = fixture(SupportCaseType.WARRANTY_DISPUTE);
     failed.failWallet();
     await expect(failed.service.resolveCase('case-1', input, SM)).rejects.toThrow('wallet unavailable');
     expect(failed.state().row).toMatchObject({ status: SupportCaseStatus.OPEN, holdCompletion: true });

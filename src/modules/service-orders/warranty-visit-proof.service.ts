@@ -174,7 +174,7 @@ export class WarrantyVisitProofService {
       'Kỹ thuật viên đang di chuyển',
       'Kỹ thuật viên đang trên đường đến kiểm tra bảo hành cho bạn.',
       'WARRANTY_TECH_EN_ROUTE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return { enRouteAt: now.toISOString() };
   }
@@ -287,7 +287,7 @@ export class WarrantyVisitProofService {
         'Kỹ thuật viên đã đến nơi',
         'Kỹ thuật viên đã có mặt tại điểm hẹn để kiểm tra bảo hành.',
         'WARRANTY_TECH_ARRIVED',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     } else if (evaluated.result === CheckInResult.OUT_OF_GEOFENCE || evaluated.result === CheckInResult.LOW_ACCURACY) {
       const reason =
@@ -298,7 +298,7 @@ export class WarrantyVisitProofService {
         'Check-in bảo hành bất thường',
         `Kỹ thuật viên xác nhận đến nơi cho yêu cầu bảo hành nhưng ${reason}.`,
         'WARRANTY_ARRIVAL_ANOMALY',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     }
 

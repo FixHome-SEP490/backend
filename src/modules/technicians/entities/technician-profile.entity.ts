@@ -75,6 +75,10 @@ export class TechnicianProfile extends BaseEntity {
   })
   workSuspendedUntil?: Date | null;
 
+  /** PO 22/12/2026: no new jobs until then (an unjustified warranty decline). Warranty claims still reach the technician. */
+  @Column({ name: 'new_job_banned_until', type: 'timestamptz', nullable: true })
+  newJobBannedUntil?: Date | null;
+
   @Column({
     name: 'priority_boost_until',
     type: 'timestamptz',

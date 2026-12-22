@@ -90,7 +90,7 @@ export class ServiceOrder extends BaseEntity {
   @Column({ name: 'grand_total', type: 'bigint', default: 0 })
   grandTotal: number;
 
-  /** What the customer says they paid the technician directly for parts. Evidence only, never billed. */
+  /** Legacy (before 21/12/2026): what the customer says they paid the technician directly for parts. Never billed. */
   @Column({ name: 'customer_reported_parts_paid_vnd', type: 'bigint', nullable: true, transformer: { to: (v?: number | null) => v, from: (v?: string | number | null) => (v == null ? null : Number(v)) } })
   customerReportedPartsPaidVnd?: number | null;
 

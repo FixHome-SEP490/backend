@@ -92,7 +92,7 @@ export class QuotationsService {
           throw new BusinessException(ErrorCodes.VALIDATION_FAILED, `Bảo hành công tối đa ${labor.max} ngày`);
         }
       } else {
-        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Chỉ báo giá tiền công; linh kiện/vật tư thỏa thuận trực tiếp với thợ, ngoài FixHome');
+        throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Dòng báo giá chỉ nhận tiền công; linh kiện hãy khai ở mục khai báo linh kiện để tính cùng hóa đơn.');
       }
       validated.push(item);
     }
@@ -116,7 +116,7 @@ export class QuotationsService {
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
       const partsTotal = items.filter(i => i.type === CostItemType.PARTS_EQUIPMENT).reduce((v,i) => v+i.quantity*i.unitPrice,0) + declaredPartsTotal(dto.partDeclarations);
-      // Parts are agreed outside FixHome, so labor is the only money here: it may not be set below the service's own floor.
+      // Labour is the only money of a quotation line (declared parts are priced on their own): it may not be set below the service's own floor.
       const floor = Number((await manager.findOneBy(Service, { id: booking.serviceId }))?.minPrice ?? 0);
       if (floor > 0 && laborTotal < floor) {
         throw new BusinessException(ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM, `Tiền công tối thiểu cho dịch vụ này là ${floor.toLocaleString('vi-VN')} đ`, { minimumVnd: floor });

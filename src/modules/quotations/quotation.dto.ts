@@ -39,7 +39,7 @@ export class CreateCostItemDto {
   @ApiPropertyOptional({ minimum: 1, maximum: 3650, description: 'Số ngày bảo hành có phí, nếu có.' })
   @IsOptional() @IsInt() @Min(1) @Max(3650) warrantyTermDays?: number | null;
 }
-/** A part the technician declares next to the labor lines: paid outside FixHome, kept as warranty evidence, never billed. */
+/** A part the technician declares next to the labor lines: billed with the labour once installed (customer_supplied: price 0, not billed), and kept as warranty evidence. */
 export class PartDeclarationInputDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiProperty({ example: 'Tụ điện máy lạnh 35µF', maxLength: 200 })
@@ -50,9 +50,15 @@ export class PartDeclarationInputDto {
   @ApiProperty({ minimum: 1, maximum: 100 }) @IsInt() @Min(1) @Max(100) quantity: number;
   @ApiProperty({ enum: PartDeclarationSource, description: 'technician_bought: kỹ thuật viên mua hộ; customer_supplied: khách có sẵn.' })
   @IsEnum(PartDeclarationSource) source: PartDeclarationSource;
-  @ApiPropertyOptional({ minimum: 0, maximum: 999999999, description: 'Tổng giá tham khảo của dòng, VND. Bắt buộc với technician_bought; bỏ qua (lưu 0) với customer_supplied. Khách trả trực tiếp cho kỹ thuật viên; không vào hóa đơn FixHome.' })
+  @ApiPropertyOptional({ minimum: 0, maximum: 999999999, description: 'Tổng giá của dòng, VND. Bắt buộc với technician_bought; bỏ qua (lưu 0) với customer_supplied. Khách trả cùng hóa đơn FixHome sau khi linh kiện được lắp.' })
   @ValidateIf(o => o.source !== PartDeclarationSource.CUSTOMER_SUPPLIED)
   @IsInt() @Min(0) @Max(999999999) referencePriceVnd?: number;
+  @ApiPropertyOptional({ minimum: 0, maximum: 3650, description: 'Số ngày kỹ thuật viên bảo hành linh kiện (0 nếu không bảo hành). Bắt buộc với technician_bought. Chỉ là cam kết của thợ để đối chiếu khi tranh chấp, FixHome không bảo hành linh kiện.' })
+  @ValidateIf(o => o.source !== PartDeclarationSource.CUSTOMER_SUPPLIED)
+  @IsInt({ message: 'Hãy ghi số ngày bảo hành linh kiện (0 nếu không bảo hành).' })
+  @Min(0, { message: 'Số ngày bảo hành linh kiện không được âm.' })
+  @Max(3650, { message: 'Số ngày bảo hành linh kiện tối đa 3650.' })
+  warrantyDays?: number;
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ maxLength: 1000 })
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
@@ -62,7 +68,7 @@ export class CreateQuotationDto {
   @IsArray() @ArrayMaxSize(100) @ValidateNested({ each: true }) @Type(() => CreateCostItemDto) items: CreateCostItemDto[];
   @ApiPropertyOptional({ maxLength: 5000, description: 'Ghi chú của thợ về báo giá.' })
   @IsOptional() @IsString() @MaxLength(5000) note?: string;
-  @ApiPropertyOptional({ type: () => PartDeclarationInputDto, isArray: true, maxItems: 20, description: 'Linh kiện sẽ thay, khách và kỹ thuật viên thỏa thuận ngoài FixHome. Khách duyệt báo giá là duyệt luôn danh sách này.' })
+  @ApiPropertyOptional({ type: () => PartDeclarationInputDto, isArray: true, maxItems: 20, description: 'Linh kiện sẽ thay kèm giá; khách duyệt báo giá là duyệt luôn danh sách này, giá linh kiện cộng vào hóa đơn.' })
   @IsOptional() @IsArray() @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => PartDeclarationInputDto) partDeclarations?: PartDeclarationInputDto[];
 }
 export class CreateAdditionalCostDto extends CreateQuotationDto {

@@ -98,6 +98,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.replacement_visit_fee':     { type: 'bigint', min: 0, max: 100000000 },
   'warranty.inspection_hours':          { type: 'int', min: 1, max: 720 },
   'warranty.customer_response_hours':   { type: 'int', min: 1, max: 720 },
+  'warranty.customer_slot_expire_days': { type: 'int', min: 1, max: 60 },
+  'warranty.decline_ban_days':          { type: 'int', min: 0, max: 90 },
   'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
   'office.support_phone':               { type: 'phone' },
   'support.hotline':                    { type: 'phone' },
@@ -293,6 +295,14 @@ const KEY_EFFECT: Record<
   'warranty.customer_response_hours': {
     status: 'ACTIVE',
     evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepCustomerSilent.',
+  },
+  'warranty.customer_slot_expire_days': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepCustomerSlot.',
+  },
+  'warranty.decline_ban_days': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/reputation/reputation.service.ts: penalizeWarranty.',
   },
   'reputation.warranty_violation_points': {
     status: 'ACTIVE',

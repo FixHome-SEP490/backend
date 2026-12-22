@@ -1,5 +1,5 @@
 // src/shared/enums/part-declaration.enum.ts
-/** Where a declared part comes from. Paid outside FixHome either way. */
+/** Where a declared part comes from. customer_supplied has price 0 and is not billed; technician_bought is billed with the labour once installed. */
 export enum PartDeclarationSource {
   TECHNICIAN_BOUGHT = 'technician_bought',
   CUSTOMER_SUPPLIED = 'customer_supplied',

@@ -81,6 +81,15 @@ export class WarrantyClaimReadService {
       ? await this.proof.summaryOf([...visitMap.keys()], visitMap)
       : new Map();
 
+    // What an unfixable claim cost the technician who did the order (their share of the refund), read from the wallet entry it left.
+    const unfixed = claims.filter((c) => c.outcomeCode === 'unfixed');
+    const debitRows = unfixed.length
+      ? await manager.query(
+        `SELECT idempotency_key AS key, amount FROM wallet_transactions WHERE idempotency_key = ANY($1::text[])`,
+        [unfixed.map((c) => `WARRANTY_CHARGE:${c.id}:UNFIXED`)],
+      ) as Array<{ key: string; amount: string }>
+      : [];
+    const debitOf = new Map(debitRows.map((row) => [row.key, Number(row.amount)]));
     const orderIds = unique(claims.map((c) => c.serviceOrderId));
     const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(orderIds) : new Map();
     const replacedByOrder = this.partRecords ? await this.partRecords.replacedByOrder(orderIds) : new Map();
@@ -127,7 +136,8 @@ export class WarrantyClaimReadService {
           customerPhone: customer?.phoneNumber ?? '',
           partLines: partLines
             .filter((line) => orderOfInvoice.get(line.invoiceId) === claim.serviceOrderId)
-            .map((line) => ({ id: line.id, name: line.description, quantity: line.quantity, partSource: line.partSource ?? null })),
+            // the id the technician picks as faulty is the part declaration the line was made from
+            .map((line) => ({ id: line.sourceItemId ?? line.id, name: line.description, quantity: line.quantity, partSource: line.partSource ?? null })),
         },
         coverage: coverage ? describe(coverage) : null,
         coveredCoverages: (claim.coveredCoverageIds ?? []).map((id) => coverageById.get(id)).filter((c): c is WarrantyCoverage => !!c).map(describe),
@@ -147,6 +157,8 @@ export class WarrantyClaimReadService {
         handoverCount: claim.handoverCount ?? 0,
         outcomeCode: claim.outcomeCode ?? null,
         refundAmount: claim.refundAmount ?? null,
+        technicianDebit: debitOf.get(`WARRANTY_CHARGE:${claim.id}:UNFIXED`) ?? null,
+        awaitingSince: claim.awaitingSince ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,
         autoApproved: claim.finalResult === 'covered_workmanship' && !!claim.reviewedAt && !claim.reviewedByManagerId,
       };

@@ -22,7 +22,7 @@ export async function recordOrderCompletedNotices(
     rows.push({
       userId: booking.customerId,
       title: 'Đơn sửa chữa đã hoàn tất',
-      message: `Đơn #${order.code} đã hoàn tất.${warrantyStarted ? ' Thời hạn bảo hành của đơn bắt đầu tính từ hôm nay.' : ''} Bạn có thể đánh giá kỹ thuật viên trong chi tiết đơn.`,
+      message: `Đơn #${order.code} đã hoàn tất.${warrantyStarted ? ' Bảo hành tiền công của đơn bắt đầu tính từ hôm nay.' : ''} Bạn có thể đánh giá kỹ thuật viên trong chi tiết đơn.`,
       type: 'ORDER_COMPLETED',
       referenceId: order.id,
       referenceType: 'SERVICE_ORDER',
@@ -33,7 +33,7 @@ export async function recordOrderCompletedNotices(
     rows.push({
       userId: assignment.technicianId,
       title: 'Đơn đã hoàn tất',
-      message: `Đơn #${order.code} đã hoàn tất và đã thanh toán. Xem tiền công và phí nền tảng ở mục Thu nhập.`,
+      message: `Đơn #${order.code} đã hoàn tất và đã thanh toán. Xem tiền công, tiền linh kiện và các khoản phí ở mục Thu nhập.`,
       type: 'ORDER_COMPLETED',
       referenceId: order.id,
       referenceType: 'SERVICE_ORDER',

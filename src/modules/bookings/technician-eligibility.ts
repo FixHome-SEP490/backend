@@ -237,6 +237,8 @@ export async function technicianEligibility(
   const profile = preload ? preload.profile : await manager.findOneBy(TechnicianProfile, { userId: technicianId });
   if (!profile || profile.verificationStatus !== VerificationStatus.VERIFIED) return fail('Technician is not verified');
   if (profile.workSuspendedUntil && profile.workSuspendedUntil > new Date()) return fail('Technician is unavailable or suspended');
+  // PO 22/12/2026: barred from new jobs after an unjustified warranty decline; existing work and warranty are not new jobs.
+  if (!keeping && profile.newJobBannedUntil && profile.newJobBannedUntil > new Date()) return fail('Technician is unavailable or suspended');
   if (!profile.isAvailable && !options?.allowPausedExistingInvitation && !keeping) return fail('Technician is unavailable or paused');
   // A visit of several devices needs one technician who offers every one of them.
   if (!keeping) {

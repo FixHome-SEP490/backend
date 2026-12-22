@@ -32,7 +32,7 @@ export class PartRecordsController {
   @Post('service-orders/:id/part-declarations/customer-paid')
   @RequirePermission('order:read_related')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Customer: what they paid the technician directly for parts (evidence only)' })
+  @ApiOperation({ summary: 'Customer (legacy, orders before 21/12/2026): what they paid the technician directly for parts' })
   async customerPaid(@Param('id', ParseUUIDPipe) id: string, @Body() body: CustomerPaidPartsDto, @Req() req: Req_) {
     return { data: await this.parts.customerPaid(id, body.amountVnd, req.user) };
   }

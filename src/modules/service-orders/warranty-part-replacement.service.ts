@@ -31,6 +31,7 @@ export interface CreatePartReplacementInput {
   quantity?: number;
   source?: PartDeclarationSource;
   referencePriceVnd?: number;
+  warrantyDays?: number;
 }
 
 const notFound = (message: string) => new BusinessException(ErrorCodes.NOT_FOUND, message);
@@ -59,6 +60,8 @@ export class WarrantyPartReplacementService {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Linh kiện này đã có bản thay thế.');
       }
       const source = input.source ?? old.source;
+      // The technician states what he promises for the new part, for disputes later (FixHome warrants labour only).
+      if (source !== PartDeclarationSource.CUSTOMER_SUPPLIED && input.warrantyDays == null) throw invalid('Hãy ghi số ngày bảo hành linh kiện thay thế (0 nếu không bảo hành).');
       const row = await manager.save(OrderPartDeclaration, manager.create(OrderPartDeclaration, {
         serviceOrderId: claim.serviceOrderId, quotationId: null, additionalCostRequestId: null, warrantyClaimId: claim.id, replacesId: old.id,
         name: input.name?.trim() || old.name,
@@ -66,6 +69,7 @@ export class WarrantyPartReplacementService {
         quantity: input.quantity ?? old.quantity,
         source,
         referencePriceVnd: source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (input.referencePriceVnd ?? 0),
+        warrantyDays: source === PartDeclarationSource.CUSTOMER_SUPPLIED ? null : (input.warrantyDays ?? null),
         note: null, status: PartDeclarationStatus.APPROVED,
       }));
       await this.audit(manager, technician, 'WARRANTY_PART_REPLACEMENT_STARTED', row, { replacesId: old.id });

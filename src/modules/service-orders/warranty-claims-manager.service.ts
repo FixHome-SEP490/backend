@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Not, Repository } from 'typeorm';
+import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -38,6 +38,12 @@ const OPEN_VISIT_STATUSES = [
   WarrantyVisitStatus.INSPECTED,
 ];
 
+const NEEDS_ACTION_SQL = `(
+  claim.status IN ('inspected', 'disputed') OR claim.decline_review = 'pending'
+  OR (claim.status = 'in_progress' AND claim.unfixable_reported_at IS NOT NULL)
+  OR (claim.status = 'submitted' AND claim.technician_id IS NULL)
+  OR (claim.status IN ('submitted', 'accepted', 'in_progress') AND technician.id IS NOT NULL AND (technician.status <> 'active' OR NOT technician.is_active))
+)`;
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 const ratio = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null);
@@ -75,6 +81,9 @@ export class WarrantyClaimsManagerService {
     if (query.unassigned) qb.andWhere('claim.technician_id IS NULL');
     else if (query.technicianId) qb.andWhere('claim.technician_id = :technicianId', { technicianId: query.technicianId });
     if (query.declineReview) qb.andWhere('claim.decline_review = :declineReview', { declineReview: query.declineReview });
+    // What waits for a manager comes first (oldest first), then everything else, newest first.
+    qb.addSelect(`CASE WHEN ${NEEDS_ACTION_SQL} THEN 1 ELSE 0 END`, 'needs_action');
+    if (query.needsAction) qb.andWhere(NEEDS_ACTION_SQL);
 
     const search = query.search?.trim();
     if (search) {
@@ -92,7 +101,8 @@ export class WarrantyClaimsManagerService {
       );
     }
     const [claims, total] = await qb
-      .orderBy('claim.submittedAt', 'DESC')
+      .orderBy('needs_action', 'DESC')
+      .addOrderBy('claim.submittedAt', query.needsAction ? 'ASC' : 'DESC')
       .addOrderBy('claim.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit)
@@ -123,11 +133,12 @@ export class WarrantyClaimsManagerService {
           AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM technician_skills s WHERE s.technician_id = p.id AND s.service_id = $2::uuid AND s.is_active AND s.verification_status = 'verified'))
           AND ($3::uuid IS NULL OR u.id <> $3::uuid)
           AND ($4::uuid IS NULL OR u.id <> $4::uuid)
+          AND ($6::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM warranty_handovers h WHERE h.warranty_claim_id = $6::uuid AND (h.from_technician_id = u.id OR h.to_technician_id = u.id)))
           -- V3 C02: a technician who stopped cooperating gets no other technician's claim; the order's own technician still may.
           AND (NOT EXISTS (SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = u.id AND tc.state = 'EXITED')
             OR ($5::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $5::uuid AND ta.technician_id = u.id)))
         ORDER BY u.full_name ASC LIMIT 200`,
-      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null, claim?.serviceOrderId ?? null],
+      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null, claim?.serviceOrderId ?? null, claim?.id ?? null],
     ) as Array<{ id: string; fullName: string }>;
     return rows;
   }
@@ -143,6 +154,9 @@ export class WarrantyClaimsManagerService {
       WarrantyClaimStatus.ACCEPTED,
       WarrantyClaimStatus.INSPECTED,
       WarrantyClaimStatus.IN_PROGRESS,
+      // A customer who disputes, or has not answered yet, must not be stuck: a second technician is the way out.
+      WarrantyClaimStatus.AWAITING_CUSTOMER,
+      WarrantyClaimStatus.DISPUTED,
     ]);
     const technician = await this.userRepo.findOne({
       where: { id: dto.technicianId, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true },
@@ -150,6 +164,10 @@ export class WarrantyClaimsManagerService {
     if (!technician) throw invalid('Không tìm thấy kỹ thuật viên được chọn.');
     const previousTechnicianId = claim.technicianId;
     if (previousTechnicianId === technician.id) throw invalid('Yêu cầu đang do kỹ thuật viên này phụ trách.');
+    const held = await this.claimRepo.manager.query(
+      `SELECT 1 FROM warranty_handovers WHERE warranty_claim_id = $1 AND (from_technician_id = $2 OR to_technician_id = $2) LIMIT 1`, [claim.id, technician.id],
+    ) as unknown[];
+    if (held.length) throw invalid('Kỹ thuật viên này đã từng xử lý yêu cầu này, hãy chọn người khác.');
     const previous = previousTechnicianId ? await this.userRepo.findOne({ where: { id: previousTechnicianId } }) : null;
     // A locked technician, or one whose reason a manager accepted, is not charged the advance.
     const justified = !!previous && (previous.status !== AccountStatus.ACTIVE || !previous.isActive)
@@ -169,15 +187,22 @@ export class WarrantyClaimsManagerService {
         throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận yêu cầu bảo hành mới.');
       }
       const updated = await tx.getRepository(WarrantyClaim).update(
-        { id: claim.id, status: claim.status },
+        // technicianId is part of the guard: two managers assigning at once must not both pass on a stale holder.
+        { id: claim.id, status: claim.status, technicianId: claim.technicianId ?? IsNull() },
         {
           technicianId: technician.id, status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null,
           unfixableReportedAt: null, unfixableNote: null, unfixableEvidenceRefs: null,
-          // The session was chosen from the previous technician's calendar: the customer chooses again from the new one.
+          // The new technician starts clean: no flag of the previous one (decline review, no-show) and no customer answer.
+          declineReview: null, declineReasonCode: null, declinedByTechnicianId: null, noShowFlaggedAt: null,
+          // awaitingSince doubles as "since when the customer has to pick a session" while the claim is submitted (sweepCustomerSlot).
+          awaitingPrompt: null, awaitingSince: claim.preferredSlot ? new Date() : null, customerResponse: null, customerRespondedAt: null, customerResponseNote: null,
+          // The session was chosen from the previous technician's calendar: the customer chooses again from the new one,
+          // and the old session no longer holds the previous technician's calendar.
           customerSlotRequired: !!claim.preferredSlot,
+          ...(claim.preferredSlot ? { preferredDate: null, preferredSlot: null } : {}),
         },
       );
-      if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+      if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đang được xử lý ở nơi khác, vui lòng tải lại.');
       await tx
         .getRepository(WarrantyVisit)
         .update({ warrantyClaimId: claim.id, status: In(OPEN_VISIT_STATUSES) }, { status: WarrantyVisitStatus.CANCELLED });
@@ -187,15 +212,26 @@ export class WarrantyClaimsManagerService {
     await this.notifier.toUser(
       technician.id,
       'Bạn được giao một yêu cầu bảo hành',
-      'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.',
+      claim.preferredSlot
+        ? 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Khách sẽ chọn lại buổi hẹn; bạn nhận được khi khách chọn xong.'
+        : 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.',
       'WARRANTY_INSPECTION_ASSIGNED',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     if (previousTechnicianId) {
-      await this.notifier.toUser(previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác', 'Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+      await this.notifier.toUser(
+        previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác',
+        advance > 0 && !justified
+          ? `Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác. Ví của bạn bị trừ ${advance.toLocaleString('vi-VN')} ₫ tiền công ứng trước cho người nhận.`
+          : 'Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác.',
+        'WARRANTY_REASSIGNED_AWAY', claim.serviceOrderId, claim.id,
+      );
+    }
+    // Whoever held it before, a customer who has to pick a new session is told so.
+    if (claim.preferredSlot || previousTechnicianId) {
       await this.notifier.toUser(
         claim.customerId, 'Đã đổi kỹ thuật viên bảo hành',
-        'Yêu cầu bảo hành của bạn được giao cho kỹ thuật viên khác. Bạn vui lòng chọn lại buổi hẹn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId,
+        'Yêu cầu bảo hành của bạn được giao cho kỹ thuật viên khác. Bạn vui lòng chọn lại buổi hẹn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId, claim.id,
       );
     }
     return this.view(await this.mustFind(claim.id));
@@ -249,10 +285,12 @@ export class WarrantyClaimsManagerService {
 
     await this.audit(manager, 'WARRANTY_PROPOSAL_APPROVED', claim, { proposed }, { final, reasonCode, overridden: final !== proposed, overrideReason: dto.overrideReason ?? null });
     if (covered) {
-      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', 'Vui lòng thực hiện bảo hành miễn phí cho khách hàng.', 'WARRANTY_APPROVED', claim.serviceOrderId);
-      await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành được chấp nhận', 'Kỹ thuật viên sẽ thực hiện bảo hành miễn phí cho bạn.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', claim.handoverCount >= 1
+        ? 'Vui lòng xử lý bảo hành. FixHome trả công và linh kiện thay thế theo giá thật có hóa đơn.'
+        : 'Vui lòng xử lý bảo hành. Công thay lại và linh kiện thay thế do bạn chịu, không tính tiền khách.', 'WARRANTY_APPROVED', claim.serviceOrderId, claim.id);
+      await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành được chấp nhận', 'Kỹ thuật viên sẽ xử lý bảo hành cho bạn, bạn không phải trả thêm chi phí.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
     } else {
-      await this.notifier.toUser(claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành', 'Vui lòng xem kết luận và cho biết bạn có đồng ý không.', 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId);
+      await this.notifier.toUser(claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành', 'Vui lòng xem kết luận và cho biết bạn có đồng ý không.', 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId, claim.id);
     }
     return this.view(await this.mustFind(claim.id));
   }
@@ -264,6 +302,10 @@ export class WarrantyClaimsManagerService {
   async reviewDecline(claimId: string, dto: ReviewWarrantyDeclineDto, manager: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.mustFind(claimId);
     if (claim.declineReview !== 'pending') throw conflict('Không có từ chối hoặc vắng mặt nào đang chờ xét.');
+    // A claim already closed or finished has nobody left to judge (and no technician to penalise).
+    if (![WarrantyClaimStatus.SUBMITTED, WarrantyClaimStatus.ACCEPTED, WarrantyClaimStatus.INSPECTED, WarrantyClaimStatus.IN_PROGRESS].includes(claim.status)) {
+      throw conflict('Yêu cầu bảo hành không ở bước phù hợp để thực hiện thao tác này.');
+    }
     const cause = claim.declineReasonCode === 'no_show' ? 'no_show' : 'decline';
     // A justified reason sends the customer back to pick a new session with the same technician (no penalty, not counted
     // as the customer's reschedule). A silent technician who is excused simply keeps the claim.
@@ -274,7 +316,10 @@ export class WarrantyClaimsManagerService {
         { id: claim.id, declineReview: 'pending' },
         {
           declineReview: dto.valid ? 'valid' : 'invalid',
-          ...(newSlot ? { customerSlotRequired: true, status: WarrantyClaimStatus.SUBMITTED, techRemindedAt: null, lastReminderAt: null, noShowFlaggedAt: null } : {}),
+          // The clocks restart either way: a technician excused or judged keeps the claim and is reminded again.
+          techRemindedAt: null, lastReminderAt: null, noShowFlaggedAt: null,
+          // The session was the one the technician could not keep: it no longer holds his calendar.
+          ...(newSlot ? { customerSlotRequired: true, awaitingSince: new Date(), status: WarrantyClaimStatus.SUBMITTED, preferredDate: null, preferredSlot: null } : {}),
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
@@ -291,10 +336,12 @@ export class WarrantyClaimsManagerService {
       claim.declinedByTechnicianId ?? claim.technicianId,
       dto.valid ? 'Lý do của bạn đã được chấp nhận' : 'Lý do của bạn chưa được chấp nhận',
       dto.valid
-        ? 'Quản lý đã chấp nhận lý do. Khách hàng sẽ chọn buổi hẹn mới với bạn.'
+        ? newSlot
+          ? 'Quản lý đã chấp nhận lý do. Khách sẽ chọn buổi hẹn mới với bạn.'
+          : 'Quản lý đã chấp nhận lý do. Bạn vẫn giữ yêu cầu này, hãy nhận sớm.'
         : 'Quản lý chưa chấp nhận lý do. Yêu cầu bảo hành có thể được giao cho kỹ thuật viên khác.',
       'WARRANTY_DECISION_MADE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     if (newSlot) {
       await this.notifier.toUser(
@@ -302,7 +349,7 @@ export class WarrantyClaimsManagerService {
         'Vui lòng chọn buổi hẹn bảo hành mới',
         'Kỹ thuật viên chưa thể đến buổi hẹn bảo hành. Bạn vui lòng chọn buổi hẹn mới, không tính vào lượt đổi lịch của bạn.',
         'WARRANTY_SLOT_REQUIRED',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     }
     return this.view(await this.mustFind(claim.id));
@@ -316,17 +363,23 @@ export class WarrantyClaimsManagerService {
       WarrantyClaimStatus.INSPECTED,
     ]);
     await this.claimRepo.manager.transaction(async (tx) => {
+      // Same right of reply as an approved "not covered" conclusion: the customer agrees (closed) or disputes.
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
         {
-          status: WarrantyClaimStatus.REJECTED,
-          awaitingPrompt: null,
+          status: WarrantyClaimStatus.AWAITING_CUSTOMER,
+          awaitingPrompt: WarrantyCustomerPrompt.CONCLUSION,
+          awaitingSince: new Date(),
+          customerResponse: null,
+          customerRespondedAt: null,
           resolutionNotes: dto.customerNote,
           finalResult: WarrantyInspectionResult.NOT_COVERED,
           finalReasonCode: dto.reasonCode,
           reviewedByManagerId: manager.id,
           reviewedAt: new Date(),
-          resolvedAt: new Date(),
+          // A pending report about a claim nobody works on any more must not stay in the review queue.
+          declineReview: null,
+          customerSlotRequired: false,
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
@@ -335,8 +388,12 @@ export class WarrantyClaimsManagerService {
         .update({ warrantyClaimId: claim.id, status: In(OPEN_VISIT_STATUSES) }, { status: WarrantyVisitStatus.CANCELLED });
     });
     await this.audit(manager, 'WARRANTY_CLAIM_REJECTED', claim, { status: claim.status }, { reasonCode: dto.reasonCode });
-    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành không được chấp nhận', dto.customerNote, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
-    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', 'Quản lý dịch vụ đã từ chối yêu cầu bảo hành này.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+    await this.notifier.toUser(
+      claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành',
+      `${dto.customerNote} Bạn đồng ý hoặc không đồng ý trong ứng dụng; nếu không phản hồi, yêu cầu sẽ tự đóng.`,
+      'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId, claim.id,
+    );
+    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được xử lý', 'Quản lý dịch vụ không chấp nhận yêu cầu bảo hành này, đang chờ khách phản hồi.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
     return this.view(await this.mustFind(claim.id));
   }
 
@@ -366,6 +423,7 @@ export class WarrantyClaimsManagerService {
     }
 
     let refund: number | null = null;
+    const settled = { technicianDebit: 0, includesParts: false };
     await this.dataSource.transaction(async (tx) => {
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
@@ -381,18 +439,27 @@ export class WarrantyClaimsManagerService {
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       if (unfixed) {
-        refund = await this.cost.settleUnfixed(tx, claim, dto.refundAmount);
+        refund = await this.cost.settleUnfixed(tx, claim, dto.refundAmount, settled);
         await tx.getRepository(WarrantyClaim).update({ id: claim.id }, { refundAmount: refund });
         await this.cost.penalize(tx, claim, 'unfixed', manager.id, 'không khắc phục được trong hạn bảo hành');
       }
     });
 
     await this.audit(manager, 'WARRANTY_CLAIM_CLOSED', claim, { status: claim.status }, { outcome: dto.outcome, refund });
-    const message = unfixed
-      ? `Không khắc phục được trong hạn bảo hành. ${Number(refund).toLocaleString('vi-VN')} ₫ đã được hoàn vào ví FixHome của khách.`
+    const refunded = Number(refund).toLocaleString('vi-VN');
+    const customerMessage = unfixed
+      ? `Không khắc phục được trong hạn bảo hành. ${refunded} ₫ đã được hoàn vào ví FixHome của bạn${settled.includesParts ? ' (gồm cả tiền linh kiện)' : ''}.`
       : dto.outcome === 'resolved' ? 'Yêu cầu bảo hành đã hoàn tất.' : 'Yêu cầu bảo hành đã được đóng.';
-    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành đã đóng', message, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
-    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', message, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành đã đóng', customerMessage, 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
+    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', unfixed ? `Không khắc phục được trong hạn bảo hành. Khách được hoàn ${refunded} ₫.` : customerMessage, 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
+    // The technician who did the order is the one charged (not necessarily the one holding the claim now).
+    if (unfixed && settled.technicianDebit > 0) {
+      const original = await this.claimRepo.manager.query(`SELECT ta.technician_id, o.code FROM technician_assignments ta JOIN service_orders o ON o.id = ta.service_order_id WHERE ta.service_order_id = $1 ORDER BY ta.assigned_at DESC LIMIT 1`, [claim.serviceOrderId]) as Array<{ technician_id: string; code: string }>;
+      const chargedId = original[0]?.technician_id;
+      if (chargedId) {
+        await this.notifier.toUser(chargedId, 'Ví của bạn bị trừ do bảo hành không khắc phục được', `Đơn #${original[0]?.code ?? ''} không khắc phục được trong hạn bảo hành, khách được hoàn ${refunded} ₫. Ví bạn bị trừ ${settled.technicianDebit.toLocaleString('vi-VN')} ₫ (phần bạn đã nhận từ đơn, sau hoa hồng và phí vận hành).`, 'WARRANTY_TECHNICIAN_CHARGED', claim.serviceOrderId, claim.id);
+      }
+    }
     return this.view(await this.mustFind(claim.id));
   }
 

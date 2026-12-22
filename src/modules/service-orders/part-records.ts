@@ -1,6 +1,7 @@
 // src/modules/service-orders/part-records.ts
-// Part records (PO 11/12/2026): parts stay paid outside FixHome, but each one is declared, approved by the customer,
-// photographed by the technician and kept as evidence for workmanship warranty. Nothing here touches money.
+// Part records (PO 11/12/2026): each part is declared, approved by the customer, photographed by the technician and kept as
+// evidence for workmanship warranty. Since PO 21/12/2026 a declared part's price is billed with the labour once installed
+// (customer_supplied: price 0, not billed); a part replaced in a warranty claim is not billed. FixHome warrants labour only.
 import { EntityManager, In } from 'typeorm';
 import { ServiceOrder } from './entities/service-order.entity';
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
@@ -19,6 +20,8 @@ export interface PartDeclarationInput {
   source: PartDeclarationSource;
   /** Ignored (stored as 0) for customer_supplied parts: nothing is bought, so there is no price. */
   referencePriceVnd?: number;
+  /** Days the technician promises for the part (0 = none). Evidence only: FixHome warrants labour. Null for customer_supplied. */
+  warrantyDays?: number | null;
   note?: string | null;
 }
 
@@ -95,6 +98,8 @@ export interface PartEvidenceView { id: string; type: string; mediaUrl: string; 
 export interface PartDeclarationView {
   id: string; serviceOrderId: string; quotationId: string | null; additionalCostRequestId: string | null;
   name: string; brandModel: string | null; quantity: number; source: PartDeclarationSource; referencePriceVnd: number; note: string | null;
+  /** Days the technician promises for this part (0 = none, null = not recorded or customer-supplied). Evidence for disputes; FixHome warrants labour only. */
+  warrantyDays: number | null;
   status: PartDeclarationStatus; serial: string | null; noSerial: boolean; noOldPart: boolean; noOldPartReason: string | null;
   oldPartDisposition: OldPartDisposition | null; receiptRequired: boolean; receiptAmountVnd: number | null;
   /** The price is part of the invoice total (false for records from before 21/12/2026 and warranty replacements). */
@@ -127,7 +132,7 @@ export async function toPartDeclarationViews(
     const receiptRequired = receiptRequiredFor(d, cfg);
     return {
       id: d.id, serviceOrderId: d.serviceOrderId, quotationId: d.quotationId, additionalCostRequestId: d.additionalCostRequestId,
-      name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note,
+      name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note, warrantyDays: d.warrantyDays ?? null,
       status: d.status, serial: d.serial, noSerial: d.noSerial, noOldPart: d.noOldPart, noOldPartReason: d.noOldPartReason,
       oldPartDisposition: d.oldPartDisposition, receiptRequired, receiptAmountVnd: d.receiptAmountVnd == null ? null : Number(d.receiptAmountVnd),
       billed: !!d.billed && !d.warrantyClaimId,
@@ -157,7 +162,9 @@ export async function savePartDeclarations(
     quotationId: 'quotationId' in link ? link.quotationId : null,
     additionalCostRequestId: 'additionalCostRequestId' in link ? link.additionalCostRequestId : null,
     name: i.name.trim(), brandModel: i.brandModel?.trim() || null, quantity: i.quantity, source: i.source,
-    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0), note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED, billed: true,
+    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0),
+    warrantyDays: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? null : (i.warrantyDays ?? null),
+    note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED, billed: true,
   })));
 }
 

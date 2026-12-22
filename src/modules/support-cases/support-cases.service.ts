@@ -71,7 +71,7 @@ import {
   allowedCaseTypes,
   isCompletionWindowOpen,
   respondByFor,
-  REFUND_CASE_TYPES,
+  NEW_REFUND_CASE_TYPES,
 } from './support-case-policy';
 import {
   SUPPORT_CASE_MAX_DESCRIPTION_LENGTH,
@@ -1129,8 +1129,8 @@ export class SupportCasesService {
     if (finalStatus !== SupportCaseStatus.RESOLVED) {
       throw new BadRequestException('Hoàn tiền vào ví chỉ dùng khi chấp nhận khiếu nại');
     }
-    if (!(REFUND_CASE_TYPES as readonly SupportCaseType[]).includes(supportCase.caseType)) {
-      throw new BadRequestException('Chỉ hoàn tiền vào ví khi khiếu nại về linh kiện hỏng hoặc bảo hành');
+    if (!(NEW_REFUND_CASE_TYPES as readonly SupportCaseType[]).includes(supportCase.caseType)) {
+      throw new BadRequestException('Chỉ hoàn tiền vào ví với khiếu nại bảo hành');
     }
     if (!Number.isSafeInteger(amount) || (amount as number) < 0) {
       throw new BadRequestException('Nhập số tiền hoàn lớn hơn 0');

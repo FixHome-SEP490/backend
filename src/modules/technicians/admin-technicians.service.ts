@@ -68,7 +68,7 @@ export class AdminTechniciansService {
               u."citizen_id_number" AS "citizenIdNumber", u."status", u."reputation_points" AS "reputationPoints",
               tp."verification_status" AS "verificationStatus", tp."is_available" AS "isAvailable", tp."onboarding_status" AS "onboardingStatus", u."is_active" AS "isActive",
               tp."average_rating" AS "averageRating", tp."rating_count" AS "ratingCount",
-              tp."work_suspended_until" AS "workSuspendedUntil", u."created_at" AS "createdAt"
+              tp."work_suspended_until" AS "workSuspendedUntil", tp."new_job_banned_until" AS "newJobBannedUntil", u."created_at" AS "createdAt"
          ${from}
         ORDER BY u."full_name" ASC, u."id" ASC
         LIMIT ${add(limit)} OFFSET ${add((page - 1) * limit)}`,
@@ -100,7 +100,7 @@ export class AdminTechniciansService {
       `SELECT tp."id", tp."verification_status" AS "verificationStatus", tp."years_experience" AS "yearsExperience", tp."bio",
               tp."average_rating" AS "averageRating", tp."rating_count" AS "ratingCount", tp."reliability_score" AS "reliabilityScore",
               tp."is_available" AS "isAvailable", tp."service_radius_km" AS "serviceRadiusKm", tp."full_address" AS "fullAddress",
-              tp."work_suspended_until" AS "workSuspendedUntil", tp."priority_boost_until" AS "priorityBoostUntil",
+              tp."work_suspended_until" AS "workSuspendedUntil", tp."new_job_banned_until" AS "newJobBannedUntil", tp."priority_boost_until" AS "priorityBoostUntil",
               tp."last_location_at" AS "lastLocationAt", tp."onboarding_step" AS "onboardingStep", tp."onboarding_status" AS "onboardingStatus"
          FROM "technician_profiles" tp WHERE tp."user_id" = $1`,
     );

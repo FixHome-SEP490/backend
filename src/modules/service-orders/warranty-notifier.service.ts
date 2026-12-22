@@ -21,6 +21,7 @@ export class WarrantyNotifier {
     message: string,
     type: string,
     orderId: string,
+    claimId?: string,
   ): Promise<void> {
     if (!userId || !this.notifications) return;
     try {
@@ -29,15 +30,16 @@ export class WarrantyNotifier {
         title,
         message,
         type,
-        referenceId: orderId,
-        referenceType: 'SERVICE_ORDER',
+        // The claim when known: an order can hold several, and the apps open the one the notification is about.
+        referenceId: claimId ?? orderId,
+        referenceType: claimId ? 'WARRANTY_CLAIM' : 'SERVICE_ORDER',
       });
     } catch (error) {
       this.logger.warn(`Warranty notification failed: ${(error as Error).message}`);
     }
   }
 
-  async toManagers(title: string, message: string, type: string, orderId: string): Promise<void> {
+  async toManagers(title: string, message: string, type: string, orderId: string, claimId?: string): Promise<void> {
     if (!this.notifications) return;
     try {
       const managers = await this.userRepo.find({ where: { role: Role.SERVICE_MANAGER }, select: ['id'] });
@@ -47,8 +49,8 @@ export class WarrantyNotifier {
           title,
           message,
           type,
-          referenceId: orderId,
-          referenceType: 'SERVICE_ORDER',
+          referenceId: claimId ?? orderId,
+          referenceType: claimId ? 'WARRANTY_CLAIM' : 'SERVICE_ORDER',
         })),
       );
     } catch (error) {

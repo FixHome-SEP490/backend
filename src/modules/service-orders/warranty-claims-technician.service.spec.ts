@@ -174,7 +174,7 @@ describe('technician warranty commands', () => {
         scheduledAt: new Date(FUTURE),
       }),
     );
-    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_ACCEPTED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_ACCEPTED', 'order-1', expect.anything());
   });
 
   it('uses the session the customer chose and ignores any time the technician sends', async () => {
@@ -246,7 +246,7 @@ describe('technician warranty commands', () => {
     const before = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
     await before.service.reschedule('claim-1', { scheduledAt: FUTURE }, TECH);
     expect(before.visitRepo.update).toHaveBeenCalledWith({ id: 'visit-1', status: WarrantyVisitStatus.SCHEDULED }, { scheduledAt: new Date(FUTURE) });
-    expect(before.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_VISIT_RESCHEDULED', 'order-1');
+    expect(before.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_VISIT_RESCHEDULED', 'order-1', expect.anything());
 
     const after = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] });
     await expect(after.service.reschedule('claim-1', { scheduledAt: FUTURE }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
@@ -261,7 +261,7 @@ describe('technician warranty commands', () => {
       { id: 'claim-1', status: WarrantyClaimStatus.IN_PROGRESS, technicianId: TECH.id },
       expect.objectContaining({ unfixableNote: 'Mạch chính cháy, không còn linh kiện thay', unfixableEvidenceRefs: ['https://img.test/a.jpg'], unfixableReportedAt: expect.any(Date) }),
     );
-    expect(working.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1');
+    expect(working.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1', expect.anything());
 
     const early = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
     await expect(early.service.reportUnfixable('claim-1', dto, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
@@ -277,7 +277,7 @@ describe('technician warranty commands', () => {
       { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED, technicianId: TECH.id },
       expect.objectContaining({ declineReasonCode: 'sick', declineNote: 'Ốm sốt cao, có giấy khám', declineEvidenceRefs: ['https://img.test/a.jpg'], declineReview: 'pending', declinedByTechnicianId: TECH.id }),
     );
-    expect(accepted.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1');
+    expect(accepted.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_TECHNICIAN_UNAVAILABLE', 'order-1', expect.anything());
     expect(accepted.notifier.toUser).not.toHaveBeenCalled();
 
     const submitted = makeService();
@@ -358,7 +358,7 @@ describe('technician warranty commands', () => {
         notCoveredReasonCode: null,
       }),
     );
-    expect(ok.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1');
+    expect(ok.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1', expect.anything());
   });
 
   it('approves a workmanship fault without parts by itself, but still sends late or voided claims to a manager', async () => {
@@ -371,12 +371,12 @@ describe('technician warranty commands', () => {
       expect.objectContaining({ status: WarrantyClaimStatus.ACCEPTED }),
       expect.objectContaining({ status: WarrantyClaimStatus.IN_PROGRESS, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: null }),
     );
-    expect(auto.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1');
-    expect(auto.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1');
+    expect(auto.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1', expect.anything());
+    expect(auto.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
 
     const late = await run({ submittedAfterExpiry: true });
     expect(late.claimTx.update).toHaveBeenCalledWith(expect.anything(), { status: WarrantyClaimStatus.INSPECTED, coveredCoverageIds: ['cov-1'] });
-    expect(late.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1');
+    expect(late.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1', expect.anything());
   });
 
   it('names the covered lines at the inspection and refuses lines that are not eligible', async () => {
@@ -464,7 +464,7 @@ describe('technician warranty commands', () => {
         expect.objectContaining({ status: WarrantyClaimStatus.IN_PROGRESS, finalResult: WarrantyInspectionResult.COVERED_PART }),
       );
       expect(f.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ proposedResult: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A] }));
-      expect(f.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1');
+      expect(f.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1', expect.anything());
     });
 
     it('still sends a late claim to a manager', async () => {
@@ -533,7 +533,7 @@ describe('technician warranty commands', () => {
       { id: 'visit-1', status: WarrantyVisitStatus.INSPECTED },
       expect.objectContaining({ status: WarrantyVisitStatus.COMPLETED, completedAt: expect.any(Date) }),
     );
-    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', 'order-1', expect.anything());
   });
 
   it('lists only the claims assigned to the caller, optionally by status', async () => {

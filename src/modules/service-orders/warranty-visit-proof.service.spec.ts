@@ -234,7 +234,7 @@ describe('WarrantyVisitProofService', () => {
       { id: 'visit-1', status: WarrantyVisitStatus.SCHEDULED },
       expect.objectContaining({ status: WarrantyVisitStatus.CHECKED_IN }),
     );
-    expect(notifier.toUser).toHaveBeenCalledWith('cust-1', expect.any(String), expect.any(String), 'WARRANTY_TECH_ARRIVED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('cust-1', expect.any(String), expect.any(String), 'WARRANTY_TECH_ARRIVED', 'order-1', expect.anything());
   });
 
   it('rejects recordArrival when not en-route yet or when original order has no coordinates', async () => {

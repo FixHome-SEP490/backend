@@ -52,6 +52,17 @@ describe('WarrantyPartReplacementService', () => {
     expect(s.old.status).toBe('installed');
   });
 
+  it('needs the technician’s warranty days for a part he buys, stores them, and none for a customer’s part', async () => {
+    const s = setup();
+    s.old.source = PartDeclarationSource.TECHNICIAN_BOUGHT;
+    await expect(s.service.create('c1', tech, { replacesId: 'old', referencePriceVnd: 100000 })).rejects.toThrow('số ngày bảo hành');
+    await s.service.create('c1', tech, { replacesId: 'old', referencePriceVnd: 100000, warrantyDays: 0 });
+    expect(s.manager.save.mock.calls[0][1]).toMatchObject({ warrantyDays: 0 });
+    const c = setup();
+    await c.service.create('c1', tech, { replacesId: 'old', warrantyDays: 30 });
+    expect(c.manager.save.mock.calls[0][1]).toMatchObject({ warrantyDays: null });
+  });
+
   it('refuses a second replacement for the same part', async () => {
     const s = setup({ hasReplacement: true });
     await expect(s.service.create('c1', tech, { replacesId: 'old' })).rejects.toMatchObject({ status: 409 });

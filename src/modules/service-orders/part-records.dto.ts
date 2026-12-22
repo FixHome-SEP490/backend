@@ -20,7 +20,7 @@ export class NotUsedPartDto {
 }
 
 export class CustomerPaidPartsDto {
-  @ApiProperty({ minimum: 0, maximum: 999999999, description: 'VND the customer paid the technician directly for parts.' })
+  @ApiProperty({ minimum: 0, maximum: 999999999, description: 'Legacy: before 21/12/2026 the customer paid parts to the technician directly. No longer used for new orders.' })
   @IsInt() @Min(0) @Max(999999999) amountVnd: number;
 }
 
@@ -32,6 +32,8 @@ export class CreatePartReplacementDto {
   @ApiPropertyOptional({ minimum: 1, maximum: 100 }) @IsOptional() @IsInt() @Min(1) @Max(100) quantity?: number;
   @ApiPropertyOptional({ enum: PartDeclarationSource }) @IsOptional() @IsEnum(PartDeclarationSource) source?: PartDeclarationSource;
   @ApiPropertyOptional({ minimum: 0, maximum: 999999999 }) @IsOptional() @IsInt() @Min(0) @Max(999999999) referencePriceVnd?: number;
+  @ApiPropertyOptional({ minimum: 0, maximum: 3650, description: 'Số ngày thợ bảo hành linh kiện thay thế (0 nếu không). Bắt buộc với linh kiện không phải của khách.' })
+  @IsOptional() @IsInt() @Min(0) @Max(3650) warrantyDays?: number;
 }
 
 export class PartReplacementPhotoDto {

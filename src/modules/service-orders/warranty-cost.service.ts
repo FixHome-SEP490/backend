@@ -58,7 +58,7 @@ export class WarrantyCostService {
    * of the invoice (after commission and the warranty-operations fee, never more than their payout; the wallet may go
    * negative) and void the coverage when the whole invoice has been refunded. FixHome bears the rest. Returns the refund.
    */
-  async settleUnfixed(manager: EntityManager, claim: WarrantyClaim, requestedAmount?: number): Promise<number> {
+  async settleUnfixed(manager: EntityManager, claim: WarrantyClaim, requestedAmount?: number, out?: { technicianDebit: number; includesParts: boolean }): Promise<number> {
     const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
     const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: claim.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
     if (!order || !invoice || invoice.paymentStatus !== PaymentStatus.PAID) throw invalid('Đơn chưa thanh toán nên không có tiền để hoàn.');
@@ -85,6 +85,7 @@ export class WarrantyCostService {
     if (chargedTechnicianId) {
       // The refund covers labour first, then parts; the technician is charged only their net share of each.
       const charge = technicianShareOfRefund(invoice, already + amount) - technicianShareOfRefund(invoice, already);
+      if (out) out.technicianDebit = Math.max(0, charge);
       if (charge > 0) {
         const wallet = await this.walletService.getOrCreateWallet(chargedTechnicianId, manager);
         await this.walletService.mutateBalance({
@@ -94,6 +95,7 @@ export class WarrantyCostService {
         });
       }
     }
+    if (out) out.includesParts = already + amount > Number(invoice.laborTotal);
     if (already + amount >= total) {
       await manager.update(WarrantyCoverage, { serviceOrderId: order.id }, { status: WarrantyStatus.VOIDED });
     }
@@ -176,8 +178,13 @@ export class WarrantyCostService {
     if (!claim.technicianId || (claim.handoverCount ?? 0) < 1) return 0;
     const labour = kind === 'work' ? await this.laborOf(manager, claim, true) : await this.config.getInt('warranty.replacement_visit_fee', 100000);
     // The new technician also gets the price of the parts they bought and documented (PO 21/12/2026).
+    // Only parts fitted since this technician received the claim: an earlier technician's replacement is not his to be paid for.
+    const since = kind === 'work'
+      ? ((await manager.query(`SELECT max(created_at) AS at FROM warranty_handovers WHERE warranty_claim_id = $1 AND to_technician_id = $2`, [claim.id, claim.technicianId])) as Array<{ at: Date | null }>)[0]?.at
+      : null;
     const replacements = kind === 'work'
-      ? await manager.find(OrderPartDeclaration, { where: { warrantyClaimId: claim.id, status: PartDeclarationStatus.INSTALLED } })
+      ? (await manager.find(OrderPartDeclaration, { where: { warrantyClaimId: claim.id, status: PartDeclarationStatus.INSTALLED } }))
+        .filter((d) => !since || !d.installedAt || d.installedAt.getTime() >= new Date(since).getTime())
       : [];
     const parts = replacements.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
     const amount = labour + parts;

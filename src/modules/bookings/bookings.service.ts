@@ -733,6 +733,7 @@ export class BookingsService {
       .andWhere('(tp.workSuspendedUntil IS NULL OR tp.workSuspendedUntil < :now)', {
         now: new Date(),
       })
+      .andWhere('(tp.newJobBannedUntil IS NULL OR tp.newJobBannedUntil < :now)')
       .andWhere('user.status = :active', { active: 'active' });
 
     const withSkill = await qb.getMany();

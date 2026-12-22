@@ -41,6 +41,10 @@ export class OrderPartDeclaration extends BaseEntity {
   @Column({ name: 'reference_price_vnd', type: 'bigint', transformer: bigintNumber })
   referencePriceVnd: number;
 
+  /** Days the technician promises for this part (0 = none). Evidence for disputes only: FixHome warrants labour. NULL = not recorded. */
+  @Column({ name: 'warranty_days', type: 'int', nullable: true })
+  warrantyDays: number | null;
+
   @Column({ type: 'text', nullable: true })
   note: string | null;
 

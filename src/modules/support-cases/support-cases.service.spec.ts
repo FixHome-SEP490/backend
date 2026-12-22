@@ -125,7 +125,7 @@ const makeService = (
 
 describe('SupportCasesService', () => {
   it('keeps amount as customer NET for an invoice without voucher funding', async () => {
-    const supportCase = makeCase({ caseType: SupportCaseType.PARTS_DISPUTE,
+    const supportCase = makeCase({ caseType: SupportCaseType.WARRANTY_DISPUTE,
       status: SupportCaseStatus.IN_REVIEW, customerId: 'customer-1', serviceOrderId: 'order-1' });
     const { service, transactionManager } = makeService(supportCase);
     const apply = vi.fn().mockResolvedValue({ id: 'wallet-tx-1' });
@@ -148,7 +148,7 @@ describe('SupportCasesService', () => {
   });
 
   it('blocks original-gross wallet refund for a funded invoice before moving money', async () => {
-    const supportCase = makeCase({ caseType: SupportCaseType.PARTS_DISPUTE,
+    const supportCase = makeCase({ caseType: SupportCaseType.WARRANTY_DISPUTE,
       status: SupportCaseStatus.IN_REVIEW, customerId: 'customer-1', serviceOrderId: 'order-1' });
     const { service, transactionManager, auditLogService } = makeService(supportCase);
     const apply = vi.fn();

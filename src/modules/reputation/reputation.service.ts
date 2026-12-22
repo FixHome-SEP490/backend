@@ -126,7 +126,17 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     const before = user.reputationPoints ?? REPUTATION_START;
     const after = clampPoints(before - cost);
     await manager.update(User, user.id, { reputationPoints: after });
-    const penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    let penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    // PO 22/12/2026: an unjustified decline also bars new jobs for a while (its own column: warranty claims keep reaching the technician).
+    const banDays = input.cause === 'decline' ? await this.configService.getInt('warranty.decline_ban_days', 7) : 0;
+    if (banDays > 0) {
+      const profile = await manager.findOne(TechnicianProfile, { where: { userId: user.id }, lock: { mode: 'pessimistic_write' } });
+      if (profile) {
+        const until = new Date(Date.now() + banDays * 86_400_000);
+        await manager.update(TechnicianProfile, profile.id, { newJobBannedUntil: profile.newJobBannedUntil && profile.newJobBannedUntil > until ? profile.newJobBannedUntil : until });
+        penalty = `${penalty ? penalty + ' ' : ''}Tạm ngưng nhận đơn mới ${banDays} ngày (bảo hành vẫn nhận bình thường).`;
+      }
+    }
     const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
       userId: user.id, kind: 'violation', delta: after - before, pointsAfter: after,
       reason: input.reason, penalty, serviceOrderId: input.serviceOrderId,
@@ -177,7 +187,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
         penalty = await this.applyPenalty(manager, user, user.role, after);
       } else if (after >= 70) {
         if (user.role === Role.CUSTOMER) await manager.update(User, user.id, { bookingSuspendedUntil: null });
-        else await manager.update(TechnicianProfile, { userId: user.id }, { workSuspendedUntil: null });
+        else await manager.update(TechnicianProfile, { userId: user.id }, { workSuspendedUntil: null, newJobBannedUntil: null });
         penalty = 'Gỡ tạm khoá.';
       }
       const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {

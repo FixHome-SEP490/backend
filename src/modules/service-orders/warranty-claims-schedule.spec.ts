@@ -44,16 +44,16 @@ describe('customer moves a warranty visit', () => {
     expect(slots.reserve).toHaveBeenCalledWith(expect.anything(), 'order-1', 'tech-1', DAY, 'afternoon', 'claim-1');
     expect(claimTx.update).toHaveBeenCalledWith(expect.anything(), { preferredDate: DAY, preferredSlot: 'afternoon', customerSlotRequired: false, customerRescheduleCount: 1 });
     expect(visitTx.update).toHaveBeenCalled();
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_RESCHEDULED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_RESCHEDULED', 'order-1', expect.anything());
   });
 
   it('lets the customer choose again after a manager accepted the technician reason, outside the limit', async () => {
     const cancelled = { id: 'visit-1', warrantyClaimId: 'claim-1', status: WarrantyVisitStatus.CANCELLED, enRouteAt: null };
     const { service, claimTx, visitTx, notifier } = make({ claim: claim({ customerSlotRequired: true, customerRescheduleCount: 1 }), visit: cancelled });
     await service.customerReschedule('claim-1', { date: DAY, slot: 'afternoon' }, CUSTOMER);
-    expect(claimTx.update).toHaveBeenCalledWith(expect.anything(), { preferredDate: DAY, preferredSlot: 'afternoon', customerSlotRequired: false, customerRescheduleCount: 1 });
+    expect(claimTx.update).toHaveBeenCalledWith(expect.anything(), { preferredDate: DAY, preferredSlot: 'afternoon', customerSlotRequired: false, customerRescheduleCount: 1, awaitingSince: null, lastReminderAt: null });
     expect(visitTx.update).not.toHaveBeenCalled();
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_RESCHEDULED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_RESCHEDULED', 'order-1', expect.anything());
   });
 
   it('refuses once the allowed number of moves is used', async () => {

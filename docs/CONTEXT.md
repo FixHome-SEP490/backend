@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-22 23:09 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
+> Cập nhật lần cuối: 2026-12-22 23:25 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -627,7 +627,9 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-22 23:25 (UTC+7) | Hgnv11 | dev | Cấm nhận đơn mới khi từ chối bảo hành không chính đáng: cột riêng `technician_profiles.new_job_banned_until` (không dùng work_suspended_until nên lời mời/lịch/giao bảo hành vẫn đến), cấu hình `warranty.decline_ban_days` (7, 0 = tắt) và `warranty.customer_slot_expire_days` vào whitelist admin; thợ ghi `order_part_declarations.warranty_days` (bắt buộc với linh kiện thợ mua, 0 = không bảo hành, chỉ để đối chiếu tranh chấp). Migration 1798800000004 chưa chạy (cần đồng ý).
 - 2026-12-22 23:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V6: con trỏ đã đọc chat (thời gian, id) + migration 1798900000000 + dev-release + bước CI; nghĩa vụ dừng hợp tác theo lượt, job quét vòng; số đếm duyệt hồ sơ toàn hàng đợi + `/summary` + `?stage=`; PG gate viết cho CI.
+- 2026-12-22 22:15 (UTC+7) | Hgnv11 | dev | Làm lại luồng bảo hành sau booking mới (chưa commit, không migration): SM giao lại được từ awaiting_customer/disputed (loại thợ từng giữ, CAS, reset cờ xét lý do), thợ báo không khắc phục thì không hoàn tất được, reject đi qua awaiting_customer, khách hủy tới khi thợ xuất phát, sweep nhắc 24h/72h và đóng sau `warranty.customer_slot_expire_days` (7) khi khách chưa chọn buổi, thông báo bảo hành trỏ `WARRANTY_CLAIM`, `technicianDebit` cho quản lý, hàng đợi `needsAction`, PARTS_DISPUTE không hoàn ví mới, payReplacement chỉ tính linh kiện sau lần giao gần nhất.
 - 2026-12-22 16:26 (UTC+7) | Hgnv11 | dev | Bàn giao mở lại: chặn thanh toán hóa đơn cũ (409) khi chờ thợ cập nhật, chỉ báo 1 lần/đơn (`handoverUpdateExhausted`), từ chối lượt nhiều máy, job 24 giờ đóng linh kiện chưa lắp và kiểm tra ảnh sau, audit `INVOICE_REISSUED` có before/after, phát sinh chỉ linh kiện được tạo/duyệt khi hóa đơn chưa trả còn đó.
 - 2026-12-22 15:46 (UTC+7) | Hgnv11 | dev | Bàn giao mở lại: nhả voucher đang giữ, phát sinh chỉ có linh kiện qua được DTO, tự phát hành lại hóa đơn sau 24 giờ thợ không trả lời (không migration), `technicianNetPreview.partsWarrantyOpsFeeBps`.
 - 2026-12-22 11:59 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V5 B: điều khoản dừng hợp tác có phiên bản (cooperation-exit-dev-v1) trả qua API, xác nhận đổi phiên bản phải đọc lại; tài liệu bật DEV, thứ tự tranh chấp lời mời; bảo đảm HOLD.
@@ -665,5 +667,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-14 13:02 (UTC+7) | Hgnv11 | feat/live-tracking | Thêm theo dõi thợ có ETA, lộ trình và push "sắp đến"/"nhắc check-in" (MapTiler Directions), API route/route-preview/travel-stats, migration 1797200000000.
 - 2026-12-14 10:11 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Sửa gate PostgreSQL cách ly `sm-proactive-invitation.postgres.spec.ts` đọc đúng dạng `[rows, affected]` của TypeORM cho `UPDATE ... RETURNING` và kiểm lại hai dòng lịch sử vẫn giữ mặc định an toàn sau vòng RLS anon/authenticated.
 - 2026-12-14 09:45 (UTC+7) | Codex | Codex/fixhome-sm-r442-proactive-be | Đồng bộ `has_group_window_invalid` của `GET /units/:unitId` với bất biến canonical `VisitGroup` của POST và hoãn thông báo `TECHNICIAN_ASSIGNED` của lời mời thủ công tới sau commit, kèm test hồi quy rollback/commit.
-- 2026-12-14 02:13 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Bổ sung điều phối chủ động R4.42 (`POST /service-manager/matching/units/:unitId/invitations`), dấu vết `manual_accept_only`/`exhausted_at`, migration `1797100000000`, DEV gate và test concurrency PostgreSQL 2 kết nối cho CI.
-- 2026-12-13 21:34 (UTC+7) | Codex | fixhome-sm-restore-kyc-be | Khôi phục chứng từ và schema lượt xét duyệt R1/R2 trên dev hiện tại, giữ online tắt và kiểm lại Storage/ACL trước khi triển khai.

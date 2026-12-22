@@ -216,9 +216,9 @@ export class FinanceTraceService {
   private async readParts(orderId: string): Promise<FinanceTracePartDto[]> {
     const rows = await this.walletTransactions.manager.getRepository(OrderPartDeclaration).find({
       where: { serviceOrderId: orderId }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' },
-      select: ['id', 'name', 'status', 'referencePriceVnd', 'billed', 'warrantyClaimId'],
+      select: ['id', 'name', 'status', 'referencePriceVnd', 'billed', 'warrantyClaimId', 'warrantyDays'],
     });
-    return rows.map(row => ({ id: row.id, name: row.name, status: typeof row.status === 'string' ? row.status : null, referencePriceVnd: safeVnd(row.referencePriceVnd), billed: row.billed === true, warrantyClaimId: row.warrantyClaimId ?? null }));
+    return rows.map(row => ({ id: row.id, name: row.name, status: typeof row.status === 'string' ? row.status : null, referencePriceVnd: safeVnd(row.referencePriceVnd), billed: row.billed === true, warrantyClaimId: row.warrantyClaimId ?? null, warrantyDays: row.warrantyDays ?? null }));
   }
 
   private async readVoucher(scope: FinanceTraceScope, orderId: string, groupId: string | null, invoiceId: string | null): Promise<{ funding: { available: boolean; link: FinanceTraceVoucherLinkDto | null; entries: FinanceTraceVoucherEntryDto[] }; walletTransactionIds: string[] }> {

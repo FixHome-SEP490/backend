@@ -151,6 +151,33 @@ describe('ReputationService.penalizeWarranty', () => {
     await s.service.penalizeWarranty(s.manager as never, input);
     expect((s as any).service['configService'].getInt).toHaveBeenCalledWith('reputation.warranty_violation_points', 5);
   });
+
+  it('bars new jobs for the configured days after an unjustified decline, in its own column', async () => {
+    const s = setup({ id: 't1', role: Role.TECHNICIAN, reputationPoints: 100 });
+    const before = Date.now();
+    const event = await s.service.penalizeWarranty(s.manager as never, { ...input, cause: 'decline' });
+    const profileUpdate = s.updates.find(([e]) => e === TechnicianProfile)?.[2] as { newJobBannedUntil?: Date; workSuspendedUntil?: unknown };
+    expect(profileUpdate.newJobBannedUntil!.getTime()).toBeGreaterThanOrEqual(before + 7 * 86_400_000 - 1000);
+    expect('workSuspendedUntil' in profileUpdate).toBe(false);
+    expect(String((event as { penalty?: string }).penalty)).toContain('7 ngày');
+    expect(String(s.inserted[0].message)).toContain('bảo hành vẫn nhận bình thường');
+  });
+
+  it('keeps a longer ban, and bars nobody when the config is 0 or the cause is not a decline', async () => {
+    const longer = new Date(Date.now() + 30 * 86_400_000);
+    const s = setup({ id: 't1', role: Role.TECHNICIAN, reputationPoints: 100 }, { profile: { newJobBannedUntil: longer } });
+    await s.service.penalizeWarranty(s.manager as never, { ...input, cause: 'decline' });
+    expect((s.updates.find(([e]) => e === TechnicianProfile)?.[2] as { newJobBannedUntil: Date }).newJobBannedUntil).toBe(longer);
+
+    const off = setup({ id: 't1', role: Role.TECHNICIAN, reputationPoints: 100 });
+    (off.service as any).configService.getInt.mockImplementation(async (key: string, fallback: number) => (key === 'warranty.decline_ban_days' ? 0 : fallback));
+    await off.service.penalizeWarranty(off.manager as never, { ...input, cause: 'decline' });
+    expect(off.updates.some(([e]) => e === TechnicianProfile)).toBe(false);
+
+    const noShow = setup({ id: 't1', role: Role.TECHNICIAN, reputationPoints: 100 });
+    await noShow.service.penalizeWarranty(noShow.manager as never, { ...input, cause: 'no_show' });
+    expect(noShow.updates.some(([e]) => e === TechnicianProfile)).toBe(false);
+  });
 });
 
 describe('ReputationService.adjust', () => {
@@ -182,7 +209,7 @@ describe('ReputationService.adjust', () => {
     const result = await s.service.adjust(staff, 't1', 50, 'Trả lại điểm bị trừ nhầm');
     expect(result.points).toBe(100);
     expect(s.saved[0]).toMatchObject({ delta: 5 });
-    expect(s.updates).toContainEqual([TechnicianProfile, { userId: 't1' }, { workSuspendedUntil: null }]);
+    expect(s.updates).toContainEqual([TechnicianProfile, { userId: 't1' }, { workSuspendedUntil: null, newJobBannedUntil: null }]);
   });
 
   it('lowering applies the ban of the new score', async () => {
