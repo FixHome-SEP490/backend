@@ -624,6 +624,9 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND charged to the technician who did the order when the item could not be fixed (their net share of the refund)' })
   technicianDebit?: number | null;
 
+  @ApiPropertyOptional({ nullable: true, description: 'Managers: what closing as "unfixed" would refund (open claims after a handover only)' })
+  refundPreview?: { paid: number; refunded: number; maxRefund: number; technicianDebitIfAll: number } | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Since when the claim waits for the customer (answer or new session)' })
   awaitingSince?: Date | null;
 

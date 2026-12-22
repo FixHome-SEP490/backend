@@ -326,6 +326,10 @@ export class WarrantyClaimsTechnicianService {
         'WARRANTY_PROPOSAL_READY',
         claim.serviceOrderId, claim.id,
       );
+      await this.notifier.toUser(
+        claim.customerId, 'Kỹ thuật viên đã kiểm tra xong',
+        'Quản lý dịch vụ đang duyệt kết luận. Bạn sẽ được thông báo ngay khi có kết quả.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id,
+      );
     }
     return this.viewOf(claim.id);
   }

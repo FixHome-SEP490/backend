@@ -2,7 +2,7 @@ import { AccountStatus } from '../../shared/enums';
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { CostItemType, WarrantyStatus } from '../../shared/enums';
+import { CostItemType, PaymentStatus, WarrantyStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
@@ -17,6 +17,7 @@ import { effectiveWarrantyStatus } from './warranty-coverage-status';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
+import { technicianShareOfRefund } from './warranty-cost.service';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -67,6 +68,15 @@ export class WarrantyClaimReadService {
       ? await this.invoiceItemRepo.find({ where: { invoiceId: In(invoices.map((i) => i.id)), type: CostItemType.PARTS_EQUIPMENT } })
       : [];
     const orderOfInvoice = new Map(invoices.map((i) => [i.id, i.serviceOrderId]));
+    // What an "unfixed" close would refund and cost, for the manager's close box (only claims that can still be closed that way).
+    const previewOf = new Map<string, NonNullable<StaffWarrantyClaimDto['refundPreview']>>();
+    for (const claim of claims.filter((c) => (c.handoverCount ?? 0) >= 1 && !['resolved', 'rejected'].includes(c.status))) {
+      const invoice = invoices.find((i) => i.serviceOrderId === claim.serviceOrderId);
+      if (!invoice || invoice.paymentStatus !== PaymentStatus.PAID) continue;
+      const [row] = await manager.query(`SELECT COALESCE(SUM("amount"), 0) AS total FROM "customer_wallet_transactions" WHERE "type" = 'refund' AND "reference_type" = 'SERVICE_ORDER' AND "reference_id" = $1`, [claim.serviceOrderId]) as { total: string }[];
+      const refunded = Number(row?.total ?? 0), paid = Number(invoice.grandTotal);
+      previewOf.set(claim.id, { paid, refunded, maxRefund: Math.max(0, paid - refunded), technicianDebitIfAll: Math.max(0, technicianShareOfRefund(invoice, paid) - technicianShareOfRefund(invoice, refunded)) });
+    }
 
     const orderById = new Map(orders.map((o) => [o.id, o]));
     const bookingById = new Map(bookings.map((b) => [b.id, b]));
@@ -157,6 +167,7 @@ export class WarrantyClaimReadService {
         handoverCount: claim.handoverCount ?? 0,
         outcomeCode: claim.outcomeCode ?? null,
         refundAmount: claim.refundAmount ?? null,
+        refundPreview: previewOf.get(claim.id) ?? null,
         technicianDebit: debitOf.get(`WARRANTY_CHARGE:${claim.id}:UNFIXED`) ?? null,
         awaitingSince: claim.awaitingSince ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,

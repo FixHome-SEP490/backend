@@ -400,6 +400,8 @@ describe('manager review of a decline or missed response', () => {
     await invalid.service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: false, note: 'Lịch của kỹ thuật viên còn trống.' }), SM);
     expect(invalid.claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, expect.objectContaining({ declineReview: 'invalid', techRemindedAt: null }));
     expect(invalid.cost.penalize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), 'decline', 'sm-1', expect.any(String));
+    // The customer is told it is being handled (and not that anyone was judged).
+    expect(invalid.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.not.stringContaining('trừ điểm'), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
 
     const valid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
     await valid.service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Có đơn xin nghỉ được duyệt.' }), SM);
@@ -469,6 +471,18 @@ describe('manager close: the item could not be fixed', () => {
     expect(claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1' }, { refundAmount: 25000 });
     expect(cost.penalize).toHaveBeenCalledWith(decisionTx, expect.objectContaining({ id: 'claim-1' }), 'unfixed', 'sm-1', expect.any(String));
     expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.stringContaining('25.000'), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
+  });
+
+  it('tells the technician who did the order what was taken from their wallet, apart from the one holding the claim', async () => {
+    const { service, cost, claimRepo, notifier } = makeService({ claim: inProgress() });
+    cost.settleUnfixed.mockImplementationOnce(async (_tx: unknown, _claim: unknown, amount: number, out: { technicianDebit: number; includesParts: boolean }) => { out.technicianDebit = 18000; return amount; });
+    (claimRepo as any).manager.query = vi.fn().mockResolvedValue([{ technician_id: 'tech-original', code: 'FH-9' }]);
+    await service.close('claim-1', { outcome: 'unfixed', note: 'Đã thử hai lần nhưng không khắc phục được.', refundAmount: 25000 }, SM);
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-original', expect.any(String), expect.stringContaining('18.000'), 'WARRANTY_TECHNICIAN_CHARGED', 'order-1', expect.anything());
+    // The holder only hears the claim ended; the amount goes to the one charged.
+    const holder = notifier.toUser.mock.calls.filter((call: unknown[]) => call[0] === 'tech-1' && call[3] === 'WARRANTY_DECISION_MADE');
+    expect(holder).toHaveLength(1);
+    expect(holder[0][2]).not.toContain('18.000');
   });
 
   it('always needs a note, even when the customer agreed, and refuses a claim that was never covered', async () => {

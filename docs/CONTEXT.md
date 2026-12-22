@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-22 23:25 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-23 02:35 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -627,6 +627,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 02:35 (UTC+7) | Hgnv11 | dev | Thêm `POST /admin/technicians/:id/clear-job-ban` (quyền `user:lock`, audit `TECHNICIAN_JOB_BAN_CLEARED`), `newJobBannedUntil` ở thư mục thợ của SM, và `refundPreview` {paid, refunded, maxRefund, technicianDebitIfAll} trong view bảo hành của nhân viên (yêu cầu mở sau lần giao lại đầu); danh sách thợ để giao lại có `averageRating` và `openClaims`; thông báo khách khi xét lý do không hợp lệ và khi thợ đề xuất kết luận; đếm `pendingWarrantyClaims` ở bảng việc của SM; không migration mới; chưa commit.
 - 2026-12-22 23:25 (UTC+7) | Hgnv11 | dev | Cấm nhận đơn mới khi từ chối bảo hành không chính đáng: cột riêng `technician_profiles.new_job_banned_until` (không dùng work_suspended_until nên lời mời/lịch/giao bảo hành vẫn đến), cấu hình `warranty.decline_ban_days` (7, 0 = tắt) và `warranty.customer_slot_expire_days` vào whitelist admin; thợ ghi `order_part_declarations.warranty_days` (bắt buộc với linh kiện thợ mua, 0 = không bảo hành, chỉ để đối chiếu tranh chấp). Migration 1798800000004 chưa chạy (cần đồng ý).
 - 2026-12-22 23:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V6: con trỏ đã đọc chat (thời gian, id) + migration 1798900000000 + dev-release + bước CI; nghĩa vụ dừng hợp tác theo lượt, job quét vòng; số đếm duyệt hồ sơ toàn hàng đợi + `/summary` + `?stage=`; PG gate viết cho CI.
 - 2026-12-22 22:15 (UTC+7) | Hgnv11 | dev | Làm lại luồng bảo hành sau booking mới (chưa commit, không migration): SM giao lại được từ awaiting_customer/disputed (loại thợ từng giữ, CAS, reset cờ xét lý do), thợ báo không khắc phục thì không hoàn tất được, reject đi qua awaiting_customer, khách hủy tới khi thợ xuất phát, sweep nhắc 24h/72h và đóng sau `warranty.customer_slot_expire_days` (7) khi khách chưa chọn buổi, thông báo bảo hành trỏ `WARRANTY_CLAIM`, `technicianDebit` cho quản lý, hàng đợi `needsAction`, PARTS_DISPUTE không hoàn ví mới, payReplacement chỉ tính linh kiện sau lần giao gần nhất.
@@ -666,4 +667,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-15 00:35 (UTC+7) | Nguyen Hoai Anh | anh_sm | Thêm `GET /support/cases/:id/workbench` chỉ đọc cho SM và lọc `stopOrReplace`, `unassigned`, `overdue` cho hàng đợi hồ sơ hỗ trợ; chưa chạy CI hay UAT.
 - 2026-12-14 13:02 (UTC+7) | Hgnv11 | feat/live-tracking | Thêm theo dõi thợ có ETA, lộ trình và push "sắp đến"/"nhắc check-in" (MapTiler Directions), API route/route-preview/travel-stats, migration 1797200000000.
 - 2026-12-14 10:11 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Sửa gate PostgreSQL cách ly `sm-proactive-invitation.postgres.spec.ts` đọc đúng dạng `[rows, affected]` của TypeORM cho `UPDATE ... RETURNING` và kiểm lại hai dòng lịch sử vẫn giữ mặc định an toàn sau vòng RLS anon/authenticated.
-- 2026-12-14 09:45 (UTC+7) | Codex | Codex/fixhome-sm-r442-proactive-be | Đồng bộ `has_group_window_invalid` của `GET /units/:unitId` với bất biến canonical `VisitGroup` của POST và hoãn thông báo `TECHNICIAN_ASSIGNED` của lời mời thủ công tới sau commit, kèm test hồi quy rollback/commit.

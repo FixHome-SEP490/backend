@@ -1,4 +1,5 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { CurrentUser } from '../../common/decorators';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -26,6 +27,13 @@ export class AdminTechniciansController {
     @Query('pageSize') pageSize?: string,
   ) {
     return this.service.search({ search, verificationStatus, page: Number(page), pageSize: Number(pageSize) });
+  }
+
+  @Post(':id/clear-job-ban')
+  @RequirePermission('user:lock')
+  @ApiOperation({ summary: 'Admin: lift the ban on new jobs set after an unjustified warranty decline (audited)' })
+  clearJobBan(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: { id: string; role: string }) {
+    return this.service.clearJobBan(id, actor);
   }
 
   @Get(':id')

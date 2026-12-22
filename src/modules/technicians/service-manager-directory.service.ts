@@ -62,6 +62,7 @@ type TechListRow = DbRow & {
   profileRejectionReason: string | null;
   isAvailable: boolean | null;
   workSuspendedUntil: Date | string | null;
+  newJobBannedUntil: Date | string | null;
   averageRating: number | string | null;
   ratingCount: number | string | null;
   reliabilityScore: number | string | null;
@@ -397,6 +398,7 @@ export class ServiceManagerDirectoryService {
       .addSelect('tp.profileReviewRejectionReason', 'profileRejectionReason')
       .addSelect('tp.isAvailable', 'isAvailable')
       .addSelect('tp.workSuspendedUntil', 'workSuspendedUntil')
+      .addSelect('tp.newJobBannedUntil', 'newJobBannedUntil')
       .addSelect('tp.averageRating', 'averageRating')
       .addSelect('tp.ratingCount', 'ratingCount')
       .addSelect('tp.reliabilityScore', 'reliabilityScore')
@@ -626,6 +628,7 @@ export class ServiceManagerDirectoryService {
           certainty,
           isManualAvailable: row.isAvailable === true,
           workSuspendedUntil,
+          newJobBannedUntil: iso(row.newJobBannedUntil),
         },
         serviceAreas: (areasByProfile.get(profileId) ?? []).map((area) => ({
           provinceCode: String(area.provinceCode), provinceName: String(area.provinceName),
@@ -677,6 +680,7 @@ export class ServiceManagerDirectoryService {
       .addSelect('tp.profileReviewRejectionReason', 'profileRejectionReason')
       .addSelect('tp.isAvailable', 'isAvailable')
       .addSelect('tp.workSuspendedUntil', 'workSuspendedUntil')
+      .addSelect('tp.newJobBannedUntil', 'newJobBannedUntil')
       .addSelect('tp.averageRating', 'averageRating')
       .addSelect('tp.ratingCount', 'ratingCount')
       .addSelect('tp.reliabilityScore', 'reliabilityScore')
@@ -920,6 +924,7 @@ export class ServiceManagerDirectoryService {
         certainty,
         isManualAvailable: profile.isAvailable === true,
         workSuspendedUntil,
+        newJobBannedUntil: iso(profile.newJobBannedUntil),
       },
       weeklySchedules,
       timeOffs: timeOffRows.map((row) => ({ id: row.id, startAt: iso(row.startAt) ?? '', endAt: iso(row.endAt) ?? '' })),

@@ -359,6 +359,8 @@ describe('technician warranty commands', () => {
       }),
     );
     expect(ok.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_PROPOSAL_READY', 'order-1', expect.anything());
+    // The customer learns the inspection is done and a manager is reviewing it.
+    expect(ok.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
   });
 
   it('approves a workmanship fault without parts by itself, but still sends late or voided claims to a manager', async () => {

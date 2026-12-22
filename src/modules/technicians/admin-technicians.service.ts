@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { AuditLogService } from '../audit-log/audit-log.service';
 import { initialRating } from './initial-rating';
 import { DataSource } from 'typeorm';
 
@@ -33,7 +34,21 @@ export function phoneDigitsVariants(search: string): string[] {
  */
 @Injectable()
 export class AdminTechniciansService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(private readonly dataSource: DataSource, private readonly auditLogService: AuditLogService) {}
+
+  /** Lifts the ban on new jobs (an unjustified warranty decline) when the manager's verdict was a mistake; audited. */
+  async clearJobBan(userId: string, actor: { id: string; role: string }) {
+    return this.dataSource.transaction(async (manager) => {
+      const [profile] = await manager.query(`SELECT "id", "new_job_banned_until" AS "until" FROM "technician_profiles" WHERE "user_id" = $1 FOR UPDATE`, [userId]);
+      if (!profile) throw new NotFoundException('Không tìm thấy kỹ thuật viên');
+      await manager.query(`UPDATE "technician_profiles" SET "new_job_banned_until" = NULL WHERE "id" = $1`, [profile.id]);
+      await this.auditLogService.logWithManager(manager, {
+        actorUserId: actor.id, actorRole: actor.role as never, action: 'TECHNICIAN_JOB_BAN_CLEARED',
+        resourceType: 'technician_profile', resourceId: profile.id, before: { newJobBannedUntil: profile.until }, after: { newJobBannedUntil: null },
+      });
+      return { newJobBannedUntil: null };
+    });
+  }
 
   async search(query: { search?: string; verificationStatus?: string; page?: number; pageSize?: number }) {
     const page = Math.max(1, Math.floor(Number(query.page)) || 1);

@@ -38,7 +38,7 @@ const OPEN_VISIT_STATUSES = [
   WarrantyVisitStatus.INSPECTED,
 ];
 
-const NEEDS_ACTION_SQL = `(
+export const NEEDS_ACTION_SQL = `(
   claim.status IN ('inspected', 'disputed') OR claim.decline_review = 'pending'
   OR (claim.status = 'in_progress' AND claim.unfixable_reported_at IS NOT NULL)
   OR (claim.status = 'submitted' AND claim.technician_id IS NULL)
@@ -115,7 +115,7 @@ export class WarrantyClaimsManagerService {
    * minimum, not the one holding it and not one who already declined it. Calendar clashes are checked when the customer
    * picks the new session.
    */
-  async eligibleTechnicians(claimId?: string): Promise<{ id: string; fullName: string; reason?: string }[]> {
+  async eligibleTechnicians(claimId?: string): Promise<{ id: string; fullName: string; reason?: string; averageRating?: number | null; openClaims?: number }[]> {
     const claim = claimId ? await this.claimRepo.findOne({ where: { id: claimId } }) : null;
     const booking = claim
       ? await this.claimRepo.manager.query(
@@ -124,7 +124,8 @@ export class WarrantyClaimsManagerService {
       : [];
     const minimum = await this.claimRepo.manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
     const rows = await this.claimRepo.manager.query(
-      `SELECT u.id, u.full_name AS "fullName"
+      `SELECT u.id, u.full_name AS "fullName", p.average_rating::float AS "averageRating",
+              (SELECT count(*)::int FROM warranty_claims wc WHERE wc.technician_id = u.id AND wc.status NOT IN ('resolved', 'rejected')) AS "openClaims"
          FROM users u
          JOIN technician_profiles p ON p.user_id = u.id AND p.verification_status = 'verified' AND p.is_available
               AND (p.work_suspended_until IS NULL OR p.work_suspended_until < now())
@@ -139,7 +140,7 @@ export class WarrantyClaimsManagerService {
             OR ($5::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $5::uuid AND ta.technician_id = u.id)))
         ORDER BY u.full_name ASC LIMIT 200`,
       [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null, claim?.serviceOrderId ?? null, claim?.id ?? null],
-    ) as Array<{ id: string; fullName: string }>;
+    ) as Array<{ id: string; fullName: string; averageRating: number | null; openClaims: number }>;
     return rows;
   }
 
@@ -343,6 +344,12 @@ export class WarrantyClaimsManagerService {
       'WARRANTY_DECISION_MADE',
       claim.serviceOrderId, claim.id,
     );
+    if (!dto.valid) {
+      await this.notifier.toUser(
+        claim.customerId, 'Yêu cầu bảo hành của bạn đang được xử lý',
+        'FixHome đã xem xét và có thể giao cho kỹ thuật viên khác. Bạn chưa cần làm gì thêm.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id,
+      );
+    }
     if (newSlot) {
       await this.notifier.toUser(
         claim.customerId,

@@ -5,6 +5,7 @@ import { Role, SupportCaseStatus } from '../../shared/enums';
 import { VN_FROM, VN_TO, foldVietnamese } from '../technicians/admin-technicians.service';
 import { RbacService } from '../rbac/rbac.service';
 import { ProfileReviewService } from '../technician-office-visits/profile-review.service';
+import { NEEDS_ACTION_SQL } from '../service-orders/warranty-claims-manager.service';
 import { ACTIONABLE_WORK_REASONS, actionableCasesSql, type ActionableWork } from './support-case-actionable';
 import { SUPPORT_CHAT_PREVIEW_LENGTH } from './chat/support-case-chat.policy';
 import type { SupportChatChannel, SupportChatSenderRole } from './entities/support-case-message.entity';
@@ -176,10 +177,11 @@ export class SupportInboxService {
   /** Each counter on its own: one failing source is `unavailable`, a counter the role may not read is `hidden`. */
   async workSummary(actor: SupportInboxActor) {
     this.requireManager(actor);
-    const [canResolve, canCooperation, orders] = await Promise.all([
+    const [canResolve, canCooperation, orders, canWarranty] = await Promise.all([
       this.permitted(actor, 'support:resolve'),
       this.permitted(actor, 'technician_cooperation:read'),
       this.permitted(actor, 'order:read_related'),
+      this.permitted(actor, 'support:read_all'),
     ]);
     const guard = async <T>(name: string, work: () => Promise<T>): Promise<T | null> => {
       try {
@@ -190,11 +192,12 @@ export class SupportInboxService {
         return null;
       }
     };
-    const [unread, cases, reviews, returns] = await Promise.all([
+    const [unread, cases, reviews, returns, warranty] = await Promise.all([
       guard('unreadThreads', () => this.unreadThreads(actor)),
       canResolve ? guard('actionableCases', () => this.actionableCases(actor, orders)) : Promise.resolve(undefined),
       guard('pendingProfileReviews', () => this.pendingProfileReviews()),
       canCooperation ? guard('pendingReturns', () => this.pendingReturns()) : Promise.resolve(undefined),
+      canWarranty ? guard('pendingWarrantyClaims', () => this.pendingWarrantyClaims()) : Promise.resolve(undefined),
     ]);
     const counter = (value: { count: number } | null | undefined): WorkCounter =>
       value === undefined ? { state: 'hidden' } : value === null ? { state: 'unavailable' } : { state: 'ok', count: value.count };
@@ -209,6 +212,7 @@ export class SupportInboxService {
         actionableCases: counter(cases),
         pendingProfileReviews: reviews && reviews.capped ? { state: 'unavailable' } as WorkCounter : counter(reviews),
         pendingReturns: counter(returns),
+        pendingWarrantyClaims: counter(warranty),
       },
       items,
       generatedAt: new Date().toISOString(),
@@ -271,6 +275,13 @@ export class SupportInboxService {
         updatedAt: iso(item.identityVerifiedAt),
       })),
     };
+  }
+
+  /** Warranty claims waiting for a manager: the same predicate as the queue's "needs me" filter. */
+  private async pendingWarrantyClaims(): Promise<{ count: number }> {
+    const rows: Array<{ total: number }> = await this.dataSource.query(
+      `SELECT count(*)::int AS total FROM warranty_claims claim LEFT JOIN users technician ON technician.id = claim.technician_id WHERE ${NEEDS_ACTION_SQL}`);
+    return { count: Number(rows[0]?.total ?? 0) };
   }
 
   /** Requests still waiting on a decision for the episode in force; NEEDS_INFO, decided or stale ones never count. */

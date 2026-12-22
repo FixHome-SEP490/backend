@@ -356,6 +356,24 @@ describe('WarrantyClaimsService.cancel', () => {
     expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID, expect.anything());
   });
 
+  it('withdraws an accepted claim until the technician sets out, and refuses once en route', async () => {
+    const run = async (visit: Record<string, unknown>) => {
+      const s = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
+      const claimUpdate = vi.fn().mockResolvedValue({ affected: 1 });
+      const visitUpdate = vi.fn().mockResolvedValue({ affected: 1 });
+      (s.service as any).latestVisits = vi.fn().mockResolvedValue(new Map([['claim-1', visit]]));
+      (s.service as any).dataSource.transaction = vi.fn(async (cb: any) => cb({ getRepository: (entity: unknown) => (entity === WarrantyClaim ? { update: claimUpdate } : { update: visitUpdate }) }));
+      return { s, claimUpdate, visitUpdate };
+    };
+    const ok = await run({ id: 'visit-1', status: 'scheduled', enRouteAt: null });
+    await ok.s.service.cancel(ORDER_ID, 'claim-1', CUSTOMER);
+    expect(ok.claimUpdate).toHaveBeenCalledWith({ id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED }, expect.objectContaining({ status: WarrantyClaimStatus.REJECTED }));
+    expect(ok.visitUpdate).toHaveBeenCalledWith(expect.objectContaining({ id: 'visit-1' }), { status: 'cancelled' });
+    const moving = await run({ id: 'visit-1', status: 'scheduled', enRouteAt: new Date() });
+    await expect(moving.s.service.cancel(ORDER_ID, 'claim-1', CUSTOMER)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    expect(moving.claimUpdate).not.toHaveBeenCalled();
+  });
+
   it("answers 404 for a claim that is not the caller's and 409 once the technician took it", async () => {
     const foreign = makeService({ claim: makeClaim({ customerId: 'someone-else' }) });
     await expect(foreign.service.cancel(ORDER_ID, 'claim-1', CUSTOMER)).rejects.toMatchObject({ response: { code: ErrorCodes.NOT_FOUND } });

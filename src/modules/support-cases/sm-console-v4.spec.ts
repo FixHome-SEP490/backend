@@ -98,7 +98,7 @@ const inboxService = (opts: {
   profileList?: Array<{ technicianId: string; fullName: string; identityVerifiedAt: string | null; stage: string | null }> | Error | null;
 } = {}) => {
   const queries: Query[] = [];
-  const permissions = new Set(opts.permissions ?? ['user:read_all', 'order:read_related', 'support:resolve', 'technician_cooperation:read']);
+  const permissions = new Set(opts.permissions ?? ['user:read_all', 'order:read_related', 'support:resolve', 'support:read_all', 'technician_cooperation:read']);
   const dataSource = {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params });
@@ -249,7 +249,9 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
       actionableCases: { state: 'ok', count: 4 },
       pendingProfileReviews: { state: 'ok', count: 1 },
       pendingReturns: { state: 'ok', count: 4 },
+      pendingWarrantyClaims: { state: 'ok', count: 4 },
     });
+    expect(queries.find(q => /FROM warranty_claims claim/.test(q.sql))!.sql).toMatch(/claim\.decline_review = 'pending'/);
     expect(summary.items[0]).toEqual({ kind: 'SUPPORT_CASE', refs: { caseId: 'case-9', serviceOrderId: 'order-9' },
       label: 'Hỗ trợ · FH-3012', reason: 'Chưa có người phụ trách', dueAt: '2026-12-21T01:00:00.000Z', updatedAt: '2026-12-20T01:00:00.000Z' });
     expect(summary.items.length).toBeLessThanOrEqual(12);
@@ -275,6 +277,7 @@ describe('V4 B1b: GET /support/cases/work-summary', () => {
       actionableCases: { state: 'hidden' },
       pendingProfileReviews: { state: 'unavailable' },
       pendingReturns: { state: 'hidden' },
+      pendingWarrantyClaims: { state: 'hidden' },
     });
     const failing = inboxService({ fail: /un\.n > 0/, total: 1 });
     expect((await failing.service.workSummary(SM)).counters.unreadThreads).toEqual({ state: 'unavailable' });
