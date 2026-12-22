@@ -28,6 +28,7 @@ import { AdminResponseController } from './admin-response.controller';
 import { AdminResponseService } from './admin-response.service';
 import { SafetyPauseController } from './safety-pause.controller';
 import { SafetyPauseService } from './safety-pause.service';
+import { SupportInboxService } from './support-inbox.service';
 
 @Module({
   imports: [
@@ -51,7 +52,7 @@ import { SafetyPauseService } from './safety-pause.service';
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
     SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController],
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
-    ContactAttemptsService, SafetyPauseService, AdminResponseService],
+    ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}

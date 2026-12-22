@@ -36,12 +36,15 @@ import {
   QuerySupportCasesDto,
   ResolveSupportCaseDto,
   SetSupportCaseHoldDto,
+  StartReviewDto,
   SupportCaseDetailDto,
   SupportCaseSummaryDto,
   FollowUpSupportCaseDto,
 } from './dto';
 import { SupportCasesService, SupportCaseActor } from './support-cases.service';
 import { TechnicianReportService } from './technician-report.service';
+import { SupportInboxService } from './support-inbox.service';
+import { SupportInboxQueryDto } from './dto/support-inbox.dto';
 import { DecideTechnicianResponsibilityDto, TechnicianReportDto } from './dto/technician-report.dto';
 
 @ApiTags('Support Cases')
@@ -52,7 +55,8 @@ import { DecideTechnicianResponsibilityDto, TechnicianReportDto } from './dto/te
 @ApiBearerAuth()
 export class SupportCasesController {
   constructor(private readonly supportCasesService: SupportCasesService,
-    private readonly technicianReports: TechnicianReportService) {}
+    private readonly technicianReports: TechnicianReportService,
+    private readonly supportInbox: SupportInboxService) {}
 
   @Post('technician-report')
   @HttpCode(HttpStatus.CREATED)
@@ -208,8 +212,29 @@ export class SupportCasesController {
         limit: query.limit,
         total: result.total,
         totalPages: Math.ceil(result.total / query.limit),
+        // V4b B1: echoed only when the "Đến lượt bạn" scope was applied, so a client never labels the full list as it.
+        ...(result.appliedScope ? { appliedScope: result.appliedScope } : {}),
       },
     };
+  }
+
+  @Get('inbox')
+  @Roles(Role.SERVICE_MANAGER)
+  @RequirePermission('support:read_all')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'V4 B1: support chat threads, one row per case and channel with at least one message' })
+  @ApiBadRequestResponse({ description: 'Unknown filter value or out-of-range paging' })
+  inbox(@Query() query: SupportInboxQueryDto, @CurrentUser() actor: SupportCaseActor) {
+    return this.supportInbox.inbox(query, actor);
+  }
+
+  @Get('work-summary')
+  @Roles(Role.SERVICE_MANAGER)
+  @RequirePermission('support:read_all')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'V4 B1b: what is waiting on this service manager (counters and up to 12 short items); reads only' })
+  workSummary(@CurrentUser() actor: SupportCaseActor) {
+    return this.supportInbox.workSummary(actor);
   }
 
   @Get(':id/workbench')
@@ -265,12 +290,13 @@ export class SupportCasesController {
   @ApiParam({ name: 'id', format: 'uuid', description: 'Support case UUID' })
   @ApiOkResponse({ type: SupportCaseDetailDto })
   @ApiNotFoundResponse({ description: 'Support case not found' })
-  @ApiConflictResponse({ description: 'Support case is no longer waiting for review' })
+  @ApiConflictResponse({ description: 'Support case is no longer waiting for review, or changed since expectedVersion' })
   async startReview(
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: StartReviewDto,
     @CurrentUser() actor: SupportCaseActor,
   ): Promise<SupportCaseDetailDto> {
-    return this.supportCasesService.startReview(id, actor);
+    return this.supportCasesService.startReview(id, actor, dto?.expectedVersion);
   }
 
   @Post(':id/hold')
