@@ -268,7 +268,9 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     await proposal(withdrawn.id, 'INVALIDATED', at(-60), { invalidatedReason: 'MANAGER_WITHDREW' });
     const adminDueCallback = await mine({ resolutionCode: 'escalate_admin' });
     await call(adminDueCallback.id, 'customer', 'CALLBACK_REQUESTED', at(-90), smC.id, at(-5));
-    const adminAnswered = await mine({ resolutionCode: 'admin_responded' });
+    // An admin answer is "chờ bạn chốt" only when the case can really be closed (an interruption on record); otherwise a result to read.
+    const adminAnswered = await mine({ resolutionCode: 'admin_responded', interruptionCommandId: randomUUID(), interruptionFingerprint: 'c'.repeat(64) });
+    const adminResult = await mine({ resolutionCode: 'admin_responded' });
     const pendingDueCallback = await mine();
     await proposal(pendingDueCallback.id, 'PENDING', at(-60));
     await call(pendingDueCallback.id, 'technician', 'CALLBACK_REQUESTED', at(-90), smC.id, at(-1));
@@ -276,7 +278,8 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     const counted = new Map<string, string>([
       [rebooked.id, 'Đã có đơn mới, xác nhận và đóng hồ sơ'], [declined.id, 'Khách chưa đồng ý phương án, liên hệ lại khách'],
       [withdrawn.id, 'Bạn đang phụ trách'], [adminDueCallback.id, 'Đến hạn gọi lại'],
-      [adminAnswered.id, 'Quản trị viên đã trả lời, chờ bạn chốt'], [pendingDueCallback.id, 'Đến hạn gọi lại'],
+      [adminAnswered.id, 'Quản trị viên đã trả lời, chờ bạn chốt'], [adminResult.id, 'Quản trị viên đã trả lời, xem kết quả'],
+      [pendingDueCallback.id, 'Đến hạn gọi lại'],
       [assignedOpen.id, 'Được giao cho bạn, chưa bắt đầu xử lý'],
     ]);
 
