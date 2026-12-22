@@ -791,7 +791,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
       : [];
     const holding = new Set(mine.filter(a => a.isActive).map(a => a.serviceOrderId));
-    const full = new Map((await this.presentOrders(data.filter(o => holding.has(o.id)))).map(o => [o.id, o]));
+    const heldOrders = data.filter(o => holding.has(o.id));
+    const previews = await this.technicianNetPreviews(heldOrders);
+    // A held order reads exactly as its detail does, net preview included.
+    const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, { ...o, technicianNetPreview: previews.get(o.id) } as ServiceOrder]));
     return {
       data: await Promise.all(data.map(order => full.get(order.id)
         ?? this.presentHistoricalOrder(order, mine.find(a => a.serviceOrderId === order.id) ?? null))),
@@ -2602,6 +2605,25 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const commission = Math.round(labor * (await this.configService.getInt('commission.rate_bps', 1000)) / 10000);
     const opsFee = Math.round(parts * (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000);
     return { laborTotal: labor, partsTotal: parts, commissionAmount: commission, partsWarrantyOpsFee: opsFee, net: labor + parts - commission - opsFee };
+  }
+
+  /** technicianNetPreview() for a page of orders: the billed parts and the two rates are read once. */
+  private async technicianNetPreviews(orders: ServiceOrder[]) {
+    const out = new Map<string, Awaited<ReturnType<ServiceOrdersService['technicianNetPreview']>>>();
+    if (!orders.length) return out;
+    const parts = await this.dataSource.manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(orders.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
+    const partsByOrder = new Map<string, number>();
+    for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
+    const commissionBps = await this.configService.getInt('commission.rate_bps', 1000);
+    const opsFeeBps = await this.configService.getInt('parts.warranty_ops_fee_bps', 150);
+    for (const order of orders) {
+      const partsTotal = partsByOrder.get(order.id) ?? 0;
+      const labor = Number(order.laborTotal);
+      const commission = Math.round(labor * commissionBps / 10000);
+      const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
+      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, net: labor + partsTotal - commission - opsFee });
+    }
+    return out;
   }
 
   private billedParts(manager: EntityManager, orderId: string): Promise<OrderPartDeclaration[]> {
