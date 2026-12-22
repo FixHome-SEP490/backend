@@ -334,4 +334,42 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     for (const id of counted.keys()) expect(dIds.has(id)).toBe(false);
     expect(Number((await dbA.query('SELECT count(*)::int AS n FROM support_case_chat_reads WHERE user_id = $1', [smC.id]))[0].n)).toBe(0);
   }, 120000);
+
+  it('V6 CHAT-01: two messages at the same microsecond stay apart in the read cursor; it never moves back', async () => {
+    const { MOVE_READ_CURSOR_SQL, unreadAfterCursor } = load('modules/support-cases/chat/read-cursor.js');
+    const customer = await user(Role.CUSTOMER, 'chat-tie-customer');
+    const smE = await user(Role.SERVICE_MANAGER, 'chat-tie-sm');
+    const kase = await supportCase({ customerId: customer.id, assignedManagerId: smE.id, status: SupportCaseStatus.IN_REVIEW });
+    const [a, b] = ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000b2'];
+    for (const id of [a, b]) {
+      await dbA.query(`INSERT INTO support_case_messages (id, case_id, channel, sender_id, sender_role, content, client_message_id, created_at)
+        VALUES ($1, $2, 'customer', $3, 'customer', 'Synthetic tie', $4, '2026-12-22 03:00:00.123456+00')`, [id, kase.id, customer.id, randomUUID()]);
+    }
+    const unread = async () => Number((await dbA.query(`SELECT count(*)::int AS n FROM support_case_messages m
+      LEFT JOIN support_case_chat_reads r ON r.case_id = m.case_id AND r.channel = m.channel AND r.user_id = $2
+      WHERE m.case_id = $1 AND m.sender_role <> 'manager' AND ${unreadAfterCursor('m', 'r')}`, [kase.id, smE.id]))[0].n);
+    const move = (through: string | null, at = new Date('2026-12-22T02:00:00Z')) =>
+      dbA.query(MOVE_READ_CURSOR_SQL, [kase.id, 'customer', smE.id, at, through]);
+    expect(await unread()).toBe(2);
+    // Through the first: it is read (microseconds kept), its twin is not.
+    const [row] = await move(a);
+    expect(row.last_read_message_id).toBe(a);
+    expect(await unread()).toBe(1);
+    // An older clock without a message does not move the cursor back.
+    await move(null);
+    expect(await unread()).toBe(1);
+    await move(b);
+    expect(await unread()).toBe(0);
+    await move(a);
+    expect(await unread()).toBe(0);
+    const [stored] = await dbA.query('SELECT last_read_message_id FROM support_case_chat_reads WHERE case_id = $1 AND user_id = $2', [kase.id, smE.id]);
+    expect(stored.last_read_message_id).toBe(b);
+    // An older app (no message id, the server clock) reads the whole instant.
+    const later = '00000000-0000-4000-8000-0000000000c3';
+    await dbA.query(`INSERT INTO support_case_messages (id, case_id, channel, sender_id, sender_role, content, client_message_id, created_at)
+      VALUES ($1, $2, 'customer', $3, 'customer', 'Synthetic later', $4, '2026-12-22 04:00:00+00')`, [later, kase.id, customer.id, randomUUID()]);
+    expect(await unread()).toBe(1);
+    await move(null, new Date('2026-12-22T05:00:00Z'));
+    expect(await unread()).toBe(0);
+  }, 60000);
 });

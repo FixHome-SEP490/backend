@@ -9,6 +9,7 @@ import { ACTIONABLE_WORK_REASONS, actionableCasesSql, type ActionableWork } from
 import { SUPPORT_CHAT_PREVIEW_LENGTH } from './chat/support-case-chat.policy';
 import type { SupportChatChannel, SupportChatSenderRole } from './entities/support-case-message.entity';
 import type { SupportInboxQueryDto } from './dto/support-inbox.dto';
+import { unreadAfterCursor } from './chat/read-cursor';
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CASE_CODE = /^[0-9a-f]{8}$/i;
@@ -120,7 +121,7 @@ export class SupportInboxService {
       CROSS JOIN LATERAL (
         SELECT count(*)::int AS n FROM support_case_messages u
          WHERE u.case_id = c.id AND u.channel = ch.channel AND u.sender_role <> 'manager'
-           AND (r.last_read_at IS NULL OR u.created_at > r.last_read_at)
+           AND ${unreadAfterCursor('u', 'r')}
       ) un
       LEFT JOIN users p ON p.id = ch.party_id
       LEFT JOIN service_orders o ON o.id = c.service_order_id
