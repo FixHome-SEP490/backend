@@ -95,7 +95,8 @@ describe('Booking Swagger contract: ordered invitations', () => {
     expect(quote?.summary).toContain('Technician');
     expect(doc.components?.schemas?.CreateQuotationDto).toMatchObject({
       required: ['items'],
-      properties: { items: { type: 'array', minItems: 1, maxItems: 100 } },
+      // No minItems: an extra that declares parts may carry no labour row (the service still requires one otherwise).
+      properties: { items: { type: 'array', maxItems: 100 } },
     });
     expect(doc.components?.schemas?.CreateCostItemDto).toMatchObject({
       required: expect.arrayContaining(['type', 'quantity']),
