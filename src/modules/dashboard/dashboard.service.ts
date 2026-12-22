@@ -1,6 +1,6 @@
 import { initialRating } from '../technicians/initial-rating';
 // src/modules/dashboard/dashboard.service.ts
-import { completedOrderEarnings, displayRating, startOfVietnamMonth } from '../technicians/technician-earnings';
+import { completedOrderEarnings, displayRating, earningNet, startOfVietnamMonth } from '../technicians/technician-earnings';
 import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
@@ -205,7 +205,7 @@ export class DashboardService {
     const monthStart = startOfVietnamMonth();
     const monthlyEarnings = completedOrders
       .filter((row) => row.completedAt && row.completedAt >= monthStart)
-      .reduce((sum, row) => sum + row.laborTotal - row.commission - row.shippingShare, 0);
+      .reduce((sum, row) => sum + earningNet(row), 0);
 
     const latestInvitation = await this.invitationRepo.findOne({
       where: {

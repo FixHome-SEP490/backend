@@ -733,7 +733,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const active = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id, isActive: true,
       });
-      if (active) return this.presentOrder(order);
+      if (active) return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order) } as ServiceOrder;
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
       });
@@ -2491,6 +2491,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
 
   /** The billed parts that were installed; `not_used` ones and warranty replacements are left out. */
+  /** What the technician would receive if the invoice were issued now: labour and billed parts, less commission (labour only) and the warranty-operations fee (parts). */
+  private async technicianNetPreview(order: ServiceOrder) {
+    const parts = (await this.billedParts(this.dataSource.manager, order.id)).reduce((v, d) => v + Number(d.referencePriceVnd), 0);
+    const labor = Number(order.laborTotal);
+    const commission = Math.round(labor * (await this.configService.getInt('commission.rate_bps', 1000)) / 10000);
+    const opsFee = Math.round(parts * (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000);
+    return { laborTotal: labor, partsTotal: parts, commissionAmount: commission, partsWarrantyOpsFee: opsFee, net: labor + parts - commission - opsFee };
+  }
+
   private billedParts(manager: EntityManager, orderId: string): Promise<OrderPartDeclaration[]> {
     return manager.find(OrderPartDeclaration, { where: { serviceOrderId: orderId, billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() }, order: { createdAt: 'ASC' } });
   }

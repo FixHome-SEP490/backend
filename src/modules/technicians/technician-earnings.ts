@@ -8,6 +8,10 @@ export interface CompletedOrderEarning {
   customerName: string | null;
   serviceName: string | null;
   laborTotal: number;
+  /** Declared parts billed with the labour (PO 21/12/2026); the technician is paid them through the order. */
+  partsTotal: number;
+  /** Warranty-operations fee withheld from the parts. */
+  partsOpsFee: number;
   commission: number;
   /** W3 paid delivery: the technician's share of the shipping fee, taken from the payout (W-17). */
   shippingShare: number;
@@ -15,6 +19,15 @@ export interface CompletedOrderEarning {
   orderValue: number;
   paid: boolean;
 }
+
+/** What the order brought in for the technician before FixHome's cut: labour plus declared parts. */
+export const earningGross = (row: Pick<CompletedOrderEarning, 'laborTotal' | 'partsTotal'>) => row.laborTotal + row.partsTotal;
+
+/** FixHome's cut: commission (labour only) plus the warranty-operations fee on parts. */
+export const earningPlatformFee = (row: Pick<CompletedOrderEarning, 'commission' | 'partsOpsFee'>) => row.commission + row.partsOpsFee;
+
+/** What reaches the technician: gross minus FixHome's cut and the technician's shipping share. */
+export const earningNet = (row: CompletedOrderEarning) => earningGross(row) - earningPlatformFee(row) - row.shippingShare;
 
 /** Completion time window, `to` exclusive. */
 export interface EarningsRange {
@@ -43,6 +56,8 @@ export async function completedOrderEarnings(
     `SELECT so.id AS "orderId", so.code AS "code", so.completed_at AS "completedAt",
             u.full_name AS "customerName", b.service_name_snapshot AS "serviceName",
             COALESCE(i.labor_total, so.labor_total, 0) AS "laborTotal",
+            COALESCE(i.parts_total, so.parts_total, 0) AS "partsTotal",
+            COALESCE(i.parts_warranty_ops_fee, 0) AS "partsOpsFee",
             COALESCE(i.commission_amount, 0) AS "commission",
             COALESCE(i.technician_shipping_share, 0) AS "shippingShare",
             COALESCE(i.grand_total, so.grand_total, 0) AS "orderValue",
@@ -64,6 +79,8 @@ export async function completedOrderEarnings(
     customerName: (row.customerName as string | null) ?? null,
     serviceName: (row.serviceName as string | null) ?? null,
     laborTotal: Number(row.laborTotal ?? 0),
+    partsTotal: Number(row.partsTotal ?? 0),
+    partsOpsFee: Number(row.partsOpsFee ?? 0),
     commission: Number(row.commission ?? 0),
     shippingShare: Number(row.shippingShare ?? 0),
     orderValue: Number(row.orderValue ?? 0),

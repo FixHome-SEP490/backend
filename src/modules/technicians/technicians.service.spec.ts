@@ -236,6 +236,17 @@ describe('TechniciansService', () => {
       expect(earnings.totalNet).toBe(259500);
     });
 
+    it('counts declared parts as income and takes the warranty-operations fee out of the payout (PO 21/12/2026)', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs')
+          ? [{ value: '1000' }]
+          : [{ orderId: 'order-4', code: 'FH-004', completedAt: new Date('2026-12-22'), customerName: 'D', laborTotal: '500000', partsTotal: '200000', partsOpsFee: '3000', commission: '50000', shippingShare: '0', orderValue: '700000', paid: true }]);
+      const earnings = await service.getMyEarnings('user-tech-uuid');
+      expect(earnings.payouts[0]).toMatchObject({ gross: 700000, platformFee: 53000, net: 647000, orderValue: 700000 });
+      expect(earnings.totalGross).toBe(700000);
+      expect(earnings.totalNet).toBe(647000);
+    });
+
     it('limits to a Vietnam calendar period and pages the list, totals over the whole period (PO 12/10/2026)', async () => {
       const rows = Array.from({ length: 25 }, (_, i) => ({
         orderId: `o-${i}`, code: `FH-${i}`, completedAt: new Date('2026-10-08T03:00:00Z'), customerName: 'C', serviceName: 'Sửa quạt',

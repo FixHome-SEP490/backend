@@ -1,6 +1,6 @@
 // src/modules/technicians/technicians.service.ts
 import { availabilityNow, type AvailabilityNow } from './availability-now';
-import { completedOrderEarnings, displayRating, vietnamDayStart } from './technician-earnings';
+import { completedOrderEarnings, displayRating, earningGross, earningNet, earningPlatformFee, vietnamDayStart } from './technician-earnings';
 import {
   BadRequestException,
   ForbiddenException,
@@ -544,8 +544,8 @@ export class TechniciansService {
     let paidOrders = 0;
 
     const allPayouts = earnings.map((row) => {
-      totalGrossLabor += row.laborTotal;
-      totalCommission += row.commission;
+      totalGrossLabor += earningGross(row);
+      totalCommission += earningPlatformFee(row);
       totalShippingShare += row.shippingShare;
       totalOrderValue += row.orderValue;
       if (row.paid) paidOrders += 1;
@@ -556,10 +556,10 @@ export class TechniciansService {
         completedAt: row.completedAt ? row.completedAt.toISOString() : null,
         customer: row.customerName ?? '',
         serviceName: row.serviceName ?? '',
-        gross: row.laborTotal,
-        platformFee: row.commission,
+        gross: earningGross(row),
+        platformFee: earningPlatformFee(row),
         shippingShare: row.shippingShare,
-        net: row.laborTotal - row.commission - row.shippingShare,
+        net: earningNet(row),
         orderValue: row.orderValue,
         paid: row.paid,
         status: 'COMPLETED',
