@@ -31,7 +31,7 @@ function harness(over: { order?: Partial<ServiceOrder>; invoice?: Partial<Invoic
     dataSource: { transaction: async (work: (m: unknown) => Promise<unknown>) => work(manager), manager },
     auditLogService: audit, notificationsService,
   }) as ServiceOrdersService;
-  return { service, order, manager, notificationsService, audit };
+  return { service, order, invoice, manager, notificationsService, audit };
 }
 const customer = { id: 'c1', role: Role.CUSTOMER };
 
