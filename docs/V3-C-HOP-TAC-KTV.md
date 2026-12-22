@@ -140,7 +140,13 @@ Các đường giao việc khác vẫn trả lý do "không đủ điều kiện
   - D03: khoản giữ **không** tính vào điều kiện số dư tối thiểu để nhận việc.
   - Với cờ hiện tại, giá trị này luôn là 0.
 
-## 6. Còn mở
+### 5.1 Phạm vi nghĩa vụ theo lượt nghỉ và hàng đợi (V6)
+
+- COOP-03: nghĩa vụ của một lượt nghỉ chỉ gồm đơn mà KTV được phân công trước hoặc đúng lúc xác nhận lượt đó: đơn đang làm, bảo hành còn hạn khi KTV là phân công cuối, và yêu cầu bảo hành còn mở (kể cả mở muộn) trên các đơn đó. Đơn nhận sau khi quay lại không kéo dài lượt cũ. Bản xem trước vẫn đếm mọi việc tới hiện tại. `currentObligations` (KTV và SM) theo lượt hiện hành.
+- COOP-02: job nền quét các lượt chưa xong theo vòng (keyset `confirmed_at, id`, mỗi lần 50, hết thì quay lại lượt cũ nhất). Lượt cũ còn việc không chặn lượt mới đã xong. Đọc lỗi giữ nguyên lượt; chạy lại không gỡ giữ lần hai (khóa dòng + `obligations_cleared_at`). Không đổi schema.
+- Tiền: không đổi. Mức bảo đảm 0, `reserve_live` off.
+
+
 
 - D02: thiếu số dư hoặc đang có lệnh rút chờ. Hiện xử lý bằng `OWNER_REVIEW`, không trừ tiền và không chặn việc dừng.
 - D04: adapter Booking/Warranty chính thức và cách xử lý tranh chấp.

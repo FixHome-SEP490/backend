@@ -76,7 +76,7 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     });
     const { RbacService } = load('modules/rbac/rbac.service.js');
     const { ProfileReviewService } = load('modules/technician-office-visits/profile-review.service.js');
-    const moduleRef = { get: (token: unknown) => (token === RbacService ? allow : token === ProfileReviewService ? { list: async () => [] } : null) };
+    const moduleRef = { get: (token: unknown) => (token === RbacService ? allow : token === ProfileReviewService ? { list: async () => [], scanAll: async () => [] } : null) };
     const { SupportInboxService } = load('modules/support-cases/support-inbox.service.js');
     S.inbox = new SupportInboxService(dbA, moduleRef);
     const { ServiceOrdersService } = load('modules/service-orders/service-orders.service.js');

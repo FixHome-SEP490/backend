@@ -33,6 +33,9 @@ import {
 } from './review-attempt';
 
 const MIN_REASON = 5;
+/** V6 WEB-02: one page of the review queue, and how far a full count may read before it says unavailable. */
+export const PROFILE_REVIEW_PAGE = 200;
+export const PROFILE_REVIEW_SCAN_MAX = 5000;
 
 function isCurrentApplicantSkillEvidence(
   document: VerificationDocument,
@@ -89,18 +92,61 @@ export class ProfileReviewService {
     });
   }
 
-  /** Thợ đã được xác nhận danh tính nhưng chưa được duyệt hồ sơ. */
-  async list() {
-    const profiles = await this.profiles.find({
+  /** Candidates of the review queue, newest identity check first, one page (stable order: time, then id). */
+  private candidates(skip: number, take: number) {
+    return this.profiles.find({
       where: {
         identityVerifiedAt: Not(IsNull()),
         verificationStatus: Not(VerificationStatus.VERIFIED),
         onboardingStatus: In([OnboardingStatus.SUBMITTED, OnboardingStatus.REJECTED]),
       },
       relations: ['user'],
-      order: { identityVerifiedAt: 'DESC' },
-      take: 200,
+      order: { identityVerifiedAt: 'DESC', id: 'DESC' },
+      skip,
+      take,
     });
+  }
+
+  /**
+   * Thợ đã được xác nhận danh tính nhưng chưa được duyệt hồ sơ: the first page (200), as before. V6 WEB-02: with `stage`,
+   * the queue is read page by page until 200 rows of that stage (the stage the cards and filters use), so a stage past
+   * the first 200 candidates is still listed.
+   */
+  async list(stage?: ReviewStage) {
+    if (!stage) return this.rowsFor(await this.candidates(0, PROFILE_REVIEW_PAGE));
+    const out: Awaited<ReturnType<ProfileReviewService['rowsFor']>> = [];
+    for (let skip = 0; skip < PROFILE_REVIEW_SCAN_MAX && out.length < PROFILE_REVIEW_PAGE; skip += PROFILE_REVIEW_PAGE) {
+      const page = await this.candidates(skip, PROFILE_REVIEW_PAGE);
+      out.push(...(await this.rowsFor(page)).filter((row) => row.stage === stage));
+      if (page.length < PROFILE_REVIEW_PAGE) break;
+    }
+    return out.slice(0, PROFILE_REVIEW_PAGE);
+  }
+
+  /**
+   * V6 WEB-02: every candidate with its stage, read page by page; null when the queue is larger than the scan limit
+   * (callers then say "unavailable", never a low number).
+   */
+  async scanAll(): Promise<Awaited<ReturnType<ProfileReviewService['rowsFor']>> | null> {
+    const out: Awaited<ReturnType<ProfileReviewService['rowsFor']>> = [];
+    for (let skip = 0; ; skip += PROFILE_REVIEW_PAGE) {
+      if (skip >= PROFILE_REVIEW_SCAN_MAX) return null;
+      const page = await this.candidates(skip, PROFILE_REVIEW_PAGE);
+      out.push(...(await this.rowsFor(page)));
+      if (page.length < PROFILE_REVIEW_PAGE) return out;
+    }
+  }
+
+  /** V6 WEB-02: exact counts per stage for the cards and the badge (same stage as the filters), or unavailable. */
+  async summary(): Promise<{ state: 'ok'; total: number; stages: Partial<Record<ReviewStage, number>> } | { state: 'unavailable' }> {
+    const rows = await this.scanAll();
+    if (!rows) return { state: 'unavailable' };
+    const stages: Partial<Record<ReviewStage, number>> = {};
+    for (const row of rows) if (row.stage) stages[row.stage] = (stages[row.stage] ?? 0) + 1;
+    return { state: 'ok', total: rows.length, stages };
+  }
+
+  private async rowsFor(profiles: TechnicianProfile[]) {
     const technicianIds = profiles.map((profile) => profile.userId);
     const [visits, kycRows] = technicianIds.length
       ? await Promise.all([

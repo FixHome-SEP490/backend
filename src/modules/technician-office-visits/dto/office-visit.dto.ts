@@ -157,3 +157,13 @@ export class SetProfileReviewModeDto {
   @IsString() @MinLength(1) @MaxLength(100)
   expectedReviewToken: string;
 }
+
+/** V6 WEB-02: the review queue filtered by the stage the cards use (same value as `stage` on each row). */
+export const PROFILE_REVIEW_STAGES = ['identity_review', 'visit_required', 'visit_scheduled', 'visit_blocked', 'profile_review',
+  'approved', 'identity_rejected', 'profile_rejected'] as const;
+export class ProfileReviewListQueryDto {
+  @ApiPropertyOptional({ enum: PROFILE_REVIEW_STAGES, description: 'Only rows of this stage, read past the first 200 candidates (max 200 rows)' })
+  @IsOptional()
+  @IsIn(PROFILE_REVIEW_STAGES)
+  stage?: typeof PROFILE_REVIEW_STAGES[number];
+}
