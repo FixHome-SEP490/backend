@@ -1232,9 +1232,11 @@ export function registerDev1Cases(context: () => Context) {
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
       const quality = unwrap((await post('/support/cases', f.owner, { caseType: 'quality', reason: 'Máy vẫn kêu sau khi sửa', serviceOrderId: order.id }).expect(201)).body).id;
       denied(await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
-      const opened = await post('/support/cases', f.owner, { caseType: 'warranty_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
+      const opened = await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
       expect(opened.status, JSON.stringify(opened.body)).toBe(201);
       const caseId = unwrap(opened.body).id;
+      // Customers open parts disputes, which no longer refund; a warranty failure is a manager-side case (PO 22/12/2026).
+      await db.query("UPDATE support_cases SET case_type = 'warranty_dispute' WHERE id = $1", [caseId]);
       denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: total + 1 }));
       denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt' }));
       await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: 150000 }).expect(200);
