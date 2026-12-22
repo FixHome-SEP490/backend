@@ -10,7 +10,7 @@ import { User } from '../users/entities/user.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
 import type { CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
 import { obligationsClear, quoteReserve, readCooperationConfig, readObligations } from './cooperation-reads';
-import { COOPERATION_POLICY_VERSION, EXIT_PREVIEW_TTL_MS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
+import { COOPERATION_POLICY_VERSION, COOPERATION_TERMS, EXIT_PREVIEW_TTL_MS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
 import { TechnicianCooperation } from './entities/technician-cooperation.entity';
 import { TechnicianExitEpisode } from './entities/technician-exit-episode.entity';
 import { TechnicianExitPreview } from './entities/technician-exit-preview.entity';
@@ -98,6 +98,7 @@ export class TechnicianCooperationService {
       state,
       version: cooperation?.version ?? 0,
       policyVersion: COOPERATION_POLICY_VERSION,
+      terms: COOPERATION_TERMS,
       exitEnabled: config.exitEnabled,
       canStartExit: config.exitEnabled && state === 'ACTIVE',
       canRequestReturn: state === 'EXITED' && !!current && (!request || request.status === 'REJECTED' || request.status === 'NEEDS_INFO'),
@@ -131,7 +132,7 @@ export class TechnicianCooperationService {
     }));
     return {
       previewId: preview.id, expiresAt: preview.expiresAt.toISOString(), policyVersion: COOPERATION_POLICY_VERSION,
-      reasonCode: dto.reasonCode, reasonText, obligations, reserve: this.publicQuote(quote),
+      terms: COOPERATION_TERMS, reasonCode: dto.reasonCode, reasonText, obligations, reserve: this.publicQuote(quote),
     };
   }
 
@@ -159,7 +160,9 @@ export class TechnicianCooperationService {
       const now = new Date();
       if (!preview || preview.technicianId !== technicianId || preview.expiresAt <= now
         || preview.policyVersion !== COOPERATION_POLICY_VERSION || dto.acceptedPolicyVersion !== COOPERATION_POLICY_VERSION) {
-        fail('COOPERATION_PREVIEW_STALE', 'Bản xem trước đã hết hạn. Vui lòng xem lại trước khi xác nhận.');
+        fail('COOPERATION_PREVIEW_STALE', dto.acceptedPolicyVersion !== COOPERATION_POLICY_VERSION
+          ? 'Điều khoản đã được cập nhật. Vui lòng đọc lại trước khi xác nhận.'
+          : 'Bản xem trước đã hết hạn. Vui lòng xem lại trước khi xác nhận.');
       }
       const wallet = config.reserveLive && config.reserveAmountVnd > 0
         ? await manager.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } }) : null;

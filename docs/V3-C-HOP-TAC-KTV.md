@@ -41,7 +41,8 @@ App xử lý như sau:
 {
   state: 'ACTIVE' | 'EXITED',
   version,
-  policyVersion: '2026-12',
+  policyVersion: 'cooperation-exit-dev-v1',   // = terms.version
+  terms: CooperationTerms,                    // V5, xem 1.2
   exitEnabled,
   canStartExit,
   canRequestReturn,
@@ -58,6 +59,13 @@ Các kiểu dữ liệu dùng chung:
 - `ExitReceipt = { episodeId, receiptNo, confirmedAt, reasonCode, reasonText, policyVersion, obligationsAtConfirm: Obligations, obligationsClearedAt, endedAt, reserve }`.
 - `reserve = { state: NONE|HELD|RELEASED|OWNER_REVIEW, amountVnd, live, quoteStatus: NOT_APPLIED|QUOTED|UNKNOWN, heldAt, releasedAt }`.
 - `reserve` trong bản xem trước = `{ status: NOT_APPLIED|QUOTED|UNKNOWN, amountVnd, live, sufficient }`.
+
+### 1.2 Điều khoản có phiên bản (V5)
+
+- `GET /technicians/me/cooperation` và `exit-preview` trả thêm `terms = { version, environmentLabel, title, sections: [{title, body}], confirmStatement }`. Nguồn: `cooperation-terms.ts` (nội dung SM-V5-2212/05). App hiện văn bản ngay trong ứng dụng, không cần URL.
+- Bản hiện tại `cooperation-exit-dev-v1`, `environmentLabel = "Môi trường kiểm thử"`. Bản cho tài khoản thật là một phiên bản mới, có người phụ trách FixHome duyệt (D05).
+- Bước 2 gửi `acceptedPolicyVersion = terms.version` đã hiện. Khác phiên bản hiện hành → 409 `COOPERATION_PREVIEW_STALE`, thông báo "Điều khoản đã được cập nhật. Vui lòng đọc lại trước khi xác nhận."; app tải lại và cho đọc lại, không tự xác nhận hộ.
+- Biên nhận lưu `policyVersion` đã chấp nhận. Lần dừng trước V5 giữ `2026-12`.
 - `ReturnRequest = { id, episodeId, status: REQUESTED|NEEDS_INFO|APPROVED|REJECTED, reason, publicNote, createdAt, decidedAt, version }`.
 
 Gợi ý hiển thị:
@@ -116,6 +124,7 @@ Các đường giao việc khác vẫn trả lý do "không đủ điều kiện
 - Kết quả là chỉ có 2 khả năng:
   - Dừng trước: đường giao việc từ chối.
   - Giao việc trước: việc đó thành nghĩa vụ cũ, bản xem trước bị coi là hết hạn và KTV phải xem lại.
+- Lời mời do khách tạo và kích hoạt lời mời kế chỉ đọc điều kiện (không khóa User). Nếu lệnh dừng xen vào giữa, lời mời vẫn được tạo nhưng bước nhận lời mời (khóa User rồi kiểm) từ chối. Nhận lời mời là mốc quyết định, không phải giao diện.
 - Test PG cô lập: `test/technician-cooperation.e2e-spec.ts`, chỉ chạy ở CI.
 
 ## 5. Nghĩa vụ cũ và khoản bảo đảm (C03, C04)
@@ -135,4 +144,11 @@ Các đường giao việc khác vẫn trả lý do "không đủ điều kiện
 
 - D02: thiếu số dư hoặc đang có lệnh rút chờ. Hiện xử lý bằng `OWNER_REVIEW`, không trừ tiền và không chặn việc dừng.
 - D04: adapter Booking/Warranty chính thức và cách xử lý tranh chấp.
-- D05: lời văn điều khoản (`policyVersion` hiện là `2026-12`) và thời gian lưu.
+- D05: lời văn điều khoản cho tài khoản thật và thời gian lưu. DEV dùng `cooperation-exit-dev-v1`.
+
+## 7. Bật trên DEV (V5)
+
+- Chỉ người có quyền Admin bật, ở màn Cấu hình hệ thống (`PATCH /admin/config/technician.cooperation_exit_enabled`), khóa `technician.cooperation_exit_enabled` = `on`. Không sửa DB tay. Tắt lại = `off`; tắt không đảo các lần dừng đã có.
+- Khoản bảo đảm dùng khóa riêng `wallet.technician_cooperation_security_reserve_vnd` (không phải ngưỡng số dư tối thiểu, không hardcode). Vòng này giữ `0`.
+- `technician.cooperation_reserve_live` chỉ chọn được `off`. HOLD: giữ tiền thật, ledger thật chờ owner chốt D02, D04, D05.
+- SM duyệt quay lại chỉ trên đúng lần dừng hiện tại (`currentEpisodeId` = `episodeId` của yêu cầu). Duyệt không động KYC, trạng thái tài khoản, khoản bảo đảm; thợ dùng hồ sơ cũ.

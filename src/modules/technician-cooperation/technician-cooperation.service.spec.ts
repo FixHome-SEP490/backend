@@ -116,6 +116,21 @@ describe('V3 C technician cooperation: exit', () => {
       currentReceipt: { episodeId: receipt.episodeId }, currentObligations: { activeOrders: 2 } });
   });
 
+  it('V5: the terms text and its version come from the server; an old version must be read again', async () => {
+    expect(COOPERATION_POLICY_VERSION).toBe('cooperation-exit-dev-v1');
+    const mine = await h.service.getMine(TECH);
+    expect(mine.terms).toMatchObject({ version: 'cooperation-exit-dev-v1', environmentLabel: 'Môi trường kiểm thử' });
+    expect(mine.terms.sections.map((s) => s.title)).toEqual(['Ngừng nhận đơn mới', 'Giữ các đơn đã nhận', 'Khoản bảo đảm', 'Xin quay lại']);
+    expect(mine.terms.confirmStatement).toBe('Tôi đã đọc điều khoản và hiểu rằng tôi sẽ ngừng nhận đơn mới. Các đơn đã nhận vẫn cần hoàn thành.');
+    const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    expect(preview.terms.version).toBe(preview.policyVersion);
+    await expect(h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: '2026-12', requestId: randomUUID() }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE', message: 'Điều khoản đã được cập nhật. Vui lòng đọc lại trước khi xác nhận.' } });
+    expect(h.tables.TechnicianExitEpisode).toHaveLength(0);
+    const { receipt } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId: randomUUID() });
+    expect(receipt.policyVersion).toBe('cooperation-exit-dev-v1');
+  });
+
   it('one requestId is one receipt; reused for something else is refused', async () => {
     const requestId = randomUUID();
     const first = await exit(h, requestId);
