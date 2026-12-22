@@ -4,7 +4,7 @@ import { CurrentUser, RequirePermission, Roles } from '../../../common/decorator
 import { JwtAuthGuard, PermissionGuard, RolesGuard } from '../../../common/guards';
 import { RiskLimit } from '../../../common/rate-limit/risk-rate-limit';
 import { Role } from '../../../shared/enums';
-import { ListSupportChatMessagesQueryDto, SendSupportChatMessageDto } from '../dto/support-case-chat.dto';
+import { ListSupportChatMessagesQueryDto, MarkSupportChatReadDto, SendSupportChatMessageDto } from '../dto/support-case-chat.dto';
 import { SupportCaseChatService } from './support-case-chat.service';
 
 type Actor = { id: string; role: string };
@@ -67,9 +67,9 @@ export class SupportCaseChatController {
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
   @RequirePermission('order:read_related')
   @ApiOperation({ summary: 'Customer/Technician: mark my thread read' })
-  async mineRead(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: Actor) {
+  async mineRead(@Param('id', ParseUUIDPipe) id: string, @Body() body: MarkSupportChatReadDto | undefined, @CurrentUser() actor: Actor) {
     const channel = await this.chat.partyChannel(id, actor);
-    return { data: await this.chat.markRead(id, channel, actor) };
+    return { data: await this.chat.markRead(id, channel, actor, body?.throughMessageId) };
   }
 
   // -------------------------------------------------------------------- staff
@@ -120,8 +120,9 @@ export class SupportCaseChatController {
   async read(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('channel') channel: string,
+    @Body() body: MarkSupportChatReadDto | undefined,
     @CurrentUser() actor: Actor,
   ) {
-    return { data: await this.chat.markRead(id, channel, actor) };
+    return { data: await this.chat.markRead(id, channel, actor, body?.throughMessageId) };
   }
 }

@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-21 19:12 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
+> Cập nhật lần cuối: 2026-12-22 12:10 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r2
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -627,6 +627,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-22 12:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V5 SM: danh sách đơn của thợ có `technicianNetPreview` giống chi tiết (đọc một lượt cho cả trang); đọc chat chỉ tới tin cuối đã thấy (`throughMessageId` tùy chọn, gửi tin không còn là đã đọc); Admin trả lời chỉ là "chờ bạn chốt" khi đóng được, còn lại "xem kết quả". Không migration, không quyền mới.
 - 2026-12-21 19:12 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V4b B1: vị ngữ “Đến lượt bạn” dùng chung cho work-summary và `GET /support/cases?actionable=true` (`meta.appliedScope`); loại ca chỉ chờ khách/lịch/thợ/Admin, gọi lại theo cuộc gọi mới nhất từng bên, đơn mới thật; nguồn duyệt hồ sơ chạm trần không trộn mục. Không migration, không quyền mới.
 - 2026-12-21 16:14 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V4 SM Console backend: inbox hỗ trợ theo ca–kênh, work-summary, tìm đơn theo SĐT chính xác, `expectedVersion` tùy chọn khi nhận ca; hợp đồng `docs/V4-SM-CONSOLE-CONTRACT.md`; thêm PG gate CI. Không migration, không quyền mới.
 - 2026-12-21 11:30 (UTC+7) | Hgnv11 | dev | Linh kiện thợ khai vào hóa đơn một lượt cùng phí vận hành bảo hành, khiếu nại bàn giao và phát hành lại hóa đơn, tiền bảo hành theo phần thợ thực nhận, mở rộng finance-trace; migration 1798800000000 chưa chạy.
@@ -666,4 +667,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-13 17:21 (UTC+7) | Codex | fixhome-sm-r7-kyc-storage-recovery | Phân loại metadata bucket KYC trên VPS, sửa giới hạn và MIME đúng đích qua Storage API khi đủ điều kiện.
 - 2026-12-13 14:48 (UTC+7) | Codex | fixhome-sm-dashboard-kyc-be | Đồng bộ R7 với dev, giữ điều kiện duyệt cuối trong danh bạ và fixture, chạy preflight KYC chỉ đọc trước các bước migration của VPS.
 - 2026-12-13 11:05 (UTC+7) | hoangtruong01 | hoang_ĐKT | Siết truy cập workspace kỹ thuật viên theo duyệt hồ sơ cuối, giữ nguyên đăng ký và xét duyệt.
-- 2026-12-13 07:15 (UTC+7) | Codex | fixhome-sm-r7-integration-be | Đối chiếu checkpoint SM với nguồn dev, giữ hợp đồng đăng ký kỹ thuật viên và lịch sử thay đổi của hai bên.

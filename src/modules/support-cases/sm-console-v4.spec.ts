@@ -336,10 +336,20 @@ describe('V4b B1: one "Đến lượt bạn" predicate', () => {
   });
 
   it('has one Vietnamese reason per kind of work', () => {
-    for (const work of ['UNCLAIMED', 'ASSIGNED_OPEN', 'CALLBACK_DUE', 'ADMIN_RESPONDED', 'REBOOKED', 'CUSTOMER_DECLINED', 'OWNED']) {
+    for (const work of ['UNCLAIMED', 'ASSIGNED_OPEN', 'CALLBACK_DUE', 'ADMIN_RESPONDED', 'ADMIN_RESULT', 'REBOOKED', 'CUSTOMER_DECLINED', 'OWNED']) {
       expect(sql).toMatch(work === 'OWNED' ? /ELSE 'OWNED'/ : branch(work));
       expect(ACTIONABLE_WORK_REASONS[work as keyof typeof ACTIONABLE_WORK_REASONS]).toBeTruthy();
     }
+  });
+
+  it('offers Close after an admin answer only when the case can really be closed', () => {
+    const closable = sql.slice(sql.indexOf("c.resolution_code = 'admin_responded' AND NOT c.hold_completion"), sql.indexOf("THEN 'ADMIN_RESPONDED'"));
+    expect(closable).toMatch(/NOT c\.hold_completion/);
+    expect(closable).toMatch(/c\.reason_class IS NOT NULL OR c\.interruption_command_id IS NOT NULL/);
+    expect(closable).toMatch(/NOT IN \('PENDING', 'ACCEPTED'\)/);
+    expect(closable).toMatch(/support_case_safety_pauses[\s\S]*released_at IS NULL/);
+    // Any other admin answer is a result to read.
+    expect(sql).toMatch(/WHEN c\.resolution_code = 'admin_responded' THEN 'ADMIN_RESULT'/);
   });
 
   it('work-summary items carry the reason of each row and its due time', async () => {
