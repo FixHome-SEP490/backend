@@ -90,7 +90,7 @@ export async function openCaseFromOrder(
         return { caseId: open.id, reusedReason: 'open_case' as const };
       }
       const assignment = await tx.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true });
-      if (replacement && (booking.visitGroupId || !assignment || order.completionRequestedAt || order.completedAt
+      if (replacement && (booking.visitGroupId || !assignment || order.completionRequestedAt || order.handoverUpdateRequestedAt || order.completedAt
         || ![ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status)
         || await hasOnsiteInterruption(tx, order.id))) {
         throw new ConflictException('Đơn không còn đủ điều kiện mở yêu cầu đổi kỹ thuật viên. Vui lòng xem hồ sơ hỗ trợ hiện có.');

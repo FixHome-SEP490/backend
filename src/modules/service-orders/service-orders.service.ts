@@ -192,6 +192,8 @@ const awaitsTechnician = (order: ServiceOrder): boolean => [ServiceOrderStatus.A
 const PAID_SWEEP_RETRY_MS = 15 * 60_000;
 /** How long a reopened handover may wait for the technician before the invoice goes back to the customer. */
 const HANDOVER_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Audit action of a reopened handover that timed out; a customer may report missing parts once per order, so it also marks "used up". */
+const HANDOVER_UPDATE_EXPIRED_ACTION = 'HANDOVER_UPDATE_EXPIRED';
 
 export interface DelayNoticeView { minutes: number; noticedAt: Date; decision: DelayDecision | null; reasonCode: string | null; /** The absolute end of the agreed wait; null until the customer chooses to wait. */ waitUntil: Date | null }
 /** A notice to send once the transaction that decided it has committed. */
@@ -938,6 +940,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       partRecord: (await summarizePartRecords(manager, [order.id], includePartFlags, await loadPartConfig(this.configService))).get(order.id)!,
     });
     // The snapshot a manager's cancellation is checked against; only staff can send it back.
+    // The handover review hides its "report missing parts" button once a report has timed out (one report per order).
+    const handoverUpdateExhausted = order.status === ServiceOrderStatus.UNDER_REPAIR && !!order.completionRequestedAt && !order.handoverUpdateRequestedAt
+      && !!await manager.findOne(AuditLog, { select: { id: true }, where: { resourceType: 'service_order', resourceId: order.id, action: HANDOVER_UPDATE_EXPIRED_ACTION } });
+    Object.assign(view, { handoverUpdateExhausted });
     return includePartFlags ? Object.assign(view, { activeAssignmentId: assignment?.isActive ? assignment.id : null }) : view;
   }
 
@@ -1317,9 +1323,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (order.completionRequestedAt) return order;
       // A handover the customer reopened: the unpaid invoice is reissued with the parts as they are now.
       const reopened = order.handoverUpdateRequestedAt ? await manager.findOneBy(Invoice, { serviceOrderId: orderId }) : null;
+      const before = reopened && { grandTotal: reopened.grandTotal, partsTotal: reopened.partsTotal, laborTotal: reopened.laborTotal };
       await this.generateInvoice(orderId, manager, reopened ?? undefined);
       await manager.update(ServiceOrder, orderId, { completionRequestedAt: new Date(), completionNote: body.completionNote?.trim() || null, ...(reopened ? { handoverUpdateRequestedAt: null, handoverUpdateNote: null } : {}) });
-      if (reopened) await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INVOICE_REISSUED', resourceType: 'invoice', resourceId: reopened.id });
+      if (reopened) await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INVOICE_REISSUED', resourceType: 'invoice', resourceId: reopened.id, before, after: await manager.findOneByOrFail(Invoice, { id: reopened.id }).then(i => ({ grandTotal: i.grandTotal, partsTotal: i.partsTotal, laborTotal: i.laborTotal })) });
       // A repaired device of a visit is charged with the visit's single payment.
       await recordVisitOutcome(manager, await manager.findOneByOrFail(Booking, { id: order.bookingId }), 'succeeded');
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_COMPLETION_REQUESTED', resourceType: 'service_order', resourceId: orderId });
@@ -1342,10 +1349,17 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'customer', true);
       if (order.status !== ServiceOrderStatus.UNDER_REPAIR || !order.completionRequestedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ yêu cầu cập nhật khi kỹ thuật viên đã gửi bàn giao');
-      const invoice = await manager.findOneBy(Invoice, { serviceOrderId: orderId });
+      // A device of a multi-device visit is paid with the whole visit: the customer app has no report button there either.
+      const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
+      if (booking.visitGroupId) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Máy thuộc lượt nhiều máy được thanh toán cùng cả lượt, hãy liên hệ FixHome nếu cần cập nhật linh kiện.');
+      // One report per order: after one timed out, further disputes go through a support case.
+      if (await manager.findOne(AuditLog, { select: { id: true }, where: { resourceType: 'service_order', resourceId: orderId, action: HANDOVER_UPDATE_EXPIRED_ACTION } })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Bạn đã báo một lần và hóa đơn đã được giữ lại. Cần hỗ trợ thêm, vui lòng liên hệ FixHome.');
+      // Locked first, like every payment path, so a payment cannot slip in between the check and the update.
+      const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
       if (!invoice || invoice.paymentStatus !== PaymentStatus.UNPAID) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Hóa đơn đã thanh toán, không thể yêu cầu cập nhật');
+      // A VNPay link the customer opened and abandoned expires by itself; only a live one counts as started.
       const started = await manager.query(
-        `SELECT 1 FROM payments WHERE invoice_id = $1 AND status IN ('pending', 'verified')
+        `SELECT 1 FROM payments WHERE invoice_id = $1 AND (status = 'verified' OR (status = 'pending' AND (expires_at IS NULL OR expires_at > now())))
          UNION ALL SELECT 1 FROM cash_settlements WHERE service_order_id = $2
          UNION ALL SELECT 1 FROM cash_payment_intents WHERE status IN ('pending', 'received') AND (scope_id = $2 OR allocation_snapshot::text LIKE $3)
          UNION ALL SELECT 1 FROM voucher_payment_links WHERE scope_id = $2 OR allocation_snapshot::text LIKE $3 LIMIT 1`,
@@ -1379,9 +1393,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       `SELECT o.id FROM service_orders o
         WHERE o.status::text = $1 AND o.completion_requested_at IS NULL
           AND o.handover_update_requested_at < now() - ($2 * interval '1 millisecond')
-          AND NOT EXISTS (SELECT 1 FROM additional_cost_requests a WHERE a.service_order_id = o.id AND a.status::text = 'PENDING_APPROVAL')
+          AND NOT EXISTS (SELECT 1 FROM additional_cost_requests a WHERE a.service_order_id = o.id AND a.status::text = $4 AND a.expires_at > now())
         ORDER BY o.handover_update_requested_at ASC LIMIT $3`,
-      [ServiceOrderStatus.UNDER_REPAIR, HANDOVER_UPDATE_TTL_MS, limit],
+      [ServiceOrderStatus.UNDER_REPAIR, HANDOVER_UPDATE_TTL_MS, limit, AdditionalCostStatus.PENDING_APPROVAL],
     );
     let expired = 0;
     for (const { id } of stale) {
@@ -1391,9 +1405,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
           if (!current || current.status !== ServiceOrderStatus.UNDER_REPAIR || current.completionRequestedAt || !current.handoverUpdateRequestedAt) return null;
           const invoice = await manager.findOneBy(Invoice, { serviceOrderId: id });
           if (!invoice || invoice.paymentStatus !== PaymentStatus.UNPAID) return null;
+          // Parts approved but never installed are not billed: close them so the handover rules hold. A missing after photo
+          // throws and rolls all of this back (ponytail: retried every sweep and logged; a manager alert if it ever matters).
+          await manager.update(OrderPartDeclaration, { serviceOrderId: id, status: PartDeclarationStatus.APPROVED }, { status: PartDeclarationStatus.NOT_USED, notUsedReason: 'Tự động: hết hạn cập nhật bàn giao' });
+          await this.assertCompletionReady(manager, current);
+          const before = { grandTotal: invoice.grandTotal, partsTotal: invoice.partsTotal, laborTotal: invoice.laborTotal };
           await this.generateInvoice(id, manager, invoice);
+          const after = await manager.findOneByOrFail(Invoice, { id: invoice.id });
+          await this.auditLogService.logWithManager(manager, { actorUserId: null, actorRole: 'system', action: 'INVOICE_REISSUED', resourceType: 'invoice', resourceId: invoice.id, before, after: { grandTotal: after.grandTotal, partsTotal: after.partsTotal, laborTotal: after.laborTotal } });
           await manager.update(ServiceOrder, id, { completionRequestedAt: new Date(), handoverUpdateRequestedAt: null, handoverUpdateNote: null });
-          await this.auditLogService.logWithManager(manager, { actorUserId: null, actorRole: 'system', action: 'HANDOVER_UPDATE_EXPIRED', resourceType: 'service_order', resourceId: id });
+          await this.auditLogService.logWithManager(manager, { actorUserId: null, actorRole: 'system', action: HANDOVER_UPDATE_EXPIRED_ACTION, resourceType: 'service_order', resourceId: id });
           return current;
         });
         if (!order) continue;

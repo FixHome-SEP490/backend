@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-22 15:46 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-22 16:26 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -627,6 +627,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-22 16:26 (UTC+7) | Hgnv11 | dev | Bàn giao mở lại: chặn thanh toán hóa đơn cũ (409) khi chờ thợ cập nhật, chỉ báo 1 lần/đơn (`handoverUpdateExhausted`), từ chối lượt nhiều máy, job 24 giờ đóng linh kiện chưa lắp và kiểm tra ảnh sau, audit `INVOICE_REISSUED` có before/after, phát sinh chỉ linh kiện được tạo/duyệt khi hóa đơn chưa trả còn đó.
 - 2026-12-22 15:46 (UTC+7) | Hgnv11 | dev | Bàn giao mở lại: nhả voucher đang giữ, phát sinh chỉ có linh kiện qua được DTO, tự phát hành lại hóa đơn sau 24 giờ thợ không trả lời (không migration), `technicianNetPreview.partsWarrantyOpsFeeBps`.
 - 2026-12-22 11:59 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V5 B: điều khoản dừng hợp tác có phiên bản (cooperation-exit-dev-v1) trả qua API, xác nhận đổi phiên bản phải đọc lại; tài liệu bật DEV, thứ tự tranh chấp lời mời; bảo đảm HOLD.
 - 2026-12-22 11:55 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V5 SM: danh sách đơn của thợ có `technicianNetPreview` giống chi tiết (đọc một lượt cho cả trang); đọc chat chỉ tới tin cuối đã thấy (`throughMessageId` tùy chọn, gửi tin không còn là đã đọc); Admin trả lời chỉ là "chờ bạn chốt" khi đóng được, còn lại "xem kết quả". Không migration, không quyền mới.
@@ -666,4 +667,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-14 02:13 (UTC+7) | Nguyen Hoai Anh | Codex/fixhome-sm-r442-proactive-be | Bổ sung điều phối chủ động R4.42 (`POST /service-manager/matching/units/:unitId/invitations`), dấu vết `manual_accept_only`/`exhausted_at`, migration `1797100000000`, DEV gate và test concurrency PostgreSQL 2 kết nối cho CI.
 - 2026-12-13 21:34 (UTC+7) | Codex | fixhome-sm-restore-kyc-be | Khôi phục chứng từ và schema lượt xét duyệt R1/R2 trên dev hiện tại, giữ online tắt và kiểm lại Storage/ACL trước khi triển khai.
 - 2026-12-13 20:16 (UTC+7) | Codex | fixhome-sm-partial-dev-be | Tách đợt phát hành SM dùng schema cũ và giữ cổng PartRecords, cash cùng kiểm tra chỉ đọc trước deploy.
-- 2026-12-13 17:21 (UTC+7) | Codex | fixhome-sm-r7-kyc-storage-recovery | Phân loại metadata bucket KYC trên VPS, sửa giới hạn và MIME đúng đích qua Storage API khi đủ điều kiện.

@@ -158,7 +158,16 @@ export class FinanceService {
   }
 
   /** New initiation only; existing cash/provider confirmation keeps its original guards. */
+  /** The customer reopened the handover: the invoice on file is about to be reissued, so paying it would strand the order. */
+  private async assertNotAwaitingHandoverUpdate(manager: EntityManager, orderId: string): Promise<void> {
+    const order = await manager.findOne(ServiceOrder, { where: { id: orderId } });
+    if (order?.handoverUpdateRequestedAt && !order.completionRequestedAt) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Đơn đang chờ kỹ thuật viên cập nhật linh kiện. Bạn thanh toán sau khi có bàn giao mới.');
+    }
+  }
+
   private async assertNewCollectionAllowed(manager: EntityManager, scopeId: string, scopeKind: CashIntentScope = 'SOLO'): Promise<void> {
+    if (scopeKind === 'SOLO') await this.assertNotAwaitingHandoverUpdate(manager, scopeId);
     await this.assertNoStoppedCollection(manager, scopeId, scopeKind);
     await this.assertLegacyCollectionAllowed(manager, scopeId);
   }
@@ -1996,6 +2005,7 @@ export class FinanceService {
       }
 
       const invoiceAmount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+      await this.assertNotAwaitingHandoverUpdate(manager, order.id);
       await this.assertLegacyCollectionAllowed(manager, order.id);
       const declaredAmount = this.requireWholeVnd(
         settlement.declaredAmount,

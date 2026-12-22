@@ -212,7 +212,7 @@ export class SupportCasesService {
       });
       if (existing) {
         if (!existing.holdCompletion) {
-          if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) {
+          if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || order.handoverUpdateRequestedAt) {
             throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
           }
           await manager.update(SupportCase, existing.id, {
@@ -227,7 +227,7 @@ export class SupportCasesService {
         }
         return existing;
       }
-      if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) {
+      if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || order.handoverUpdateRequestedAt) {
         throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
       }
       const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: orderId, isActive: true } });
@@ -440,7 +440,7 @@ export class SupportCasesService {
         const lockedOrder = await manager.findOne(ServiceOrder, { where: { id: contextOrder.id }, lock: { mode: 'pessimistic_write' } });
         const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: contextOrder.id, isActive: true } });
         if (!lockedBooking || !lockedOrder || lockedOrder.bookingId !== lockedBooking.id
-          || assignment?.technicianId !== actor.id || lockedOrder.completionRequestedAt
+          || assignment?.technicianId !== actor.id || lockedOrder.completionRequestedAt || lockedOrder.handoverUpdateRequestedAt
           || !allowedCaseTypes({ role: Role.TECHNICIAN, orderStatus: lockedOrder.status }).includes(dto.caseType)) {
           throw new ConflictException('Đơn hoặc người phụ trách đã thay đổi. Vui lòng tải lại.');
         }

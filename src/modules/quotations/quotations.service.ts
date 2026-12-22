@@ -21,7 +21,7 @@ import { ServiceOrderStateMachine } from '../service-orders/service-order-state-
 import { authorizeOrder } from '../service-orders/order-access';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { QuotationStatus, AdditionalCostStatus, CostItemType, ServiceOrderStatus, ServicePricingMode, CheckInResult, CancelActor, CompensationStatus } from '../../shared/enums';
+import { QuotationStatus, AdditionalCostStatus, CostItemType, ServiceOrderStatus, ServicePricingMode, CheckInResult, CancelActor, CompensationStatus, PaymentStatus } from '../../shared/enums';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
@@ -64,6 +64,12 @@ export class QuotationsService {
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
     const days = order.laborWarrantyDays ?? await laborWarrantyDefault(manager, technicianId, booking.serviceId);
     return { days, max: await maxLaborWarrantyDays(manager) };
+  }
+
+  /** An issued invoice closes the extras, except the unpaid one of a handover the customer reopened: it is reissued when the technician hands over again. */
+  private async invoiceLocksExtras(manager: EntityManager, order: ServiceOrder): Promise<boolean> {
+    const invoice = await manager.findOneBy(Invoice, { serviceOrderId: order.id });
+    return !!invoice && !(order.handoverUpdateRequestedAt && invoice.paymentStatus === PaymentStatus.UNPAID);
   }
 
   private async validateItems<T extends CreateCostItemDto>(manager: EntityManager, items: T[], labor: LaborWarrantyRule, allowEmpty = false): Promise<T[]> {
@@ -263,7 +269,7 @@ export class QuotationsService {
   }
 
   private async saveAdditional(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor, supersedesId?: string): Promise<AdditionalCostRequest> {
-    if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await manager.findOneBy(Invoice, { serviceOrderId: order.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
+    if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await this.invoiceLocksExtras(manager, order)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
     if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Reason required');
     const picked = await this.resolveExtraItems(manager, order, dto, actor);
     // An extra request may carry only parts (PO 21/12/2026): their prices are billed with the labour.
@@ -289,13 +295,14 @@ export class QuotationsService {
     if (this.notificationsService) {
       void (async () => {
         try {
-          const booking = await manager.findOneBy(Booking, { id: order.bookingId });
+          const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
           if (booking?.customerId) {
             const totalDelta = Number(labor) + Number(parts);
+            const partsOnly = Number(labor) === 0 && Number(parts) > 0;
             await this.notificationsService.createNotification({
               userId: booking.customerId,
-              title: 'Phát sinh chi phí sửa chữa',
-              message: `Kỹ thuật viên đề xuất thêm chi phí công phát sinh (+${totalDelta.toLocaleString('vi-VN')}đ) cho đơn #${order.code}: "${dto.reason}". Vui lòng xem và phê duyệt.`,
+              title: partsOnly ? 'Bổ sung linh kiện' : 'Phát sinh chi phí sửa chữa',
+              message: `Kỹ thuật viên đề xuất ${partsOnly ? 'bổ sung linh kiện' : 'thêm chi phí công phát sinh'} (+${totalDelta.toLocaleString('vi-VN')}đ) cho đơn #${order.code}: "${dto.reason}". Vui lòng xem và phê duyệt.`,
               type: 'ADDITIONAL_COST_REQUESTED',
               referenceId: order.id,
               referenceType: 'SERVICE_ORDER',
@@ -335,7 +342,7 @@ export class QuotationsService {
       if (!['APPROVE','REJECT'].includes(action)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid decision');
       const target = action === 'APPROVE' ? AdditionalCostStatus.APPROVED : AdditionalCostStatus.REJECTED;
       if (cost.status === target) return cost;
-      if (cost.status !== AdditionalCostStatus.PENDING_APPROVAL || cost.expiresAt <= new Date() || order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await manager.findOneBy(Invoice, { serviceOrderId: order.id })) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_ALREADY_DECIDED, 'Chi phí phát sinh không còn chờ duyệt hoặc đơn đã chốt hóa đơn.');
+      if (cost.status !== AdditionalCostStatus.PENDING_APPROVAL || cost.expiresAt <= new Date() || order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await this.invoiceLocksExtras(manager, order)) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_ALREADY_DECIDED, 'Chi phí phát sinh không còn chờ duyệt hoặc đơn đã chốt hóa đơn.');
       if (action === 'APPROVE') {
         await manager.save(AdditionalCostItem, cost.items);
         await manager.update(ServiceOrder, order.id, {
