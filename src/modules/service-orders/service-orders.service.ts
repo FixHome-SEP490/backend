@@ -1012,6 +1012,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const departEarlyMinutes = bookings.some(b => b.preferredStartAt) ? await this.configService.getInt('order.depart_early_minutes', 60) : 0;
     const geofenceRadiusMeters = await this.configService.getInt('geofence.radius_meters', 5000);
     const partRecords = await summarizePartRecords(manager, orderIds, includePartFlags, await loadPartConfig(this.configService));
+    // Same flag as the single read: only an order handed over again can have a used-up report.
+    const handedOver = orderIds.filter(id => { const o = orders.find(x => x.id === id)!; return o.status === ServiceOrderStatus.UNDER_REPAIR && !!o.completionRequestedAt && !o.handoverUpdateRequestedAt; });
+    const exhausted = new Set(handedOver.length ? (await manager.find(AuditLog, { select: { id: true, resourceId: true }, where: { resourceType: 'service_order', resourceId: In(handedOver), action: HANDOVER_UPDATE_EXPIRED_ACTION } })).map(r => r.resourceId) : []);
 
     return Promise.all(orders.map(async order => {
       const booking = bookingById.get(order.bookingId);
@@ -1022,7 +1025,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const arrival = (checkInsBy.get(order.id) ?? []).find(c => (assignment ? isArrivalOf(assignment, c) : !awaitsTechnician(order)));
       // `interrupted` holds the orders with a receipt, so the proof is computed once and handed to the finance view.
       const stop = interrupted.has(order.id) ? await verifiedOnsiteInterruption(manager, order, booking) : null;
-      return orderView(order, {
+      const view = orderView(order, {
         booking,
         stop,
         finance: interrupted.has(order.id) ? await loadOnsiteStopFinance(manager, order, booking, { proof: stop }) : null,
@@ -1043,6 +1046,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         afterEvidenceCount: evidenceCount.get(`${order.id}:${EvidenceType.AFTER}`) ?? 0,
         partRecord: partRecords.get(order.id)!,
       });
+      return Object.assign(view, { handoverUpdateExhausted: exhausted.has(order.id) });
     }));
   }
 
