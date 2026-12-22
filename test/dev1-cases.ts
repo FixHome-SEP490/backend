@@ -1232,7 +1232,7 @@ export function registerDev1Cases(context: () => Context) {
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
       const quality = unwrap((await post('/support/cases', f.owner, { caseType: 'quality', reason: 'Máy vẫn kêu sau khi sửa', serviceOrderId: order.id }).expect(201)).body).id;
       denied(await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
-      const opened = await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
+      const opened = await post('/support/cases', f.owner, { caseType: 'warranty_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
       expect(opened.status, JSON.stringify(opened.body)).toBe(201);
       const caseId = unwrap(opened.body).id;
       denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: total + 1 }));
@@ -2090,13 +2090,12 @@ export function registerDev1Cases(context: () => Context) {
           Object.assign(pushService, { appId: '', apiKey: '' });
         }
 
-        // Rejected by the manager: closed again.
+        // Rejected by the manager: the customer still has to answer (awaiting_customer), so the chat stays open.
         const manager = await context().register();
         await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
         const rejected = await post(`/service-manager/warranty-claims/${claim.id}/reject`, manager, { reasonCode: 'customer_misuse', customerNote: 'Vòi bị va đập mạnh từ bên ngoài' });
         expect(rejected.status, JSON.stringify(rejected.body)).toBe(200);
-        expect(await thread(f.tech)).toMatchObject({ canSend: false, closedReason: 'order_completed' });
-        expect((await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Dạ' })).status).toBe(409);
+        expect(await thread(f.tech)).toMatchObject({ canSend: true, closedReason: null });
       } finally {
         spies.forEach((spy) => spy.mockRestore());
       }
