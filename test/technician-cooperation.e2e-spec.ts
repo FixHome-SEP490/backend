@@ -247,4 +247,33 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     const cooperation = await dbA.getRepository(E.Cooperation).findOneByOrFail({ technicianId: technician.id });
     expect(cooperation.state).toBe(winners[0].request.status === 'APPROVED' ? 'ACTIVE' : 'EXITED');
   }, 60000);
+
+  it('V6 COOP-03/02: an exit counts only its own orders (and late claims on them), never work taken after a return', async () => {
+    const { readObligations } = load('modules/technician-cooperation/cooperation-reads.js');
+    const technician = await user(Role.TECHNICIAN, 'tech-scope');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-scope');
+    const customerOf = async (orderId: string) => (await dbA.query(
+      'SELECT b.customer_id AS id FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1', [orderId]))[0].id;
+    const before = await order();
+    await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [before.id, technician.id]);
+    const { receipt } = await exitNow(technician.id);
+    const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    await S.coopA.decide(request.id, { decision: 'APPROVE', expectedVersion: request.version, commandId: randomUUID() }, { id: sm.id, role: Role.SERVICE_MANAGER });
+    // Back at work: a new order after the return.
+    const after = await order();
+    await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [after.id, technician.id]);
+    // A claim opened late on the old order counts for the old exit; one on the new order does not.
+    for (const o of [before, after]) {
+      await dbA.getRepository(E.WarrantyClaim).save({ serviceOrderId: o.id, customerId: await customerOf(o.id), technicianId: technician.id,
+        description: 'Synthetic late claim' });
+    }
+    const confirmedAt = new Date(receipt.confirmedAt);
+    expect(await readObligations(dbA.manager, technician.id, new Date(), confirmedAt)).toMatchObject({ activeOrders: 1, openClaims: 1 });
+    expect(await readObligations(dbA.manager, technician.id)).toMatchObject({ activeOrders: 2, openClaims: 2 });
+    // The old exit stays pending (its own order is not done), and a second run changes nothing.
+    await S.coopA.reconcile(50);
+    await S.coopA.reconcile(50);
+    const [episode] = await dbA.query('SELECT obligations_cleared_at FROM technician_exit_episodes WHERE id = $1', [receipt.episodeId]);
+    expect(episode.obligations_cleared_at).toBeNull();
+  }, 60000);
 });
