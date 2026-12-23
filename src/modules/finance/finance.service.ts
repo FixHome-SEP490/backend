@@ -1,6 +1,7 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { User } from '../users/entities/user.entity';
-import { forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { BadRequestException, forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { vnDayRange } from '../../shared/utils/vn-time';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -2222,7 +2223,20 @@ export class FinanceService {
       .orderBy('due.createdAt', 'DESC')
       .offset(query.skip)
       .limit(query.limit);
-    if (query.status) qb.where('due.status = :status', { status: query.status });
+    // By the day the due was raised, Vietnam time (PO 23/12/2026: the admin exports a period).
+    const days = vnDayRange(query.from, query.to);
+    if (!days) throw new BadRequestException('Khoảng ngày không hợp lệ.');
+    const conditions: string[] = [];
+    if (query.status) conditions.push('due.status = :status');
+    if (days.from) conditions.push('due.createdAt >= :fromDay');
+    if (days.toExclusive) conditions.push('due.createdAt < :toDay');
+    if (conditions.length) {
+      qb.where(conditions.join(' AND '), {
+        ...(query.status ? { status: query.status } : {}),
+        ...(days.from ? { fromDay: days.from } : {}),
+        ...(days.toExclusive ? { toDay: days.toExclusive } : {}),
+      });
+    }
     const [dues, total] = await qb.getManyAndCount();
     return {
       data: dues.map((due) => ({

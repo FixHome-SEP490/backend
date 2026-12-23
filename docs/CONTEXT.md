@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 17:51 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/reputation-steps-message
+> Cập nhật lần cuối: 2026-12-23 23:12 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/admin-finance-insights
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -631,6 +631,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 23:12 (UTC+7) | ToanAltF4 | feat/admin-finance-insights | Admin (PO 23/12): GET /admin/revenue (doanh thu sàn theo kỳ từ hoá đơn, thẻ/xu hướng/bảng cùng WHERE); payments có trigger NOTIFY, staff nhận payment:updated; ai.timeout_ms, ai.rate_limit_per_user_per_hour, evidence.max_file_mb nối vào code (ACTIVE), ai.provider và commission.base ẩn (STALE_REVIEW); migration AdminFinanceInsights1799200000000 + admin-finance-insights-dev-release. GET /admin/platform-dues và /withdrawals nhận thêm from/to (ngày VN, YYYY-MM-DD) để lọc và xuất file theo kỳ; khoảng ngược trả 400.
 - 2026-12-23 17:51 (UTC+7) | ToanAltF4 | fix/reputation-steps-message | Câu từ chối mức phạt uy tín viết lại không dùng ký hiệu > ≤, để trang cấu hình admin hiện đúng lý do thay vì câu lỗi chung.
 - 2026-12-23 16:00 (UTC+7) | ToanAltF4 | feat/reputation-thresholds-cfg | Admin chỉnh được ba mức phạt điểm uy tín (reputation.penalty_*: ngưỡng điểm và số giờ khoá, kiểm thứ tự khi lưu), /reputation/me và /reputation/stats trả luật đang áp dụng; sự kiện ví gửi thêm cho phòng staff để trang tài chính admin cập nhật realtime
 - 2026-12-23 14:10 (UTC+7) | Hgnv11 | dev | Bảo hành: đề xuất kết luận "được bảo hành" phải kèm `lineFindings` (lý do ≥10 ký tự và 1–3 ảnh) cho từng hạng mục công trong `coveredCoverageIds` và từng linh kiện trong `faultyPartIds`; không bảo hành thì không gửi; lưu ở `warranty_visits.line_findings` (migration `1799000000001`, chưa chạy), trả trong view thợ/SM và `inspection` của khách; claim cũ dùng `findings` chung. SM chỉ duyệt kết luận không bảo hành hoặc gửi sau hạn. `findings` không bắt buộc khi có `lineFindings` (backend ghép các lý do thành `findings`); không bảo hành vẫn bắt buộc. Báo hoàn tất: mỗi công lỗi ghi "đã làm lại gì" (≥5 ký tự) và 1–3 ảnh sau riêng (`lineCompletions`, cột `warranty_visits.line_completions`, migration 1799000000002); `notes` chung không bắt buộc khi có. Thay linh kiện trong lượt bảo hành: `PATCH /warranty-claims/:id/part-replacements/:declId` tự lưu serial và thông tin linh kiện cũ khi chưa hoàn tất; ảnh hiện trường sau bảo hành xóa được đến khi báo hoàn tất (trước đây không xóa được). Mở lại hồ sơ thay linh kiện đang làm dở thì tên, hãng, giá và số ngày bảo hành vừa nhập ghi đè bản đã lưu (trước đây bị bỏ qua).
@@ -670,4 +671,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 23:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 B01/B03: phương án đặt lại chờ khách đồng ý (bảng mới, migration 1797900000000 kèm bước deploy DEV), lệnh SM/khách có receipt, đọc tiến độ/workbench/chat mới, thứ tự release Web trước Backend.
 - 2026-12-18 22:46 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 W1: biên nhận intake (bảng mới, migration 1797800000000 kèm bước deploy DEV), biên nhận công khai khi khách/KTV tạo hồ sơ, tra `code` và `serviceOrderCode` ở hàng đợi, route ảnh theo hồ sơ, `rebookBookingId`.
 - 2026-12-18 12:54 (UTC+7) | hoangtruong01 | hoang_sm_ux | Ghi rủi ro: bộ lọc lỗi chung bỏ `details`, liệt kê các hợp đồng bị ảnh hưởng.
-- 2026-12-18 12:53 (UTC+7) | hoangtruong01 | hoang_sm_ux | Sự kiện `support-chat:message` ở phòng nhân viên mang `clientMessageId` để quản lý gửi ghép được tin đang chờ.

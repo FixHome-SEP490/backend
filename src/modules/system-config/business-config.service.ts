@@ -44,6 +44,19 @@ export class BusinessConfigService implements OnModuleInit {
     return Number.isFinite(parsed) ? parsed : defaultValue;
   }
 
+  /**
+   * The cached integer for code that cannot wait (a synchronous file check): never reads the
+   * database on the request; when the cache is older than 60 s it refreshes in the background,
+   * so an admin change applies within about a minute, like every other key.
+   */
+  peekInt(key: string, defaultValue: number): number {
+    if (this.isCacheStale()) void this.refreshCache().catch(() => undefined);
+    const raw = this.cache.get(key);
+    if (raw === undefined) return defaultValue;
+    const parsed = parseInt(raw, 10);
+    return Number.isFinite(parsed) ? parsed : defaultValue;
+  }
+
   /** Get a bigint config value (VND amounts — P3.4). */
   async getBigInt(key: string, defaultValue: bigint): Promise<bigint> {
     const raw = await this.get(key);

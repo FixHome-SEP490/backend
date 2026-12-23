@@ -68,8 +68,8 @@ export const CONFIG_SEED: ConfigSeedItem[] = [
   { key: 'reputation.penalty_3_hours', value: '720', valueType: 'int', description: 'Step 3 suspension in hours' },
   { key: 'warranty.max_days', value: '365', valueType: 'int', description: 'Maximum warranty period in days' },
   { key: 'ai.provider', value: 'stub', valueType: 'enum', description: 'AI provider: stub | gemini | openai | fixhome' },
-  { key: 'ai.timeout_ms', value: '15000', valueType: 'int', description: 'AI service timeout (milliseconds)' },
-  { key: 'ai.rate_limit_per_user_per_hour', value: '10', valueType: 'int', description: 'AI requests per user per hour' },
+  { key: 'ai.timeout_ms', value: '30000', valueType: 'int', description: 'AI service timeout (milliseconds)' },
+  { key: 'ai.rate_limit_per_user_per_hour', value: '1000', valueType: 'int', description: 'AI requests per user per hour' },
   { key: 'payment.mode', value: 'DEMO', valueType: 'enum', description: 'Payment mode: DEMO (manual marking) or LIVE' },
   { key: 'wallet.minimum_balance', value: '200000', valueType: 'bigint', description: 'Minimum wallet balance required for technician job eligibility (VND)' },
 ];

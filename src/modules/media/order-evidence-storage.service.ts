@@ -3,6 +3,9 @@ import { Readable } from 'stream';
 import { randomUUID } from 'crypto';
 import { CLOUDINARY } from '../../shared/cloudinary';
 import type { CloudinaryInstance, UploadApiResponse } from '../../shared/cloudinary';
+import { BusinessConfigService } from '../system-config/business-config.service';
+import { EVIDENCE_HARD_MAX_MB } from './evidence-limits';
+export { EVIDENCE_HARD_MAX_MB };
 
 export type EvidenceFile = { buffer: Buffer; mimetype: string; size: number };
 
@@ -42,10 +45,18 @@ export function evidenceStampTransformation(text: string): Record<string, unknow
 export class OrderEvidenceStorage {
   constructor(
     @Optional() @Inject(CLOUDINARY) private readonly cloudinary: CloudinaryInstance | null,
+    @Optional() private readonly config?: BusinessConfigService,
   ) {}
 
+  /** The admin's evidence.max_file_mb (PO 23/12/2026), never above the 10 MB every upload route already caps. */
+  maxEvidenceMb(): number {
+    const mb = this.config?.peekInt('evidence.max_file_mb', EVIDENCE_HARD_MAX_MB) ?? EVIDENCE_HARD_MAX_MB;
+    return Math.min(EVIDENCE_HARD_MAX_MB, Math.max(1, mb));
+  }
+
   validate(file?: EvidenceFile): asserts file is EvidenceFile {
-    if (!file?.buffer?.length || file.size !== file.buffer.length || file.size > 10 * 1024 * 1024) throw new BadRequestException('Select an image up to 10 MB');
+    const maxMb = this.maxEvidenceMb();
+    if (!file?.buffer?.length || file.size !== file.buffer.length || file.size > maxMb * 1024 * 1024) throw new BadRequestException(`Chọn ảnh tối đa ${maxMb} MB.`);
     const bytes = file.buffer;
     const valid = (file.mimetype === 'image/jpeg' && bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])))
       || (file.mimetype === 'image/png' && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
