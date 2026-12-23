@@ -469,8 +469,13 @@ export class WarrantyClaimsManagerService {
     const since = new Date(Date.now() - windowDays * 86_400_000);
     const query = <T>(sql: string) => this.claimRepo.manager.query(sql, [since]) as Promise<T[]>;
 
-    const orders = await query<{ technician_id: string; orders: string }>(
-      `SELECT a.technician_id, COUNT(DISTINCT wc.service_order_id) AS orders
+    // claimed_orders: those same orders with at least one claim in the window. The rate used to be claims ÷ orders,
+    // so one order claimed five times read 500% while its bar stopped at 100%.
+    const orders = await query<{ technician_id: string; orders: string; claimed_orders?: string }>(
+      `SELECT a.technician_id, COUNT(DISTINCT wc.service_order_id) AS orders,
+              COUNT(DISTINCT wc.service_order_id) FILTER (
+                WHERE EXISTS (SELECT 1 FROM warranty_claims cl WHERE cl.service_order_id = wc.service_order_id AND cl.submitted_at >= $1)
+              ) AS claimed_orders
          FROM warranty_coverages wc
          JOIN service_orders so ON so.id = wc.service_order_id AND so.status = 'completed' AND so.completed_at >= $1
          JOIN technician_assignments a ON a.service_order_id = so.id AND a.is_active = true
@@ -500,6 +505,7 @@ export class WarrantyClaimsManagerService {
     const users = await this.userRepo.find({ where: { id: In(ids) }, select: ['id', 'fullName'] });
     const nameById = new Map(users.map((user) => [user.id, user.fullName]));
     const ordersById = new Map(orders.map((row) => [row.technician_id, Number(row.orders)]));
+    const claimedById = new Map(orders.map((row) => [row.technician_id, Number(row.claimed_orders ?? 0)]));
     const claimsById = new Map(claims.map((row) => [row.technician_id, row]));
     const declinesById = new Map(declines.map((row) => [row.technician_id, Number(row.declines)]));
 
@@ -508,6 +514,7 @@ export class WarrantyClaimsManagerService {
         const c = claimsById.get(id);
         const ordersWithWarranty = ordersById.get(id) ?? 0;
         const claimCount = Number(c?.claims ?? 0);
+        const claimedOrders = Math.min(claimedById.get(id) ?? 0, ordersWithWarranty);
         const covered = Number(c?.covered ?? 0);
         const notCovered = Number(c?.not_covered ?? 0);
         const decided = Number(c?.decided ?? 0);
@@ -519,7 +526,8 @@ export class WarrantyClaimsManagerService {
           fullName: nameById.get(id) ?? '',
           ordersWithWarranty,
           claims: claimCount,
-          claimRate: ratio(claimCount, ordersWithWarranty),
+          claimedOrders,
+          claimRate: ratio(claimedOrders, ordersWithWarranty),
           covered,
           notCovered,
           notCoveredRate: ratio(notCovered, decided),
