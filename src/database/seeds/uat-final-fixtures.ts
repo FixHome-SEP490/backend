@@ -20,18 +20,28 @@ import { randomUUID } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { DataSource, type EntityManager } from 'typeorm';
 import {
-  AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, VerificationStatus,
-  WarrantyClaimStatus, WarrantyStatus,
+  AccountStatus, BookingStatus, CashSettlementStatus, DocumentType, EvidenceType, PaymentStatus, Role, ServiceOrderStatus,
+  ServicePricingMode, SupportCaseStatus, SupportCaseType, VerificationStatus, WalletTransactionType, WarrantyClaimStatus, WarrantyStatus,
+  WithdrawalStatus,
 } from '../../shared/enums';
 import { AuditLogService } from '../../modules/audit-log/audit-log.service';
 import { AuditLog } from '../../modules/audit-log/entities/audit-log.entity';
 import { Booking } from '../../modules/bookings/entities/booking.entity';
 import { ServiceCategory } from '../../modules/categories/entities/category.entity';
+import { CustomerWallet } from '../../modules/customer-wallet/entities/customer-wallet.entity';
+import { CashSettlement } from '../../modules/service-orders/entities/cash-settlement.entity';
+import { CheckinFaceReview } from '../../modules/service-orders/entities/checkin-face-review.entity';
+import { Invoice } from '../../modules/service-orders/entities/invoice.entity';
+import { RepairEvidence } from '../../modules/service-orders/entities/repair-evidence.entity';
 import { ServiceOrder } from '../../modules/service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../../modules/service-orders/entities/technician-assignment.entity';
 import { WarrantyClaim } from '../../modules/service-orders/entities/warranty-claim.entity';
 import { WarrantyCoverage } from '../../modules/service-orders/entities/warranty-coverage.entity';
 import { Service } from '../../modules/services/entities/service.entity';
+import { SupportCase } from '../../modules/support-cases/entities/support-case.entity';
+import { SupportCaseMessage } from '../../modules/support-cases/entities/support-case-message.entity';
+import { TechnicianVerification } from '../../modules/technician-verifications/entities/technician-verification.entity';
+import { VerificationDocument } from '../../modules/technician-verifications/entities/verification-document.entity';
 import { TechnicianCooperationService } from '../../modules/technician-cooperation/technician-cooperation.service';
 import { TechnicianProfile } from '../../modules/technicians/entities/technician-profile.entity';
 import { TechnicianSchedule } from '../../modules/technicians/entities/technician-schedule.entity';
@@ -39,10 +49,16 @@ import { TechnicianSkill } from '../../modules/technicians/entities/technician-s
 import { Address } from '../../modules/users/entities/address.entity';
 import { VisitGroup } from '../../modules/visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../../modules/visit-groups/entities/visit-group-item.entity';
+import { CustomerWithdrawalRequest } from '../../modules/wallet/entities/customer-withdrawal-request.entity';
+import { MIN_WITHDRAWAL_AMOUNT } from '../../modules/wallet/dto/withdrawal.dto';
 import { Wallet } from '../../modules/wallet/entities/wallet.entity';
+import { WalletTransaction } from '../../modules/wallet/entities/wallet-transaction.entity';
+import { WithdrawalRequest } from '../../modules/wallet/entities/withdrawal-request.entity';
 
 export const UAT_EMAIL_DOMAIN = 'uat-fixture.fixhome.invalid';
 export const UAT_MARKER_KEY = 'uat.fixtures_allowed';
+/** The most a fixture may withdraw: one đồng under the smallest withdrawal, so no fixture can request a payout. */
+export const UAT_MAX_WITHDRAWABLE_VND = MIN_WITHDRAWAL_AMOUNT - 1;
 const emailOf = (alias: string) => `${alias.toLowerCase()}@${UAT_EMAIL_DOMAIN}`;
 
 /** AREA-ACTIVE / AREA-PAUSED: two canonical Hà Nội wards (2025 codes); reset reopens the paused one. */
@@ -73,6 +89,11 @@ const ACCOUNTS: Account[] = [
 export async function assertUatTarget(db: DataSource, env: Env = process.env): Promise<void> {
   if (env.FIXHOME_UAT_FIXTURES !== '1') throw new Error('Refusing UAT fixtures: set FIXHOME_UAT_FIXTURES=1 for this command only');
   if ((env.FIXHOME_ENV ?? '').trim().toLowerCase() === 'production') throw new Error('Refusing UAT fixtures: FIXHOME_ENV is production');
+  // Fixture wallets hold fake money; with a real payout channel that money must never be withdrawable. The operator
+  // confirms the payOS keys of this stack are a sandbox (or that withdrawals stay blocked) before seeding.
+  if ((env.PAYOUT_PROVIDER ?? '').trim().toLowerCase() === 'payos' && env.UAT_PAYOUT_SANDBOX_CONFIRMED !== '1') {
+    throw new Error('Refusing UAT fixtures: PAYOUT_PROVIDER=payos; set UAT_PAYOUT_SANDBOX_CONFIRMED=1 only after checking the payout keys are not live');
+  }
   const rows = await db.query('SELECT value FROM system_configs WHERE key = $1', [UAT_MARKER_KEY]) as Array<{ value: string }>;
   if (rows[0]?.value !== 'on') throw new Error(`Refusing UAT fixtures: this database has no ${UAT_MARKER_KEY}=on marker (UAT only)`);
 }
@@ -124,11 +145,35 @@ async function deleteTree(m: EntityManager, roots: Array<{ table: string; ids: s
     }
   }
   const counts: Record<string, number> = {};
-  for (const n of nullify) await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)`, [n.ids]);
+  // A row that is deleted anyway is never unlinked first: some tables check that a link stays (a HELD reserve keeps its
+  // hold), so only rows that survive the reset lose a nullable reference.
+  for (const n of nullify) {
+    const doomed = [...(seen.get(n.table) ?? [])];
+    await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)${doomed.length ? ' AND NOT (id = ANY($2))' : ''}`,
+      doomed.length ? [n.ids, doomed] : [n.ids]);
+  }
   for (const l of leafDeletes) await m.query(`DELETE FROM "${l.table}" WHERE "${l.column}" = ANY($1)`, [l.ids]);
-  for (const step of [...plan].reverse()) {
-    await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
-    counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
+  // Children first (reverse discovery). A nullable link between two deleted rows can still point the other way, so a
+  // step a foreign key refuses (23503) is rolled back to its savepoint and retried after the others; nothing is unlinked.
+  let pending = [...plan].reverse();
+  while (pending.length) {
+    const blocked: typeof pending = [];
+    let lastError: unknown = null;
+    for (const [i, step] of pending.entries()) {
+      await m.query(`SAVEPOINT uat_reset_${i}`);
+      try {
+        await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
+        await m.query(`RELEASE SAVEPOINT uat_reset_${i}`);
+        counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
+      } catch (error) {
+        await m.query(`ROLLBACK TO SAVEPOINT uat_reset_${i}`);
+        if ((error as { code?: string }).code !== '23503') throw error;
+        blocked.push(step);
+        lastError = error;
+      }
+    }
+    if (blocked.length === pending.length) throw lastError;
+    pending = blocked;
   }
   return counts;
 }
@@ -147,6 +192,16 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
       { table: 'technician_exit_previews', ids: await ids('SELECT id::text AS id FROM technician_exit_previews WHERE technician_id = ANY($1)') },
       { table: 'technician_security_holds', ids: await ids('SELECT id::text AS id FROM technician_security_holds WHERE technician_id = ANY($1)') },
       { table: 'technician_exit_episodes', ids: await ids('SELECT id::text AS id FROM technician_exit_episodes WHERE technician_id = ANY($1)') },
+      { table: 'support_cases', ids: await ids('SELECT id::text AS id FROM support_cases WHERE customer_id = ANY($1) OR technician_id = ANY($1)') },
+      { table: 'checkin_face_reviews', ids: await ids('SELECT id::text AS id FROM checkin_face_reviews WHERE technician_id = ANY($1)') },
+      { table: 'verification_documents', ids: await ids(`SELECT d.id::text AS id FROM verification_documents d
+        JOIN technician_verifications v ON v.id = d.verification_id WHERE v.technician_id = ANY($1)`) },
+      { table: 'technician_verifications', ids: await ids('SELECT id::text AS id FROM technician_verifications WHERE technician_id = ANY($1)') },
+      { table: 'withdrawal_requests', ids: await ids('SELECT id::text AS id FROM withdrawal_requests WHERE technician_id = ANY($1)') },
+      { table: 'customer_withdrawal_requests', ids: await ids('SELECT id::text AS id FROM customer_withdrawal_requests WHERE customer_id = ANY($1)') },
+      // No fixture account keeps a payout destination: without one nothing can be withdrawn (defence in depth).
+      { table: 'technician_bank_accounts', ids: await ids('SELECT id::text AS id FROM technician_bank_accounts WHERE technician_id = ANY($1)') },
+      { table: 'customer_bank_accounts', ids: await ids('SELECT id::text AS id FROM customer_bank_accounts WHERE customer_id = ANY($1)') },
       { table: 'warranty_claims', ids: await ids('SELECT id::text AS id FROM warranty_claims WHERE customer_id = ANY($1)') },
       { table: 'bookings', ids: await ids('SELECT id::text AS id FROM bookings WHERE customer_id = ANY($1)') },
       { table: 'visit_groups', ids: await ids('SELECT id::text AS id FROM visit_groups WHERE customer_id = ANY($1)') },
@@ -171,16 +226,20 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
   const password = env.UAT_FIXTURE_PASSWORD ?? '';
   if (password.length < 10) throw new Error('UAT_FIXTURE_PASSWORD (10+ characters) is required; it is never stored in the repository');
   const reserveVnd = env.UAT_FIXTURE_RESERVE_VND ? Number(env.UAT_FIXTURE_RESERVE_VND) : null;
-  if (reserveVnd !== null && (!Number.isSafeInteger(reserveVnd) || reserveVnd <= 0)) throw new Error('UAT_FIXTURE_RESERVE_VND must be a positive integer (fake money)');
+  if (reserveVnd !== null && (!Number.isSafeInteger(reserveVnd) || reserveVnd <= 0 || reserveVnd > UAT_MAX_WITHDRAWABLE_VND)) {
+    throw new Error(`UAT_FIXTURE_RESERVE_VND must be a positive integer up to ${UAT_MAX_WITHDRAWABLE_VND} (fake money, below the withdrawal minimum)`);
+  }
   await resetUatFixtures(db, env);
   const passwordHash = await bcrypt.hash(password, 12);
   const minimum = Number((await db.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`))[0]?.value ?? 200000);
-  // Fake balances: enough to take jobs and, when a fake security amount is given, to hold it.
-  const walletVnd = minimum + 2 * (reserveVnd ?? 0) + 100000;
+  // Fake balances: the job minimum plus less than the smallest withdrawal, so a fixture can take jobs and (with a fake
+  // security amount up to that margin) hold it, but can never ask for a payout. KTV-B is the "short" case of U29.
+  const walletVnd = minimum + UAT_MAX_WITHDRAWABLE_VND;
+  const shortWalletVnd = minimum + Math.max((reserveVnd ?? 0) - 1, 0);
   const catalog: UatCatalog = {
     accounts: {}, fixtures: {},
     fakeMoney: { walletVnd, reserveVnd, note: 'Tiền giả cho UAT. Không phải mức chính sách, không phải tiền thật.' },
-    notCovered: ['CASE-CHAT', 'CASE-CASH', 'FACE-READY', 'FACE-MISSING', 'WITHDRAWAL-A'],
+    notCovered: ['WITHDRAWAL-A đang chờ chi (PENDING/PROCESSING): không có adapter chi giả (PO 07/10/2026), cần owner quyết'],
   };
 
   await db.transaction(async (m) => {
@@ -246,12 +305,11 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
           await m.save(TechnicianSchedule, m.create(TechnicianSchedule, { technicianId: profile.id, dayOfWeek, startTime: '07:00', endTime: '22:00' }));
         }
       }
-      const wallet = await m.findOneBy(Wallet, { technicianId: user(alias) });
-      if (!wallet) await m.save(Wallet, m.create(Wallet, { technicianId: user(alias), balance: walletVnd }));
+      await setFakeBalance(m, user(alias), alias === 'KTV-B' ? shortWalletVnd : walletVnd);
     }
     for (const [alias, owner] of [['WALLET-A', 'KTV-A'], ['WALLET-B', 'KTV-B']] as const) {
       const wallet = await m.findOneByOrFail(Wallet, { technicianId: user(owner) });
-      catalog.fixtures[alias] = { id: wallet.id, note: `Ví của ${owner} (số dư giả, chỉ gán khi tạo ví lần đầu)` };
+      catalog.fixtures[alias] = { id: wallet.id, note: `Ví của ${owner}: số dư giả = mức tối thiểu + ${owner === 'KTV-B' ? 'dưới mức bảo đảm (ca thiếu)' : `${UAT_MAX_WITHDRAWABLE_VND} đ`}; không đủ mức rút tối thiểu` };
     }
     catalog.fixtures['KYC-PENDING'] = { id: user('KYC-PENDING'), note: 'Hồ sơ kỹ thuật viên chờ duyệt (chưa có ảnh giấy tờ)' };
 
@@ -307,10 +365,89 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
     const exitClaim = await m.save(WarrantyClaim, m.create(WarrantyClaim, { serviceOrderId: exitClaimOrder.order.id,
       customerId: user('KH-A'), technicianId: user('KTV-C'), description: 'UAT: yêu cầu mở trên đơn cũ của thợ đã dừng', status: WarrantyClaimStatus.ACCEPTED }));
     catalog.fixtures['EXIT-OPEN-CLAIM-CLAIM'] = { id: exitClaim.id, note: 'Yêu cầu bảo hành đang mở (đã chuyển cho KTV-C) giữ khoản của EXIT-OPEN-CLAIM' };
+
+    // Orders under repair for the support, cash and face cases (KH-A, AREA-ACTIVE); each case has its own order.
+    const repairing = async (technician: string, code: string, extra: Partial<ServiceOrder> = {}) => {
+      const order = await orderFor(await booking('KH-A', khA, skills['SKILL-A'], BookingStatus.MATCHED, { preferredStartAt: day(0, 8), preferredEndAt: day(0, 12) }),
+        technician, ServiceOrderStatus.UNDER_REPAIR, code);
+      await m.update(ServiceOrder, { id: order.id }, { startedAt: day(0, 9), ...extra });
+      return order;
+    };
+    const supportCase = (order: ServiceOrder, technician: string, caseType: SupportCaseType, reason: string, description: string) =>
+      m.save(SupportCase, m.create(SupportCase, { caseType, status: SupportCaseStatus.IN_REVIEW, bookingId: order.bookingId, serviceOrderId: order.id,
+        customerId: user('KH-A'), technicianId: user(technician), createdByUserId: user('KH-A'), assignedManagerId: user('SM-A'),
+        reason, description, isUrgent: false, holdCompletion: false }));
+    const message = (caseId: string, channel: 'customer' | 'technician', sender: string, content: string) =>
+      m.save(SupportCaseMessage, m.create(SupportCaseMessage, { caseId, channel, senderId: user(sender),
+        senderRole: channel, content, clientMessageId: `uat-${randomUUID()}` }));
+
+    const chatOrder = await repairing('KTV-A', `UAT-CH-${stamp}`);
+    const chat = await supportCase(chatOrder, 'KTV-A', SupportCaseType.QUALITY, 'UAT: khách phản ánh chất lượng sửa', 'Dữ liệu UAT giả: máy vẫn kêu sau khi thay linh kiện.');
+    await message(chat.id, 'customer', 'KH-A', 'UAT (tin giả): máy vẫn kêu to sau khi thợ thay linh kiện.');
+    await message(chat.id, 'technician', 'KTV-A', 'UAT (tin giả): em đang kiểm tra lại quạt, cần thêm 30 phút.');
+    catalog.fixtures['CASE-CHAT'] = { id: chat.id, note: `SM-A phụ trách; kênh khách (KH-A) và kênh thợ (KTV-A) mỗi kênh 1 tin chưa đọc; đơn ${chatOrder.code}` };
+
+    // Cash dispute (fake money): invoice 500.000 đ, the technician declared it all, the customer says 400.000 đ.
+    const cashOrder = await repairing('KTV-B', `UAT-CS-${stamp}`, { completionRequestedAt: day(0, 11) });
+    await m.save(Invoice, m.create(Invoice, { serviceOrderId: cashOrder.id, laborTotal: 500000, grandTotal: 500000,
+      commissionAmount: 50000, paymentStatus: PaymentStatus.UNPAID }));
+    await m.save(CashSettlement, m.create(CashSettlement, { serviceOrderId: cashOrder.id, declaredByTechnicianId: user('KTV-B'),
+      declaredAmount: 500000, declaredAt: day(0, 11), technicianNotes: 'UAT: đã thu đủ tiền mặt', status: CashSettlementStatus.DISPUTED,
+      confirmedAmount: 400000, disputeReason: 'UAT: khách nói chỉ trả 400.000 đ', disputedByCustomerId: user('KH-A'), disputedAt: day(0, 11) }));
+    const cash = await supportCase(cashOrder, 'KTV-B', SupportCaseType.CASH_MISMATCH, 'Tiền mặt chưa khớp (UAT)',
+      `Đơn ${cashOrder.code}: hoá đơn 500000 VND; thợ báo 500000 VND; khách xác nhận 400000 VND (tiền giả)`);
+    await message(cash.id, 'customer', 'KH-A', 'UAT (tin giả): tôi chỉ đưa thợ 400.000 đ.');
+    catalog.fixtures['CASE-CASH'] = { id: cash.id, note: `Lệch tiền mặt (tiền giả), SM-A phụ trách; chốt sẽ ghi phí nền tảng vào ví giả của KTV-B; đơn ${cashOrder.code}` };
+
+    // Check-in faces waiting for SM-A. Photo paths are fake files: the screens show them as unreadable, never a real face.
+    const faceOrder = await repairing('KTV-C', `UAT-FR-${stamp}`);
+    const verification = await m.save(TechnicianVerification, m.create(TechnicianVerification, { technicianId: user('KTV-C'),
+      status: VerificationStatus.VERIFIED, submittedAt: day(-30, 9), reviewedAt: day(-29, 9), reviewedById: user('ADM-A') }));
+    await m.save(VerificationDocument, m.create(VerificationDocument, { verificationId: verification.id, documentType: DocumentType.FACE_PHOTO,
+      storageObjectPath: `uat-fixture/fake/${verification.id}/face.jpg`, fileName: 'uat-fake-face.jpg', fileSize: 1, mimeType: 'image/jpeg' }));
+    const faceEvidence = await m.save(RepairEvidence, m.create(RepairEvidence, { serviceOrderId: faceOrder.id, uploaderId: user('KTV-C'),
+      type: EvidenceType.CHECKIN_FACE, mediaUrl: `uat-fixture/fake/${faceOrder.id}/checkin-face.jpg`, mimeType: 'image/jpeg', fileSize: 1,
+      note: 'UAT: ảnh giả', capturedAt: day(0, 9) }));
+    const faceReady = await m.save(CheckinFaceReview, m.create(CheckinFaceReview, { groupId: randomUUID(), serviceOrderId: faceOrder.id,
+      technicianId: user('KTV-C'), evidenceId: faceEvidence.id, similarity: 0.42, status: 'pending' }));
+    catalog.fixtures['FACE-READY'] = { id: faceReady.id, note: `KTV-C, đủ ảnh check-in và ảnh đăng ký (tệp giả) nên duyệt được; đơn ${faceOrder.code}` };
+    const missingOrder = await repairing('KTV-B', `UAT-FM-${stamp}`);
+    const faceMissing = await m.save(CheckinFaceReview, m.create(CheckinFaceReview, { groupId: randomUUID(), serviceOrderId: missingOrder.id,
+      technicianId: user('KTV-B'), evidenceId: null, similarity: null, status: 'pending' }));
+    catalog.fixtures['FACE-MISSING'] = { id: faceMissing.id, note: `KTV-B, thiếu ảnh check-in và ảnh đăng ký: duyệt bị chặn, chỉ yêu cầu chụp lại; đơn ${missingOrder.code}` };
+
+    // Withdrawals: only finished (REJECTED) rows. Nothing leaves a wallet and no payout provider is called; a PENDING or
+    // PROCESSING row is never seeded because the payout reconciler would ask the real gateway about it.
+    const techWallet = await m.findOneByOrFail(Wallet, { technicianId: user('KTV-A') });
+    const techWithdrawal = await m.save(WithdrawalRequest, m.create(WithdrawalRequest, { walletId: techWallet.id, technicianId: user('KTV-A'),
+      amount: 200000, bankName: 'Ngân hàng UAT (giả)', bankAccountNumber: '000000000001', bankAccountName: 'UAT KTV A',
+      status: WithdrawalStatus.REJECTED, requestedAt: day(-2, 10), processedAt: day(-2, 11), processedByUserId: user('ADM-A'),
+      rejectReason: 'UAT: khoản thử, không chi tiền thật' }));
+    const customerWallet = (await m.findOneBy(CustomerWallet, { userId: user('KH-A') }))
+      ?? await m.save(CustomerWallet, m.create(CustomerWallet, { userId: user('KH-A'), balance: 0 }));
+    const customerWithdrawal = await m.save(CustomerWithdrawalRequest, m.create(CustomerWithdrawalRequest, { walletId: customerWallet.id,
+      customerId: user('KH-A'), amount: 100000, bankBin: '000000', bankName: 'Ngân hàng UAT (giả)', bankAccountNumber: '000000000002',
+      bankAccountName: 'UAT KH A', status: WithdrawalStatus.REJECTED, requestedAt: day(-2, 10), failureReason: 'UAT: khoản thử, không chi tiền thật' }));
+    catalog.fixtures['WITHDRAWAL-A'] = { id: techWithdrawal.id, note: `Lệnh rút đã từ chối của KTV-A (tab thợ) và của KH-A ${customerWithdrawal.id} (tab khách); tiền giả, không qua cổng chi` };
   });
 
   await seedExits(db, catalog, reserveVnd);
   return catalog;
+}
+
+/**
+ * Brings a fixture technician's wallet to a fake balance through an ADJUSTMENT line (balance before/after recorded), so the
+ * wallet history stays consistent with the balance (U16). A new wallet starts at 0. Never runs on a non-fixture account.
+ */
+async function setFakeBalance(m: EntityManager, technicianId: string, target: number): Promise<void> {
+  const existing = await m.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } });
+  const wallet = existing ?? await m.save(Wallet, m.create(Wallet, { technicianId, balance: 0 }));
+  const before = Number(wallet.balance);
+  if (before === target) return;
+  await m.save(WalletTransaction, m.create(WalletTransaction, { walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT,
+    amount: Math.abs(target - before), balanceBefore: before, balanceAfter: target, referenceType: 'UAT_FIXTURE', referenceId: null,
+    idempotencyKey: `uat-fixture:${wallet.id}:${randomUUID()}`, description: 'UAT: đặt số dư giả của tài khoản fixture (không phải tiền thật)' }));
+  await m.update(Wallet, { id: wallet.id }, { balance: target });
 }
 
 async function upsertCategory(m: EntityManager): Promise<ServiceCategory> {
