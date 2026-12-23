@@ -190,6 +190,9 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
     const foreign = await m.query(`SELECT 1 FROM bookings b JOIN visit_groups g ON g.id = b.visit_group_id
       WHERE g.customer_id = ANY($1) AND NOT (b.customer_id = ANY($1)) LIMIT 1`, [users]);
     if (foreign.length) throw new Error('UAT reset found a request of a non-fixture customer in a fixture visit; aborted');
+    // First: an EXITED cooperation must keep its current episode (ck_technician_cooperations_episode), so it is removed
+    // before the episodes rather than unlinked. Nothing references this table.
+    await m.query('DELETE FROM technician_cooperations WHERE technician_id = ANY($1)', [users]);
     const counts = await deleteTree(m, [
       { table: 'technician_exit_previews', ids: await ids('SELECT id::text AS id FROM technician_exit_previews WHERE technician_id = ANY($1)') },
       { table: 'technician_security_holds', ids: await ids('SELECT id::text AS id FROM technician_security_holds WHERE technician_id = ANY($1)') },
@@ -236,7 +239,6 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
       [retained, BookingStatus.CANCELLED, ServiceOrderStatus.COMPLETED]);
       counts.retained_bookings = retained.length;
     }
-    await m.query('DELETE FROM technician_cooperations WHERE technician_id = ANY($1)', [users]);
     const area = UAT_AREAS['AREA-PAUSED'];
     await m.query('UPDATE service_areas SET is_active = true WHERE province_code = $1 AND district_code = $2', [area.provinceCode, area.districtCode]);
     return counts;
@@ -433,8 +435,11 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
     const faceOrder = await repairing('KTV-C', `UAT-FR-${stamp}`);
     const verification = await m.save(TechnicianVerification, m.create(TechnicianVerification, { technicianId: user('KTV-C'),
       status: VerificationStatus.VERIFIED, submittedAt: day(-30, 9), reviewedAt: day(-29, 9), reviewedById: user('ADM-A') }));
-    await m.save(VerificationDocument, m.create(VerificationDocument, { verificationId: verification.id, documentType: DocumentType.FACE_PHOTO,
+    const registeredFace = await m.save(VerificationDocument, m.create(VerificationDocument, { verificationId: verification.id, documentType: DocumentType.FACE_PHOTO,
       storageObjectPath: `uat-fixture/fake/${verification.id}/face.jpg`, fileName: 'uat-fake-face.jpg', fileSize: 1, mimeType: 'image/jpeg' }));
+    // The registered face dates from the identity review, well before the check-in (F03 reads "stored no later than the
+    // request"); inside one transaction both rows would share now(), which a millisecond Date cannot compare reliably.
+    await m.query('UPDATE verification_documents SET created_at = $2 WHERE id = $1', [registeredFace.id, day(-29, 9)]);
     const faceEvidence = await m.save(RepairEvidence, m.create(RepairEvidence, { serviceOrderId: faceOrder.id, uploaderId: user('KTV-C'),
       type: EvidenceType.CHECKIN_FACE, mediaUrl: `uat-fixture/fake/${faceOrder.id}/checkin-face.jpg`, mimeType: 'image/jpeg', fileSize: 1,
       note: 'UAT: ảnh giả', capturedAt: day(0, 9) }));
