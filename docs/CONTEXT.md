@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 17:51 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/reputation-steps-message
+> Cập nhật lần cuối: 2026-12-23 19:00 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: feat/inspection-fee-restore
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -291,6 +291,14 @@ Phase A được giữ và bổ sung validation phân biệt command, audit quy�
 **Technician partial parts + stable UI (20/10/2026):** New FixHome PART custody tracking-only workflow now accepts partial usedQty for newly enrolled QR-received rows (e.g., issued 3, used 1, return due 2). A new invoice consumes that ledger quantity without changing older invoices, historic unenrolled parts, P1_CUSTODY_ENABLED, wallet/payment/commission rules; authorization, quote approval, version/idempotency, non-reversal, declaration and manager acceptance remain guarded. Old clients sending whole-line status cannot overwrite a prior recorded partial decision.
 
 - F3 refund-policy after 2026-10-27 owner decision: verified paid Voucher Wallet/VNPay/Cash/Zero customer refunds credit only FixHome wallet; never initiate refund to VNPay or hand back physical cash. Refund gross/net and FixHome subsidy reconciliation remain.
+
+### Phí kiểm tra khi khách từ chối báo giá (nhánh `feat/inspection-fee-restore`, chưa gộp dev)
+
+- Cấu hình `inspection_fee.enabled` (mặc định tắt) và `inspection_fee.amount_vnd` (5.000–1.000.000 VNĐ/lượt) trong admin config; `GET /inspection-fee/policy` trả `{enabled, amountVnd, policyVersion}`.
+- Tạo booking, lượt nhiều máy và gửi bản nháp nhận `inspectionFeeConsent {policyVersion}`; lệch chính sách trả 409. Booking `INSPECTION_REQUIRED` lưu ảnh chụp bất biến `inspection_fee_terms`; chỉ booking mới chịu phí.
+- Từ chối báo giá của booking có điều khoản phí cần `inspectionFeeAcknowledged: true` (thiếu thì 422 `INSPECTION_FEE_ACK_REQUIRED`). Đơn lẻ: lập hóa đơn `kind: INSPECTION` ngay trong giao dịch từ chối; lượt nhiều máy: lập một hóa đơn phí khi chốt tiền cả lượt (C5).
+- Hóa đơn INSPECTION trên đơn `CANCELLED` vẫn trả được bằng ví, VNPay, tiền mặt; không áp voucher. Thợ báo giá (không cần phân công) báo nhận tiền mặt; hoa hồng như tiền công. Tóm tắt đơn cũ của thợ có `inspectionVisitGroupId` khi phí của lượt còn nợ.
+- Kiểm thử: unit `src/modules/finance/inspection-fee.spec.ts`; PostgreSQL cô lập `inspection-fee.postgres.spec.ts` (bật bằng `INSPECTION_FEE_ISOLATED_PG=1`). e2e đầy đủ CHƯA KIỂM CHỨNG.
 
 ## 4. Kiến trúc và thư mục chính
 
@@ -628,9 +636,12 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Migration `1790000000037-ChatAttachments` và `1790000000038-RealtimeChangeNotify` phải chạy trên database dùng chung trước khi chạy code của nhánh `feat/po-batch-2026-10-18`: entity `Message` đọc bốn cột `attachment_*`; không có trigger 038 thì không có sự kiện realtime nào. Migration không tự chạy khi deploy (VPS và Render). Listener cần kết nối session (Supabase pooler cổng 5432 là session), mỗi instance giữ thêm một kết nối. Lượt quét `paid order sweep` đầu tiên sẽ hoàn tất hoặc quyết toán các đơn cũ đã trả tiền mà chưa có bút toán ví (có trên database dùng chung từ 23-25/09/2026), tức là cộng tiền vào ví thợ của các đơn đó; PO cần biết trước khi gộp.
 - Video được giữ trong bộ nhớ lúc nhận upload (multer, tối đa 50 MB mỗi file); xem video thì stream, không giữ. Mỗi video chuyển mã tốn khoảng 0,12 credit Cloudinary (gói Free 25 credit/tháng); bản gốc đã là H.264 nhẹ thì không chuyển mã. Video HEVC của iPhone phát được khi bản H.264 làm xong; trước đó trình duyệt không giải mã HEVC sẽ chưa phát được.
 - `mobile` chưa có gửi ảnh/video trong chat khách–thợ, chưa xử lý `closedReason` và các sự kiện realtime mới (đọc `canSend` nên composer vẫn khoá đúng).
+- Migration `1799400000000-InspectionFee` chưa chạy và chỉ chạy khi PO duyệt bằng văn bản; entity `Invoice.kind` và `Booking.inspectionFeeTerms` cần cột của migration này, nên code nhánh `feat/inspection-fee` không chạy được trên database dùng chung trước đó. Gộp vào `dev` sẽ chạy migration qua bước deploy.
+- Phí kiểm tra: booking làm lại (rebook) không mang điều khoản phí; chế độ cash-first chưa hỗ trợ tiền mặt cho hóa đơn INSPECTION (khai báo trả 409); voucher cho cả lượt có phí trả lỗi chung thay vì 422 riêng.
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 19:00 (UTC+7) | hoangtruong01 | feat/inspection-fee-restore | Đưa lại phí kiểm tra khi từ chối báo giá (bản đã revert ở 57c4e9e): migration đổi thành 1799400000000 (1797300000000 đã thuộc WarrantyUnavailableAndRemind), thêm script DEV `inspection-fee-dev-release` kèm bước CI trước các cổng cash/W3. Mặc định tắt (`inspection_fee.enabled=false`); chưa merge dev, chờ PO duyệt bằng văn bản.
 - 2026-12-23 17:51 (UTC+7) | ToanAltF4 | fix/reputation-steps-message | Câu từ chối mức phạt uy tín viết lại không dùng ký hiệu > ≤, để trang cấu hình admin hiện đúng lý do thay vì câu lỗi chung.
 - 2026-12-23 16:00 (UTC+7) | ToanAltF4 | feat/reputation-thresholds-cfg | Admin chỉnh được ba mức phạt điểm uy tín (reputation.penalty_*: ngưỡng điểm và số giờ khoá, kiểm thứ tự khi lưu), /reputation/me và /reputation/stats trả luật đang áp dụng; sự kiện ví gửi thêm cho phòng staff để trang tài chính admin cập nhật realtime
 - 2026-12-23 14:10 (UTC+7) | Hgnv11 | dev | Bảo hành: đề xuất kết luận "được bảo hành" phải kèm `lineFindings` (lý do ≥10 ký tự và 1–3 ảnh) cho từng hạng mục công trong `coveredCoverageIds` và từng linh kiện trong `faultyPartIds`; không bảo hành thì không gửi; lưu ở `warranty_visits.line_findings` (migration `1799000000001`, chưa chạy), trả trong view thợ/SM và `inspection` của khách; claim cũ dùng `findings` chung. SM chỉ duyệt kết luận không bảo hành hoặc gửi sau hạn. `findings` không bắt buộc khi có `lineFindings` (backend ghép các lý do thành `findings`); không bảo hành vẫn bắt buộc. Báo hoàn tất: mỗi công lỗi ghi "đã làm lại gì" (≥5 ký tự) và 1–3 ảnh sau riêng (`lineCompletions`, cột `warranty_visits.line_completions`, migration 1799000000002); `notes` chung không bắt buộc khi có. Thay linh kiện trong lượt bảo hành: `PATCH /warranty-claims/:id/part-replacements/:declId` tự lưu serial và thông tin linh kiện cũ khi chưa hoàn tất; ảnh hiện trường sau bảo hành xóa được đến khi báo hoàn tất (trước đây không xóa được). Mở lại hồ sơ thay linh kiện đang làm dở thì tên, hãng, giá và số ngày bảo hành vừa nhập ghi đè bản đã lưu (trước đây bị bỏ qua).
@@ -670,4 +681,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 23:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 B01/B03: phương án đặt lại chờ khách đồng ý (bảng mới, migration 1797900000000 kèm bước deploy DEV), lệnh SM/khách có receipt, đọc tiến độ/workbench/chat mới, thứ tự release Web trước Backend.
 - 2026-12-18 22:46 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 W1: biên nhận intake (bảng mới, migration 1797800000000 kèm bước deploy DEV), biên nhận công khai khi khách/KTV tạo hồ sơ, tra `code` và `serviceOrderCode` ở hàng đợi, route ảnh theo hồ sơ, `rebookBookingId`.
 - 2026-12-18 12:54 (UTC+7) | hoangtruong01 | hoang_sm_ux | Ghi rủi ro: bộ lọc lỗi chung bỏ `details`, liệt kê các hợp đồng bị ảnh hưởng.
-- 2026-12-18 12:53 (UTC+7) | hoangtruong01 | hoang_sm_ux | Sự kiện `support-chat:message` ở phòng nhân viên mang `clientMessageId` để quản lý gửi ghép được tin đang chờ.

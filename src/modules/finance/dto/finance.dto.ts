@@ -19,6 +19,7 @@ import {
   CashSettlementStatus,
   CommissionDueStatus,
   CostItemType,
+  InvoiceKind,
   PaymentAttemptStatus,
   PaymentMode,
   PaymentPurpose,
@@ -180,6 +181,9 @@ export class InvoiceResponseDto {
 
   @ApiProperty({ format: 'uuid' })
   serviceOrderId: string;
+
+  @ApiProperty({ enum: InvoiceKind, description: 'REPAIR: hóa đơn sửa chữa. INSPECTION: phí kiểm tra của đơn đã hủy vì khách từ chối báo giá.' })
+  kind: InvoiceKind;
 
   @ApiProperty()
   laborTotal: number;
@@ -426,6 +430,7 @@ export const toInvoiceItemResponse = (item: InvoiceItem): InvoiceItemResponseDto
 export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0): InvoiceResponseDto => ({
   id: invoice.id,
   serviceOrderId: invoice.serviceOrderId,
+  kind: invoice.kind ?? InvoiceKind.REPAIR,
   laborTotal: Number(invoice.laborTotal),
   partsTotal: Number(invoice.partsTotal),
   fixHomePartsTotal: Number(invoice.fixHomePartsTotal ?? 0),

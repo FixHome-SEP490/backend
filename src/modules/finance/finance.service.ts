@@ -64,6 +64,8 @@ import {
   VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED,
 } from './vnpay/vnpay.util';
 import { loadVisitCharge, sameAllocations, type VisitCharge } from './visit-charge';
+import { inspectionInvoiceBasis, isPayableInspectionInvoice } from './inspection-invoice-guard';
+import { inspectionFeeBasis, issueInspectionInvoice, type InspectionFeeBasis } from './inspection-fee';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
@@ -75,7 +77,7 @@ import { Quotation } from '../quotations/entities/quotation.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { InvoiceItem } from '../service-orders/entities/invoice-item.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
-import { AdditionalCostStatus, CostItemType, EvidenceType, PartSource, QuotationStatus, ServicePricingMode } from '../../shared/enums';
+import { AdditionalCostStatus, CostItemType, EvidenceType, InvoiceKind, PartSource, QuotationStatus, ServicePricingMode } from '../../shared/enums';
 import { NoChargeInvoiceResponseDto } from './dto';
 import { bindVoucherPaymentLink } from '../vouchers/voucher-payment-link';
 import { VoucherPaymentLink, type VoucherFundingRail, type VoucherFundingScopeKind } from '../vouchers/entities/voucher-funding.entity';
@@ -749,6 +751,11 @@ export class FinanceService {
     const group = await manager.findOneBy(VisitGroup, { id: input.scopeId });
     if ((input.scopeKind === 'VISIT_GROUP') !== !!group ||
         (group && group.customerId !== input.customerId)) unavailable();
+    // PO: no voucher ever reduces an inspection fee. A visit's fee invoice belongs to a CANCELLED
+    // order, which loadVoucherPreviewInvoices below already refuses for every allocation.
+    if (!group && input.invoiceId && (await manager.findOneBy(Invoice, { id: input.invoiceId }))?.kind === InvoiceKind.INSPECTION) {
+      throw new BusinessException(ErrorCodes.VOUCHER_NOT_APPLICABLE_INSPECTION_FEE, 'Ưu đãi không áp dụng cho phí kiểm tra.');
+    }
     const facts = await loadVoucherPreviewInvoices(manager, input.customerId, input.scopeId, true);
     const quote = allocateVoucherFunding({ policy: reservation.policySnapshot, invoices: facts.invoices });
     if (quote.total.eligibleBaseVnd !== reservation.checkoutSnapshot.eligibleSubtotalVnd ||
@@ -912,7 +919,8 @@ export class FinanceService {
       if (!order) {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Service order not found');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
       const booking = await manager.findOne(Booking, {
@@ -1096,7 +1104,8 @@ export class FinanceService {
       if (!order) {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Service order not found');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
       const booking = await manager.findOne(Booking, {
@@ -1635,12 +1644,17 @@ export class FinanceService {
       const assignment = await manager.findOne(TechnicianAssignment, {
         where: { serviceOrderId: orderId, technicianId: actor.id, isActive: true },
       });
-      if (!assignment) {
+      // A cancelled order's due inspection fee is collected by the technician who quoted it, never another one.
+      const inspection = order.status === ServiceOrderStatus.CANCELLED
+        ? await this.payableInspection(manager, orderId)
+        : null;
+      if (!assignment && inspection?.technicianId !== actor.id) {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
       }
       this.refuseVisitInvoice(await manager.findOne(Booking, { where: { id: order.bookingId } }));
       // Serializes CASH-COLLECTED self-declaration with new jobs and withdrawal writes.
       if (
+        !inspection &&
         ![ServiceOrderStatus.UNDER_REPAIR, ServiceOrderStatus.COMPLETED].includes(order.status)
       ) {
         throw new BusinessException(
@@ -2325,6 +2339,9 @@ export class FinanceService {
         where: { serviceOrderId: order.id, technicianId: actor.id, isActive: true },
       });
       if (assignment) return;
+      // The quoting technician still reads a cancelled order's inspection invoice to collect it.
+      if (order.status === ServiceOrderStatus.CANCELLED &&
+          (await this.payableInspection(manager ?? this.dataSource.manager, order.id))?.technicianId === actor.id) return;
     }
     throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
   }
@@ -2504,6 +2521,7 @@ export class FinanceService {
     if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được xác nhận miễn phí.');
     }
+    await this.assertInspectionStillPayable(manager, invoice);
     const invoiceRepository = manager.getRepository(Invoice);
     const orderRepository = manager.getRepository(ServiceOrder);
     invoice.paymentStatus = PaymentStatus.PAID;
@@ -2541,7 +2559,7 @@ export class FinanceService {
         await applyOrderCompletionEffects(manager, order, invoice.id, now);
       }
     }
-    if (this.settlementService && order.status === ServiceOrderStatus.COMPLETED) {
+    if (this.settlementService && (order.status === ServiceOrderStatus.COMPLETED || invoice.kind === InvoiceKind.INSPECTION)) {
       await this.settlementService.trySettleOrder(order.id, manager);
     }
   }
@@ -2822,7 +2840,8 @@ export class FinanceService {
       if (invoice.paymentStatus === PaymentStatus.PAID) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Hoá đơn đã được thanh toán');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
       const amount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
@@ -2884,6 +2903,7 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được khách hàng xác nhận miễn phí.');
     }
     const { order, invoice, settlement: savedSettlement, actor, now } = params;
+    await this.assertInspectionStillPayable(manager, invoice);
     const orderRepository = manager.getRepository(ServiceOrder);
     const invoiceRepository = manager.getRepository(Invoice);
       invoice.paymentStatus = PaymentStatus.PAID;
@@ -2925,6 +2945,21 @@ export class FinanceService {
       if (this.settlementService) {
         await this.settlementService.trySettleOrder(order.id, manager);
       }
+  }
+
+  /** The basis of a cancelled order's unpaid, valid INSPECTION invoice; null otherwise. */
+  private async payableInspection(manager: EntityManager, orderId: string): Promise<InspectionFeeBasis | null> {
+    const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId } });
+    if (!invoice || invoice.kind !== InvoiceKind.INSPECTION || invoice.paymentStatus !== PaymentStatus.UNPAID) return null;
+    return inspectionInvoiceBasis(manager, invoice);
+  }
+
+  /** Every money path re-checks an INSPECTION invoice right before marking it paid. REPAIR passes through. */
+  private async assertInspectionStillPayable(manager: EntityManager, invoice: Invoice): Promise<void> {
+    if (invoice.kind !== InvoiceKind.INSPECTION) return;
+    if (!(await isPayableInspectionInvoice(manager, invoice))) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn phí kiểm tra không còn hợp lệ để thanh toán');
+    }
   }
 
   private async ensureCashPayment(
@@ -3000,10 +3035,18 @@ export class FinanceService {
     // commission is collected at payment and nothing is owed afterwards.
     // PlatformDue exists only for cash (spec 8.18, BRX-030).
     const paidOnline = settlement === null;
-    const assignment = await manager.findOne(TechnicianAssignment, {
-      where: { serviceOrderId: order.id, isActive: true },
-    });
-    const technicianId = assignment?.technicianId ?? settlement?.declaredByTechnicianId;
+    // An inspection fee is earned by the technician who quoted it; the order has no active assignment.
+    let technicianId: string | undefined;
+    if (invoice.kind === InvoiceKind.INSPECTION) {
+      const basis = await inspectionInvoiceBasis(manager, invoice);
+      if (!basis) throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn phí kiểm tra không còn hợp lệ');
+      technicianId = basis.technicianId;
+    } else {
+      const assignment = await manager.findOne(TechnicianAssignment, {
+        where: { serviceOrderId: order.id, isActive: true },
+      });
+      technicianId = assignment?.technicianId ?? settlement?.declaredByTechnicianId;
+    }
 
     if (technicianId && commissionAmount > 0) {
       const existing = await commissionDueRepository.findOne({
@@ -3092,6 +3135,7 @@ export class FinanceService {
       waiting: charge.waiting,
       ready: charge.ready,
       paid: charge.paid,
+      inspectionFee: charge.inspectionFee ?? null,
       pendingCash: pendingCash ? { id: pendingCash.id, amount: Number(pendingCash.amount), declaredAt: pendingCash.requestedAt } : null,
     };
   }
@@ -3403,13 +3447,27 @@ export class FinanceService {
         .where('a.technician_id = :technicianId AND a.is_active = true AND b.visit_group_id = :groupId', { technicianId: actor.id, groupId })
         .getCount();
       if (held) return group;
+      // After a declined quote the order has no active assignment: the quoting technician keeps access to collect the fee.
+      const fee = (await loadVisitCharge(manager, groupId)).inspectionFee;
+      if (group && fee?.status === 'due' && (await inspectionFeeBasis(manager, fee.serviceOrderId))?.technicianId === actor.id) return group;
     }
     throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
   }
 
   /** The visit's charge, refused while a device is still being worked on or when nothing is owed. */
   private async readyVisitCharge(manager: EntityManager, groupId: string): Promise<VisitCharge> {
-    const charge = await loadVisitCharge(manager, groupId, true);
+    let charge = await loadVisitCharge(manager, groupId, true);
+    if (charge.inspectionToIssue) {
+      // Issued at the first payment attempt, under the VisitGroup lock the caller holds; the unique scope index refuses a second.
+      const basis = charge.inspectionToIssue;
+      try {
+        await issueInspectionInvoice(manager, basis, await this.configService.getInt('commission.rate_bps', 1000));
+      } catch (error) {
+        this.logger.warn(`Inspection invoice for visit ${groupId} was not issued: ${(error as Error)?.message}`);
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Chưa lập được hóa đơn phí kiểm tra. Vui lòng liên hệ FixHome.');
+      }
+      charge = await loadVisitCharge(manager, groupId, true);
+    }
     if (charge.paid) throw new BusinessException(ErrorCodes.CONFLICT, 'Lượt sửa này đã thanh toán');
     if (charge.waiting > 0) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Còn thiết bị đang sửa, thanh toán khi mọi thiết bị đã có kết quả.');
     if (!charge.ready) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Lượt sửa này không có khoản nào cần thanh toán.');

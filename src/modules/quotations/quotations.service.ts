@@ -28,6 +28,8 @@ import { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from '
 import { NotificationsService } from '../notifications/notifications.service';
 import { Optional } from '@nestjs/common';
 import { recordVisitOutcome } from '../bookings/visit-group-guard';
+import { inspectionFeeBasis, issueInspectionInvoice } from '../finance/inspection-fee';
+import { INSPECTION_FEE_ACK_ACTION, QUOTE_REJECTED_REASON, readInspectionFeeTerms } from '../finance/inspection-fee-terms';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { Service } from '../services/entities/service.entity';
@@ -152,7 +154,7 @@ export class QuotationsService {
     return (await this.withParts(this.dataSource.manager, 'quotationId', [quote]))[0];
   }
 
-  async decideQuotation(id: string, action: 'APPROVE' | 'REJECT', actor: Actor): Promise<Quotation> {
+  async decideQuotation(id: string, action: 'APPROVE' | 'REJECT', actor: Actor, inspectionFeeAcknowledged = false): Promise<Quotation> {
     const ref = await this.quotationRepo.findOneBy({ id });
     if (!ref) throw new ForbiddenException('Quotation not found');
     const decided = await this.dataSource.transaction(async manager => {
@@ -182,15 +184,29 @@ export class QuotationsService {
         await manager.save(QuotationItem, quote.items);
         await manager.update(ServiceOrder, order.id, { laborTotal: quote.laborTotal, partsTotal: quote.partsTotal, grandTotal: Number(quote.laborTotal)+Number(quote.partsTotal)+quote.items.reduce((v,i)=>v+Number(i.warrantyFee ?? 0),0) });
         await approvePartDeclarations(manager, { quotationId: quote.id });
-      } else {
-        await this.closeNoAgreement(manager, order, actor, 'Official quotation rejected; no agreement');
-        // Refused on site: this device of a visit is not repaired and costs nothing.
+      }
+      // A booking that agreed to the inspection fee refuses only with the fee acknowledged (PO bản 5, mục 4.1 nhóm 4).
+      const feeTerms = action === 'REJECT'
+        ? readInspectionFeeTerms((await manager.findOneByOrFail(Booking, { id: order.bookingId })).inspectionFeeTerms)
+        : null;
+      if (feeTerms && !inspectionFeeAcknowledged) {
+        throw new BusinessException(ErrorCodes.INSPECTION_FEE_ACK_REQUIRED, 'Vui lòng xác nhận phí kiểm tra trước khi từ chối báo giá', { amountVnd: feeTerms.amountVnd, policyVersion: feeTerms.policyVersion });
+      }
+      if (action === 'REJECT') {
+        await this.closeNoAgreement(manager, order, actor, QUOTE_REJECTED_REASON);
+        // Refused on site: this device of a visit is not repaired; an agreed inspection fee is decided below and by the visit charge.
         await recordVisitOutcome(manager, await manager.findOneByOrFail(Booking, { id: order.bookingId }), 'quote_declined', 'Khách từ chối báo giá');
       }
       quote.status = target;
       quote.decidedAt = new Date();
       await manager.save(Quotation, quote);
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'QUOTATION_DECISION', resourceType: 'quotation', resourceId: id, after: { action } });
+      if (feeTerms) {
+        // The strict receipt the fee basis reads; failing to write it fails the refusal.
+        await this.auditLogService.logWithManagerStrict(manager, { actorUserId: actor.id, actorRole: actor.role, action: INSPECTION_FEE_ACK_ACTION, resourceType: 'quotation', resourceId: quote.id,
+          after: { version: 1, serviceOrderId: order.id, amountVnd: feeTerms.amountVnd, policyVersion: feeTerms.policyVersion } });
+        await this.issueSoloInspectionInvoice(manager, order.id, actor);
+      }
       if (this.notificationsService && quote.technicianId) {
         void this.notificationsService.createNotification({
           userId: quote.technicianId,
@@ -385,6 +401,24 @@ export class QuotationsService {
       if (old.status === AdditionalCostStatus.PENDING_APPROVAL) await manager.update(AdditionalCostRequest, id, { status: AdditionalCostStatus.CANCELLED });
       return revised;
     });
+  }
+
+  /**
+   * A single device's inspection invoice is issued in the refusal's transaction. A visit's is
+   * issued by its checkout (C5). A savepoint keeps a refused write from blocking the refusal itself.
+   */
+  private async issueSoloInspectionInvoice(manager: EntityManager, orderId: string, actor: Actor): Promise<void> {
+    const basis = await inspectionFeeBasis(manager, orderId);
+    if (!basis || basis.visitGroupId) return;
+    await manager.query('SAVEPOINT inspection_fee_issue');
+    try {
+      await issueInspectionInvoice(manager, basis, await this.configService.getInt('commission.rate_bps', 1000));
+      await manager.query('RELEASE SAVEPOINT inspection_fee_issue');
+    } catch (error) {
+      await manager.query('ROLLBACK TO SAVEPOINT inspection_fee_issue');
+      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INSPECTION_INVOICE_NOT_ISSUED', resourceType: 'service_order', resourceId: orderId,
+        after: { reason: String((error as Error)?.message ?? 'unknown').slice(0, 200) } });
+    }
   }
 
   private async closeNoAgreement(manager: EntityManager, order: ServiceOrder, actor: Actor, reason: string): Promise<void> {
