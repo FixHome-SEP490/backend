@@ -465,12 +465,13 @@ export class ProposeWarrantyInspectionDto {
   @IsEnum(WarrantyNotCoveredReason)
   notCoveredReasonCode?: WarrantyNotCoveredReason;
 
-  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @ApiPropertyOptional({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH, description: 'General finding. Optional when lineFindings carry a reason for every faulty line (then they are joined into it).' })
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.NOT_COVERED || !o.lineFindings?.length)
   @IsString()
   @Transform(trim)
   @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
-  findings: string;
+  findings?: string;
 
   @ApiPropertyOptional({ type: [String], description: 'Photo links; whether they are required is decided by the service (not_covered without field proof).' })
   // Whether photos are required is decided by the service (field-proof visits use private photos instead of these links).

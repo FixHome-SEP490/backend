@@ -299,7 +299,7 @@ export class WarrantyClaimsTechnicianService {
           status: WarrantyVisitStatus.INSPECTED,
           proposedResult: dto.result,
           notCoveredReasonCode: notCovered ? (dto.notCoveredReasonCode ?? null) : null,
-          findings: dto.findings,
+          findings: dto.findings ?? (lineFindings ?? []).map((f) => f.reason).join('\n').slice(0, 2000),
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
           faultyPartIds,
           lineFindings,

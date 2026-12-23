@@ -516,6 +516,12 @@ describe('technician warranty commands', () => {
         .rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
     });
 
+    it('builds the general finding from the line reasons when none is sent', async () => {
+      const f = setup();
+      await f.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A], lineFindings: [lf('part', PART_A)], partChecks: checks } as never, TECH);
+      expect(f.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ findings: 'Linh kiện bị phồng, rò điện rõ rệt' }));
+    });
+
     it('reports the re-service done only after every faulty part has a replacement record', async () => {
       const pending = makeService({
         claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
