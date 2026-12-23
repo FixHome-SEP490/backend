@@ -523,9 +523,9 @@ export class TechnicianCooperationService {
       createdAt: new Date(r.createdAt).toISOString(), decidedAt: r.decidedAt ? new Date(r.decidedAt).toISOString() : null, version: r.version };
   }
 
-  /** The technician sees the reserve outcome, not the balance breakdown. */
+  /** The technician sees the reserve outcome, not the balance breakdown. `sandbox` lets the client label a test hold as fake money (L06). */
   private publicQuote(q: ReserveQuote) {
-    return { status: q.status, amountVnd: q.amountVnd, live: q.live, sufficient: q.sufficient };
+    return { status: q.status, amountVnd: q.amountVnd, live: q.live, sufficient: q.sufficient, sandbox: q.sandbox === true };
   }
 
   private async notifyDecision(r: TechnicianReturnRequest): Promise<void> {

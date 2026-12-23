@@ -2328,6 +2328,9 @@ export function registerDev1Cases(context: () => Context) {
         expect(accepted.payload.kinds).toContain('status');
         // Nobody else hears about this order.
         expect(sent.filter((e) => JSON.stringify(e.payload).includes(order.id)).flatMap((e) => e.users).every((u) => [f.owner.user.id, f.tech.user.id].includes(u))).toBe(true);
+        // Staff readers of bookings (L01) get the booking id and status only, never the order.
+        expect(sent.filter((e) => e.event === 'booking:updated' && !e.users.includes(f.owner.user.id))
+          .every((e) => Object.keys(e.payload).sort().join() === 'at,bookingId,status')).toBe(true);
 
         const setOut = await post(`/service-orders/${order.id}/en-route`, f.tech);
         expect(setOut.status, JSON.stringify(setOut.body)).toBeLessThan(300);
@@ -2349,7 +2352,7 @@ export function registerDev1Cases(context: () => Context) {
         })).rejects.toThrow('rollback');
         await db.query("UPDATE bookings SET customer_note = 'committed' WHERE id = $1", [booking.id]);
         await waitFor((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id);
-        expect(sent.filter((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id)).toHaveLength(1);
+        expect(sent.filter((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id && e.users.includes(f.owner.user.id))).toHaveLength(1);
       } finally {
         spy.mockRestore();
       }

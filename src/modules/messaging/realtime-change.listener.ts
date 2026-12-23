@@ -565,6 +565,28 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
         at,
       });
     }
+    if (!rows.length) return;
+    // The SM matching queue and drawer follow invitation and booking moves without a reload (L01). Only active
+    // staff who may read every booking hear it, and only the booking id and status: the console refetches the
+    // queue and unit through its own permission-checked reads.
+    const readers = await this.activeStaffWith('booking:read_all');
+    if (!readers.length) return;
+    for (const row of rows) {
+      this.gateway.emitToUsers(readers, CHAT_EVENTS.BOOKING_UPDATED, { bookingId: row.id, status: row.status, at });
+    }
+  }
+
+  /** Active service managers and admins that currently hold `permission` (RBAC overrides included). */
+  private async activeStaffWith(permission: string): Promise<string[]> {
+    if (!this.rbac) return [];
+    const staff: { id: string; role: string }[] = await this.dataSource.query(
+      `SELECT id, role FROM users WHERE status = 'active' AND is_active = true AND role IN ('service_manager', 'admin')`,
+    );
+    const readers: string[] = [];
+    for (const user of staff) {
+      if (await this.rbac.hasPermission(user.role, permission, user.id)) readers.push(user.id);
+    }
+    return readers;
   }
 
   private async publishInvitations(batch: ChangeBatch, at: string): Promise<void> {

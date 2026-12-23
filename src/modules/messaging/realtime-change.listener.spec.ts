@@ -252,6 +252,53 @@ describe('RealtimeChangeListener', () => {
     // Admin finance screens follow wallet moves too (PO 23/12/2026).
     expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'technician' }));
     expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'customer' }));
+    // Booking moves never go to the whole staff room (L01 sends them to permitted readers only).
+    expect(emitToStaff).not.toHaveBeenCalledWith(CHAT_EVENTS.BOOKING_UPDATED, expect.anything());
+  });
+
+  it('L01: a booking move reaches the customer and every active staff reader of bookings, ids and status only', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn(), emitToStaff: vi.fn() };
+    const query = vi.fn(async (sql: string) => sql.includes('FROM bookings b')
+      ? [{ id: BOOKING, status: 'matching', customer_id: CUSTOMER, service_order_id: null }]
+      : sql.includes('FROM booking_invitations') ? [{ id: 'i1', booking_id: BOOKING, status: 'pending', technician_id: TECH }]
+        : sql.includes('FROM users') ? [{ id: 'sm-reader', role: 'service_manager' }, { id: 'sm-revoked', role: 'service_manager' }, { id: 'admin-1', role: 'admin' }] : []);
+    const rbac = { hasPermission: vi.fn(async (_role: string, permission: string, id: string) => permission === 'booking:read_all' && id !== 'sm-revoked') };
+    const listener = new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never);
+    await listener.publish(groupChanges([{ t: 'booking_invitations', op: 'insert', id: 'i1', b: BOOKING, tech: TECH } as any]));
+    const calls = gateway.emitToUsers.mock.calls.filter(([, event]) => event === CHAT_EVENTS.BOOKING_UPDATED);
+    expect(calls).toHaveLength(2);
+    const [customerCall, staffCall] = calls;
+    expect(customerCall[0]).toEqual([CUSTOMER]);
+    expect([...staffCall[0]]).toEqual(['sm-reader', 'admin-1']);
+    expect(Object.keys(staffCall[2]).sort()).toEqual(['at', 'bookingId', 'status']);
+    expect(staffCall[2]).toMatchObject({ bookingId: BOOKING, status: 'matching' });
+    expect(gateway.emitToUsers).toHaveBeenCalledWith([TECH], CHAT_EVENTS.INVITATION_UPDATED, expect.objectContaining({ status: 'pending' }));
+    expect(gateway.emitToStaff).not.toHaveBeenCalled();
+  });
+
+  it('L01: a visit group sends one staff event per child booking; none without readers, rbac or a readable booking', async () => {
+    const make = (bookings: unknown[], staff: unknown[], allow: boolean | null) => {
+      const gateway = { server: {}, emitToUsers: vi.fn(), emitToStaff: vi.fn() };
+      const query = vi.fn(async (sql: string) => sql.includes('FROM bookings b') ? bookings : sql.includes('FROM users') ? staff : []);
+      const rbac = allow === null ? undefined : { hasPermission: vi.fn(async () => allow) };
+      return { gateway, query, listener: new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never) };
+    };
+    const two = [
+      { id: BOOKING, status: 'matched', customer_id: CUSTOMER, service_order_id: ORDER },
+      { id: 'b2', status: 'matched', customer_id: CUSTOMER, service_order_id: 'o2' },
+    ];
+    const changes = groupChanges([{ t: 'bookings', op: 'update', id: BOOKING }, { t: 'bookings', op: 'update', id: 'b2' }]);
+    const group = make(two, [{ id: 'sm-reader', role: 'service_manager' }], true);
+    await group.listener.publish(changes);
+    const staffCalls = group.gateway.emitToUsers.mock.calls.filter(([users]) => [...users].includes('sm-reader'));
+    expect(staffCalls.map(([, , payload]) => payload.bookingId)).toEqual([BOOKING, 'b2']);
+    expect(staffCalls.every(([, , payload]) => !('serviceOrderId' in payload))).toBe(true);
+    for (const [bookings, staff, allow] of [[two, [{ id: 'sm', role: 'service_manager' }], false], [two, [], true], [two, [{ id: 'sm', role: 'service_manager' }], null], [[], [{ id: 'sm', role: 'service_manager' }], true]] as const) {
+      const quiet = make([...bookings], [...staff], allow);
+      await quiet.listener.publish(changes);
+      expect(quiet.gateway.emitToUsers.mock.calls.filter(([users]) => [...users].includes('sm'))).toHaveLength(0);
+      expect(quiet.gateway.emitToStaff).not.toHaveBeenCalled();
+    }
   });
 
   it('tells staff only, once per burst, that payment attempts changed, with no id or amount (PO 23/12/2026)', async () => {
