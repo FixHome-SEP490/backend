@@ -141,6 +141,9 @@ export class WarrantyInspectionResultDto {
   @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true, description: 'Reason and photos for each faulty labour line and part; null on older visits' })
   lineFindings?: WarrantyLineFindingDto[] | null;
 
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, nullable: true, description: 'What was redone for each faulty labour line, with photos; null on older visits' })
+  lineCompletions?: WarrantyLineCompletionDto[] | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   checkedInAt: Date | null;
 
@@ -515,13 +518,44 @@ export class ProposeWarrantyInspectionDto {
   lineFindings?: WarrantyLineFindingDto[];
 }
 
+export class WarrantyLineCompletionDto {
+  @ApiProperty({ format: 'uuid', description: 'The warranty coverage (labour line) named faulty at the conclusion.' })
+  @IsCanonicalUuid()
+  id: string;
+
+  @ApiProperty({ minLength: 5, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @IsString()
+  @Transform(trim)
+  @MinLength(5, { message: 'Cần nhập ít nhất 5 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  notes: string;
+
+  @ApiProperty({ type: [String], description: '1 to 3 photos after the line was redone.' })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Cần ít nhất một ảnh sau bảo hành cho mỗi hạng mục.' })
+  @ArrayMaxSize(3, { message: 'Tối đa 3 ảnh cho mỗi hạng mục.' })
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
+}
+
 export class CompleteWarrantyReServiceDto {
-  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @ApiPropertyOptional({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH, description: 'General note. Optional when lineCompletions cover every faulty labour line (then they are joined into it).' })
+  @ValidateIf((o: CompleteWarrantyReServiceDto) => !o.lineCompletions?.length)
   @IsString()
   @Transform(trim)
   @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
-  notes: string;
+  notes?: string;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, description: 'Required when the conclusion named faulty labour lines: one entry per line.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => WarrantyLineCompletionDto)
+  lineCompletions?: WarrantyLineCompletionDto[];
 
   @ApiPropertyOptional({ type: [String] })
   @IsOptional()
@@ -585,6 +619,9 @@ export class WarrantyVisitViewDto {
 
   @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true })
   lineFindings?: WarrantyLineFindingDto[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, nullable: true })
+  lineCompletions?: WarrantyLineCompletionDto[] | null;
 
   @ApiPropertyOptional({ nullable: true })
   reServiceNotes: string | null;

@@ -343,6 +343,7 @@ export class WarrantyClaimsTechnicianService {
     const visit = await this.latestVisit(claim.id, technician.id, [WarrantyVisitStatus.INSPECTED]);
     await this.proof.assertReadyForCompletion(visit);
     await this.assertFaultyPartsReplaced(claim.serviceOrderId, visit);
+    const lineCompletions = this.lineCompletionsOf(dto, visit);
 
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager.getRepository(WarrantyClaim).update(
@@ -362,7 +363,8 @@ export class WarrantyClaimsTechnicianService {
         { id: visit.id, status: WarrantyVisitStatus.INSPECTED },
         {
           status: WarrantyVisitStatus.COMPLETED,
-          reServiceNotes: dto.notes,
+          reServiceNotes: dto.notes ?? (lineCompletions ?? []).map((c) => c.notes).join('\n').slice(0, 2000),
+          lineCompletions,
           reServiceEvidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
           completedAt: new Date(),
         },
@@ -377,6 +379,17 @@ export class WarrantyClaimsTechnicianService {
       claim.serviceOrderId, claim.id,
     );
     return this.viewOf(claim.id);
+  }
+
+  /** Every labour line named faulty at the conclusion needs what was redone and its photos; nothing else may carry one. */
+  private lineCompletionsOf(dto: CompleteWarrantyReServiceDto, visit: WarrantyVisit): WarrantyVisit['lineCompletions'] {
+    const need = (visit.lineFindings ?? []).filter((f) => f.kind === 'labor').map((f) => f.id);
+    const given = dto.lineCompletions ?? [];
+    const ids = given.map((c) => c.id);
+    if (ids.length !== need.length || new Set(ids).size !== ids.length || ids.some((id) => !need.includes(id))) {
+      throw invalid(need.length ? 'Mỗi hạng mục công bị lỗi cần ghi đã làm lại gì và có ảnh sau bảo hành riêng.' : 'Lượt này không có hạng mục công cần ghi hoàn tất riêng.');
+    }
+    return need.length ? given.map((c) => ({ id: c.id, notes: c.notes, evidenceRefs: c.evidenceRefs })) : null;
   }
 
   /** 404 for a claim that is not the caller's, 409 when it is in the wrong state. */

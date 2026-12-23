@@ -76,6 +76,10 @@ export class WarrantyVisit extends BaseEntity {
   @Column({ name: 'line_findings', type: 'jsonb', nullable: true })
   lineFindings: Array<{ kind: 'labor' | 'part'; id: string; reason: string; evidenceRefs: string[] }> | null;
 
+  /** What was done again for each faulty labour line (reason of the conclusion → remedy), with its photos; null before PO 23/12/2026. */
+  @Column({ name: 'line_completions', type: 'jsonb', nullable: true })
+  lineCompletions: Array<{ id: string; notes: string; evidenceRefs: string[] }> | null;
+
   /** Seal and serial seen at the warranty visit for each part installed on the original job. */
   @Column({ name: 'part_checks', type: 'jsonb', nullable: true })
   partChecks: Array<{ declarationId: string; sealStatus: PartSealStatus; observedSerial: string | null; serialMatches: boolean | null; photoRef: string }> | null;

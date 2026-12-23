@@ -522,6 +522,22 @@ describe('technician warranty commands', () => {
       expect(f.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ findings: 'Linh kiện bị phồng, rò điện rõ rệt' }));
     });
 
+    it('needs what was redone, with photos, for every faulty labour line and nothing more', async () => {
+      const COV = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+      const visit = () => [makeVisit({ status: WarrantyVisitStatus.INSPECTED, lineFindings: [lf('labor', COV)] })];
+      const lc = (id = COV) => ({ id, notes: 'Siết lại mối nối', evidenceRefs: ['https://cdn.test/after.jpg'] });
+      for (const body of [{}, { lineCompletions: [] }, { lineCompletions: [lc('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee')] }, { lineCompletions: [lc(), lc()] }]) {
+        const f = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }), visits: visit() });
+        await expect(f.service.complete('claim-1', { notes: 'Đã làm lại xong hết', ...body } as never, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+        expect(f.claimTx.update).not.toHaveBeenCalled();
+      }
+      const ok = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }), visits: visit() });
+      await ok.service.complete('claim-1', { lineCompletions: [lc()] } as never, TECH);
+      expect(ok.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ lineCompletions: [lc()], reServiceNotes: 'Siết lại mối nối' }));
+      const stray = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }), visits: [makeVisit({ status: WarrantyVisitStatus.INSPECTED })] });
+      await expect(stray.service.complete('claim-1', { notes: 'Đã làm lại xong hết', lineCompletions: [lc()] } as never, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    });
+
     it('reports the re-service done only after every faulty part has a replacement record', async () => {
       const pending = makeService({
         claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS }),
