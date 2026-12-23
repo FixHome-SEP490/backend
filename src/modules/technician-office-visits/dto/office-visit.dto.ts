@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -195,4 +195,14 @@ export class ProfileReviewListQueryDto {
   /** Identity confirmed before (ISO instant). */
   @QueueDateField('to')
   dateTo?: string;
+
+  /**
+   * FINAL F09: true = the row has an office visit (`visit` is not null: scheduled or attended, current review attempt);
+   * false = it has none. Only with page or limit; not sent = no condition.
+   */
+  @ApiPropertyOptional({ type: Boolean, description: 'Only with page/limit. true: has an office visit (row.visit not null); false: none' })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  hasVisit?: boolean;
 }

@@ -37,7 +37,7 @@ const MIN_REASON = 5;
 /** V6 WEB-02: one page of the review queue, and how far a full count may read before it says unavailable. */
 export const PROFILE_REVIEW_PAGE = 200;
 /** FINAL F09: optional narrowing of the review queue (person search, identity-confirmed date range). */
-export interface ProfileReviewFilter { search?: string; dateFrom?: string; dateTo?: string }
+export interface ProfileReviewFilter { search?: string; dateFrom?: string; dateTo?: string; hasVisit?: boolean }
 export const PROFILE_REVIEW_SCAN_MAX = 5000;
 
 function isCurrentApplicantSkillEvidence(
@@ -107,6 +107,13 @@ export class ProfileReviewService {
       .andWhere('p.onboardingStatus IN (:...onboarding)', { onboarding: [OnboardingStatus.SUBMITTED, OnboardingStatus.REJECTED] });
     applyPersonSearch(qb, 'user', filter.search);
     applyDateRange(qb, 'p.identity_verified_at', filter);
+    if (filter.hasVisit !== undefined) {
+      // The same visit `rowsFor` shows: scheduled or attended, of the profile's current review attempt.
+      qb.andWhere(`${filter.hasVisit ? '' : 'NOT '}EXISTS (SELECT 1 FROM technician_office_visits ov
+        WHERE ov.technician_id = p.user_id AND ov.status IN (:...hasVisitStatuses)
+          AND ov.review_attempt_id IS NOT DISTINCT FROM p.review_attempt_id)`,
+      { hasVisitStatuses: [OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED] });
+    }
     return qb.orderBy('p.identityVerifiedAt', 'DESC').addOrderBy('p.id', 'DESC');
   }
 
@@ -150,7 +157,7 @@ export class ProfileReviewService {
   async listPage(query: ProfileReviewFilter & { stage?: ReviewStage; page?: number; limit?: number }) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const filter = { search: query.search, dateFrom: query.dateFrom, dateTo: query.dateTo };
+    const filter = { search: query.search, dateFrom: query.dateFrom, dateTo: query.dateTo, hasVisit: query.hasVisit };
     if (!query.stage) {
       const qb = this.candidatesQuery(filter);
       const total = await qb.getCount();

@@ -152,6 +152,35 @@ describe('FINAL F09 queues filter on the server, and the total counts the same f
     expect((paged.qb.getCount as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
   });
 
+  it('profile reviews: hasVisit filters data and total with one condition (row.visit), only with page/limit', async () => {
+    expect(plainToInstance(ProfileReviewListQueryDto, { hasVisit: 'true' }).hasVisit).toBe(true);
+    expect(plainToInstance(ProfileReviewListQueryDto, { hasVisit: 'false' }).hasVisit).toBe(false);
+    expect(plainToInstance(ProfileReviewListQueryDto, {}).hasVisit).toBeUndefined();
+    expect((await validate(plainToInstance(ProfileReviewListQueryDto, { hasVisit: 'yes' }))).map((e) => e.property)).toEqual(['hasVisit']);
+
+    const withVisit = recorder([{ userId: 't3' }], 5);
+    const result = await new AdminProfileReviewsController(reviews(withVisit.qb))
+      .list(plainToInstance(ProfileReviewListQueryDto, { page: '1', limit: '20', hasVisit: 'true' }));
+    expect(result).toMatchObject({ meta: { total: 5, page: 1, limit: 20 } });
+    const visitClause = withVisit.wheres.find((w) => w.sql.includes('technician_office_visits'))!;
+    expect(visitClause.sql).toMatch(/^EXISTS/);
+    expect(visitClause.sql).toContain('ov.review_attempt_id IS NOT DISTINCT FROM p.review_attempt_id');
+    expect(visitClause.params).toEqual({ hasVisitStatuses: ['scheduled', 'attended'] });
+    // The count and the page read the same builder, so the total follows the same condition.
+    expect(withVisit.qb.getCount).toHaveBeenCalledTimes(1);
+
+    const without = recorder([], 0);
+    await reviews(without.qb).listPage({ page: 1, limit: 20, hasVisit: false });
+    expect(without.wheres.find((w) => w.sql.includes('technician_office_visits'))!.sql).toMatch(/^NOT EXISTS/);
+
+    // Not sent, or sent without page/limit (old array): no visit condition at all.
+    const none = recorder([], 0);
+    await reviews(none.qb).listPage({ page: 1, limit: 20 });
+    const legacy = recorder([{ userId: 't4' }]);
+    await new AdminProfileReviewsController(reviews(legacy.qb)).list(plainToInstance(ProfileReviewListQueryDto, { search: 'An', hasVisit: 'true' }));
+    expect([...none.wheres, ...legacy.wheres].some((w) => w.sql.includes('technician_office_visits'))).toBe(false);
+  });
+
   it('profile reviews: with a stage the filtered queue is read whole, then paged; total is the stage count', async () => {
     const rows = [
       { userId: 'a', stage: 'profile_review' }, { userId: 'b', stage: 'visit_required' },
