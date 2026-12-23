@@ -5,6 +5,7 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
 import { Address } from '../users/entities/address.entity';
+import { customerAddressOptions } from './service-area-gate';
 import { Service } from '../services/entities/service.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VISIT_GROUP_DEVICE_LIMIT } from '../visit-groups/visit-group.dto';
@@ -93,6 +94,7 @@ export async function buildInterruptionDraft(manager: EntityManager, anchorId: s
   const address = anchor.addressId && await manager.findOneBy(Address, { id: anchor.addressId, userId: actor.id });
   return { sourceVisitGroupId: anchor.visitGroupId ?? null, targetKind: items.length === 1 ? 'booking' as const : 'visit_group' as const,
     address: { id: address ? anchor.addressId : null, text: address ? [address.line1, address.ward, address.district, address.province].filter(Boolean).join(', ') : null },
+    addresses: await customerAddressOptions(manager, actor.id),
     customerNote: anchor.customerNote ?? null, items, requiresNewSchedule: true, requiresPricingRevalidation: true,
     confirmation: { available: true, path: `/api/v1/bookings/${anchorId}/interruption-rebook` } };
 }
