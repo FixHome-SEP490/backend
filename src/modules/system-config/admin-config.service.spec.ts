@@ -35,6 +35,10 @@ describe('AdminConfigService', () => {
     makeConfig('warranty.max_days', '365', 'int'),
     makeConfig('office.support_phone', '', 'string'),
     makeConfig('support.hotline', '', 'string'),
+    makeConfig('strike.customer.threshold', '2', 'int'),
+    makeConfig('cancel.grace_minutes_after_accept', '15', 'int'),
+    makeConfig('reputation.violation_points', '10', 'int'),
+    makeConfig('reputation.reset_months', '2', 'int'),
   ];
 
   beforeEach(() => {
@@ -110,6 +114,15 @@ describe('AdminConfigService', () => {
       }
     });
 
+    it('marks the old strike keys stale and the reputation keys in force as ACTIVE', async () => {
+      const result = await adminConfigService.findAll();
+      const status = (key: string) => result.find((r) => r.key === key)?.effectStatus;
+      expect(status('strike.customer.threshold')).toBe('STALE_REVIEW');
+      expect(status('cancel.grace_minutes_after_accept')).toBe('STALE_REVIEW');
+      expect(status('reputation.violation_points')).toBe('ACTIVE');
+      expect(status('reputation.reset_months')).toBe('ACTIVE');
+    });
+
     it('annotates matching.invitation_ttl_minutes as ACTIVE', async () => {
       const result = await adminConfigService.findAll();
       const k = result.find((r) => r.key === 'matching.invitation_ttl_minutes');
@@ -160,6 +173,14 @@ describe('AdminConfigService', () => {
       await expect(adminConfigService.update('warranty.max_days', '20', 'user-uuid', 'admin')).rejects.toThrow('không được nhỏ hơn');
       expect((await adminConfigService.update('warranty.default_days', '365', 'user-uuid', 'admin')).value).toBe('365');
       expect((await adminConfigService.update('warranty.max_days', '30', 'user-uuid', 'admin')).value).toBe('30');
+    });
+
+    it('keeps the reputation points and reset period within their bounds', async () => {
+      await expect(adminConfigService.update('reputation.violation_points', '0', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('reputation.violation_points', '101', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('reputation.reset_months', '25', 'user-uuid', 'admin')).rejects.toThrow();
+      expect((await adminConfigService.update('reputation.violation_points', '15', 'user-uuid', 'admin')).value).toBe('15');
+      expect((await adminConfigService.update('reputation.reset_months', '3', 'user-uuid', 'admin')).value).toBe('3');
     });
 
     it('accepts zero commission', async () => {

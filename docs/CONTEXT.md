@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 11:21 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/audit-log-actor-name
+> Cập nhật lần cuối: 2026-12-23 12:31 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/warranty-dispute-rate
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -631,6 +631,8 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 12:31 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi; trang cấu hình: khoá kỷ luật cũ đánh dấu không còn dùng, mở 2 khoá điểm uy tín đang áp dụng
+- 2026-12-23 12:14 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi (không vượt 100%)
 - 2026-12-23 11:21 (UTC+7) | ToanAltF4 | fix/audit-log-actor-name | Nhật ký kiểm toán trả tên người thực hiện; thanh toán admin có xu hướng theo ngày và số hoàn/huỷ; phí nền tảng có mã đơn; tỷ lệ bảo hành theo đơn có yêu cầu (không vượt 100%)
 - 2026-12-23 10:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: lệnh rút của khách dùng FAILED (bảng không có REJECTED); reset giữ lại và đóng booking có hoá đơn thay vì xoá.
 - 2026-12-23 10:24 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: reset không gỡ liên kết dòng sẽ bị xoá (xoá theo savepoint), chặn rút tiền cho fixture (số dư dưới mức rút, cổng PAYOUT_PROVIDER, xoá tài khoản ngân hàng khi reset).
@@ -669,5 +671,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 12:52 (UTC+7) | hoangtruong01 | hoang_sm_ux | Thêm chat theo hồ sơ hỗ trợ (B7): route nhân viên và khách/KTV, sự kiện `support-chat:*`, thông báo `SUPPORT_CHAT_MESSAGE`, migration 1797700000000 kèm bước deploy DEV; ghi bước deploy của 1797600000000.
 - 2026-12-18 12:40 (UTC+7) | hoangtruong01 | hoang_sm_ux | Thêm `POST /support/cases/from-order` cho quản lý mở hoặc dùng lại hồ sơ từ đơn, trường `contactSource` và migration 1797600000000.
 - 2026-12-18 12:36 (UTC+7) | hoangtruong01 | hoang_sm_ux | Hồ sơ của Khách/KTV có thêm `waitingOn` và `nextStep` để biết đang chờ ai và bước tiếp theo.
-- 2026-12-18 12:35 (UTC+7) | hoangtruong01 | hoang_sm_ux | Hồ sơ đang mở không còn trả ghi chú nội bộ của quản lý (`resolutionReason`) cho Khách/KTV; `stop-replace-request` trả bản của khách.
-- 2026-12-17 16:47 (UTC+7) | Codex | foxonworld/fixhome-sm-v2-1712-be | Quản lý hồ sơ hỗ trợ chỉ được kết luận hồ sơ do mình phụ trách và phát hiện phiên bản đã đổi khi client gửi workflowVersion.
