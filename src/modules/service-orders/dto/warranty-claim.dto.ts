@@ -448,14 +448,14 @@ export class WarrantyLineFindingDto {
   @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   reason: string;
 
-  @ApiProperty({ type: [String], description: '1 to 3 photos proving this line is faulty.' })
+  @ApiPropertyOptional({ type: [String], maxItems: 3, description: 'Photos proving this line is faulty. A labour line: 0 to 3, optional (absent is stored as []). A part: 1 to 3, required. Whichever photos are sent must each be a real uploaded link.' })
+  @IsOptional()
   @IsArray()
-  @ArrayMinSize(1, { message: 'Cần ít nhất một ảnh bằng chứng cho mỗi hạng mục.' })
   @ArrayMaxSize(3, { message: 'Tối đa 3 ảnh cho mỗi hạng mục.' })
   @IsString({ each: true })
   @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
   @Transform(trimEach)
-  evidenceRefs: string[];
+  evidenceRefs?: string[];
 }
 
 export class ProposeWarrantyInspectionDto {
