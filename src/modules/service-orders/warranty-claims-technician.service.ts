@@ -265,6 +265,7 @@ export class WarrantyClaimsTechnicianService {
     const lines = await resolveCoveredLines(this.claimRepo.manager, claim, dto);
     const partChecks = await this.partChecksOf(claim.serviceOrderId, dto);
     const faultyPartIds = await this.faultyPartsOf(claim.serviceOrderId, dto);
+    const lineFindings = this.lineFindingsOf(dto, faultyPartIds);
 
     // A covered conclusion costs FixHome nothing (warranty is labour, done by the technician; parts are not warranted by FixHome: the technician bears them unless the claim was handed over): the service manager has nothing to approve, so the claim goes straight to the re-service. Late claims still need a manager.
     // (resolveCoveredLines already refused lines that are voided or were out of warranty when the claim was filed.)
@@ -301,6 +302,7 @@ export class WarrantyClaimsTechnicianService {
           findings: dto.findings,
           evidenceRefs: dto.evidenceRefs?.length ? dto.evidenceRefs : null,
           faultyPartIds,
+          lineFindings,
           partChecks,
         },
       );
@@ -415,6 +417,25 @@ export class WarrantyClaimsTechnicianService {
       const decl = installed.find((d) => d.id === c.declarationId)!;
       return { declarationId: c.declarationId, sealStatus: c.sealStatus, observedSerial: c.observedSerial?.trim() || null, serialMatches: serialMatches(decl, c.observedSerial), photoRef: c.photoRef };
     });
+  }
+
+  /**
+   * Each labour line and each part the technician names as faulty needs its own reason and photos (PO 23/12/2026); nothing
+   * else may carry one. A conclusion that names no line (older flow) keeps the single shared finding.
+   */
+  private lineFindingsOf(dto: ProposeWarrantyInspectionDto, faultyPartIds: string[] | null): WarrantyVisit['lineFindings'] {
+    const given = dto.lineFindings ?? [];
+    if (dto.result === WarrantyInspectionResult.NOT_COVERED) {
+      if (given.length) throw invalid('Kết luận không bảo hành không kèm lý do theo từng hạng mục.');
+      return null;
+    }
+    const need = [...(dto.coveredCoverageIds ?? []).map((id) => `labor:${id}`), ...(faultyPartIds ?? []).map((id) => `part:${id}`)];
+    if (!need.length) return null;
+    const keys = given.map((f) => `${f.kind}:${f.id}`);
+    if (keys.length !== need.length || new Set(keys).size !== keys.length || keys.some((k) => !need.includes(k))) {
+      throw invalid('Mỗi hạng mục công và linh kiện bị lỗi cần có lý do và ảnh bằng chứng riêng.');
+    }
+    return given.map((f) => ({ kind: f.kind, id: f.id, reason: f.reason, evidenceRefs: f.evidenceRefs }));
   }
 
   /** The parts the technician found faulty: each an installed part record of the original job, named once. */

@@ -383,7 +383,7 @@ describe('technician warranty commands', () => {
 
   it('names the covered lines at the inspection and refuses lines that are not eligible', async () => {
     const f = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] });
-    await f.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt', coveredCoverageIds: ['cov-9'] }, TECH);
+    await f.service.propose('claim-1', { result: WarrantyInspectionResult.COVERED_WORKMANSHIP, findings: 'Mối nối bị lỏng do lắp chưa chặt', coveredCoverageIds: ['cov-9'], lineFindings: [{ kind: 'labor', id: 'cov-9', reason: 'Mối nối bị lỏng rõ rệt', evidenceRefs: ['https://cdn.test/l.jpg'] }] }, TECH);
     expect(resolveCoveredLines).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), expect.objectContaining({ coveredCoverageIds: ['cov-9'] }));
 
     const refused = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }), visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })] });
@@ -456,22 +456,23 @@ describe('technician warranty commands', () => {
       visits: [makeVisit({ status: WarrantyVisitStatus.CHECKED_IN })],
       installedParts: [PART_A, PART_B],
     });
+    const lf = (kind: 'labor' | 'part', id: string) => ({ kind, id, reason: 'Linh kiện bị phồng, rò điện rõ rệt', evidenceRefs: ['https://cdn.test/fault.jpg'] });
     const base = { findings: 'Tụ đề bị phồng, không do khách', partChecks: checks };
 
     it('approves a part fault by itself like a workmanship fault, and keeps the parts named', async () => {
       const f = setup();
-      await f.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A] }, TECH);
+      await f.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A], lineFindings: [lf('part', PART_A)] }, TECH);
       expect(f.claimTx.update).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ status: WarrantyClaimStatus.IN_PROGRESS, finalResult: WarrantyInspectionResult.COVERED_PART }),
       );
-      expect(f.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ proposedResult: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A] }));
+      expect(f.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ proposedResult: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A], lineFindings: [lf('part', PART_A)] }));
       expect(f.notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_AUTO_APPROVED', 'order-1', expect.anything());
     });
 
     it('still sends a late claim to a manager', async () => {
       const f = setup({ submittedAfterExpiry: true });
-      await f.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A] }, TECH);
+      await f.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_PART, faultyPartIds: [PART_A], lineFindings: [lf('part', PART_A)] }, TECH);
       expect(f.claimTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ status: WarrantyClaimStatus.INSPECTED }));
     });
 
@@ -487,12 +488,32 @@ describe('technician warranty commands', () => {
 
     it('lets a workmanship fault name parts too, but a not-covered one cannot', async () => {
       const both = setup();
-      await both.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_WORKMANSHIP, faultyPartIds: [PART_B] }, TECH);
+      await both.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_WORKMANSHIP, faultyPartIds: [PART_B], lineFindings: [lf('part', PART_B)] }, TECH);
       expect(both.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ faultyPartIds: [PART_B] }));
       const refused = setup();
       await expect(refused.service.propose('claim-1', {
         ...base, result: WarrantyInspectionResult.NOT_COVERED, notCoveredReasonCode: WarrantyNotCoveredReason.PART_DEFECT, evidenceRefs: ['https://cdn.test/a.jpg'], faultyPartIds: [PART_A],
       }, TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+    });
+
+    it('needs its own reason and photos for every faulty labour line and part, and nothing more', async () => {
+      const COV = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+      const refuse = async (over: Record<string, unknown>) => {
+        const f = setup();
+        await expect(f.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_WORKMANSHIP, coveredCoverageIds: [COV], faultyPartIds: [PART_A], ...over } as never, TECH))
+          .rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
+        expect(f.claimTx.update).not.toHaveBeenCalled();
+      };
+      await refuse({});
+      await refuse({ lineFindings: [lf('part', PART_A)] });
+      await refuse({ lineFindings: [lf('labor', COV), lf('part', PART_A), lf('part', PART_B)] });
+      await refuse({ lineFindings: [lf('labor', COV), lf('labor', COV)] });
+      const ok = setup();
+      await ok.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.COVERED_WORKMANSHIP, coveredCoverageIds: [COV], faultyPartIds: [PART_A], lineFindings: [lf('labor', COV), lf('part', PART_A)] } as never, TECH);
+      expect(ok.visitTx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ lineFindings: [lf('labor', COV), lf('part', PART_A)] }));
+      const notCovered = setup();
+      await expect(notCovered.service.propose('claim-1', { ...base, result: WarrantyInspectionResult.NOT_COVERED, notCoveredReasonCode: WarrantyNotCoveredReason.PART_DEFECT, evidenceRefs: ['https://cdn.test/a.jpg'], lineFindings: [lf('part', PART_A)] } as never, TECH))
+        .rejects.toMatchObject({ response: { code: ErrorCodes.VALIDATION_FAILED } });
     });
 
     it('reports the re-service done only after every faulty part has a replacement record', async () => {

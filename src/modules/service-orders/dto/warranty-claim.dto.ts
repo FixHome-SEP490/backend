@@ -138,6 +138,9 @@ export class WarrantyInspectionResultDto {
   @ApiPropertyOptional({ type: [String], nullable: true, description: 'Installed parts the technician named as faulty' })
   faultyPartIds: string[] | null;
 
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true, description: 'Reason and photos for each faulty labour line and part; null on older visits' })
+  lineFindings?: WarrantyLineFindingDto[] | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   checkedInAt: Date | null;
 
@@ -426,6 +429,32 @@ export class WarrantyPartCheckDto {
   @Transform(trim) @IsString() @MinLength(1) @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH) photoRef: string;
 }
 
+export class WarrantyLineFindingDto {
+  @ApiProperty({ enum: ['labor', 'part'] })
+  @IsIn(['labor', 'part'])
+  kind: 'labor' | 'part';
+
+  @ApiProperty({ format: 'uuid', description: 'The warranty coverage (labor) or the installed part record (part) this finding is about.' })
+  @IsCanonicalUuid()
+  id: string;
+
+  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @IsString()
+  @Transform(trim)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  reason: string;
+
+  @ApiProperty({ type: [String], description: '1 to 3 photos proving this line is faulty.' })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Cần ít nhất một ảnh bằng chứng cho mỗi hạng mục.' })
+  @ArrayMaxSize(3, { message: 'Tối đa 3 ảnh cho mỗi hạng mục.' })
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
+}
+
 export class ProposeWarrantyInspectionDto {
   @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers labour. covered_part: the fault is in a part, not caused by the customer; the technician names the parts and replaces them at no charge to the customer. FixHome warrants labour only, not parts.' })
   @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
@@ -475,6 +504,14 @@ export class ProposeWarrantyInspectionDto {
   @ValidateNested({ each: true })
   @Type(() => WarrantyPartCheckDto)
   partChecks?: WarrantyPartCheckDto[];
+
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, description: 'Required for a covered conclusion: one entry (reason and 1-3 photos) for every labour line in coveredCoverageIds and every part in faultyPartIds.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => WarrantyLineFindingDto)
+  lineFindings?: WarrantyLineFindingDto[];
 }
 
 export class CompleteWarrantyReServiceDto {
@@ -544,6 +581,9 @@ export class WarrantyVisitViewDto {
   faultyQuantities: Record<string, number> | null;
   /** covered_part: the part records of the original job the technician found faulty. */
   faultyPartIds: string[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true })
+  lineFindings?: WarrantyLineFindingDto[] | null;
 
   @ApiPropertyOptional({ nullable: true })
   reServiceNotes: string | null;
