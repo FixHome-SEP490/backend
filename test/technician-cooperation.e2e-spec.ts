@@ -18,7 +18,7 @@ import { resolve } from 'node:path';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode } from '../src/shared/enums';
+import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, VerificationStatus } from '../src/shared/enums';
 
 const runtimeRequire = createRequire(resolve('package.json'));
 const load = (path: string) => runtimeRequire(`./dist/${path}`);
@@ -280,9 +280,9 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
   it('FINAL F04: one rule for the hand-over list and the re-check, searchable and paged past 200 technicians', async () => {
     const tag = randomUUID().slice(0, 8);
     const ids: string[] = (await dbA.query(`INSERT INTO users (email, password_hash, full_name, role, status, is_active)
-      SELECT 'f04-' || g || '-' || $1 || '@coop.invalid', 'synthetic', 'F04 ' || $1 || ' ' || lpad(g::text, 3, '0'), 'technician', 'active', true
-      FROM generate_series(1, 205) g RETURNING id`, [tag])).map((r: Any) => r.id);
-    await dbA.query(`INSERT INTO technician_profiles (user_id, verification_status, is_available) SELECT unnest($1::uuid[]), 'verified', true`, [ids]);
+      SELECT 'f04-' || g || '-' || $1 || '@coop.invalid', 'synthetic', 'F04 ' || $1 || ' ' || lpad(g::text, 3, '0'), $2, $3, true
+      FROM generate_series(1, 205) g RETURNING id`, [tag, Role.TECHNICIAN, AccountStatus.ACTIVE])).map((r: Any) => r.id);
+    await dbA.query(`INSERT INTO technician_profiles (user_id, verification_status, is_available) SELECT unnest($1::uuid[]), $2, true`, [ids, VerificationStatus.VERIFIED]);
     await dbA.query(`INSERT INTO wallets (technician_id, balance) SELECT unnest($1::uuid[]), 1000000`, [ids]);
     const poor = ids[0];
     await dbA.query('UPDATE wallets SET balance = 0 WHERE technician_id = $1', [poor]);

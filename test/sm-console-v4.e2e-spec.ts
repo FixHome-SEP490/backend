@@ -19,8 +19,8 @@ import { resolve } from 'node:path';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, SupportCaseStatus,
-  SupportCaseType } from '../src/shared/enums';
+import { AccountStatus, BookingStatus, DocumentType, EvidenceType, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, SupportCaseStatus,
+  SupportCaseType, VerificationStatus } from '../src/shared/enums';
 
 const runtimeRequire = createRequire(resolve('package.json'));
 const load = (path: string) => runtimeRequire(`./dist/${path}`);
@@ -388,12 +388,13 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     const late = await user(Role.TECHNICIAN, 'f03-late');
     const [mine, other] = [await order(customer, new Date()), await order(customer, new Date())];
     const registered = async (technicianId: string, at: Date) => {
-      const [v] = await dbA.query(`INSERT INTO technician_verifications (technician_id, status) VALUES ($1, 'approved') RETURNING id`, [technicianId]);
+      const [v] = await dbA.query(`INSERT INTO technician_verifications (technician_id, status) VALUES ($1, $2) RETURNING id`,
+        [technicianId, VerificationStatus.VERIFIED]);
       await dbA.query(`INSERT INTO verification_documents (verification_id, document_type, storage_object_path, file_name, file_size, mime_type, created_at)
-        VALUES ($1, 'face_photo', 'kyc/synthetic/face.jpg', 'face.jpg', 1, 'image/jpeg', $2)`, [v.id, at]);
+        VALUES ($1, $2, 'kyc/synthetic/face.jpg', 'face.jpg', 1, 'image/jpeg', $3)`, [v.id, DocumentType.FACE_PHOTO, at]);
     };
     const evidence = async (orderId: string, uploaderId: string) => (await dbA.query(`INSERT INTO repair_evidences (service_order_id, uploader_id, type, media_url)
-      VALUES ($1, $2, 'checkin_face', 'storage://synthetic/checkin') RETURNING id`, [orderId, uploaderId]))[0].id as string;
+      VALUES ($1, $2, $3, 'storage://synthetic/checkin') RETURNING id`, [orderId, uploaderId, EvidenceType.CHECKIN_FACE]))[0].id as string;
     const review = async (orderId: string, technicianId: string, evidenceId: string | null) => (await dbA.query(`INSERT INTO checkin_face_reviews
       (group_id, service_order_id, technician_id, evidence_id, similarity, status, created_at) VALUES (gen_random_uuid(), $1, $2, $3, 60, 'pending', now())
       RETURNING id`, [orderId, technicianId, evidenceId]))[0].id as string;
