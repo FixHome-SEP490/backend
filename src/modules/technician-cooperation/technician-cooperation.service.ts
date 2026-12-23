@@ -16,6 +16,9 @@ import { TechnicianExitEpisode } from './entities/technician-exit-episode.entity
 import { TechnicianExitPreview } from './entities/technician-exit-preview.entity';
 import { TechnicianReturnRequest } from './entities/technician-return-request.entity';
 import { TechnicianSecurityReserve, type ReserveState } from './entities/technician-security-reserve.entity';
+import { TechnicianSandboxLedgerEntry } from './entities/technician-sandbox-ledger-entry.entity';
+import { TechnicianSecurityHold } from './entities/technician-security-hold.entity';
+import { attachSecurityHold, holdsOf, settleSecurityHold, type SecurityHoldView } from './security-hold';
 
 type Actor = { id: string; role: string };
 
@@ -30,7 +33,8 @@ const OPEN_RETURN: TechnicianReturnRequest['status'][] = ['REQUESTED', 'NEEDS_IN
 const meaningOf = (technicianId: string, reasonCode: string, reasonText: string | null, policyVersion: string,
   config: ExitConfigSnapshot, obligations: ObligationSnapshot, quote: ReserveQuote) => sha({
   technicianId, reasonCode, reasonText, policyVersion,
-  config: { exitEnabled: config.exitEnabled, reserveAmountVnd: config.reserveAmountVnd, reserveLive: config.reserveLive },
+  config: { exitEnabled: config.exitEnabled, reserveAmountVnd: config.reserveAmountVnd, reserveLive: config.reserveLive,
+    reserveSandbox: config.reserveSandbox === true },
   obligations: { o: obligations.activeOrders, w: obligations.activeWarranties, c: obligations.openClaims },
   reserve: { status: quote.status, amount: quote.amountVnd, sufficient: quote.sufficient },
 });
@@ -45,7 +49,9 @@ export interface ExitReceiptDto {
   obligationsAtConfirm: ObligationSnapshot;
   obligationsClearedAt: string | null;
   endedAt: string | null;
-  reserve: { state: ReserveState; amountVnd: number; live: boolean; quoteStatus: ReserveQuote['status']; heldAt: string | null; releasedAt: string | null } | null;
+  reserve: { state: ReserveState; amountVnd: number; live: boolean; quoteStatus: ReserveQuote['status']; heldAt: string | null; releasedAt: string | null;
+    /** FINAL F11: the shared hold this exit uses (sandbox ledger), null otherwise. */
+    holdId: string | null; sandbox: boolean } | null;
 }
 
 export interface ReturnRequestView {
@@ -106,6 +112,9 @@ export class TechnicianCooperationService {
       currentObligations,
       returnRequest: request ? this.requestView(request) : null,
       hasOpenReturnRequest: openRequest,
+      // FINAL F11: two different amounts the app shows apart: the balance needed to take jobs, and the security hold.
+      jobMinimumBalanceVnd: await this.jobMinimumBalance(manager),
+      securityHold: await this.currentHold(manager, technicianId),
       pastReceipts: episodes.filter((e) => e.id !== current?.id)
         .map((e) => ({ episodeId: e.id, receiptNo: e.receiptNo, confirmedAt: e.confirmedAt.toISOString(), endedAt: e.endedAt?.toISOString() ?? null })),
     };
@@ -121,7 +130,7 @@ export class TechnicianCooperationService {
     }
     const reasonText = dto.reasonText?.trim() || null;
     const obligations = await readObligations(manager, technicianId);
-    const wallet = config.reserveLive && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
+    const wallet = (config.reserveLive || config.reserveSandbox) && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
     const quote = await quoteReserve(manager, technicianId, config, wallet);
     const now = new Date();
     const preview = await manager.save(TechnicianExitPreview, manager.create(TechnicianExitPreview, {
@@ -164,8 +173,10 @@ export class TechnicianCooperationService {
           ? 'Điều khoản đã được cập nhật. Vui lòng đọc lại trước khi xác nhận.'
           : 'Bản xem trước đã hết hạn. Vui lòng xem lại trước khi xác nhận.');
       }
+      // Live: the wallet row is locked (V3, flag locked off). FINAL F11 sandbox: read only, never locked or written.
       const wallet = config.reserveLive && config.reserveAmountVnd > 0
-        ? await manager.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } }) : null;
+        ? await manager.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } })
+        : config.reserveSandbox && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
       const obligations = await readObligations(manager, technicianId, now);
       const quote = await quoteReserve(manager, technicianId, config, wallet);
       if (meaningOf(technicianId, preview!.reasonCode, preview!.reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote) !== preview!.fingerprint) {
@@ -179,11 +190,15 @@ export class TechnicianCooperationService {
         configSnapshot: config, obligationSnapshot: obligations, receiptNo, confirmedAt: now,
         obligationsClearedAt: null, endedAt: null, endedByReturnRequestId: null,
       }));
-      // Live and enough to spare: HELD. Live and short: OWNER_REVIEW (no debt, never blocks the exit, D02). Otherwise NONE.
-      const reserveState: ReserveState = quote.status === 'NOT_APPLIED' ? 'NONE'
-        : quote.status === 'QUOTED' && quote.sufficient ? 'HELD' : 'OWNER_REVIEW';
+      // FINAL F11 (live off): share the technician's HELD hold, or open one on the sandbox ledger when enough to spare.
+      const hold = config.reserveLive ? null
+        : await attachSecurityHold(manager, { technicianId, requestId: dto.requestId, quote, sandbox: config.reserveSandbox === true, now });
+      // Live and enough to spare: HELD. Live/sandbox and short: OWNER_REVIEW (no debt, never blocks the exit, D02). Otherwise NONE.
+      const reserveState: ReserveState = hold ? 'HELD' : quote.status === 'NOT_APPLIED' ? 'NONE'
+        : quote.status === 'QUOTED' && quote.sufficient && !quote.sandbox ? 'HELD' : 'OWNER_REVIEW';
       await manager.save(TechnicianSecurityReserve, manager.create(TechnicianSecurityReserve, {
-        episodeId: episode.id, technicianId, walletId: wallet?.id ?? null, state: reserveState, amountVnd: quote.amountVnd, quote,
+        episodeId: episode.id, technicianId, walletId: hold ? null : wallet?.id ?? null, holdId: hold?.holdId ?? null,
+        state: reserveState, amountVnd: hold ? hold.amountVnd : quote.amountVnd, quote,
         heldAt: reserveState === 'HELD' ? now : null, releasedAt: null, releaseReason: null, version: 0,
       }));
       const version = cooperation.version + 1;
@@ -191,7 +206,8 @@ export class TechnicianCooperationService {
       await this.auditLogService.logWithManagerStrict(manager, { actorUserId: technicianId, actorRole: Role.TECHNICIAN,
         action: 'TECHNICIAN_COOPERATION_EXITED', resourceType: 'technician_cooperation', resourceId: technicianId,
         before: { state: 'ACTIVE', version: cooperation.version },
-        after: { state: 'EXITED', version, episodeId: episode.id, receiptNo, requestId: dto.requestId, obligations, reserveState, reserveAmountVnd: quote.amountVnd } });
+        after: { state: 'EXITED', version, episodeId: episode.id, receiptNo, requestId: dto.requestId, obligations, reserveState,
+          reserveAmountVnd: hold ? hold.amountVnd : quote.amountVnd, holdId: hold?.holdId ?? null } });
       return { replayed: false, receipt: await this.receiptOf(manager, episode) };
     });
   }
@@ -305,6 +321,21 @@ export class TechnicianCooperationService {
         ...(await this.receiptOf(manager, e)),
         returnRequests: requests.filter((r) => r.episodeId === e.id).map((r) => ({ ...this.requestView(r), internalNote: r.internalNote, decidedBy: r.decidedBy })),
       }))),
+      // FINAL F11: every security hold with the exits sharing it, why it is still held and when that was last checked.
+      securityHolds: await holdsOf(manager, technicianId),
+    };
+  }
+
+  /** FINAL F11, admin: the sandbox ledger lines of one hold (fake money, read only). */
+  async holdLedger(holdId: string) {
+    const manager = this.dataSource.manager;
+    const hold = await manager.findOneBy(TechnicianSecurityHold, { id: holdId });
+    if (!hold) throw new NotFoundException('Không tìm thấy khoản bảo đảm');
+    const entries = await manager.find(TechnicianSandboxLedgerEntry, { where: { holdId }, order: { createdAt: 'ASC' } });
+    return {
+      holdId, ledger: hold.ledger, state: hold.state,
+      entries: entries.map((e) => ({ id: e.id, kind: e.kind, amountVnd: Number(e.amountVnd), idempotencyKey: e.idempotencyKey,
+        createdAt: new Date(e.createdAt).toISOString() })),
     };
   }
 
@@ -372,11 +403,26 @@ export class TechnicianCooperationService {
         const done = await this.dataSource.transaction(async (manager) => {
           const locked = await manager.findOne(TechnicianExitEpisode, { where: { id: episode.id }, lock: { mode: 'pessimistic_write' } });
           if (!locked || locked.obligationsClearedAt) return null;
-          if (!obligationsClear(await readObligations(manager, locked.technicianId, now, locked.confirmedAt))) return null;
-          await manager.update(TechnicianExitEpisode, { id: locked.id }, { obligationsClearedAt: now });
           const reserve = await manager.findOne(TechnicianSecurityReserve, { where: { episodeId: locked.id }, lock: { mode: 'pessimistic_write' } });
+          let clear: boolean;
+          try {
+            clear = obligationsClear(await readObligations(manager, locked.technicianId, now, locked.confirmedAt));
+          } catch (error) {
+            // FINAL F11: a shared hold records the failed read (pending_reason, last_checked_at); the exit stays pending.
+            if (!reserve?.holdId) throw error;
+            await settleSecurityHold(manager, reserve.holdId, now);
+            return null;
+          }
+          if (!clear) {
+            if (reserve?.holdId) await settleSecurityHold(manager, reserve.holdId, now);
+            return null;
+          }
+          await manager.update(TechnicianExitEpisode, { id: locked.id }, { obligationsClearedAt: now });
           let releasedNow = false;
-          if (reserve?.state === 'HELD') {
+          if (reserve?.holdId) {
+            // FINAL F11: the hold is released only when every exit sharing it is clear (union of their orders).
+            releasedNow = (await settleSecurityHold(manager, reserve.holdId, now)) === 'RELEASED';
+          } else if (reserve?.state === 'HELD') {
             await manager.update(TechnicianSecurityReserve, { id: reserve.id, state: 'HELD' },
               { state: 'RELEASED', releasedAt: now, releaseReason: 'OBLIGATIONS_CLEARED', version: reserve.version + 1 });
             releasedNow = true;
@@ -389,6 +435,20 @@ export class TechnicianCooperationService {
         if (done) { cleared += 1; if (done.releasedNow) released += 1; }
       } catch (error) {
         this.logger.warn(`reconcile ${episode.id} skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // FINAL F11: a HELD hold whose exits are all marked clear (its last check failed, or it was checked before the last
+    // one cleared) is looked at again here, oldest check first, so it can never stay held with nothing pending.
+    const orphans = await this.dataSource.query(
+      `SELECT h.id FROM technician_security_holds h
+        WHERE h.state = 'HELD' AND NOT EXISTS (SELECT 1 FROM technician_security_reserves r
+          JOIN technician_exit_episodes e ON e.id = r.episode_id WHERE r.hold_id = h.id AND e.obligations_cleared_at IS NULL)
+        ORDER BY h.last_checked_at ASC NULLS FIRST, h.id ASC LIMIT $1`, [limit]) as Array<{ id: string }>;
+    for (const { id } of orphans) {
+      try {
+        if ((await this.dataSource.transaction((manager) => settleSecurityHold(manager, id, now))) === 'RELEASED') released += 1;
+      } catch (error) {
+        this.logger.warn(`reconcile hold ${id} skipped: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     return { cleared, released };
@@ -439,9 +499,23 @@ export class TechnicianCooperationService {
       reasonText: e.reasonText, policyVersion: e.policyVersion, obligationsAtConfirm: e.obligationSnapshot,
       obligationsClearedAt: e.obligationsClearedAt?.toISOString() ?? null, endedAt: e.endedAt?.toISOString() ?? null,
       reserve: reserve ? { state: reserve.state, amountVnd: Number(reserve.amountVnd), live: !!reserve.quote?.live,
-        quoteStatus: reserve.quote?.status ?? 'NOT_APPLIED', heldAt: reserve.heldAt?.toISOString() ?? null,
-        releasedAt: reserve.releasedAt?.toISOString() ?? null } : null,
+        quoteStatus: reserve.quote?.status ?? 'NOT_APPLIED', heldAt: reserve.heldAt ? new Date(reserve.heldAt).toISOString() : null,
+        releasedAt: reserve.releasedAt ? new Date(reserve.releasedAt).toISOString() : null,
+        holdId: reserve.holdId ?? null, sandbox: reserve.quote?.sandbox === true } : null,
     };
+  }
+
+  /** wallet.minimum_balance: what a technician must keep to take jobs (never the security hold). */
+  private async jobMinimumBalance(manager: EntityManager): Promise<number> {
+    const [row] = await manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
+    const value = Number(row?.value ?? 200000);
+    return Number.isFinite(value) && value >= 0 ? value : 200000;
+  }
+
+  /** The technician's HELD hold, else the latest one (null if none). */
+  private async currentHold(manager: EntityManager, technicianId: string): Promise<SecurityHoldView | null> {
+    const holds = await holdsOf(manager, technicianId);
+    return holds.find((h) => h.state === 'HELD') ?? holds[0] ?? null;
   }
 
   private requestView(r: TechnicianReturnRequest): ReturnRequestView {

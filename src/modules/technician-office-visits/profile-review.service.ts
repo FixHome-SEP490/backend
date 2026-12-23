@@ -1,3 +1,4 @@
+import { applyDateRange, applyPersonSearch } from '../../shared/utils/queue-filters';
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
@@ -35,6 +36,8 @@ import {
 const MIN_REASON = 5;
 /** V6 WEB-02: one page of the review queue, and how far a full count may read before it says unavailable. */
 export const PROFILE_REVIEW_PAGE = 200;
+/** FINAL F09: optional narrowing of the review queue (person search, identity-confirmed date range). */
+export interface ProfileReviewFilter { search?: string; dateFrom?: string; dateTo?: string; hasVisit?: boolean }
 export const PROFILE_REVIEW_SCAN_MAX = 5000;
 
 function isCurrentApplicantSkillEvidence(
@@ -92,8 +95,31 @@ export class ProfileReviewService {
     });
   }
 
-  /** Candidates of the review queue, newest identity check first, one page (stable order: time, then id). */
-  private candidates(skip: number, take: number) {
+  /**
+   * Candidates of the review queue, newest identity check first (stable order: time, then id). FINAL F09: the same
+   * query narrowed by name / email / phone and by when the identity was confirmed; the count uses this very query.
+   */
+  private candidatesQuery(filter: ProfileReviewFilter = {}) {
+    const qb = this.profiles.createQueryBuilder('p')
+      .leftJoinAndSelect('p.user', 'user')
+      .where('p.identityVerifiedAt IS NOT NULL')
+      .andWhere('p.verificationStatus <> :verified', { verified: VerificationStatus.VERIFIED })
+      .andWhere('p.onboardingStatus IN (:...onboarding)', { onboarding: [OnboardingStatus.SUBMITTED, OnboardingStatus.REJECTED] });
+    applyPersonSearch(qb, 'user', filter.search);
+    applyDateRange(qb, 'p.identity_verified_at', filter);
+    if (filter.hasVisit !== undefined) {
+      // The same visit `rowsFor` shows: scheduled or attended, of the profile's current review attempt.
+      qb.andWhere(`${filter.hasVisit ? '' : 'NOT '}EXISTS (SELECT 1 FROM technician_office_visits ov
+        WHERE ov.technician_id = p.user_id AND ov.status IN (:...hasVisitStatuses)
+          AND ov.review_attempt_id IS NOT DISTINCT FROM p.review_attempt_id)`,
+      { hasVisitStatuses: [OfficeVisitStatus.SCHEDULED, OfficeVisitStatus.ATTENDED] });
+    }
+    return qb.orderBy('p.identityVerifiedAt', 'DESC').addOrderBy('p.id', 'DESC');
+  }
+
+  private candidates(skip: number, take: number, filter: ProfileReviewFilter = {}) {
+    if (filter.search?.trim() || filter.dateFrom || filter.dateTo) return this.candidatesQuery(filter).skip(skip).take(take).getMany();
+    // No filter: the V6 read, unchanged.
     return this.profiles.find({
       where: {
         identityVerifiedAt: Not(IsNull()),
@@ -110,17 +136,43 @@ export class ProfileReviewService {
   /**
    * Thợ đã được xác nhận danh tính nhưng chưa được duyệt hồ sơ: the first page (200), as before. V6 WEB-02: with `stage`,
    * the queue is read page by page until 200 rows of that stage (the stage the cards and filters use), so a stage past
-   * the first 200 candidates is still listed.
+   * the first 200 candidates is still listed. FINAL F09: `filter` narrows the candidates first.
    */
-  async list(stage?: ReviewStage) {
-    if (!stage) return this.rowsFor(await this.candidates(0, PROFILE_REVIEW_PAGE));
+  async list(stage?: ReviewStage, filter: ProfileReviewFilter = {}) {
+    if (!stage) return this.rowsFor(await this.candidates(0, PROFILE_REVIEW_PAGE, filter));
     const out: Awaited<ReturnType<ProfileReviewService['rowsFor']>> = [];
     for (let skip = 0; skip < PROFILE_REVIEW_SCAN_MAX && out.length < PROFILE_REVIEW_PAGE; skip += PROFILE_REVIEW_PAGE) {
-      const page = await this.candidates(skip, PROFILE_REVIEW_PAGE);
+      const page = await this.candidates(skip, PROFILE_REVIEW_PAGE, filter);
       out.push(...(await this.rowsFor(page)).filter((row) => row.stage === stage));
       if (page.length < PROFILE_REVIEW_PAGE) break;
     }
     return out.slice(0, PROFILE_REVIEW_PAGE);
+  }
+
+  /**
+   * FINAL F09: one page of the (filtered) queue with the total of that same filter. Without a stage the database pages
+   * and counts; with a stage (computed per row) the filtered queue is read whole, up to the scan limit, then paged:
+   * `meta.complete` is false only if it was larger than that (the total is then a lower bound).
+   */
+  async listPage(query: ProfileReviewFilter & { stage?: ReviewStage; page?: number; limit?: number }) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const filter = { search: query.search, dateFrom: query.dateFrom, dateTo: query.dateTo, hasVisit: query.hasVisit };
+    if (!query.stage) {
+      const qb = this.candidatesQuery(filter);
+      const total = await qb.getCount();
+      const data = await this.rowsFor(await qb.skip((page - 1) * limit).take(limit).getMany());
+      return { data, meta: { total, page, limit, totalPages: Math.ceil(total / limit), complete: true } };
+    }
+    const rows: Awaited<ReturnType<ProfileReviewService['rowsFor']>> = [];
+    let complete = false;
+    for (let skip = 0; skip < PROFILE_REVIEW_SCAN_MAX; skip += PROFILE_REVIEW_PAGE) {
+      const chunk = await this.candidatesQuery(filter).skip(skip).take(PROFILE_REVIEW_PAGE).getMany();
+      rows.push(...(await this.rowsFor(chunk)).filter((row) => row.stage === query.stage));
+      if (chunk.length < PROFILE_REVIEW_PAGE) { complete = true; break; }
+    }
+    const total = rows.length;
+    return { data: rows.slice((page - 1) * limit, page * limit), meta: { total, page, limit, totalPages: Math.ceil(total / limit), complete } };
   }
 
   /**

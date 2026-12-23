@@ -16,9 +16,9 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { Client } from 'pg';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, VerificationStatus } from '../src/shared/enums';
+import { AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, VerificationStatus, WarrantyClaimStatus, WarrantyStatus } from '../src/shared/enums';
 
 const runtimeRequire = createRequire(resolve('package.json'));
 const load = (path: string) => runtimeRequire(`./dist/${path}`);
@@ -77,6 +77,8 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       Cooperation: load('modules/technician-cooperation/entities/technician-cooperation.entity.js').TechnicianCooperation,
       Episode: load('modules/technician-cooperation/entities/technician-exit-episode.entity.js').TechnicianExitEpisode,
       Reserve: load('modules/technician-cooperation/entities/technician-security-reserve.entity.js').TechnicianSecurityReserve,
+      Wallet: load('modules/wallet/entities/wallet.entity.js').Wallet,
+      Coverage: load('modules/service-orders/entities/warranty-coverage.entity.js').WarrantyCoverage,
     });
     const { AuditLogService } = load('modules/audit-log/audit-log.service.js');
     const { TechnicianCooperationService } = load('modules/technician-cooperation/technician-cooperation.service.js');
@@ -275,6 +277,78 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     await S.coopA.reconcile(50);
     const [episode] = await dbA.query('SELECT obligations_cleared_at FROM technician_exit_episodes WHERE id = $1', [receipt.episodeId]);
     expect(episode.obligations_cleared_at).toBeNull();
+  }, 60000);
+
+  it('FINAL F11: one sandbox hold shared across exits, held until no order, warranty or open claim is left, released once', async () => {
+    const FAKE_AMOUNT = 300000; // fake money for this test only, never a policy default
+    const previousEnv = process.env.COOPERATION_RESERVE_SANDBOX;
+    process.env.COOPERATION_RESERVE_SANDBOX = '1';
+    await dbA.query(`UPDATE system_configs SET value = 'on' WHERE key = 'technician.cooperation_reserve_sandbox'`);
+    await dbA.query(`UPDATE system_configs SET value = $1 WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`, [String(FAKE_AMOUNT)]);
+    try {
+      const technician = await user(Role.TECHNICIAN, 'tech-hold');
+      const other = await user(Role.TECHNICIAN, 'tech-other');
+      const sm = await user(Role.SERVICE_MANAGER, 'sm-hold');
+      const wallet = await dbA.getRepository(E.Wallet).save({ technicianId: technician.id, balance: 900000 });
+      const walletTxBefore = (await dbA.query('SELECT count(*)::int AS n FROM wallet_transactions'))[0].n;
+      const first = await order();
+      await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [first.id, technician.id]);
+
+      const one = await exitNow(technician.id);
+      expect(one.receipt.reserve).toMatchObject({ state: 'HELD', sandbox: true, amountVnd: FAKE_AMOUNT });
+      const holdId = one.receipt.reserve.holdId;
+      // The partial unique index allows a single HELD hold per technician.
+      await expect(dbA.query(`INSERT INTO technician_security_holds (technician_id, ledger, state, amount_vnd, hold_key, held_at)
+        VALUES ($1, 'SANDBOX', 'HELD', 1, $2, now())`, [technician.id, randomUUID()])).rejects.toMatchObject({ code: '23505' });
+
+      // Return (never releases), work after it, then exit again under a higher policy amount: same hold, flagged for review.
+      const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+      await S.coopA.decide(request.id, { decision: 'APPROVE', expectedVersion: request.version, commandId: randomUUID() }, { id: sm.id, role: Role.SERVICE_MANAGER });
+      const second = await order();
+      await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [second.id, technician.id]);
+      await dbA.query(`UPDATE system_configs SET value = '400000' WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`);
+      const two = await exitNow(technician.id);
+      expect(two.receipt.reserve).toMatchObject({ state: 'HELD', holdId, amountVnd: FAKE_AMOUNT });
+      const holdRow = async () => (await dbA.query(`SELECT state, pending_reason, last_checked_at, review_required, review_reason
+        FROM technician_security_holds WHERE id = $1`, [holdId]))[0];
+      expect(await holdRow()).toMatchObject({ state: 'HELD', review_required: true, review_reason: 'AMOUNT_BELOW_POLICY' });
+
+      // Both orders done; a pending warranty on the first and an open claim on it handed to another technician remain.
+      await dbA.getRepository(E.ServiceOrder).update({ id: In([first.id, second.id]) }, { status: ServiceOrderStatus.COMPLETED });
+      const customer = (await dbA.query('SELECT b.customer_id AS id FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1', [first.id]))[0].id;
+      const coverage = await dbA.getRepository(E.Coverage).save({ serviceOrderId: first.id, status: WarrantyStatus.PENDING,
+        expiresAt: new Date(Date.now() + 30 * 86_400_000) });
+      const claim = await dbA.getRepository(E.WarrantyClaim).save({ serviceOrderId: first.id, customerId: customer, technicianId: other.id,
+        description: 'Synthetic overdue claim handed over', status: WarrantyClaimStatus.SUBMITTED });
+      await dbA.query(`UPDATE warranty_claims SET created_at = now() - interval '60 days' WHERE id = $1`, [claim.id]);
+
+      await S.coopA.reconcile(50);
+      expect(await holdRow()).toMatchObject({ state: 'HELD', pending_reason: 'ACTIVE_WARRANTIES' });
+      await dbA.getRepository(E.Coverage).update({ id: coverage.id }, { status: WarrantyStatus.EXPIRED });
+      await S.coopA.reconcile(50);
+      const pending = await holdRow();
+      expect(pending).toMatchObject({ state: 'HELD', pending_reason: 'OPEN_CLAIMS' });
+      expect(pending.last_checked_at).toBeInstanceOf(Date);
+      await expect(S.coopA.detail(technician.id)).resolves.toMatchObject({ securityHolds: [{ id: holdId, pendingReason: 'OPEN_CLAIMS' }] });
+
+      await dbA.getRepository(E.WarrantyClaim).update({ id: claim.id }, { status: WarrantyClaimStatus.RESOLVED });
+      await Promise.all([S.coopA.reconcile(50), S.coopB.reconcile(50)]);
+      await S.coopA.reconcile(50);
+      expect(await holdRow()).toMatchObject({ state: 'RELEASED', pending_reason: null });
+      expect(await dbA.query(`SELECT kind, amount_vnd::int AS amount FROM technician_sandbox_ledger_entries WHERE hold_id = $1 ORDER BY created_at, kind`, [holdId]))
+        .toEqual([{ kind: 'HOLD', amount: FAKE_AMOUNT }, { kind: 'RELEASE', amount: FAKE_AMOUNT }]);
+      expect(await dbA.query('SELECT state, wallet_id FROM technician_security_reserves WHERE hold_id = $1', [holdId]))
+        .toEqual([{ state: 'RELEASED', wallet_id: null }, { state: 'RELEASED', wallet_id: null }]);
+      // Fake money only: the wallet row and wallet_transactions are untouched, and nothing is withheld from a withdrawal.
+      expect((await dbA.query('SELECT balance::int AS b FROM wallets WHERE id = $1', [wallet.id]))[0].b).toBe(900000);
+      expect((await dbA.query('SELECT count(*)::int AS n FROM wallet_transactions'))[0].n).toBe(walletTxBefore);
+      const { heldReserveTotal } = load('modules/technician-cooperation/cooperation-reads.js');
+      expect(await heldReserveTotal(dbA.manager, technician.id)).toBe(0);
+    } finally {
+      if (previousEnv === undefined) delete process.env.COOPERATION_RESERVE_SANDBOX; else process.env.COOPERATION_RESERVE_SANDBOX = previousEnv;
+      await dbA.query(`UPDATE system_configs SET value = 'off' WHERE key = 'technician.cooperation_reserve_sandbox'`);
+      await dbA.query(`UPDATE system_configs SET value = '0' WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`);
+    }
   }, 60000);
 
   it('FINAL F04: one rule for the hand-over list and the re-check, searchable and paged past 200 technicians', async () => {
