@@ -109,7 +109,8 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       const fixtureIds = Object.values(catalog.accounts).map((a: Any) => a.id);
       const wallets = await db.query(`SELECT w.id, w.technician_id, w.balance::bigint AS balance,
           (SELECT t.balance_after FROM wallet_transactions t WHERE t.wallet_id = w.id ORDER BY t.created_at DESC, t.id DESC LIMIT 1) AS last_after,
-          (SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance')::bigint AS minimum,
+          -- No migration creates wallet.minimum_balance; every reader (WalletService, eligibility, cooperation) falls back to 200000.
+          COALESCE((SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'), '200000')::bigint AS minimum,
           (SELECT COALESCE(SUM(amount_vnd), 0) FROM technician_security_reserves r WHERE r.technician_id = w.technician_id
              AND r.state = 'HELD' AND r.hold_id IS NULL) AS reserved
         FROM wallets w WHERE w.technician_id = ANY($1)`, [fixtureIds]);
