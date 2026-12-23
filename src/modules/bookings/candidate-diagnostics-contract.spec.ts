@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { BookingsService } from './bookings.service';
 import { BookingsController } from './bookings.controller';
 
-function fakeService(latitudeSnapshot: number | null, owned = true) {
+function fakeService(latitudeSnapshot: number | null, owned = true, config: Record<string, number> = {}) {
   const booking = {
     id: 'booking-1', customerId: 'customer-1', serviceId: 'service-1',
     latitudeSnapshot, longitudeSnapshot: latitudeSnapshot == null ? null : 106.7,
@@ -22,11 +22,11 @@ function fakeService(latitudeSnapshot: number | null, owned = true) {
   const service = Object.assign(Object.create(BookingsService.prototype), {
     bookingRepo: { findOne: bookingFind },
     techProfileRepo: { createQueryBuilder: vi.fn(() => builder) },
-    configService: { getInt: vi.fn(async () => 15) },
+    configService: { getInt: vi.fn(async (key: string) => config[key] ?? 15) },
     addressRepo: { find: vi.fn() },
     dataSource: { manager: { find: vi.fn() } },
   }) as BookingsService;
-  return { service, bookingFind };
+  return { service, bookingFind, builder };
 }
 
 describe('BUG #41 — Booking candidates original API contract and diagnostics', () => {
@@ -46,6 +46,16 @@ describe('BUG #41 — Booking candidates original API contract and diagnostics',
     expect(await service.getCandidatesWithDiagnostics('booking-1', customer)).toEqual({
       candidates: [], emptyReason: 'UNAVAILABLE', customerLocation: { lat: 10.77, lng: expect.any(Number) },
     });
+  });
+
+  it('FINAL F08: offers only phone-verified technicians while the confirm step requires it', async () => {
+    const strict = fakeService(10.77, true, { 'auth.require_phone_verified': 1 });
+    await strict.service.getCandidatesWithDiagnostics('booking-1', customer);
+    expect(strict.builder.andWhere).toHaveBeenCalledWith('user.isPhoneVerified = :phoneVerified', { phoneVerified: true });
+
+    const relaxed = fakeService(10.77, true, { 'auth.require_phone_verified': 0 });
+    await relaxed.service.getCandidatesWithDiagnostics('booking-1', customer);
+    expect(relaxed.builder.andWhere).not.toHaveBeenCalledWith('user.isPhoneVerified = :phoneVerified', expect.anything());
   });
 
   it('refuses unauthorised access before inspecting any technicians', async () => {
