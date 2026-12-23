@@ -1,0 +1,406 @@
+/**
+ * FINAL 23/12 UAT fixtures (03_UAT §2): stable aliases for the owner's UAT round, built and reset from code.
+ *
+ * NEVER run against production or any shared database by hand. Three gates, all required:
+ *  1. env FIXHOME_UAT_FIXTURES=1 (set only for this command);
+ *  2. env FIXHOME_ENV is not "production";
+ *  3. the target database holds the marker row system_configs('uat.fixtures_allowed') = 'on', which an operator adds on
+ *     the UAT database only (no migration creates it), so a production database always refuses.
+ * The password of every fixture account comes from env UAT_FIXTURE_PASSWORD (never stored in the repository). Every
+ * person, phone number, address and amount here is fake; wallet balances and the security amount are fake money.
+ *
+ * Reset never deletes a user: it removes what hangs off the fixture accounts (requests, orders, claims, exits, holds…),
+ * following the foreign keys found in the database, sets nullable references to NULL, and aborts (rollback) if that would
+ * touch a users row or a request of a non-fixture customer. Seeding resets first, so running it again gives the same set.
+ *
+ *   FIXHOME_UAT_FIXTURES=1 UAT_FIXTURE_PASSWORD=… node dist/database/seeds/uat-final-fixtures.js seed|reset
+ */
+import 'reflect-metadata';
+import { randomUUID } from 'crypto';
+import * as bcrypt from 'bcrypt';
+import { DataSource, type EntityManager } from 'typeorm';
+import {
+  AccountStatus, BookingStatus, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, VerificationStatus,
+  WarrantyClaimStatus, WarrantyStatus,
+} from '../../shared/enums';
+import { AuditLogService } from '../../modules/audit-log/audit-log.service';
+import { AuditLog } from '../../modules/audit-log/entities/audit-log.entity';
+import { Booking } from '../../modules/bookings/entities/booking.entity';
+import { ServiceCategory } from '../../modules/categories/entities/category.entity';
+import { ServiceOrder } from '../../modules/service-orders/entities/service-order.entity';
+import { TechnicianAssignment } from '../../modules/service-orders/entities/technician-assignment.entity';
+import { WarrantyClaim } from '../../modules/service-orders/entities/warranty-claim.entity';
+import { WarrantyCoverage } from '../../modules/service-orders/entities/warranty-coverage.entity';
+import { Service } from '../../modules/services/entities/service.entity';
+import { TechnicianCooperationService } from '../../modules/technician-cooperation/technician-cooperation.service';
+import { TechnicianProfile } from '../../modules/technicians/entities/technician-profile.entity';
+import { TechnicianSchedule } from '../../modules/technicians/entities/technician-schedule.entity';
+import { TechnicianSkill } from '../../modules/technicians/entities/technician-skill.entity';
+import { Address } from '../../modules/users/entities/address.entity';
+import { VisitGroup } from '../../modules/visit-groups/entities/visit-group.entity';
+import { VisitGroupItem } from '../../modules/visit-groups/entities/visit-group-item.entity';
+import { Wallet } from '../../modules/wallet/entities/wallet.entity';
+
+export const UAT_EMAIL_DOMAIN = 'uat-fixture.fixhome.invalid';
+export const UAT_MARKER_KEY = 'uat.fixtures_allowed';
+const emailOf = (alias: string) => `${alias.toLowerCase()}@${UAT_EMAIL_DOMAIN}`;
+
+/** AREA-ACTIVE / AREA-PAUSED: two canonical Hà Nội wards (2025 codes); reset reopens the paused one. */
+export const UAT_AREAS = {
+  'AREA-ACTIVE': { provinceCode: '01', provinceName: 'Thành phố Hà Nội', districtCode: '00004', districtName: 'Phường Ba Đình', lat: 21.0341, lng: 105.8372 },
+  'AREA-PAUSED': { provinceCode: '01', provinceName: 'Thành phố Hà Nội', districtCode: '00008', districtName: 'Phường Ngọc Hà', lat: 21.0405, lng: 105.8227 },
+} as const;
+
+type Env = Record<string, string | undefined>;
+type Account = { alias: string; role: Role; phone: string };
+const ACCOUNTS: Account[] = [
+  { alias: 'KH-A', role: Role.CUSTOMER, phone: '0999100001' },
+  { alias: 'KH-B', role: Role.CUSTOMER, phone: '0999100002' },
+  { alias: 'SM-A', role: Role.SERVICE_MANAGER, phone: '0999100011' },
+  { alias: 'SM-L', role: Role.SERVICE_MANAGER, phone: '0999100012' },
+  { alias: 'ADM-A', role: Role.ADMIN, phone: '0999100021' },
+  { alias: 'KTV-A', role: Role.TECHNICIAN, phone: '0999100031' },
+  { alias: 'KTV-B', role: Role.TECHNICIAN, phone: '0999100032' },
+  { alias: 'KTV-C', role: Role.TECHNICIAN, phone: '0999100033' },
+  { alias: 'KYC-PENDING', role: Role.TECHNICIAN, phone: '0999100034' },
+  { alias: 'EXIT-OPEN-CLAIM', role: Role.TECHNICIAN, phone: '0999100041' },
+  { alias: 'EXIT-CLEAR', role: Role.TECHNICIAN, phone: '0999100042' },
+  { alias: 'EXIT-SECOND', role: Role.TECHNICIAN, phone: '0999100043' },
+  { alias: 'RETURN-PENDING', role: Role.TECHNICIAN, phone: '0999100044' },
+];
+
+/** Refuses unless all three gates pass. Never prints or reads any credential. */
+export async function assertUatTarget(db: DataSource, env: Env = process.env): Promise<void> {
+  if (env.FIXHOME_UAT_FIXTURES !== '1') throw new Error('Refusing UAT fixtures: set FIXHOME_UAT_FIXTURES=1 for this command only');
+  if ((env.FIXHOME_ENV ?? '').trim().toLowerCase() === 'production') throw new Error('Refusing UAT fixtures: FIXHOME_ENV is production');
+  const rows = await db.query('SELECT value FROM system_configs WHERE key = $1', [UAT_MARKER_KEY]) as Array<{ value: string }>;
+  if (rows[0]?.value !== 'on') throw new Error(`Refusing UAT fixtures: this database has no ${UAT_MARKER_KEY}=on marker (UAT only)`);
+}
+
+const fixtureUserIds = async (m: EntityManager) =>
+  (await m.query('SELECT id FROM users WHERE email LIKE $1', [`%@${UAT_EMAIL_DOMAIN}`]) as Array<{ id: string }>).map((r) => r.id);
+
+type Fk = { table: string; column: string; nullable: boolean };
+
+/** Single-column foreign keys that point at table(id), with whether the referencing column may be NULL. */
+async function referencing(m: EntityManager, table: string): Promise<Fk[]> {
+  return m.query(`
+    SELECT cl.relname AS "table", att.attname AS "column", NOT att.attnotnull AS "nullable"
+      FROM pg_constraint c
+      JOIN pg_class cl ON cl.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = cl.relnamespace AND n.nspname = current_schema()
+      JOIN pg_class ref ON ref.oid = c.confrelid
+      JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+     WHERE c.contype = 'f' AND ref.relname = $1 AND array_length(c.conkey, 1) = 1`, [table]);
+}
+
+const hasId = async (m: EntityManager, table: string) => (await m.query(
+  `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'id'`, [table])).length > 0;
+
+/**
+ * Deletes the given rows and, first, every row that depends on them through a NOT NULL foreign key (recursively);
+ * nullable references are set to NULL. Aborts before writing anything if users would be touched.
+ */
+async function deleteTree(m: EntityManager, roots: Array<{ table: string; ids: string[] }>): Promise<Record<string, number>> {
+  const plan: Array<{ table: string; ids: string[] }> = [];
+  const nullify: Array<{ table: string; column: string; ids: string[] }> = [];
+  const seen = new Map<string, Set<string>>();
+  const leafDeletes: Array<{ table: string; column: string; ids: string[] }> = [];
+  const queue = roots.filter((r) => r.ids.length);
+  while (queue.length) {
+    const { table, ids } = queue.shift()!;
+    const known = seen.get(table) ?? new Set<string>();
+    const fresh = ids.filter((id) => !known.has(id));
+    if (!fresh.length) continue;
+    fresh.forEach((id) => known.add(id));
+    seen.set(table, known);
+    if (table === 'users') throw new Error('UAT reset would delete a users row; aborted');
+    plan.push({ table, ids: fresh });
+    for (const fk of await referencing(m, table)) {
+      if (fk.nullable) { nullify.push({ table: fk.table, column: fk.column, ids: fresh }); continue; }
+      if (!(await hasId(m, fk.table))) { leafDeletes.push({ table: fk.table, column: fk.column, ids: fresh }); continue; }
+      const rows = await m.query(`SELECT id::text AS id FROM "${fk.table}" WHERE "${fk.column}" = ANY($1)`, [fresh]) as Array<{ id: string }>;
+      if (rows.length) queue.push({ table: fk.table, ids: rows.map((r) => r.id) });
+    }
+  }
+  const counts: Record<string, number> = {};
+  for (const n of nullify) await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)`, [n.ids]);
+  for (const l of leafDeletes) await m.query(`DELETE FROM "${l.table}" WHERE "${l.column}" = ANY($1)`, [l.ids]);
+  for (const step of [...plan].reverse()) {
+    await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
+    counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
+  }
+  return counts;
+}
+
+/** Removes everything the fixture accounts own except the accounts themselves; reopens AREA-PAUSED. */
+export async function resetUatFixtures(db: DataSource, env: Env = process.env): Promise<Record<string, number>> {
+  await assertUatTarget(db, env);
+  return db.transaction(async (m) => {
+    const users = await fixtureUserIds(m);
+    if (!users.length) return {};
+    const ids = async (sql: string) => (await m.query(sql, [users]) as Array<{ id: string }>).map((r) => r.id);
+    const foreign = await m.query(`SELECT 1 FROM bookings b JOIN visit_groups g ON g.id = b.visit_group_id
+      WHERE g.customer_id = ANY($1) AND NOT (b.customer_id = ANY($1)) LIMIT 1`, [users]);
+    if (foreign.length) throw new Error('UAT reset found a request of a non-fixture customer in a fixture visit; aborted');
+    const counts = await deleteTree(m, [
+      { table: 'technician_exit_previews', ids: await ids('SELECT id::text AS id FROM technician_exit_previews WHERE technician_id = ANY($1)') },
+      { table: 'technician_security_holds', ids: await ids('SELECT id::text AS id FROM technician_security_holds WHERE technician_id = ANY($1)') },
+      { table: 'technician_exit_episodes', ids: await ids('SELECT id::text AS id FROM technician_exit_episodes WHERE technician_id = ANY($1)') },
+      { table: 'warranty_claims', ids: await ids('SELECT id::text AS id FROM warranty_claims WHERE customer_id = ANY($1)') },
+      { table: 'bookings', ids: await ids('SELECT id::text AS id FROM bookings WHERE customer_id = ANY($1)') },
+      { table: 'visit_groups', ids: await ids('SELECT id::text AS id FROM visit_groups WHERE customer_id = ANY($1)') },
+    ]);
+    await m.query('DELETE FROM technician_cooperations WHERE technician_id = ANY($1)', [users]);
+    const area = UAT_AREAS['AREA-PAUSED'];
+    await m.query('UPDATE service_areas SET is_active = true WHERE province_code = $1 AND district_code = $2', [area.provinceCode, area.districtCode]);
+    return counts;
+  });
+}
+
+export interface UatCatalog {
+  accounts: Record<string, { id: string; email: string; role: Role }>;
+  fixtures: Record<string, { id: string; note: string }>;
+  fakeMoney: { walletVnd: number; reserveVnd: number | null; note: string };
+  notCovered: string[];
+}
+
+/** Resets, then builds the fixture set. Returns the alias catalog (ids and fake emails; no password). */
+export async function seedUatFixtures(db: DataSource, env: Env = process.env): Promise<UatCatalog> {
+  await assertUatTarget(db, env);
+  const password = env.UAT_FIXTURE_PASSWORD ?? '';
+  if (password.length < 10) throw new Error('UAT_FIXTURE_PASSWORD (10+ characters) is required; it is never stored in the repository');
+  const reserveVnd = env.UAT_FIXTURE_RESERVE_VND ? Number(env.UAT_FIXTURE_RESERVE_VND) : null;
+  if (reserveVnd !== null && (!Number.isSafeInteger(reserveVnd) || reserveVnd <= 0)) throw new Error('UAT_FIXTURE_RESERVE_VND must be a positive integer (fake money)');
+  await resetUatFixtures(db, env);
+  const passwordHash = await bcrypt.hash(password, 12);
+  const minimum = Number((await db.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`))[0]?.value ?? 200000);
+  // Fake balances: enough to take jobs and, when a fake security amount is given, to hold it.
+  const walletVnd = minimum + 2 * (reserveVnd ?? 0) + 100000;
+  const catalog: UatCatalog = {
+    accounts: {}, fixtures: {},
+    fakeMoney: { walletVnd, reserveVnd, note: 'Tiền giả cho UAT. Không phải mức chính sách, không phải tiền thật.' },
+    notCovered: ['CASE-CHAT', 'CASE-CASH', 'FACE-READY', 'FACE-MISSING', 'WITHDRAWAL-A'],
+  };
+
+  await db.transaction(async (m) => {
+    for (const a of ACCOUNTS) {
+      const email = emailOf(a.alias);
+      await m.query(`INSERT INTO users (email, password_hash, full_name, phone_number, role, status, is_active, is_phone_verified)
+        VALUES ($1, $2, $3, $4, $5, $6, true, true)
+        ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, full_name = EXCLUDED.full_name,
+          role = EXCLUDED.role, status = EXCLUDED.status, is_active = true, is_phone_verified = true, booking_suspended_until = NULL`,
+      [email, passwordHash, `UAT ${a.alias}`, a.phone, a.role, AccountStatus.ACTIVE]);
+      const [{ id }] = await m.query('SELECT id FROM users WHERE email = $1', [email]) as Array<{ id: string }>;
+      catalog.accounts[a.alias] = { id, email, role: a.role };
+    }
+    const user = (alias: string) => catalog.accounts[alias].id;
+
+    for (const [alias, a] of Object.entries(UAT_AREAS)) {
+      await m.query(`INSERT INTO service_areas (province_code, province_name, district_code, district_name, is_active)
+        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (province_code, district_code) DO UPDATE SET is_active = EXCLUDED.is_active`,
+      [a.provinceCode, a.provinceName, a.districtCode, a.districtName, alias === 'AREA-ACTIVE']);
+      const [{ id }] = await m.query('SELECT id FROM service_areas WHERE province_code = $1 AND district_code = $2', [a.provinceCode, a.districtCode]);
+      catalog.fixtures[alias] = { id, note: `${a.districtName}, ${a.provinceName} · ${alias === 'AREA-ACTIVE' ? 'đang nhận đơn' : 'tạm dừng nhận đơn mới'}` };
+    }
+
+    const category = await upsertCategory(m);
+    const skills: Record<string, Service> = {};
+    for (const alias of ['SKILL-A', 'SKILL-B']) {
+      skills[alias] = await upsertService(m, category.id, alias);
+      catalog.fixtures[alias] = { id: skills[alias].id, note: `Dịch vụ UAT ${alias}` };
+    }
+
+    const addressOf = async (alias: string, area: keyof typeof UAT_AREAS, isDefault = true) => {
+      const a = UAT_AREAS[area];
+      const values = { userId: user(alias), label: `UAT ${area}`, line1: `Số 1 ngõ UAT (${alias})`, ward: a.districtName,
+        district: a.districtName, province: a.provinceName, provinceCode: a.provinceCode, districtCode: a.districtCode,
+        lat: a.lat, lng: a.lng, isDefault };
+      // Upsert by label: an address may still be referenced by rows the owner created during UAT.
+      const existing = await m.findOneBy(Address, { userId: user(alias), label: values.label });
+      if (existing) { await m.update(Address, { id: existing.id }, values); return { ...existing, ...values } as Address; }
+      return m.save(Address, m.create(Address, values));
+    };
+    const khA = await addressOf('KH-A', 'AREA-ACTIVE');
+    const khB = await addressOf('KH-B', 'AREA-PAUSED');
+
+    for (const alias of ['KTV-A', 'KTV-B', 'KTV-C', 'KYC-PENDING', 'EXIT-OPEN-CLAIM', 'EXIT-CLEAR', 'EXIT-SECOND', 'RETURN-PENDING']) {
+      await addressOf(alias, 'AREA-ACTIVE');
+      let profile = await m.findOneBy(TechnicianProfile, { userId: user(alias) });
+      const verification = alias === 'KYC-PENDING' ? VerificationStatus.PENDING : VerificationStatus.VERIFIED;
+      if (profile) {
+        await m.update(TechnicianProfile, { id: profile.id }, { verificationStatus: verification, isAvailable: true,
+          workSuspendedUntil: null, newJobBannedUntil: null, serviceRadiusKm: 20 });
+      } else {
+        profile = await m.save(TechnicianProfile, m.create(TechnicianProfile, { userId: user(alias), verificationStatus: verification,
+          isAvailable: true, serviceRadiusKm: 20 }));
+      }
+      for (const svc of Object.values(skills)) {
+        if (!(await m.findOneBy(TechnicianSkill, { technicianId: profile.id, serviceId: svc.id }))) {
+          await m.save(TechnicianSkill, m.create(TechnicianSkill, { technicianId: profile.id, serviceId: svc.id, isActive: true,
+            verificationStatus: verification }));
+        }
+      }
+      if (!(await m.count(TechnicianSchedule, { where: { technicianId: profile.id } }))) {
+        for (let dayOfWeek = 0; dayOfWeek <= 6; dayOfWeek++) {
+          await m.save(TechnicianSchedule, m.create(TechnicianSchedule, { technicianId: profile.id, dayOfWeek, startTime: '07:00', endTime: '22:00' }));
+        }
+      }
+      const wallet = await m.findOneBy(Wallet, { technicianId: user(alias) });
+      if (!wallet) await m.save(Wallet, m.create(Wallet, { technicianId: user(alias), balance: walletVnd }));
+    }
+    for (const [alias, owner] of [['WALLET-A', 'KTV-A'], ['WALLET-B', 'KTV-B']] as const) {
+      const wallet = await m.findOneByOrFail(Wallet, { technicianId: user(owner) });
+      catalog.fixtures[alias] = { id: wallet.id, note: `Ví của ${owner} (số dư giả, chỉ gán khi tạo ví lần đầu)` };
+    }
+    catalog.fixtures['KYC-PENDING'] = { id: user('KYC-PENDING'), note: 'Hồ sơ kỹ thuật viên chờ duyệt (chưa có ảnh giấy tờ)' };
+
+    const day = (n: number, hour: number) => new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + n, hour - 7));
+    const booking = (customer: string, addr: Address, svc: Service, status: BookingStatus, extra: Partial<Booking> = {}) =>
+      m.save(Booking, m.create(Booking, { customerId: user(customer), serviceId: svc.id, addressId: addr.id,
+        serviceNameSnapshot: svc.name, description: `Yêu cầu UAT của ${customer}`, status, bookingMode: 'scheduled', slot: 'morning',
+        latitudeSnapshot: addr.lat, longitudeSnapshot: addr.lng, provinceSnapshot: addr.provinceCode, districtSnapshot: addr.districtCode,
+        preferredStartAt: day(2, 8), preferredEndAt: day(2, 12), pricingModeSnapshot: ServicePricingMode.FIXED_PRICE,
+        fixedUnitPriceSnapshot: 0, ...extra }));
+    const orderFor = async (b: Booking, technician: string, status: ServiceOrderStatus, code: string) => {
+      const order = await m.save(ServiceOrder, m.create(ServiceOrder, { bookingId: b.id, code, status, paymentStatus: PaymentStatus.UNPAID }));
+      await m.save(TechnicianAssignment, m.create(TechnicianAssignment, { serviceOrderId: order.id, technicianId: user(technician), isActive: true }));
+      return order;
+    };
+    const stamp = Date.now().toString(36).toUpperCase();
+
+    const solo = await booking('KH-A', khA, skills['SKILL-A'], BookingStatus.SUBMITTED);
+    catalog.fixtures['ORDER-SOLO'] = { id: solo.id, note: 'KH-A, một thiết bị, chờ ghép thợ' };
+
+    const group = await m.save(VisitGroup, m.create(VisitGroup, { customerId: user('KH-A'), addressId: khA.id, status: 'submitted',
+      bookingMode: 'scheduled', slot: 'morning', preferredStartAt: day(3, 8), preferredEndAt: day(3, 12) }));
+    const members = [];
+    for (const [i, svc] of [skills['SKILL-A'], skills['SKILL-B']].entries()) {
+      members.push(await booking('KH-A', khA, svc, BookingStatus.SUBMITTED, { visitGroupId: group.id, preferredStartAt: day(3, 8), preferredEndAt: day(3, 12) }));
+      await m.save(VisitGroupItem, m.create(VisitGroupItem, { groupId: group.id, sequence: i + 1, bookingId: members[i].id, serviceId: svc.id, deviceLabel: `Máy ${i + 1}` }));
+    }
+    catalog.fixtures['VISIT-GROUP'] = { id: group.id, note: 'KH-A, hai thiết bị (SKILL-A, SKILL-B), chờ ghép thợ' };
+
+    const ongoing = await orderFor(await booking('KH-B', khB, skills['SKILL-A'], BookingStatus.MATCHED), 'KTV-A', ServiceOrderStatus.ACCEPTED, `UAT-ON-${stamp}`);
+    catalog.fixtures['ORDER-ONGOING'] = { id: ongoing.id, note: 'KH-B (địa chỉ ở khu tạm dừng), KTV-A đã nhận' };
+
+    const completed = async (technician: string, code: string) => {
+      const order = await orderFor(await booking('KH-A', khA, skills['SKILL-B'], BookingStatus.MATCHED, { preferredStartAt: day(-10, 8), preferredEndAt: day(-10, 12) }),
+        technician, ServiceOrderStatus.COMPLETED, code);
+      const coverage = await m.save(WarrantyCoverage, m.create(WarrantyCoverage, { serviceOrderId: order.id, status: WarrantyStatus.ACTIVE,
+        warrantyDaysSnapshot: 30, expiresAt: day(20, 23) }));
+      return { order, coverage };
+    };
+    const warranty = await completed('KTV-B', `UAT-WR-${stamp}`);
+    catalog.fixtures['ORDER-WARRANTY'] = { id: warranty.order.id, note: 'KH-A, KTV-B đã sửa xong, bảo hành còn 20 ngày' };
+    const ready = await m.save(WarrantyClaim, m.create(WarrantyClaim, { serviceOrderId: warranty.order.id, warrantyCoverageId: warranty.coverage.id,
+      customerId: user('KH-A'), technicianId: null, description: 'UAT: máy lại báo lỗi sau sửa', status: WarrantyClaimStatus.SUBMITTED }));
+    catalog.fixtures['WARRANTY-READY'] = { id: ready.id, note: 'Yêu cầu bảo hành chưa giao thợ (giao cho KTV-A/KTV-C)' };
+    const transferOrder = await completed('KTV-B', `UAT-WT-${stamp}`);
+    const transfer = await m.save(WarrantyClaim, m.create(WarrantyClaim, { serviceOrderId: transferOrder.order.id, warrantyCoverageId: transferOrder.coverage.id,
+      customerId: user('KH-A'), technicianId: user('KTV-B'), description: 'UAT: cần chuyển sang thợ khác', status: WarrantyClaimStatus.ACCEPTED }));
+    catalog.fixtures['WARRANTY-TRANSFER'] = { id: transfer.id, note: 'Yêu cầu bảo hành KTV-B đang giữ, để chuyển sang KTV-C' };
+
+    // EXIT-OPEN-CLAIM's old order: done, with an open claim handed to KTV-C (still keeps the hold, decision 2).
+    const exitClaimOrder = await completed('EXIT-OPEN-CLAIM', `UAT-EC-${stamp}`);
+    await m.update(WarrantyCoverage, { id: exitClaimOrder.coverage.id }, { status: WarrantyStatus.EXPIRED, expiresAt: day(-1, 23) });
+    const exitClaim = await m.save(WarrantyClaim, m.create(WarrantyClaim, { serviceOrderId: exitClaimOrder.order.id,
+      customerId: user('KH-A'), technicianId: user('KTV-C'), description: 'UAT: yêu cầu mở trên đơn cũ của thợ đã dừng', status: WarrantyClaimStatus.ACCEPTED }));
+    catalog.fixtures['EXIT-OPEN-CLAIM-CLAIM'] = { id: exitClaim.id, note: 'Yêu cầu bảo hành đang mở (đã chuyển cho KTV-C) giữ khoản của EXIT-OPEN-CLAIM' };
+  });
+
+  await seedExits(db, catalog, reserveVnd);
+  return catalog;
+}
+
+async function upsertCategory(m: EntityManager): Promise<ServiceCategory> {
+  const existing = await m.findOneBy(ServiceCategory, { code: 'UAT-FINAL' });
+  return existing ?? m.save(ServiceCategory, m.create(ServiceCategory, { name: 'UAT FINAL', code: 'UAT-FINAL', isActive: true }));
+}
+
+async function upsertService(m: EntityManager, categoryId: string, alias: string): Promise<Service> {
+  const code = `UAT-${alias}`;
+  const existing = await m.findOneBy(Service, { code });
+  if (existing) return existing;
+  return m.save(Service, m.create(Service, { name: `UAT ${alias}`, code, categoryId, isActive: true,
+    pricingMode: ServicePricingMode.FIXED_PRICE, fixedPrice: 0 }));
+}
+
+/**
+ * EXIT-* and RETURN-PENDING go through the real cooperation service (preview → confirm, return, decision), with the
+ * exit switch and the sandbox ledger on only for this run; the previous config values are put back afterwards.
+ */
+async function seedExits(db: DataSource, catalog: UatCatalog, reserveVnd: number | null): Promise<void> {
+  const keys = ['technician.cooperation_exit_enabled', 'technician.cooperation_reserve_sandbox', 'wallet.technician_cooperation_security_reserve_vnd'];
+  const before = await db.query('SELECT key, value FROM system_configs WHERE key = ANY($1)', [keys]) as Array<{ key: string; value: string }>;
+  const previousEnv = process.env.COOPERATION_RESERVE_SANDBOX;
+  const set = (key: string, value: string) => db.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
+  try {
+    await set('technician.cooperation_exit_enabled', 'on');
+    if (reserveVnd) {
+      process.env.COOPERATION_RESERVE_SANDBOX = '1';
+      await set('technician.cooperation_reserve_sandbox', 'on');
+      await set('wallet.technician_cooperation_security_reserve_vnd', String(reserveVnd));
+    }
+    const coop = new TechnicianCooperationService(db, new AuditLogService(db.getRepository(AuditLog)));
+    const id = (alias: string) => catalog.accounts[alias].id;
+    const exit = async (alias: string, reasonCode: 'TEMPORARY_BREAK' | 'CHANGE_JOB' | 'OTHER' = 'TEMPORARY_BREAK') => {
+      const preview = await coop.preview(id(alias), { reasonCode });
+      return (await coop.confirm(id(alias), { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion,
+        requestId: randomUUID() })).receipt;
+    };
+    const sm = { id: id('SM-A'), role: Role.SERVICE_MANAGER };
+    const open = await exit('EXIT-OPEN-CLAIM');
+    catalog.fixtures['EXIT-OPEN-CLAIM'] = { id: open.episodeId, note: `Đã dừng; còn yêu cầu bảo hành mở trên đơn cũ nên khoản bảo đảm chưa trả (${open.receiptNo})` };
+    const clear = await exit('EXIT-CLEAR', 'CHANGE_JOB');
+    catalog.fixtures['EXIT-CLEAR'] = { id: clear.episodeId, note: `Đã dừng, không còn việc cũ; lần đối soát tới sẽ trả khoản bảo đảm (${clear.receiptNo})` };
+    const firstExit = await exit('EXIT-SECOND');
+    const { request } = await coop.requestReturn(id('EXIT-SECOND'), { reason: 'UAT: đã sắp xếp được thời gian, xin quay lại.', requestId: randomUUID() });
+    await coop.decide(request.id, { decision: 'APPROVE', expectedVersion: request.version, commandId: randomUUID() }, sm);
+    const second = await exit('EXIT-SECOND', 'OTHER');
+    catalog.fixtures['EXIT-SECOND'] = { id: second.episodeId, note: `Dừng lần hai, dùng chung khoản giữ của lần đầu ${firstExit.receiptNo} (${second.receiptNo})` };
+    await exit('RETURN-PENDING');
+    const pending = await coop.requestReturn(id('RETURN-PENDING'), { reason: 'UAT: muốn quay lại hợp tác, chờ SM duyệt.', requestId: randomUUID() });
+    catalog.fixtures['RETURN-PENDING'] = { id: pending.request.id, note: 'Yêu cầu quay lại đang chờ SM-A duyệt' };
+  } finally {
+    for (const row of before) await set(row.key, row.value);
+    if (previousEnv === undefined) delete process.env.COOPERATION_RESERVE_SANDBOX; else process.env.COOPERATION_RESERVE_SANDBOX = previousEnv;
+  }
+}
+
+/** Accounts still log in after a reset (password hash kept), checked without printing anything secret. */
+export async function verifyUatLogins(db: DataSource, password: string): Promise<string[]> {
+  const rows = await db.query('SELECT email, password_hash AS hash, status, is_active AS active FROM users WHERE email LIKE $1',
+    [`%@${UAT_EMAIL_DOMAIN}`]) as Array<{ email: string; hash: string; status: string; active: boolean }>;
+  const broken: string[] = [];
+  for (const r of rows) if (!r.active || r.status !== AccountStatus.ACTIVE || !(await bcrypt.compare(password, r.hash))) broken.push(r.email);
+  return broken.length || rows.length >= ACCOUNTS.length ? broken : ['missing fixture accounts'];
+}
+
+async function main(): Promise<void> {
+  const command = process.argv[2];
+  if (command !== 'seed' && command !== 'reset') throw new Error('Usage: uat-final-fixtures.js seed|reset');
+  const { default: dataSource } = await import('../data-source');
+  const db = await dataSource.initialize();
+  try {
+    await assertUatTarget(db);
+    if (command === 'reset') {
+      console.info(JSON.stringify({ reset: await resetUatFixtures(db) }, null, 2));
+    } else {
+      const catalog = await seedUatFixtures(db);
+      const broken = await verifyUatLogins(db, process.env.UAT_FIXTURE_PASSWORD ?? '');
+      if (broken.length) throw new Error(`UAT fixture accounts cannot log in: ${broken.join(', ')}`);
+      console.info(JSON.stringify(catalog, null, 2));
+    }
+  } finally {
+    await db.destroy();
+  }
+}
+
+if (require.main === module) {
+  void main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : 'UAT fixtures failed');
+    process.exitCode = 1;
+  });
+}
+

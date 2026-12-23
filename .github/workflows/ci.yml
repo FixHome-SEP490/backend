@@ -82,6 +82,16 @@ jobs:
           DATABASE_USER: postgres
           DATABASE_PASSWORD: postgres
           DATABASE_NAME: fixhome
+      - name: Isolated FINAL UAT fixtures PostgreSQL gate
+        # Throwaway database with every migration: seed every alias, log in, reset (accounts kept) twice; the gates refuse an unmarked database.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/uat-final-fixtures.e2e-spec.ts
+        env:
+          UAT_FIXTURES_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Isolated V4 SM Console PostgreSQL gate
         # Fresh database with every migration: inbox rows and paging, unread and work summary, exact phone lookup, two managers taking one case.
         run: npx vitest run --config ./vitest.config.e2e.ts test/sm-console-v4.e2e-spec.ts

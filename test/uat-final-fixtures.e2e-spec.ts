@@ -1,0 +1,100 @@
+/**
+ * FINAL 23/12 UAT fixtures, isolated PostgreSQL gate: on a throwaway database with every migration applied, the seed
+ * builds every alias, the accounts can log in, reset removes what hangs off them (never the accounts) and the cycle
+ * runs twice; the three gates refuse a database or an env that is not marked for UAT. Written for CI; never connects
+ * to a shared or remote database, and the fixture script itself is never run anywhere else from this repository.
+ */
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { Client } from 'pg';
+import { DataSource } from 'typeorm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { ReturnRequestStatus } from '../src/modules/technician-cooperation/entities/technician-return-request.entity';
+import type { HoldState } from '../src/modules/technician-cooperation/entities/technician-security-hold.entity';
+
+const runtimeRequire = createRequire(resolve('package.json'));
+const enabled = process.env.UAT_FIXTURES_ISOLATED_PG === '1';
+const HELD: HoldState = 'HELD';
+const REQUESTED: ReturnRequestStatus = 'REQUESTED';
+type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
+  const database = `fixhome_uat_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  let admin: Client;
+  let db: DataSource;
+  let F: Any;
+  const credentials = {
+    host: process.env.DATABASE_HOST || '127.0.0.1',
+    port: Number(process.env.DATABASE_PORT || 5432),
+    user: process.env.DATABASE_USER || 'postgres',
+    password: process.env.DATABASE_PASSWORD || 'postgres',
+  };
+  // Synthetic values for this throwaway database only.
+  const env = { FIXHOME_UAT_FIXTURES: '1', FIXHOME_ENV: 'uat', UAT_FIXTURE_PASSWORD: `ci-${randomUUID()}`, UAT_FIXTURE_RESERVE_VND: '300000' };
+
+  beforeAll(async () => {
+    if (!['127.0.0.1', 'localhost'].includes(credentials.host) || process.env.DATABASE_SSL === 'true') {
+      throw new Error('Refusing UAT fixture gate outside a disposable localhost/CI PostgreSQL');
+    }
+    admin = new Client({ ...credentials, database: process.env.DATABASE_NAME || 'fixhome' });
+    await admin.connect();
+    await admin.query(`CREATE DATABASE "${database}"`);
+    db = await new DataSource({
+      type: 'postgres', ...credentials, username: credentials.user, database, synchronize: false, logging: false,
+      entities: [resolve('dist/**/*.entity.js')], migrations: [resolve('dist/database/migrations/*.js')], migrationsTransactionMode: 'each',
+    }).initialize();
+    await db.runMigrations();
+    F = runtimeRequire('./dist/database/seeds/uat-final-fixtures.js');
+  }, 300000);
+
+  afterAll(async () => {
+    if (db?.isInitialized) await db.destroy();
+    if (admin) {
+      await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => undefined);
+      await admin.end().catch(() => undefined);
+    }
+  }, 60000);
+
+  const count = async (sql: string, params: unknown[] = []) => Number((await db.query(sql, params))[0].n);
+
+  it('refuses without the flag, on FIXHOME_ENV=production, and on a database without the UAT marker', async () => {
+    await expect(F.seedUatFixtures(db, { ...env, FIXHOME_UAT_FIXTURES: undefined })).rejects.toThrow('FIXHOME_UAT_FIXTURES=1');
+    await expect(F.resetUatFixtures(db, { ...env, FIXHOME_ENV: 'Production' })).rejects.toThrow('FIXHOME_ENV is production');
+    await expect(F.seedUatFixtures(db, env)).rejects.toThrow('uat.fixtures_allowed=on');
+    expect(await count(`SELECT count(*)::int AS n FROM users WHERE email LIKE '%@uat-fixture.fixhome.invalid'`)).toBe(0);
+  });
+
+  it('seeds every alias, logs in, resets without deleting accounts, and runs the cycle twice', async () => {
+    await db.query(`INSERT INTO system_configs (key, value, value_type, description) VALUES ('uat.fixtures_allowed', 'on', 'enum', 'CI only')`);
+    await expect(F.seedUatFixtures(db, { ...env, UAT_FIXTURE_PASSWORD: 'short' })).rejects.toThrow('UAT_FIXTURE_PASSWORD');
+    for (let round = 0; round < 2; round++) {
+      const catalog = await F.seedUatFixtures(db, env);
+      expect(Object.keys(catalog.accounts).sort()).toEqual(['ADM-A', 'EXIT-CLEAR', 'EXIT-OPEN-CLAIM', 'EXIT-SECOND', 'KH-A', 'KH-B',
+        'KTV-A', 'KTV-B', 'KTV-C', 'KYC-PENDING', 'RETURN-PENDING', 'SM-A', 'SM-L']);
+      for (const alias of ['AREA-ACTIVE', 'AREA-PAUSED', 'SKILL-A', 'SKILL-B', 'ORDER-SOLO', 'VISIT-GROUP', 'ORDER-ONGOING', 'ORDER-WARRANTY',
+        'WARRANTY-READY', 'WARRANTY-TRANSFER', 'WALLET-A', 'WALLET-B', 'KYC-PENDING', 'EXIT-OPEN-CLAIM', 'EXIT-CLEAR', 'EXIT-SECOND', 'RETURN-PENDING']) {
+        expect(catalog.fixtures[alias]?.id, alias).toEqual(expect.any(String));
+      }
+      expect(catalog.fakeMoney.note).toContain('Tiền giả');
+      expect(await F.verifyUatLogins(db, env.UAT_FIXTURE_PASSWORD)).toEqual([]);
+      expect(await count(`SELECT count(*)::int AS n FROM service_areas WHERE district_code = '00008' AND NOT is_active`)).toBe(1);
+      // EXIT-SECOND: two exits, one shared sandbox hold; the config is put back afterwards.
+      const second = catalog.accounts['EXIT-SECOND'].id;
+      expect(await count(`SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = $1 AND state = $2`, [second, HELD])).toBe(1);
+      expect(await count(`SELECT count(*)::int AS n FROM technician_security_reserves WHERE technician_id = $1 AND hold_id IS NOT NULL`, [second])).toBe(2);
+      expect((await db.query(`SELECT value FROM system_configs WHERE key = 'technician.cooperation_reserve_sandbox'`))[0].value).toBe('off');
+      expect(await count(`SELECT count(*)::int AS n FROM technician_return_requests WHERE status = $1`, [REQUESTED])).toBe(1);
+
+      const ids = Object.values(catalog.accounts).map((a: Any) => a.id);
+      await F.resetUatFixtures(db, env);
+      expect(await count('SELECT count(*)::int AS n FROM users WHERE id = ANY($1)', [ids])).toBe(ids.length);
+      expect(await count('SELECT count(*)::int AS n FROM bookings WHERE customer_id = ANY($1)', [ids])).toBe(0);
+      expect(await count('SELECT count(*)::int AS n FROM technician_exit_episodes WHERE technician_id = ANY($1)', [ids])).toBe(0);
+      expect(await count('SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = ANY($1)', [ids])).toBe(0);
+      expect(await count(`SELECT count(*)::int AS n FROM service_areas WHERE district_code = '00008' AND NOT is_active`)).toBe(0);
+      expect(await F.verifyUatLogins(db, env.UAT_FIXTURE_PASSWORD)).toEqual([]);
+    }
+  }, 120000);
+});
