@@ -6,8 +6,10 @@ import { BookingStatus } from '../../shared/enums';
 // could not be cancelled: the old check saw "orders exist", handed it to the order rules,
 // which found no live order and refused with "Chưa có thợ nhận lượt sửa này."
 describe('cancel a visit left without a technician', () => {
-  function build(liveOrders: number) {
+  function build(liveOrders: number, staleToken = false) {
     const cancelVisit = vi.fn();
+    const cancelPreviewDeps = vi.fn(async () => ({ reputation: null, terms: null, delayWindowMinutes: 180 }));
+    const assertVisitCancelPreview = vi.fn(async () => { if (staleToken) throw new Error('CANCEL_PREVIEW_STALE'); });
     const update = vi.fn().mockResolvedValue(undefined);
     const count = vi.fn().mockResolvedValue(liveOrders);
     const qb = { update: vi.fn(() => qb), set: vi.fn(() => qb), where: vi.fn(() => qb), execute: vi.fn().mockResolvedValue(undefined) };
@@ -23,9 +25,9 @@ describe('cancel a visit left without a technician', () => {
       transaction: vi.fn(async (fn: (m: typeof manager) => unknown) => fn(manager)),
     };
     const audit = { logWithManager: vi.fn().mockResolvedValue(undefined) };
-    const service = new VisitGroupsService(dataSource as never, {} as never, {} as never, {} as never, {} as never, {} as never, audit as never, {} as never, { cancelVisit } as never);
+    const service = new VisitGroupsService(dataSource as never, {} as never, {} as never, {} as never, {} as never, {} as never, audit as never, {} as never, { cancelVisit, cancelPreviewDeps, assertVisitCancelPreview } as never);
     vi.spyOn(service as unknown as { detail: () => Promise<unknown> }, 'detail').mockResolvedValue({ id: 'g1', status: 'cancelled' });
-    return { service, dataSource, cancelVisit, update, count };
+    return { service, dataSource, cancelVisit, update, count, manager, assertVisitCancelPreview, cancelPreviewDeps };
   }
 
   it('only counts orders a technician still holds', async () => {
@@ -41,5 +43,25 @@ describe('cancel a visit left without a technician', () => {
     const { service, cancelVisit } = build(1);
     await service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' });
     expect(cancelVisit).toHaveBeenCalledWith('g1', { reason: 'Khách huỷ' }, { id: 'c1', role: 'customer' });
+  });
+
+  it('L02: hands the preview token to the order rules', async () => {
+    const { service, cancelVisit } = build(1);
+    await service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' }, 'a'.repeat(64));
+    expect(cancelVisit).toHaveBeenCalledWith('g1', { reason: 'Khách huỷ', previewToken: 'a'.repeat(64) }, { id: 'c1', role: 'customer' });
+  });
+
+  it('L02: checks the token once every row is locked, and a stale one writes nothing', async () => {
+    const ok = build(0);
+    await ok.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' }, 'a'.repeat(64));
+    expect(ok.assertVisitCancelPreview).toHaveBeenCalledWith(ok.manager, 'g1', 'a'.repeat(64), { id: 'c1', role: 'customer' }, expect.objectContaining({ terms: null }));
+    expect(ok.manager.find.mock.invocationCallOrder[0]).toBeLessThan(ok.assertVisitCancelPreview.mock.invocationCallOrder[0]);
+    const stale = build(0, true);
+    await expect(stale.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' }, 'a'.repeat(64))).rejects.toThrow('CANCEL_PREVIEW_STALE');
+    expect(stale.update).not.toHaveBeenCalled();
+    const none = build(0);
+    await none.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' });
+    expect(none.cancelPreviewDeps).not.toHaveBeenCalled();
+    expect(none.assertVisitCancelPreview).not.toHaveBeenCalled();
   });
 });

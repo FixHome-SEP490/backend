@@ -3,8 +3,7 @@ import { ReviewCancellationDto } from './dto/review-cancellation.dto';
 import { RepairFailedDto } from './dto/repair-failed.dto';
 import { DelayDecisionDto, DelayNoticeDto, DelayReportDto } from './dto/delay-notice.dto';
 import { isValidIctCalendarDate } from './dto/order-list-query.dto';
-import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, OrderPhoneLookupDto, StrikeListQueryDto } from './dto/order-list-query.dto';
-import { PageSizeQueryDto } from '../../shared/dto/page-size-query.dto';
+import { CancellationListQueryDto, MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, OrderPhoneLookupDto, StrikeListQueryDto } from './dto/order-list-query.dto';
 import {
   Controller,
   ParseUUIDPipe,
@@ -543,6 +542,25 @@ export class ServiceOrdersController {
     return { data: order };
   }
 
+  @Get('service-orders/:id/cancel-preview')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:cancel')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'What cancelling this order would do for the caller (L02)', description: 'Read only, no lock or write. allowed/blockedReason, the technician holding it, the reputation points (before, delta, after, consequence; penaltyKnown false means unknown, never 0), the delay-notice waiver, the staff snapshot, and a previewToken to send with POST cancel.' })
+  async cancelPreview(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.serviceOrdersService.cancelPreview(id, req.user) };
+  }
+
+  @Get('service-orders/:id/assignment-history')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Technicians who held the order and the one each cancellation ended (SM/Admin, L02)', description: 'Oldest first. Names and ids only. assignmentAtCancel.status: recorded, mismatch, none_at_cancel, not_recorded (older rows: no history, never inferred).' })
+  async assignmentHistory(@Param('id', ParseUUIDPipe) id: string) {
+    return { data: await this.serviceOrdersService.assignmentHistory(id) };
+  }
+
   @Post('service-orders/:id/cancel')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('order:cancel')
@@ -819,13 +837,15 @@ export class ServiceOrdersController {
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
   @RequirePermission('order:read_related')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'List cancellations for SM/Admin review' })
-  async getCancellations(@Query() query: PageSizeQueryDto) {
+  @ApiOperation({ summary: 'List cancellations for SM/Admin review', description: 'Each row carries technicianAtCancel (L02). meta.total counts the filtered list; meta.counts covers the whole list for the mini cards (all, byActor, boostReviewPending).' })
+  async getCancellations(@Query() query: CancellationListQueryDto) {
     const result = await this.serviceOrdersService.getCancellations({
       page: query.page,
       limit: query.pageSize,
+      actor: query.actor,
+      boostPending: query.boostPending,
     });
-    return { data: result.data, meta: { total: result.total } };
+    return { data: result.data, meta: { total: result.total, counts: result.counts } };
   }
 
   @Post('cancellations/:id/review')

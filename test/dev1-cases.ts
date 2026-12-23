@@ -359,6 +359,87 @@ export function registerDev1Cases(context: () => Context) {
       expect((await post(`/cancellations/${customerCancel.id}/review`, manager, { confirmViolation: true })).status).toBe(422);
     });
 
+    it('L02: previews a cancellation exactly as it then happens and keeps every technician who held the order (SM UAT 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const preview = async (orderId: string, session: Session) => unwrap((await get(`/service-orders/${orderId}/cancel-preview`, session).expect(200)).body);
+      const lastEvent = async (userId: string) => (await db.query('SELECT delta, points_after FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [userId]))[0];
+      const pointsOf = async (userId: string) => Number((await db.query('SELECT reputation_points FROM users WHERE id = $1', [userId]))[0].reputation_points);
+      const eventsOf = async (userId: string) => (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [userId]))[0].n;
+
+      // The technician withdraws before arrival: the preview shows their deduction and the withdrawal writes exactly that.
+      const { order, booking } = await accept(f);
+      const [first] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const techView = await preview(order.id, f.tech);
+      expect(techView).toMatchObject({ allowed: true, technicianHolds: true, penalty: { penaltyKnown: true, applies: true, subject: 'technician', rule: 'TECHNICIAN_WITHDRAWAL' } });
+      expect(techView.penalty.pointsBefore).toBe(await pointsOf(f.tech.user.id));
+      await post(`/service-orders/${order.id}/cancel`, f.tech, { reason: 'Kẹt xe không tới kịp', previewToken: techView.previewToken }).expect(200);
+      expect(await lastEvent(f.tech.user.id)).toMatchObject({ delta: techView.penalty.delta, points_after: techView.penalty.pointsAfter });
+      expect(await db.query('SELECT technician_assignment_id, assignment_recorded FROM cancellations WHERE service_order_id = $1', [order.id]))
+        .toEqual([{ technician_assignment_id: first.id, assignment_recorded: true }]);
+
+      // The spare technician takes the order; the customer's preview names the rule and the points, staff see no points.
+      const next = await db.getRepository('BookingInvitation').findOneByOrFail({ bookingId: booking.id, status: 'pending' });
+      await post(`/invitations/${next.id}/respond`, f.spare, { action: 'ACCEPT' }).expect(200);
+      const [second] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const ownerView = await preview(order.id, f.owner);
+      expect(ownerView).toMatchObject({ allowed: true, technicianHolds: true, snapshot: null, priorityBoostIfOnBehalf: null,
+        orders: [{ orderId: order.id, activeAssignmentId: second.id }],
+        penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', pointsBefore: 100, delta: -10, pointsAfter: 90 },
+        waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false }] });
+      expect(await preview(order.id, manager)).toMatchObject({ penalty: { applies: false, rule: 'STAFF_CANCEL_NO_POINTS' }, snapshot: await seen(order.id, manager) });
+      // A stranger, and the technician who left, read nothing; a malformed token is refused.
+      denied(await get(`/service-orders/${order.id}/cancel-preview`, f.outsider));
+      denied(await get(`/service-orders/${order.id}/cancel-preview`, f.tech));
+      denied(await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: 'not-a-token' }));
+
+      // The points moved since the preview: 409, nothing written. The fresh preview is then honoured exactly.
+      await db.query('UPDATE users SET reputation_points = 95 WHERE id = $1', [f.owner.user.id]);
+      const stale = await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: ownerView.previewToken });
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.error.code).toBe('CANCEL_PREVIEW_STALE');
+      expect((await db.query('SELECT status FROM service_orders WHERE id = $1', [order.id]))[0].status).toBe('accepted');
+      expect((await db.query('SELECT COUNT(*)::int n FROM cancellations WHERE service_order_id = $1', [order.id]))[0].n).toBe(1);
+      expect(await eventsOf(f.owner.user.id)).toBe(0);
+      const again = await preview(order.id, f.owner);
+      expect(again.penalty).toMatchObject({ pointsBefore: 95, delta: -10, pointsAfter: 85 });
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: again.previewToken }).expect(200);
+      expect(await lastEvent(f.owner.user.id)).toMatchObject({ delta: again.penalty.delta, points_after: again.penalty.pointsAfter });
+      expect(await pointsOf(f.owner.user.id)).toBe(85);
+
+      // Both technicians stay on record, oldest first; each cancellation names the one it ended. Names and ids only.
+      const history = unwrap((await get(`/service-orders/${order.id}/assignment-history`, manager).expect(200)).body);
+      expect(history).toMatchObject({ orderId: order.id, status: 'cancelled', currentAssignmentId: null });
+      expect(history.assignments.map((a: any) => [a.id, a.technician.id, a.isActive])).toEqual([[first.id, f.tech.user.id, false], [second.id, f.spare.user.id, false]]);
+      expect(history.cancellations.map((c: any) => [c.actor, c.assignmentAtCancel.status, c.assignmentAtCancel.technicianId]))
+        .toEqual([['technician', 'recorded', f.tech.user.id], ['customer', 'recorded', f.spare.user.id]]);
+      const contacts = await db.query('SELECT email, phone_number FROM users WHERE id = ANY($1)', [[f.owner.user.id, f.tech.user.id, f.spare.user.id]]);
+      const text = JSON.stringify(history);
+      for (const value of [...contacts.flatMap((u: any) => [u.email, u.phone_number]).filter(Boolean), f.address.line1]) expect(text).not.toContain(value);
+      for (const session of [f.owner, f.tech, f.spare, f.outsider]) denied(await get(`/service-orders/${order.id}/assignment-history`, session));
+
+      // An older row that never recorded its assignment reads as no history, never guessed from timestamps.
+      const [legacy] = await db.query(`INSERT INTO cancellations (service_order_id, actor, actor_user_id, reason, state_at_cancel) VALUES ($1, 'customer', $2, 'Dữ liệu cũ', 'accepted') RETURNING id`, [order.id, f.owner.user.id]);
+      const listed = (await get('/cancellations?pageSize=100&actor=customer', manager).expect(200)).body;
+      const rows = unwrap(listed);
+      expect(rows.every((r: any) => r.actor === 'customer')).toBe(true);
+      expect(rows.find((r: any) => r.id === legacy.id).technicianAtCancel).toEqual({ status: 'not_recorded', assignmentId: null, technicianId: null, technicianName: null, assignedAt: null, unassignedAt: null });
+      expect(rows.find((r: any) => r.serviceOrderId === order.id && r.reason === 'Đổi ý').technicianAtCancel).toMatchObject({ status: 'recorded', assignmentId: second.id, technicianId: f.spare.user.id });
+      expect(unwrap((await get(`/service-orders/${order.id}/assignment-history`, manager).expect(200)).body).cancellations.at(-1).assignmentAtCancel.status).toBe('not_recorded');
+
+      // The mini cards count the whole list before paging, by the same rules as the filters.
+      const counts = listed.meta.counts;
+      expect(listed.meta.total).toBe(counts.byActor.customer);
+      const [truth] = await db.query(`SELECT COUNT(*)::int AS "all", COUNT(*) FILTER (WHERE actor = 'customer')::int AS customer, COUNT(*) FILTER (WHERE actor = 'technician')::int AS technician FROM cancellations`);
+      expect(counts).toMatchObject({ all: truth.all, byActor: { customer: truth.customer, technician: truth.technician } });
+      expect(Object.values(counts.byActor as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(counts.all);
+      const pending = (await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body;
+      expect(pending.meta.total).toBe(pending.meta.counts.boostReviewPending);
+      expect(unwrap(pending).every((r: any) => r.boostEligible === true)).toBe(true);
+      denied(await get('/cancellations?actor=nobody', manager));
+    });
+
     it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();
@@ -877,7 +958,14 @@ export function registerDev1Cases(context: () => Context) {
 
         // The customer cancels the held visit: every order closes, points once.
         const ownerPoints = (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.owner.user.id]))[0].n;
-        const cancelled = unwrap((await post(`/visit-groups/${group.id}/cancel`, f.owner, { reason: 'Đi công tác' }).expect(201)).body);
+        // L02: the preview shows one cancellation's points for the whole visit; only its owner reads it.
+        const visitView = unwrap((await get(`/visit-groups/${group.id}/cancel-preview`, f.owner).expect(200)).body);
+        expect(visitView).toMatchObject({ scope: 'visit_group', allowed: true, ordersAffected: 2, technicianHolds: true,
+          penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', delta: -10 } });
+        denied(await get(`/visit-groups/${group.id}/cancel-preview`, f.outsider));
+        const cancelled = unwrap((await post(`/visit-groups/${group.id}/cancel`, f.owner, { reason: 'Đi công tác', previewToken: visitView.previewToken }).expect(201)).body);
+        const [visitEvent] = await db.query('SELECT delta, points_after FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [f.owner.user.id]);
+        expect(visitEvent).toMatchObject({ delta: visitView.penalty.delta, points_after: visitView.penalty.pointsAfter });
         expect(cancelled.status).toBe('cancelled');
         expect((await ordersOf(ids)).map((o: any) => o.status)).toEqual(['cancelled', 'cancelled']);
         expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.owner.user.id]))[0].n).toBe(ownerPoints + 1);

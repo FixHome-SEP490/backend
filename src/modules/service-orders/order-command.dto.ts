@@ -1,6 +1,6 @@
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EvidenceType, ServiceOrderStatus } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
 
@@ -66,6 +66,13 @@ export class CancelOrderDto extends ReasonDto {
   @IsOptional() @IsUUID() expectedAssignmentId?: string | null;
   @ApiPropertyOptional({ enum: ServiceOrderStatus, description: 'Staff only, required: the order status the user confirmed.' })
   @IsOptional() @IsEnum(ServiceOrderStatus) expectedStatus?: ServiceOrderStatus;
+  @ApiPropertyOptional({ pattern: '^[0-9a-f]{64}$', description: 'L02: previewToken from GET cancel-preview. When sent, the cancel is refused with 409 CANCEL_PREVIEW_STALE (nothing written; call cancel-preview again) if what the preview showed has changed.' })
+  @IsOptional() @IsString() @Matches(/^[0-9a-f]{64}$/) previewToken?: string;
+}
+/** Cancelling a whole visit (customer). L02: previewToken from GET visit-groups/:id/cancel-preview. */
+export class VisitCancelDto extends ReasonDto {
+  @ApiPropertyOptional({ pattern: '^[0-9a-f]{64}$', description: 'When sent, the cancel is refused with 409 CANCEL_PREVIEW_STALE (nothing written; call cancel-preview again) if what the preview showed has changed.' })
+  @IsOptional() @IsString() @Matches(/^[0-9a-f]{64}$/) previewToken?: string;
 }
 export class CashDeclarationDto {
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(999999999999) declaredAmount: number;

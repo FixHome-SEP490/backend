@@ -31,13 +31,19 @@ const OPEN_RETURN: TechnicianReturnRequest['status'][] = ['REQUESTED', 'NEEDS_IN
  * their timestamps), the obligation counts (not when they were read) and the reserve outcome (not the exact balance).
  */
 const meaningOf = (technicianId: string, reasonCode: string, reasonText: string | null, policyVersion: string,
-  config: ExitConfigSnapshot, obligations: ObligationSnapshot, quote: ReserveQuote) => sha({
+  config: ExitConfigSnapshot, obligations: ObligationSnapshot, quote: ReserveQuote, sharedHold: SharedHold | null = null) => sha({
   technicianId, reasonCode, reasonText, policyVersion,
   config: { exitEnabled: config.exitEnabled, reserveAmountVnd: config.reserveAmountVnd, reserveLive: config.reserveLive,
     reserveSandbox: config.reserveSandbox === true },
   obligations: { o: obligations.activeOrders, w: obligations.activeWarranties, c: obligations.openClaims },
   reserve: { status: quote.status, amount: quote.amountVnd, sufficient: quote.sufficient },
+  // L06: the HELD hold the exit would share; a hold released (or replaced) between preview and confirm makes the preview stale.
+  // Only present when there is one, so a preview without a hold keeps the meaning it had before.
+  ...(sharedHold ? { sharedHold: { id: sharedHold.id, amount: sharedHold.amountVnd } } : {}),
 });
+
+/** L06: the technician's HELD hold an exit would share (live off), as the preview shows it. */
+type SharedHold = { id: string; amountVnd: number };
 
 export interface ExitReceiptDto {
   episodeId: string;
@@ -132,16 +138,19 @@ export class TechnicianCooperationService {
     const obligations = await readObligations(manager, technicianId);
     const wallet = (config.reserveLive || config.reserveSandbox) && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
     const quote = await quoteReserve(manager, technicianId, config, wallet);
+    const sharedHold = await this.sharedHold(manager, technicianId, config, false);
     const now = new Date();
     const preview = await manager.save(TechnicianExitPreview, manager.create(TechnicianExitPreview, {
       technicianId, reasonCode: dto.reasonCode, reasonText, policyVersion: COOPERATION_POLICY_VERSION,
       configSnapshot: config, obligationSnapshot: obligations, reserveQuote: quote,
-      fingerprint: meaningOf(technicianId, dto.reasonCode, reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote),
+      fingerprint: meaningOf(technicianId, dto.reasonCode, reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote, sharedHold),
       expiresAt: new Date(now.getTime() + EXIT_PREVIEW_TTL_MS),
     }));
     return {
       previewId: preview.id, expiresAt: preview.expiresAt.toISOString(), policyVersion: COOPERATION_POLICY_VERSION,
-      terms: COOPERATION_TERMS, reasonCode: dto.reasonCode, reasonText, obligations, reserve: this.publicQuote(quote),
+      terms: COOPERATION_TERMS, reasonCode: dto.reasonCode, reasonText, obligations,
+      // L06: sharedHold is the hold this exit would point at instead of holding anything new (null when none).
+      reserve: { ...this.publicQuote(quote), sharedHold },
     };
   }
 
@@ -179,7 +188,9 @@ export class TechnicianCooperationService {
         : config.reserveSandbox && config.reserveAmountVnd > 0 ? await manager.findOneBy(Wallet, { technicianId }) : null;
       const obligations = await readObligations(manager, technicianId, now);
       const quote = await quoteReserve(manager, technicianId, config, wallet);
-      if (meaningOf(technicianId, preview!.reasonCode, preview!.reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote) !== preview!.fingerprint) {
+      // Locked here (after the wallet, as attachSecurityHold would), so the hold compared is the one the exit then shares.
+      const sharedHold = await this.sharedHold(manager, technicianId, config, true);
+      if (meaningOf(technicianId, preview!.reasonCode, preview!.reasonText, COOPERATION_POLICY_VERSION, config, obligations, quote, sharedHold) !== preview!.fingerprint) {
         fail('COOPERATION_PREVIEW_STALE', 'Thông tin đã thay đổi so với bản xem trước. Vui lòng xem lại trước khi xác nhận.');
       }
       const [{ seq }] = await manager.query(`SELECT nextval('technician_exit_receipt_seq')::bigint AS seq`) as Array<{ seq: string }>;
@@ -225,7 +236,11 @@ export class TechnicianCooperationService {
    */
   async requestReturn(technicianId: string, dto: ReturnRequestDto): Promise<{ request: ReturnRequestView; replayed: boolean }> {
     const reason = dto.reason.trim();
-    const fingerprint = sha({ technicianId, reason });
+    // L06: the optional guards join the fingerprint only when sent, so an older app's resend still replays.
+    const guarded = dto.episodeId !== undefined || dto.expectedVersion !== undefined;
+    const fingerprint = sha(guarded
+      ? { technicianId, reason, episodeId: dto.episodeId ?? null, expectedVersion: dto.expectedVersion ?? null }
+      : { technicianId, reason });
     return this.dataSource.transaction(async (manager) => {
       await manager.findOne(User, { where: { id: technicianId }, lock: { mode: 'pessimistic_write' } });
       const prior = await manager.findOneBy(TechnicianReturnRequest, { requestId: dto.requestId });
@@ -238,6 +253,18 @@ export class TechnicianCooperationService {
       const cooperation = await this.lockCooperation(manager, technicianId);
       if (cooperation.state !== 'EXITED' || !cooperation.currentEpisodeId) {
         fail('COOPERATION_RETURN_OPEN', 'Bạn đang hợp tác với FixHome, không cần gửi yêu cầu quay lại.');
+      }
+      // L06 (b): what the app showed must still hold. A manager who decided while the technician was typing an answer to
+      // NEEDS_INFO would otherwise turn that answer into a new request; refuse it and let the app reload.
+      if (dto.episodeId !== undefined && dto.episodeId !== cooperation.currentEpisodeId) {
+        fail('COOPERATION_VERSION_CHANGED', 'Lần dừng hợp tác này không còn hiệu lực. Vui lòng tải lại.');
+      }
+      if (dto.expectedVersion !== undefined) {
+        const latest = await manager.findOne(TechnicianReturnRequest, {
+          where: { episodeId: cooperation.currentEpisodeId! }, order: { createdAt: 'DESC', id: 'DESC' }, lock: { mode: 'pessimistic_write' } });
+        if (!latest || latest.version !== dto.expectedVersion) {
+          fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu quay lại vừa được FixHome cập nhật. Vui lòng tải lại trước khi gửi.');
+        }
       }
       const open = await manager.findOne(TechnicianReturnRequest, {
         where: { episodeId: cooperation.currentEpisodeId!, status: In(OPEN_RETURN) }, lock: { mode: 'pessimistic_write' } });
@@ -510,6 +537,13 @@ export class TechnicianCooperationService {
     const [row] = await manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
     const value = Number(row?.value ?? 200000);
     return Number.isFinite(value) && value >= 0 ? value : 200000;
+  }
+
+  /** L06: the HELD hold an exit would share now (attachSecurityHold's rule: live money off). Locked inside a confirmation. */
+  private async sharedHold(manager: EntityManager, technicianId: string, config: ExitConfigSnapshot, lock: boolean): Promise<SharedHold | null> {
+    if (config.reserveLive) return null;
+    const hold = await manager.findOne(TechnicianSecurityHold, { where: { technicianId, state: 'HELD' }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
+    return hold ? { id: hold.id, amountVnd: Number(hold.amountVnd) } : null;
   }
 
   /** The technician's HELD hold, else the latest one (null if none). */

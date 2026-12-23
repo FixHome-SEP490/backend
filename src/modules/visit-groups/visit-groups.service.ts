@@ -439,16 +439,22 @@ export class VisitGroupsService {
     return lead.bookingId;
   }
 
+  /** L02: what cancelling the whole visit would do for its customer (read only). */
+  async cancelPreview(groupId: string, customer: { id: string; role: string }) {
+    return this.serviceOrders.visitCancelPreview(groupId, customer);
+  }
+
   /**
    * Cancel the whole visit before a technician holds it. No device can be
    * cancelled on its own (see refuseLoneGroupedBookingAction).
    */
-  async cancel(groupId: string, reason: string, customer: { id: string; role: string }) {
+  async cancel(groupId: string, reason: string, customer: { id: string; role: string }, previewToken?: string) {
     // Once a technician holds the visit, every order is cancelled by the order rules.
     if (await this.hasOrders(groupId)) {
-      await this.serviceOrders.cancelVisit(groupId, { reason }, customer);
+      await this.serviceOrders.cancelVisit(groupId, { reason, previewToken }, customer);
       return this.detail(groupId, customer);
     }
+    const deps = previewToken === undefined ? null : await this.serviceOrders.cancelPreviewDeps();
     await this.dataSource.transaction(async (manager) => {
       // The lead booking's row is the visit's lock, taken first as Accept and the matching sweep do.
       const lead = await manager.findOne(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } });
@@ -457,6 +463,8 @@ export class VisitGroupsService {
       if (!group) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
       if (group.status === 'cancelled') return;
       const children = await manager.find(Booking, { where: { visitGroupId: groupId }, order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' } });
+      // L02: every row is locked; a technician who took the visit since the preview makes it stale (409, nothing written).
+      if (deps) await this.serviceOrders.assertVisitCancelPreview(manager, groupId, previewToken, customer, deps);
       const ids = children.map((child) => child.id);
       if (ids.length && await manager.count(ServiceOrder, { where: { bookingId: In(ids), status: Not(ServiceOrderStatus.CANCELLED) } })) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Thợ đã nhận lượt sửa này, vui lòng huỷ từ đơn sửa chữa.');

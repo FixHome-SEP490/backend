@@ -444,11 +444,13 @@ export class WarrantyClaimsTechnicianService {
     }
     const need = [...(dto.coveredCoverageIds ?? []).map((id) => `labor:${id}`), ...(faultyPartIds ?? []).map((id) => `part:${id}`)];
     if (!need.length) return null;
+    // An older client has no per-line form and sends none: say so, rather than blame the data.
+    if (dto.lineFindings === undefined) throw invalid('Ứng dụng của bạn chưa hỗ trợ ghi lý do theo từng hạng mục. Hãy cập nhật ứng dụng FixHome lên bản mới nhất.');
     const keys = given.map((f) => `${f.kind}:${f.id}`);
     if (keys.length !== need.length || new Set(keys).size !== keys.length || keys.some((k) => !need.includes(k))) {
       throw invalid('Mỗi hạng mục công và linh kiện bị lỗi cần có lý do và ảnh bằng chứng riêng.');
     }
-    return given.map((f) => ({ kind: f.kind, id: f.id, reason: f.reason, evidenceRefs: f.evidenceRefs }));
+    return given.map((f, index) => ({ kind: f.kind, id: f.id, reason: f.reason, evidenceRefs: lineFindingPhotos(f, index + 1) }));
   }
 
   /** The parts the technician found faulty: each an installed part record of the original job, named once. */
@@ -491,6 +493,23 @@ export class WarrantyClaimsTechnicianService {
 function sessionPassed(claim: { preferredDate: string | null; preferredSlot: 'morning' | 'afternoon' | 'evening' | null }): boolean {
   const window = claim.preferredDate && claim.preferredSlot ? slotWindow(String(claim.preferredDate).slice(0, 10), claim.preferredSlot) : null;
   return !window || window.end.getTime() <= Date.now();
+}
+
+/** A photo that only exists on the technician's device is not evidence the server can show anyone. */
+const DEVICE_ONLY_REF = /^(file|content|data|blob):/i;
+
+/**
+ * The photos of one faulty line (PO 23/12/2026). A labour line may have none; a part always needs 1 to 3. Whatever is sent
+ * must be a real uploaded link, named once. The position tells the technician which row of the form to fix.
+ */
+export function lineFindingPhotos(line: { kind: 'labor' | 'part'; evidenceRefs?: string[] | null }, position: number): string[] {
+  const refs = line.evidenceRefs ?? [];
+  const what = line.kind === 'part' ? 'linh kiện' : 'hạng mục công';
+  if (refs.length > 3) throw invalid(`Tối đa 3 ảnh cho ${what} thứ ${position}.`);
+  if (refs.some((ref) => typeof ref !== 'string' || !ref.trim() || DEVICE_ONLY_REF.test(ref.trim()))) throw invalid(`Ảnh của ${what} thứ ${position} chưa hợp lệ, hãy tải ảnh lên trước khi gửi.`);
+  if (new Set(refs).size !== refs.length) throw invalid(`Ảnh của ${what} thứ ${position} bị trùng.`);
+  if (line.kind === 'part' && !refs.length) throw invalid(`Cần ít nhất một ảnh bằng chứng cho ${what} thứ ${position}.`);
+  return refs;
 }
 
 const SLOT_NAMES = { morning: 'sáng', afternoon: 'chiều', evening: 'tối' } as const;

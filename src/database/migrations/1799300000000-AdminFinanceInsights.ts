@@ -7,8 +7,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * - the AI keys are now read by the code. The seeded values were never in force (the code waited
  *   30 s and had no hourly cap), so the untouched seed values move to what ran until today.
  */
-export class AdminFinanceInsights1799200000000 implements MigrationInterface {
-  name = 'AdminFinanceInsights1799200000000';
+export class AdminFinanceInsights1799300000000 implements MigrationInterface {
+  name = 'AdminFinanceInsights1799300000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`

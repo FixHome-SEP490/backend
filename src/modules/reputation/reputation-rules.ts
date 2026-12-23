@@ -78,6 +78,20 @@ export function penaltyFor(points: number, rules: PenaltyRules = DEFAULT_PENALTY
   return { kind: 'none' };
 }
 
+/** What one violation does to a score: the single rule shared by the real deduction and its preview (L02). */
+export interface ViolationOutcome {
+  pointsBefore: number;
+  cost: number;
+  pointsAfter: number;
+  delta: number;
+  penalty: ReputationPenalty;
+}
+
+export function violationOutcome(pointsBefore: number, cost: number, rules: PenaltyRules = DEFAULT_PENALTY_RULES): ViolationOutcome {
+  const pointsAfter = clampPoints(pointsBefore - cost);
+  return { pointsBefore, cost, pointsAfter, delta: pointsAfter - pointsBefore, penalty: penaltyFor(pointsAfter, rules) };
+}
+
 export function clampPoints(value: number): number {
   return Math.max(0, Math.min(REPUTATION_START, Math.round(value)));
 }
