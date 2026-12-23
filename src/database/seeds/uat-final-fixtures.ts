@@ -103,80 +103,151 @@ export async function assertUatTarget(db: DataSource, env: Env = process.env): P
 const fixtureUserIds = async (m: EntityManager) =>
   (await m.query('SELECT id FROM users WHERE email LIKE $1', [`%@${UAT_EMAIL_DOMAIN}`]) as Array<{ id: string }>).map((r) => r.id);
 
-type Fk = { table: string; column: string; nullable: boolean };
+/** A single-column foreign key: `table.column` points at `parent.refColumn`. */
+type Fk = { table: string; column: string; nullable: boolean; parent: string; refColumn: string };
+/** child → parent between two tables of one deletion plan. */
+export type PlanEdge = { child: string; parent: string; column: string; nullable: boolean };
 
-/** Single-column foreign keys that point at table(id), with whether the referencing column may be NULL. */
+/** Single-column foreign keys that point at `table`, read from pg_constraint. */
 async function referencing(m: EntityManager, table: string): Promise<Fk[]> {
   return m.query(`
-    SELECT cl.relname AS "table", att.attname AS "column", NOT att.attnotnull AS "nullable"
+    SELECT cl.relname AS "table", att.attname AS "column", NOT att.attnotnull AS "nullable",
+           ref.relname AS "parent", refatt.attname AS "refColumn"
       FROM pg_constraint c
       JOIN pg_class cl ON cl.oid = c.conrelid
       JOIN pg_namespace n ON n.oid = cl.relnamespace AND n.nspname = current_schema()
       JOIN pg_class ref ON ref.oid = c.confrelid
       JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+      JOIN pg_attribute refatt ON refatt.attrelid = c.confrelid AND refatt.attnum = c.confkey[1]
      WHERE c.contype = 'f' AND ref.relname = $1 AND array_length(c.conkey, 1) = 1`, [table]);
 }
 
-const hasId = async (m: EntityManager, table: string) => (await m.query(
-  `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'id'`, [table])).length > 0;
+/** The single-column primary key of a table, or null (no key or a composite one). */
+async function primaryKeyOf(m: EntityManager, table: string): Promise<string | null> {
+  const rows = await m.query(`
+    SELECT a.attname AS name FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = current_schema()
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+     WHERE c.relname = $1 AND i.indisprimary`, [table]) as Array<{ name: string }>;
+  return rows.length === 1 ? rows[0].name : null;
+}
 
 /**
- * Deletes the given rows and, first, every row that depends on them through a NOT NULL foreign key (recursively);
- * nullable references are set to NULL. Aborts before writing anything if users would be touched.
+ * Order in which the tables of a plan are deleted: a table only after every table that references it (children first).
+ * A cycle is broken only on a nullable link that lies on it (returned in `breaks`: the caller unlinks those rows, which
+ * are deleted in the same transaction); a cycle made of NOT NULL links only throws, nothing is forced.
+ */
+export function deletionOrder(tables: string[], edges: PlanEdge[]): { order: string[]; breaks: PlanEdge[] } {
+  const remaining = new Set(tables);
+  const live = edges.filter((e) => e.child !== e.parent && remaining.has(e.child) && remaining.has(e.parent));
+  const broken = new Set<PlanEdge>();
+  const active = () => live.filter((e) => !broken.has(e) && remaining.has(e.child) && remaining.has(e.parent));
+  const reaches = (from: string, to: string, graph: PlanEdge[]) => {
+    const stack = [from];
+    const seen = new Set<string>();
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (node === to) return true;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      for (const e of graph) if (e.child === node) stack.push(e.parent);
+    }
+    return false;
+  };
+  const order: string[] = [];
+  const breaks: PlanEdge[] = [];
+  while (remaining.size) {
+    const graph = active();
+    const ready = [...remaining].filter((t) => !graph.some((e) => e.parent === t)).sort();
+    if (ready.length) {
+      for (const t of ready) { order.push(t); remaining.delete(t); }
+      continue;
+    }
+    const onCycle = graph.filter((e) => e.nullable && reaches(e.parent, e.child, graph))
+      .sort((a, b) => `${a.child}.${a.column}`.localeCompare(`${b.child}.${b.column}`));
+    if (!onCycle.length) {
+      throw new Error(`UAT reset: foreign-key cycle without a nullable link among ${[...remaining].sort().join(', ')}; aborted`);
+    }
+    broken.add(onCycle[0]);
+    breaks.push(onCycle[0]);
+  }
+  return { order, breaks };
+}
+
+/** The one way rows leave the database during a reset. */
+async function removeRows(m: EntityManager, table: string, column: string, values: string[], counts: Record<string, number>): Promise<void> {
+  if (!values.length) return;
+  const result = await m.query(`DELETE FROM "${table}" WHERE "${column}"::text = ANY($1::text[])`, [values]) as unknown;
+  const affected = Array.isArray(result) && typeof result[1] === 'number' ? result[1] : values.length;
+  counts[table] = (counts[table] ?? 0) + affected;
+}
+
+/**
+ * Deletes the given rows (keyed by each table's primary key) and every row that depends on them through a NOT NULL
+ * foreign key, recursively. A row that survives loses a nullable reference to a deleted row; a deleted row is never
+ * unlinked unless that is the only way through a cycle. Tables go children first (deletionOrder). Aborts before writing
+ * anything if a users row would be deleted.
  */
 async function deleteTree(m: EntityManager, roots: Array<{ table: string; ids: string[] }>): Promise<Record<string, number>> {
-  const plan: Array<{ table: string; ids: string[] }> = [];
-  const nullify: Array<{ table: string; column: string; ids: string[] }> = [];
-  const seen = new Map<string, Set<string>>();
-  const leafDeletes: Array<{ table: string; column: string; ids: string[] }> = [];
+  const keys = new Map<string, string | null>();
+  const keyOf = async (table: string) => {
+    if (!keys.has(table)) keys.set(table, await primaryKeyOf(m, table));
+    return keys.get(table)!;
+  };
+  const plan = new Map<string, Set<string>>();
+  const survivorsToUnlink: Array<Fk & { parentIds: string[] }> = [];
+  const keyless: Array<{ table: string; column: string; values: string[] }> = [];
   const queue = roots.filter((r) => r.ids.length);
   while (queue.length) {
     const { table, ids } = queue.shift()!;
-    const known = seen.get(table) ?? new Set<string>();
+    const known = plan.get(table) ?? new Set<string>();
     const fresh = ids.filter((id) => !known.has(id));
     if (!fresh.length) continue;
-    fresh.forEach((id) => known.add(id));
-    seen.set(table, known);
     if (table === 'users') throw new Error('UAT reset would delete a users row; aborted');
-    plan.push({ table, ids: fresh });
+    const key = await keyOf(table);
+    if (!key) throw new Error(`UAT reset: ${table} has no single-column primary key; aborted`);
+    fresh.forEach((id) => known.add(id));
+    plan.set(table, known);
     for (const fk of await referencing(m, table)) {
-      if (fk.nullable) { nullify.push({ table: fk.table, column: fk.column, ids: fresh }); continue; }
-      if (!(await hasId(m, fk.table))) { leafDeletes.push({ table: fk.table, column: fk.column, ids: fresh }); continue; }
-      const rows = await m.query(`SELECT id::text AS id FROM "${fk.table}" WHERE "${fk.column}" = ANY($1)`, [fresh]) as Array<{ id: string }>;
+      if (fk.nullable) { survivorsToUnlink.push({ ...fk, parentIds: fresh }); continue; }
+      const refs = (await m.query(`SELECT DISTINCT "${fk.refColumn}"::text AS v FROM "${table}" WHERE "${key}"::text = ANY($1::text[])`,
+        [fresh]) as Array<{ v: string }>).map((r) => r.v);
+      const childKey = await keyOf(fk.table);
+      if (!childKey) { keyless.push({ table: fk.table, column: fk.column, values: refs }); continue; }
+      const rows = await m.query(`SELECT "${childKey}"::text AS id FROM "${fk.table}" WHERE "${fk.column}"::text = ANY($1::text[])`,
+        [refs]) as Array<{ id: string }>;
       if (rows.length) queue.push({ table: fk.table, ids: rows.map((r) => r.id) });
     }
   }
-  const counts: Record<string, number> = {};
-  // A row that is deleted anyway is never unlinked first: some tables check that a link stays (a HELD reserve keeps its
-  // hold), so only rows that survive the reset lose a nullable reference.
-  for (const n of nullify) {
-    const doomed = [...(seen.get(n.table) ?? [])];
-    await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)${doomed.length ? ' AND NOT (id = ANY($2))' : ''}`,
-      doomed.length ? [n.ids, doomed] : [n.ids]);
+
+  // Survivors first: a row that stays only loses its reference to a deleted row.
+  for (const link of survivorsToUnlink) {
+    const parentKey = (await keyOf(link.parent))!;
+    const childKey = await keyOf(link.table);
+    const doomed = [...(plan.get(link.table) ?? [])];
+    await m.query(`UPDATE "${link.table}" SET "${link.column}" = NULL
+      WHERE "${link.column}" IN (SELECT "${link.refColumn}" FROM "${link.parent}" WHERE "${parentKey}"::text = ANY($1::text[]))
+      ${childKey && doomed.length ? `AND NOT ("${childKey}"::text = ANY($2::text[]))` : ''}`,
+    childKey && doomed.length ? [link.parentIds, doomed] : [link.parentIds]);
   }
-  for (const l of leafDeletes) await m.query(`DELETE FROM "${l.table}" WHERE "${l.column}" = ANY($1)`, [l.ids]);
-  // Children first (reverse discovery). A nullable link between two deleted rows can still point the other way, so a
-  // step a foreign key refuses (23503) is rolled back to its savepoint and retried after the others; nothing is unlinked.
-  let pending = [...plan].reverse();
-  while (pending.length) {
-    const blocked: typeof pending = [];
-    let lastError: unknown = null;
-    for (const [i, step] of pending.entries()) {
-      await m.query(`SAVEPOINT uat_reset_${i}`);
-      try {
-        await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
-        await m.query(`RELEASE SAVEPOINT uat_reset_${i}`);
-        counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
-      } catch (error) {
-        await m.query(`ROLLBACK TO SAVEPOINT uat_reset_${i}`);
-        if ((error as { code?: string }).code !== '23503') throw error;
-        blocked.push(step);
-        lastError = error;
-      }
+
+  const edges: PlanEdge[] = [];
+  for (const parent of plan.keys()) {
+    for (const fk of await referencing(m, parent)) {
+      if (plan.has(fk.table)) edges.push({ child: fk.table, parent, column: fk.column, nullable: fk.nullable });
     }
-    if (blocked.length === pending.length) throw lastError;
-    pending = blocked;
   }
+  const { order, breaks } = deletionOrder([...plan.keys()], edges);
+  // Only through a cycle: the link is cleared on rows that are deleted below in this same transaction.
+  for (const e of breaks) {
+    const childKey = (await keyOf(e.child))!;
+    await m.query(`UPDATE "${e.child}" SET "${e.column}" = NULL WHERE "${childKey}"::text = ANY($1::text[]) AND "${e.column}" IS NOT NULL`,
+      [[...plan.get(e.child)!]]);
+  }
+  const counts: Record<string, number> = {};
+  for (const leaf of keyless) await removeRows(m, leaf.table, leaf.column, leaf.values, counts);
+  for (const table of order) await removeRows(m, table, (await keyOf(table))!, [...plan.get(table)!], counts);
   return counts;
 }
 
@@ -190,10 +261,9 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
     const foreign = await m.query(`SELECT 1 FROM bookings b JOIN visit_groups g ON g.id = b.visit_group_id
       WHERE g.customer_id = ANY($1) AND NOT (b.customer_id = ANY($1)) LIMIT 1`, [users]);
     if (foreign.length) throw new Error('UAT reset found a request of a non-fixture customer in a fixture visit; aborted');
-    // First: an EXITED cooperation must keep its current episode (ck_technician_cooperations_episode), so it is removed
-    // before the episodes rather than unlinked. Nothing references this table.
-    await m.query('DELETE FROM technician_cooperations WHERE technician_id = ANY($1)', [users]);
     const counts = await deleteTree(m, [
+      // An EXITED cooperation must keep its current episode (ck_technician_cooperations_episode): deleted, never unlinked.
+      { table: 'technician_cooperations', ids: await ids('SELECT technician_id::text AS id FROM technician_cooperations WHERE technician_id = ANY($1)') },
       { table: 'technician_exit_previews', ids: await ids('SELECT id::text AS id FROM technician_exit_previews WHERE technician_id = ANY($1)') },
       { table: 'technician_security_holds', ids: await ids('SELECT id::text AS id FROM technician_security_holds WHERE technician_id = ANY($1)') },
       { table: 'technician_exit_episodes', ids: await ids('SELECT id::text AS id FROM technician_exit_episodes WHERE technician_id = ANY($1)') },
