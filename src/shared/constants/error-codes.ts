@@ -88,6 +88,8 @@ export const ErrorCodes = {
   COOPERATION_EXIT_DISABLED: 'COOPERATION_EXIT_DISABLED',
   /** The exit preview expired or what it showed changed; preview again. */
   COOPERATION_PREVIEW_STALE: 'COOPERATION_PREVIEW_STALE',
+  /** What the cancel preview showed (status, holder, points) changed before confirm; preview again. */
+  CANCEL_PREVIEW_STALE: 'CANCEL_PREVIEW_STALE',
   /** The technician has already stopped cooperating. */
   COOPERATION_ALREADY_EXITED: 'COOPERATION_ALREADY_EXITED',
   /** A return request is already open for this exit, or there is no exit to return from. */
@@ -145,6 +147,7 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.SUPPORT_COMMAND_REUSED]: 409,
   [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
   [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
+  [ErrorCodes.CANCEL_PREVIEW_STALE]: 409,
   [ErrorCodes.COOPERATION_ALREADY_EXITED]: 409,
   [ErrorCodes.COOPERATION_RETURN_OPEN]: 409,
   [ErrorCodes.COOPERATION_VERSION_CHANGED]: 409,

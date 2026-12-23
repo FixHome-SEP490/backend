@@ -4,7 +4,7 @@ import { CsvToArray } from '../../../shared/utils/list-search';
 import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import { PHONE_LOOKUP_MATCHES, type PhoneLookupMatch } from '../order-phone-lookup';
 import { PageSizeQueryDto } from '../../../shared/dto/page-size-query.dto';
-import { ServiceOrderStatus } from '../../../shared/enums';
+import { CancelActor, ServiceOrderStatus } from '../../../shared/enums';
 import { REPAIR_STAGES, type RepairStage } from '../../../shared/utils/customer-activity-stage';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 
@@ -116,6 +116,20 @@ export class MyOrdersQueryDto extends MyOrderListQueryDto {
   @IsOptional()
   @IsIn(['withdrawn'])
   history?: 'withdrawn';
+}
+
+/** L02: the cancellations page's mini-card filters; meta.counts always covers the whole list. */
+export class CancellationListQueryDto extends PageSizeQueryDto {
+  @ApiPropertyOptional({ enum: CancelActor, description: 'Only cancellations by this actor.' })
+  @IsOptional()
+  @IsEnum(CancelActor)
+  actor?: CancelActor;
+
+  @ApiPropertyOptional({ description: 'Only cancellations not reviewed yet that are eligible for a Priority Boost (boostEligible).', default: false })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  boostPending?: boolean;
 }
 
 export class StrikeListQueryDto extends PageSizeQueryDto {
