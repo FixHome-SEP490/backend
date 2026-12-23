@@ -581,6 +581,32 @@ export function registerDev1Cases(context: () => Context) {
       await post('/bookings', f.owner, f.body).expect(201);
     });
 
+    it('bans by the penalty steps the admin sets, and refuses steps out of order (PO 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const admin = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      const setKey = (key: string, value: string) => patch(`/admin/config/${key}`, admin, { value });
+      try {
+        await setKey('reputation.penalty_1_hours', '24').expect(200);
+        // The second step may not reach the first; a ban may not get shorter as the score falls; the bad value is not stored.
+        expect((await setKey('reputation.penalty_2_below_points', '70').expect(400)).body.error.message).toContain('giảm dần');
+        expect((await setKey('reputation.penalty_2_hours', '12').expect(400)).body.error.message).toContain('tăng dần');
+        expect((await db.query(`SELECT value FROM system_configs WHERE key = 'reputation.penalty_2_below_points'`))[0].value).toBe('40');
+        denied(await patch('/admin/config/reputation.penalty_1_hours', f.owner, { value: '48' }));
+        await db.query('UPDATE users SET reputation_points = 70 WHERE id = $1', [f.owner.user.id]);
+        const held = await accept(f);
+        await post(`/service-orders/${held.order.id}/cancel`, f.owner, { reason: 'Đổi ý theo mức mới' }).expect(200);
+        const [{ booking_suspended_until: until }] = await db.query('SELECT booking_suspended_until FROM users WHERE id = $1', [f.owner.user.id]);
+        expect(Math.round((new Date(until).getTime() - Date.now()) / 3600000)).toBe(24);
+        const mine = unwrap((await get('/reputation/me', f.owner).expect(200)).body);
+        expect(mine.rules.steps[0]).toEqual({ below: 70, hours: 24, label: '24 giờ' });
+        const [event] = await db.query(`SELECT penalty FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [f.owner.user.id]);
+        expect(event.penalty).toBe('Tạm khoá đặt lịch 24 giờ.');
+      } finally {
+        await setKey('reputation.penalty_1_hours', '72').expect(200);
+      }
+    });
+
     it('books up to five devices as one visit, refuses a sixth and never handles one device alone (PO 04/11/2026)', async () => {
       const f = await fixture(), db = context().db;
       const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');

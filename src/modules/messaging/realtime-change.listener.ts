@@ -628,5 +628,8 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       );
       this.gateway.emitToUsers(rows.map((row) => row.user_id), CHAT_EVENTS.WALLET_UPDATED, { scope: 'customer', at });
     }
+    // Admin finance screens (payments, customer wallets, payouts, platform dues) follow wallet moves too (PO 23/12/2026); no ids, no extra query.
+    if (batch.technicianWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'technician', at });
+    if (batch.customerWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'customer', at });
   }
 }
