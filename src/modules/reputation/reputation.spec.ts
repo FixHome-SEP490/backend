@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AccountStatus, Role } from '../../shared/enums';
 import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
-import { clampPoints, penaltyFor, suspensionEnd } from './reputation-rules';
+import { banLabel, clampPoints, DEFAULT_PENALTY_RULES, penaltyFor, penaltyRulesProblem, suspensionEnd } from './reputation-rules';
 import { ReputationService } from './reputation.service';
 import { REPUTATION_STATES, REPUTATION_STATE_WHERE, toReputationStats } from './reputation-stats';
 
@@ -17,6 +17,31 @@ describe('reputation tiers (PO 08/10/2026)', () => {
     expect(penaltyFor(20)).toMatchObject({ kind: 'suspend', hours: 30 * 24 });
     expect(penaltyFor(10)).toMatchObject({ kind: 'suspend', hours: 30 * 24 });
     expect(penaltyFor(0)).toEqual({ kind: 'lock' });
+  });
+
+  it('follows the steps the admin set (PO 23/12/2026); 0 always locks', () => {
+    const rules = { suspendBelow: 80, suspendHours: 24, longBelow: 50, longHours: 96, maxAtMost: 10, maxHours: 2160 };
+    expect(penaltyFor(80, rules)).toEqual({ kind: 'none' });
+    expect(penaltyFor(79, rules)).toEqual({ kind: 'suspend', hours: 24, label: '24 giờ' });
+    expect(penaltyFor(49, rules)).toEqual({ kind: 'suspend', hours: 96, label: '4 ngày' });
+    expect(penaltyFor(10, rules)).toEqual({ kind: 'suspend', hours: 2160, label: '90 ngày' });
+    expect(penaltyFor(0, rules)).toEqual({ kind: 'lock' });
+    expect(penaltyFor(60, DEFAULT_PENALTY_RULES)).toEqual(penaltyFor(60));
+  });
+
+  it('words a ban the way the rules always did', () => {
+    expect([72, 168, 720, 48, 100].map(banLabel)).toEqual(['72 giờ', '7 ngày', '30 ngày', '48 giờ', '100 giờ']);
+  });
+
+  it('refuses steps out of order: points going down, bans never shorter', () => {
+    expect(penaltyRulesProblem(DEFAULT_PENALTY_RULES)).toBeNull();
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, longBelow: 70 })).toContain('giảm dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, maxAtMost: 40 })).toContain('giảm dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, maxAtMost: 0 })).toContain('giảm dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, suspendBelow: 101 })).toContain('giảm dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, longHours: 48 })).toContain('tăng dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, maxHours: 9000 })).toContain('tăng dần');
+    expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, suspendHours: 1.5 })).toContain('số nguyên');
   });
 
   it('keeps the score between 0 and 100', () => {
@@ -96,6 +121,18 @@ describe('ReputationService.penalize', () => {
     expect(event).toBeNull();
     expect(s.updates).toHaveLength(0);
     expect(s.saved).toHaveLength(0);
+  });
+
+  it('uses the steps from the configuration, and the defaults when they are out of order', async () => {
+    const custom: Record<string, number> = { 'reputation.penalty_1_below_points': 95, 'reputation.penalty_1_hours': 24 };
+    const s = setup({ id: 'c1', role: Role.CUSTOMER, reputationPoints: 100 });
+    (s.service as any).configService.getInt.mockImplementation(async (key: string, fallback: number) => custom[key] ?? fallback);
+    await s.service.penalize(s.manager as never, { userId: 'c1', role: Role.CUSTOMER, reason: 'Huỷ' });
+    expect(s.saved[0]).toMatchObject({ penalty: 'Tạm khoá đặt lịch 24 giờ.' });
+    const bad = setup({ id: 'c1', role: Role.CUSTOMER, reputationPoints: 100 });
+    (bad.service as any).configService.getInt.mockImplementation(async (key: string, fallback: number) => (key === 'reputation.penalty_2_below_points' ? 99 : fallback));
+    await bad.service.penalize(bad.manager as never, { userId: 'c1', role: Role.CUSTOMER, reason: 'Huỷ' });
+    expect(bad.saved[0]).toMatchObject({ penalty: null });
   });
 
   it('never touches staff', async () => {
@@ -261,6 +298,9 @@ describe('ReputationService.mine', () => {
     expect(result).toMatchObject({ points: 60, suspendedUntil: until, locked: false });
     expect(result.resetsAt.toISOString()).toBe('2026-11-01T00:00:00.000Z');
     expect(result.events).toHaveLength(1);
+    expect(result.rules).toEqual({ violationPoints: 10, resetMonths: 2, steps: [
+      { below: 70, hours: 72, label: '72 giờ' }, { below: 40, hours: 168, label: '7 ngày' }, { atMost: 20, hours: 720, label: '30 ngày' },
+    ] });
   });
 
   it('shows a technician the work ban, and nothing once it has passed', async () => {
@@ -292,8 +332,9 @@ function recordingQb(raw: Record<string, unknown> | undefined, rows: unknown[] =
     getRawMany: vi.fn(async () => rows),
   });
   const userRepo = { createQueryBuilder: vi.fn(() => qb) };
-  const service = new ReputationService({} as never, userRepo as never, {} as never, {} as never);
-  return { service, calls, userRepo };
+  const config = { getInt: vi.fn(async (_key: string, fallback: number) => fallback) };
+  const service = new ReputationService({} as never, userRepo as never, {} as never, config as never);
+  return { service, calls, userRepo, config };
 }
 
 describe('reputation stat cards (BUG 318)', () => {
@@ -306,7 +347,7 @@ describe('reputation stat cards (BUG 318)', () => {
 
   it('reads the states from the score and ban columns the penalty rules write', () => {
     expect(REPUTATION_STATE_WHERE.deducted).toBe('u.reputationPoints < 100');
-    expect(REPUTATION_STATE_WHERE.low).toBe('u.reputationPoints < 70');
+    expect(REPUTATION_STATE_WHERE.low).toBe('u.reputationPoints < :lowBelow');
     // A locked account counts as locked, never also as suspended; each role reads its own ban.
     expect(REPUTATION_STATE_WHERE.suspended).toContain(`u.status <> 'locked'`);
     expect(REPUTATION_STATE_WHERE.suspended).toContain(`u.role = 'customer' AND u.bookingSuspendedUntil > now()`);
@@ -321,8 +362,8 @@ describe('reputation stat cards (BUG 318)', () => {
     const s = recordingQb({ all: '9', customer: '6', technician: '3', total: '3', deducted: '2', low: '1', suspended: '1', locked: '0' });
     const stats = await s.service.stats({ role: 'technician' });
     expect(s.userRepo.createQueryBuilder).toHaveBeenCalledTimes(1);
-    expect(stats).toEqual({ roles: { all: 9, customer: 6, technician: 3 }, total: 3, deducted: 2, low: 1, suspended: 1, locked: 0 });
-    expect(s.calls.params).toMatchObject({ scope: ['technician'], roles: ['customer', 'technician'] });
+    expect(stats).toEqual({ roles: { all: 9, customer: 6, technician: 3 }, total: 3, deducted: 2, low: 1, suspended: 1, locked: 0, lowBelow: 70, rules: DEFAULT_PENALTY_RULES });
+    expect(s.calls.params).toMatchObject({ scope: ['technician'], roles: ['customer', 'technician'], lowBelow: 70 });
     const aliases = s.calls.selects.map(([, alias]) => alias);
     expect(aliases).toEqual(['all', 'customer', 'technician', 'total', ...REPUTATION_STATES]);
     for (const state of REPUTATION_STATES) {
@@ -331,6 +372,17 @@ describe('reputation stat cards (BUG 318)', () => {
       expect(expr).toContain(REPUTATION_STATE_WHERE[state]);
     }
     expect(s.calls.selects.find(([, a]) => a === 'customer')![0]).not.toContain('scope');
+  });
+
+  it('the "low" card and filter start at the first threshold the admin set', async () => {
+    const s = recordingQb({ low: '4' });
+    s.config.getInt.mockImplementation(async (key: string, fallback: number) => (key === 'reputation.penalty_1_below_points' ? 80 : fallback));
+    expect((await s.service.stats({})).lowBelow).toBe(80);
+    expect(s.calls.params.lowBelow).toBe(80);
+    const l = recordingQb(undefined, []);
+    l.config.getInt.mockImplementation(async (key: string, fallback: number) => (key === 'reputation.penalty_1_below_points' ? 80 : fallback));
+    await l.service.list({ state: 'low' });
+    expect(l.calls.params.lowBelow).toBe(80);
   });
 
   it('counts both roles when no role is chosen, or an unknown one is sent', async () => {

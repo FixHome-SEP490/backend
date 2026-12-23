@@ -8,7 +8,7 @@ import { BusinessConfigService } from '../system-config/business-config.service'
 import { AccountStatus, Role } from '../../shared/enums';
 import { startBackgroundJob } from '../../common/background-job';
 import { ReputationEvent } from './entities/reputation-event.entity';
-import { clampPoints, penaltyFor, REPUTATION_START, suspensionEnd } from './reputation-rules';
+import { banLabel, clampPoints, DEFAULT_PENALTY_RULES, PENALTY_RULE_KEYS, penaltyFor, penaltyRulesProblem, REPUTATION_START, suspensionEnd, type PenaltyRules } from './reputation-rules';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { REPUTATION_STATES, REPUTATION_STATE_WHERE, toReputationStats, type ReputationState, type ReputationStats } from './reputation-stats';
 
@@ -151,9 +151,25 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     return event;
   }
 
+  /**
+   * The penalty steps the admin set (reputation.penalty_*, 60 s config cache, no extra query).
+   * A set that breaks the order falls back to the defaults as a whole, never half of each.
+   */
+  async penaltyRules(): Promise<PenaltyRules> {
+    const entries = await Promise.all((Object.keys(PENALTY_RULE_KEYS) as Array<keyof PenaltyRules>)
+      .map(async (k) => [k, await this.configService.getInt(PENALTY_RULE_KEYS[k], DEFAULT_PENALTY_RULES[k])] as const));
+    const rules = Object.fromEntries(entries) as unknown as PenaltyRules;
+    const problem = penaltyRulesProblem(rules);
+    if (problem) {
+      this.logger.warn(`reputation penalty config ignored, defaults used: ${problem}`);
+      return { ...DEFAULT_PENALTY_RULES };
+    }
+    return rules;
+  }
+
   /** Suspends or locks by the new score; returns a short Vietnamese description, or null. */
   private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number): Promise<string | null> {
-    const penalty = penaltyFor(points);
+    const penalty = penaltyFor(points, await this.penaltyRules());
     if (penalty.kind === 'none') return null;
     if (penalty.kind === 'lock') {
       await manager.update(User, user.id, { status: AccountStatus.LOCKED });
@@ -171,7 +187,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Service Manager / admin change with a reason. Lowering applies the penalty
-   * of the new score; raising to 70 or more lifts a running suspension (the
+   * of the new score; raising to the first threshold (70 by default) or more lifts a running suspension (the
    * staff member decided the violation did not stand). A locked account is
    * unlocked by an admin through the user status, not here.
    */
@@ -187,7 +203,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       let penalty: string | null = null;
       if (after < before) {
         penalty = await this.applyPenalty(manager, user, user.role, after);
-      } else if (after >= 70) {
+      } else if (after >= (await this.penaltyRules()).suspendBelow) {
         if (user.role === Role.CUSTOMER) await manager.update(User, user.id, { bookingSuspendedUntil: null });
         else await manager.update(TechnicianProfile, { userId: user.id }, { workSuspendedUntil: null, newJobBannedUntil: null });
         penalty = 'Gỡ tạm khoá.';
@@ -240,7 +256,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
         'u.reputationPoints AS "reputationPoints"', 'u.bookingSuspendedUntil AS "bookingSuspendedUntil"', 'tp.workSuspendedUntil AS "workSuspendedUntil"'])
       .where('u.role IN (:...roles)', { roles: query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'] });
     andWhereTextMatches(qb, ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
-    if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`);
+    if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`, { lowBelow: (await this.penaltyRules()).suspendBelow });
     const total = await qb.getCount();
     const data = await qb.orderBy('u.reputationPoints', 'ASC').addOrderBy('u.fullName', 'ASC').offset((page - 1) * pageSize).limit(pageSize).getRawMany();
     return {
@@ -254,8 +270,9 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
    * every customer and technician account, not the page on screen, in one
    * aggregate query. The cards follow the role filter; the role counts never do.
    */
-  async stats(query: { role?: string }): Promise<ReputationStats> {
+  async stats(query: { role?: string }): Promise<ReputationStats & { lowBelow: number; rules: PenaltyRules }> {
     const scope = query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'];
+    const rules = await this.penaltyRules();
     const qb = this.userRepo.createQueryBuilder('u')
       .leftJoin(TechnicianProfile, 'tp', 'tp.userId = u.id')
       .select('COUNT(*)', 'all')
@@ -263,11 +280,13 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       .addSelect(`COUNT(*) FILTER (WHERE u.role = 'technician')`, 'technician')
       .addSelect('COUNT(*) FILTER (WHERE u.role IN (:...scope))', 'total')
       .where('u.role IN (:...roles)', { roles: ['customer', 'technician'] })
-      .setParameter('scope', scope);
+      .setParameter('scope', scope)
+      .setParameter('lowBelow', rules.suspendBelow);
     for (const state of REPUTATION_STATES) {
       qb.addSelect(`COUNT(*) FILTER (WHERE u.role IN (:...scope) AND (${REPUTATION_STATE_WHERE[state]}))`, state);
     }
-    return toReputationStats(await qb.getRawOne());
+    // The steps in force travel with the counts: the page labels its "low" card and previews adjustments with them.
+    return { ...toReputationStats(await qb.getRawOne()), lowBelow: rules.suspendBelow, rules };
   }
 
   /** The customer's or technician's own score for the profile page: points, when they reset, any running ban and why the score moved. */
@@ -275,6 +294,8 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user || (user.role !== Role.CUSTOMER && user.role !== Role.TECHNICIAN)) throw new NotFoundException('Chỉ khách hàng và kỹ thuật viên có điểm uy tín');
     const months = await this.configService.getInt('reputation.reset_months', 2);
+    const violationPoints = await this.configService.getInt('reputation.violation_points', 10);
+    const r = await this.penaltyRules();
     const resetsAt = new Date(user.reputationPeriodStart ?? new Date());
     resetsAt.setMonth(resetsAt.getMonth() + months);
     const ban = user.role === Role.CUSTOMER
@@ -287,6 +308,15 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       resetsAt,
       suspendedUntil: ban && new Date(ban) > new Date() ? ban : null,
       locked: user.status === AccountStatus.LOCKED,
+      // The rules in force, so the profile cards show the admin's values instead of copies of the defaults.
+      rules: {
+        violationPoints, resetMonths: months,
+        steps: [
+          { below: r.suspendBelow, hours: r.suspendHours, label: banLabel(r.suspendHours) },
+          { below: r.longBelow, hours: r.longHours, label: banLabel(r.longHours) },
+          { atMost: r.maxAtMost, hours: r.maxHours, label: banLabel(r.maxHours) },
+        ],
+      },
       events: events.map((e) => ({ id: e.id, kind: e.kind, delta: e.delta, pointsAfter: e.pointsAfter, reason: e.reason, penalty: e.penalty ?? null, createdAt: e.createdAt })),
     };
   }

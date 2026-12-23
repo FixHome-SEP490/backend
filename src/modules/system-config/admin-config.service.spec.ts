@@ -39,6 +39,12 @@ describe('AdminConfigService', () => {
     makeConfig('cancel.grace_minutes_after_accept', '15', 'int'),
     makeConfig('reputation.violation_points', '10', 'int'),
     makeConfig('reputation.reset_months', '2', 'int'),
+    makeConfig('reputation.penalty_1_below_points', '70', 'int'),
+    makeConfig('reputation.penalty_1_hours', '72', 'int'),
+    makeConfig('reputation.penalty_2_below_points', '40', 'int'),
+    makeConfig('reputation.penalty_2_hours', '168', 'int'),
+    makeConfig('reputation.penalty_3_at_most_points', '20', 'int'),
+    makeConfig('reputation.penalty_3_hours', '720', 'int'),
   ];
 
   beforeEach(() => {
@@ -181,6 +187,25 @@ describe('AdminConfigService', () => {
       await expect(adminConfigService.update('reputation.reset_months', '25', 'user-uuid', 'admin')).rejects.toThrow();
       expect((await adminConfigService.update('reputation.violation_points', '15', 'user-uuid', 'admin')).value).toBe('15');
       expect((await adminConfigService.update('reputation.reset_months', '3', 'user-uuid', 'admin')).value).toBe('3');
+    });
+
+    it('lets the admin set the penalty steps but keeps them in order (PO 23/12/2026)', async () => {
+      const ok = async (key: string, value: string) => expect((await adminConfigService.update(key, value, 'user-uuid', 'admin')).value).toBe(value);
+      await ok('reputation.penalty_1_below_points', '80');
+      await ok('reputation.penalty_1_hours', '48');
+      await ok('reputation.penalty_3_hours', '2160');
+      await ok('reputation.penalty_3_at_most_points', '39');
+      // second step at or above the first, third at or above the second, a ban shorter than the step before, out of range
+      await expect(adminConfigService.update('reputation.penalty_2_below_points', '70', 'user-uuid', 'admin')).rejects.toThrow('giảm dần');
+      await expect(adminConfigService.update('reputation.penalty_3_at_most_points', '40', 'user-uuid', 'admin')).rejects.toThrow('giảm dần');
+      await expect(adminConfigService.update('reputation.penalty_2_hours', '48', 'user-uuid', 'admin')).rejects.toThrow('tăng dần');
+      await expect(adminConfigService.update('reputation.penalty_1_hours', '200', 'user-uuid', 'admin')).rejects.toThrow('tăng dần');
+      await expect(adminConfigService.update('reputation.penalty_3_hours', '9000', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('reputation.penalty_3_at_most_points', '0', 'user-uuid', 'admin')).rejects.toThrow();
+      const all = await adminConfigService.findAll();
+      for (const k of ['penalty_1_below_points', 'penalty_1_hours', 'penalty_2_below_points', 'penalty_2_hours', 'penalty_3_at_most_points', 'penalty_3_hours']) {
+        expect(all.find((c) => c.key === `reputation.${k}`)?.effectStatus).toBe('ACTIVE');
+      }
     });
 
     it('accepts zero commission', async () => {

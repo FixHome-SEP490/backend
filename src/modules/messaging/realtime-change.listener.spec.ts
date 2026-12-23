@@ -228,8 +228,8 @@ describe('RealtimeChangeListener', () => {
     });
   });
 
-  it('sends booking, invitation, notification and wallet events only to their owners', async () => {
-    const { listener, emitToUsers } = setup({
+  it('sends booking, invitation, notification and wallet events to their owners, wallet moves also to staff', async () => {
+    const { listener, emitToUsers, emitToStaff } = setup({
       'FROM bookings b': [{ id: BOOKING, status: 'matched', customer_id: CUSTOMER, service_order_id: ORDER }],
       'FROM booking_invitations': [{ id: 'i1', booking_id: BOOKING, status: 'accepted', technician_id: TECH }],
       'FROM notifications': [{ id: 'n1', user_id: TECH, title: 'T', message: 'M', type: 'INFO', reference_id: null, reference_type: null, is_read: false, created_at: new Date('2026-10-18T00:00:00Z') }],
@@ -249,6 +249,9 @@ describe('RealtimeChangeListener', () => {
     expect(sent).toContainEqual({ users: [TECH], event: CHAT_EVENTS.NOTIFICATION_NEW, payload: { id: 'n1', title: 'T', message: 'M', type: 'INFO', referenceId: null, referenceType: null, isRead: false, createdAt: '2026-10-18T00:00:00.000Z' } });
     expect(sent).toContainEqual({ users: [TECH], event: CHAT_EVENTS.WALLET_UPDATED, payload: expect.objectContaining({ scope: 'technician' }) });
     expect(sent).toContainEqual({ users: [CUSTOMER], event: CHAT_EVENTS.WALLET_UPDATED, payload: expect.objectContaining({ scope: 'customer' }) });
+    // Admin finance screens follow wallet moves too (PO 23/12/2026).
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'technician' }));
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'customer' }));
   });
 
   it('keeps going when one kind of record cannot be read', async () => {
