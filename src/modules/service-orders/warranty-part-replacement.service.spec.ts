@@ -70,9 +70,9 @@ describe('WarrantyPartReplacementService', () => {
 
   it('picks up an unfinished record of the same claim instead of starting another', async () => {
     const s = setup({ hasReplacement: true, unfinished: true });
-    const view = await s.service.create('c1', tech, { replacesId: 'old' });
+    const view = await s.service.create('c1', tech, { replacesId: 'old', name: 'Tụ mới', brandModel: 'Samwha' });
     expect(view.id).toBe('new');
-    expect(s.manager.save).not.toHaveBeenCalled();
+    expect(s.manager.save).toHaveBeenCalledWith(OrderPartDeclaration, expect.objectContaining({ id: 'new', name: 'Tụ mới', brandModel: 'Samwha' }));
   });
 
   it('turns the old record replaced when the new one is installed, without touching its content', async () => {

@@ -56,7 +56,17 @@ export class WarrantyPartReplacementService {
       const existing = await manager.findOneBy(OrderPartDeclaration, { replacesId: old.id, status: In([PartDeclarationStatus.APPROVED, PartDeclarationStatus.INSTALLED]) });
       if (existing) {
         // A record left unfinished is picked up again; a finished one cannot be replaced twice from the same old part.
-        if (existing.status === PartDeclarationStatus.APPROVED && existing.warrantyClaimId === claim.id) return this.partRecords.viewOf(manager, existing);
+        if (existing.status === PartDeclarationStatus.APPROVED && existing.warrantyClaimId === claim.id) {
+          // What is typed on the start form again wins over what was saved before.
+          if (input.name?.trim()) existing.name = input.name.trim();
+          if (input.brandModel !== undefined) existing.brandModel = input.brandModel?.trim() || null;
+          if (existing.source !== PartDeclarationSource.CUSTOMER_SUPPLIED) {
+            if (input.referencePriceVnd != null) existing.referencePriceVnd = input.referencePriceVnd;
+            if (input.warrantyDays != null) existing.warrantyDays = input.warrantyDays;
+          }
+          await manager.save(OrderPartDeclaration, existing);
+          return this.partRecords.viewOf(manager, existing);
+        }
         throw new BusinessException(ErrorCodes.CONFLICT, 'Linh kiện này đã có bản thay thế.');
       }
       const source = input.source ?? old.source;
