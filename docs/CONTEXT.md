@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 16:00 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/reputation-thresholds-cfg
+> Cập nhật lần cuối: 2026-12-23 17:51 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/reputation-steps-message
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -631,6 +631,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 17:51 (UTC+7) | ToanAltF4 | fix/reputation-steps-message | Câu từ chối mức phạt uy tín viết lại không dùng ký hiệu > ≤, để trang cấu hình admin hiện đúng lý do thay vì câu lỗi chung.
 - 2026-12-23 16:00 (UTC+7) | ToanAltF4 | feat/reputation-thresholds-cfg | Admin chỉnh được ba mức phạt điểm uy tín (reputation.penalty_*: ngưỡng điểm và số giờ khoá, kiểm thứ tự khi lưu), /reputation/me và /reputation/stats trả luật đang áp dụng; sự kiện ví gửi thêm cho phòng staff để trang tài chính admin cập nhật realtime
 - 2026-12-23 14:10 (UTC+7) | Hgnv11 | dev | Bảo hành: đề xuất kết luận "được bảo hành" phải kèm `lineFindings` (lý do ≥10 ký tự và 1–3 ảnh) cho từng hạng mục công trong `coveredCoverageIds` và từng linh kiện trong `faultyPartIds`; không bảo hành thì không gửi; lưu ở `warranty_visits.line_findings` (migration `1799000000001`, chưa chạy), trả trong view thợ/SM và `inspection` của khách; claim cũ dùng `findings` chung. SM chỉ duyệt kết luận không bảo hành hoặc gửi sau hạn. `findings` không bắt buộc khi có `lineFindings` (backend ghép các lý do thành `findings`); không bảo hành vẫn bắt buộc. Báo hoàn tất: mỗi công lỗi ghi "đã làm lại gì" (≥5 ký tự) và 1–3 ảnh sau riêng (`lineCompletions`, cột `warranty_visits.line_completions`, migration 1799000000002); `notes` chung không bắt buộc khi có. Thay linh kiện trong lượt bảo hành: `PATCH /warranty-claims/:id/part-replacements/:declId` tự lưu serial và thông tin linh kiện cũ khi chưa hoàn tất; ảnh hiện trường sau bảo hành xóa được đến khi báo hoàn tất (trước đây không xóa được).
 - 2026-12-23 12:31 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi; trang cấu hình: khoá kỷ luật cũ đánh dấu không còn dùng, mở 2 khoá điểm uy tín đang áp dụng
@@ -670,4 +671,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 22:46 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 W1: biên nhận intake (bảng mới, migration 1797800000000 kèm bước deploy DEV), biên nhận công khai khi khách/KTV tạo hồ sơ, tra `code` và `serviceOrderCode` ở hàng đợi, route ảnh theo hồ sơ, `rebookBookingId`.
 - 2026-12-18 12:54 (UTC+7) | hoangtruong01 | hoang_sm_ux | Ghi rủi ro: bộ lọc lỗi chung bỏ `details`, liệt kê các hợp đồng bị ảnh hưởng.
 - 2026-12-18 12:53 (UTC+7) | hoangtruong01 | hoang_sm_ux | Sự kiện `support-chat:message` ở phòng nhân viên mang `clientMessageId` để quản lý gửi ghép được tin đang chờ.
-- 2026-12-18 12:52 (UTC+7) | hoangtruong01 | hoang_sm_ux | Thêm chat theo hồ sơ hỗ trợ (B7): route nhân viên và khách/KTV, sự kiện `support-chat:*`, thông báo `SUPPORT_CHAT_MESSAGE`, migration 1797700000000 kèm bước deploy DEV; ghi bước deploy của 1797600000000.

@@ -56,10 +56,10 @@ export function penaltyRulesProblem(r: PenaltyRules): string | null {
   const ints = Object.values(r).every((v) => Number.isInteger(v));
   if (!ints) return 'Các mức phạt phải là số nguyên.';
   if (!(r.suspendBelow <= REPUTATION_START && r.suspendBelow > r.longBelow && r.longBelow > r.maxAtMost && r.maxAtMost >= 1)) {
-    return 'Ngưỡng điểm phải giảm dần: mức 1 > mức 2 > mức 3, trong khoảng 1 đến 100.';
+    return 'Ngưỡng điểm phải giảm dần: mức 1 cao hơn mức 2, mức 2 cao hơn mức 3, trong khoảng 1 đến 100.';
   }
   if (!(r.suspendHours >= 1 && r.suspendHours <= r.longHours && r.longHours <= r.maxHours && r.maxHours <= PENALTY_HOURS_MAX)) {
-    return `Thời gian khoá phải tăng dần theo mức (mức 1 ≤ mức 2 ≤ mức 3), từ 1 đến ${PENALTY_HOURS_MAX} giờ.`;
+    return `Thời gian khoá phải tăng dần theo mức: mức 2 không ít hơn mức 1, mức 3 không ít hơn mức 2, từ 1 đến ${PENALTY_HOURS_MAX} giờ.`;
   }
   return null;
 }

@@ -44,6 +44,12 @@ describe('reputation tiers (PO 08/10/2026)', () => {
     expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, suspendHours: 1.5 })).toContain('số nguyên');
   });
 
+  it('words the refusal in plain Vietnamese the admin page can show (no < > { } symbols)', () => {
+    for (const bad of [{ longBelow: 70 }, { longHours: 48 }, { suspendHours: 1.5 }]) {
+      expect(penaltyRulesProblem({ ...DEFAULT_PENALTY_RULES, ...bad })).not.toMatch(/[{}[\]<>]/);
+    }
+  });
+
   it('keeps the score between 0 and 100', () => {
     expect(clampPoints(-5)).toBe(0);
     expect(clampPoints(130)).toBe(100);
