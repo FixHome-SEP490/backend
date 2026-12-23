@@ -85,6 +85,8 @@ export interface ChangeBatch {
   supportCases: Set<string>;
   technicianWallets: Set<string>;
   customerWallets: Set<string>;
+  /** Payment attempts that changed (PO 23/12/2026): only the admin payments page follows them. */
+  payments: Set<string>;
 }
 
 const add = <K, V>(map: Map<K, Set<V>>, key: K, value: V) => map.set(key, (map.get(key) ?? new Set<V>()).add(value));
@@ -103,6 +105,7 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
     supportCases: new Set(),
     technicianWallets: new Set(),
     customerWallets: new Set(),
+    payments: new Set(),
   };
   for (const notice of notices) {
     switch (notice.t) {
@@ -140,6 +143,9 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
         break;
       case 'customer_wallet_transactions':
         if (notice.w) batch.customerWallets.add(notice.w);
+        break;
+      case 'payments':
+        if (notice.id) batch.payments.add(notice.id);
         break;
       default: {
         const kind = ORDER_KIND[notice.t];
@@ -412,6 +418,7 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       this.section('notifications', () => this.publishNotifications(batch)),
       this.section('support cases', () => this.publishSupportCases(batch, at)),
       this.section('wallets', () => this.publishWallets(batch, at)),
+      this.section('payments', () => this.publishPayments(batch, at)),
     ]);
   }
 
@@ -653,5 +660,11 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
     // Admin finance screens (payments, customer wallets, payouts, platform dues) follow wallet moves too (PO 23/12/2026); no ids, no extra query.
     if (batch.technicianWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'technician', at });
     if (batch.customerWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'customer', at });
+  }
+
+  /** A pending, failed or cancelled VNPay attempt reaches the admin payments page live (PO 23/12/2026); one event per burst, no query. */
+  private publishPayments(batch: ChangeBatch, at: string): Promise<void> {
+    if (batch.payments?.size) this.gateway.emitToStaff(CHAT_EVENTS.PAYMENT_UPDATED, { at });
+    return Promise.resolve();
   }
 }

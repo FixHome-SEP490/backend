@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { MAX_PAGE } from '../../../shared/dto/page-size-query.dto';
 import { Type } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsEnum, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { WithdrawalStatus } from '../../../shared/enums';
 
 /** PO decision (29/09/2026): the smallest withdrawal is 10.000 ₫. */
@@ -50,6 +50,16 @@ export class QueryWithdrawalsDto {
   @IsOptional()
   @IsEnum(WithdrawalStatus)
   status?: WithdrawalStatus;
+
+  @ApiPropertyOptional({ description: 'Từ ngày, giờ Việt Nam (YYYY-MM-DD), PO 23/12/2026', example: '2026-12-01' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from?: string;
+
+  @ApiPropertyOptional({ description: 'Đến ngày (tính cả ngày này), giờ Việt Nam (YYYY-MM-DD)', example: '2026-12-31' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to?: string;
 }
 
 export class WithdrawalResponseDto {

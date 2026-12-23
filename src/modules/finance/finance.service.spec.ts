@@ -521,4 +521,18 @@ describe('Admin platform due list', () => {
     expect(result.data[0]).not.toHaveProperty('serviceOrder');
     expect(result.data[1].orderCode).toBeNull();
   });
+
+  it('filters by Vietnam days of the period and refuses a reversed range before querying', async () => {
+    const { service, platformDueRepository } = makeFinanceService({});
+    const qb = platformDueRepository.createQueryBuilder();
+    qb.getManyAndCount.mockResolvedValueOnce([[], 0]);
+    await service.listPlatformDues({ from: '2026-12-01', to: '2026-12-23', skip: 0, limit: 10 } as any);
+    expect(qb.where).toHaveBeenCalledWith('due.createdAt >= :fromDay AND due.createdAt < :toDay', {
+      fromDay: new Date('2026-11-30T17:00:00.000Z'), toDay: new Date('2026-12-23T17:00:00.000Z'),
+    });
+    qb.getManyAndCount.mockClear();
+    await expect(service.listPlatformDues({ from: '2026-12-23', to: '2026-12-01', skip: 0, limit: 10 } as any))
+      .rejects.toThrow('Khoảng ngày không hợp lệ.');
+    expect(qb.getManyAndCount).not.toHaveBeenCalled();
+  });
 });

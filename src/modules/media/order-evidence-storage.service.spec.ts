@@ -29,6 +29,16 @@ describe('Private order evidence storage boundary', () => {
     expect(() => service.validate(file)).not.toThrow();
   });
 
+  it('takes the evidence size limit from the admin config, never above 10 MB (PO 23/12/2026)', () => {
+    const big = { ...file, buffer: Buffer.concat([png, Buffer.alloc(3 * 1024 * 1024)]), size: png.length + 3 * 1024 * 1024 };
+    const withLimit = (mb: number) => new OrderEvidenceStorage(mockCloudinary, { peekInt: vi.fn(() => mb) } as any);
+    expect(() => withLimit(2).validate(big)).toThrow('Chọn ảnh tối đa 2 MB.');
+    expect(() => withLimit(5).validate(big)).not.toThrow();
+    expect(withLimit(50).maxEvidenceMb()).toBe(10);
+    expect(withLimit(0).maxEvidenceMb()).toBe(1);
+    expect(new OrderEvidenceStorage(null).maxEvidenceMb()).toBe(10);
+  });
+
   it('fails closed when Cloudinary is not configured', async () => {
     await expect(serviceUnconfigured.upload('order', 'owner', file)).rejects.toThrow('not configured');
   });

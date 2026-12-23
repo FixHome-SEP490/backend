@@ -301,6 +301,17 @@ describe('RealtimeChangeListener', () => {
     }
   });
 
+  it('tells staff only, once per burst, that payment attempts changed, with no id or amount (PO 23/12/2026)', async () => {
+    const { listener, emitToUsers, emitToStaff, query } = setup({});
+    const batch = groupChanges([{ t: 'payments', op: 'update', id: 'p1' }, { t: 'payments', op: 'insert', id: 'p2' }]);
+    expect([...batch.payments]).toEqual(['p1', 'p2']);
+    await listener.publish(batch);
+    expect(emitToStaff).toHaveBeenCalledTimes(1);
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.PAYMENT_UPDATED, { at: expect.any(String) });
+    expect(emitToUsers).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('keeps going when one kind of record cannot be read', async () => {
     const { listener, emitToUsers, query } = setup({ 'FROM bookings b': [{ id: BOOKING, status: 'matching', customer_id: CUSTOMER, service_order_id: null }] });
     query.mockImplementationOnce(async () => { throw new Error('db down'); });

@@ -1,11 +1,13 @@
 import { heldReserveTotal } from '../technician-cooperation/cooperation-reads';
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
 import { maskAccountNumbersInText } from '../../shared/utils/bank-account-mask';
+import { vnDayRange } from '../../shared/utils/vn-time';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -520,6 +522,11 @@ export class WalletService {
     if (query.status) {
       qb.andWhere('w.status = :status', { status: query.status });
     }
+    // By the day it was asked for, Vietnam time (PO 23/12/2026: the admin exports a period).
+    const days = vnDayRange(query.from, query.to);
+    if (!days) throw new BadRequestException('Khoảng ngày không hợp lệ.');
+    if (days.from) qb.andWhere('w.requestedAt >= :fromDay', { fromDay: days.from });
+    if (days.toExclusive) qb.andWhere('w.requestedAt < :toDay', { toDay: days.toExclusive });
 
     qb.orderBy('w.requestedAt', 'DESC')
       .skip((page - 1) * limit)
