@@ -118,7 +118,9 @@ export class AdminProfileReviewsController {
   @Get()
   @ApiOperation({ summary: 'Admin: technicians with confirmed identity waiting for the profile review (first 200; with stage: 200 of that stage)' })
   list(@Query() query: ProfileReviewListQueryDto) {
-    return this.reviews.list(query.stage);
+    // FINAL F09: page or limit asks for the paged envelope; without them the array stays as before.
+    if (query.page !== undefined || query.limit !== undefined) return this.reviews.listPage(query);
+    return this.reviews.list(query.stage, { search: query.search, dateFrom: query.dateFrom, dateTo: query.dateTo });
   }
 
   /** V6 WEB-02: exact counts per stage over the whole queue; `{ state: 'unavailable' }` when it cannot be counted exactly. */

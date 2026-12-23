@@ -24,6 +24,7 @@ import {
 import { SKILL_LEVELS, SkillLevel } from '../../../shared/enums';
 import { Trim } from '../../../shared/validation/input.transforms';
 import { OfficeVisitStatus } from '../entities/office-visit.entity';
+import { QueueDateField, QueueSearchField } from '../../../shared/dto/queue-filter.dto';
 
 const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -166,4 +167,32 @@ export class ProfileReviewListQueryDto {
   @IsOptional()
   @IsIn(PROFILE_REVIEW_STAGES)
   stage?: typeof PROFILE_REVIEW_STAGES[number];
+
+  /** FINAL F09: with page or limit the answer is `{ data, meta: { total, page, limit } }`; without, the old array. */
+  @ApiPropertyOptional({ minimum: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000000)
+  page?: number;
+
+  @ApiPropertyOptional({ minimum: 1, maximum: 200 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+
+  @QueueSearchField()
+  search?: string;
+
+  /** Identity confirmed at or after (ISO instant). */
+  @QueueDateField('from')
+  dateFrom?: string;
+
+  /** Identity confirmed before (ISO instant). */
+  @QueueDateField('to')
+  dateTo?: string;
 }
