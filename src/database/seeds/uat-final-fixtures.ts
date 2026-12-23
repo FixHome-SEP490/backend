@@ -11,7 +11,9 @@
  *
  * Reset never deletes a user: it removes what hangs off the fixture accounts (requests, orders, claims, exits, holds…),
  * following the foreign keys found in the database, sets nullable references to NULL, and aborts (rollback) if that would
- * touch a users row or a request of a non-fixture customer. Seeding resets first, so running it again gives the same set.
+ * touch a users row or a request of a non-fixture customer. A booking whose tree holds history the database refuses to
+ * delete (an invoice is immutable) is kept and retired: its open order cancelled, the technician released. Seeding resets
+ * first, so running it again gives the same set (plus the retired history).
  *
  *   FIXHOME_UAT_FIXTURES=1 UAT_FIXTURE_PASSWORD=… node dist/database/seeds/uat-final-fixtures.js seed|reset
  */
@@ -203,9 +205,37 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
       { table: 'technician_bank_accounts', ids: await ids('SELECT id::text AS id FROM technician_bank_accounts WHERE technician_id = ANY($1)') },
       { table: 'customer_bank_accounts', ids: await ids('SELECT id::text AS id FROM customer_bank_accounts WHERE customer_id = ANY($1)') },
       { table: 'warranty_claims', ids: await ids('SELECT id::text AS id FROM warranty_claims WHERE customer_id = ANY($1)') },
-      { table: 'bookings', ids: await ids('SELECT id::text AS id FROM bookings WHERE customer_id = ANY($1)') },
-      { table: 'visit_groups', ids: await ids('SELECT id::text AS id FROM visit_groups WHERE customer_id = ANY($1)') },
     ]);
+    // Bookings one by one: a tree that holds financial history the database refuses to delete (an invoice, a cash intent,
+    // a voucher or delivery record: trigger RAISE, 23503 aside) is kept whole and retired instead, never forced.
+    const retained: string[] = [];
+    for (const [table, sql] of [
+      ['bookings', 'SELECT id::text AS id FROM bookings WHERE customer_id = ANY($1)'],
+      ['visit_groups', 'SELECT id::text AS id FROM visit_groups WHERE customer_id = ANY($1)'],
+    ] as const) {
+      for (const id of await ids(sql)) {
+        await m.query('SAVEPOINT uat_reset_tree');
+        try {
+          for (const [name, n] of Object.entries(await deleteTree(m, [{ table, ids: [id] }]))) counts[name] = (counts[name] ?? 0) + n;
+          await m.query('RELEASE SAVEPOINT uat_reset_tree');
+        } catch (error) {
+          await m.query('ROLLBACK TO SAVEPOINT uat_reset_tree');
+          if ((error as { code?: string }).code !== 'P0001') throw error;
+          if (table === 'bookings') retained.push(id);
+        }
+      }
+    }
+    if (retained.length) {
+      // Kept history leaves the queues: its open order is cancelled and the technician released; nothing financial changes.
+      await m.query(`UPDATE service_orders SET status = $2, cancelled_at = now() WHERE booking_id = ANY($1) AND status NOT IN ($2, $3)`,
+        [retained, ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED]);
+      await m.query(`UPDATE technician_assignments SET is_active = false WHERE is_active AND service_order_id IN
+        (SELECT id FROM service_orders WHERE booking_id = ANY($1) AND status = $2)`, [retained, ServiceOrderStatus.CANCELLED]);
+      await m.query(`UPDATE bookings b SET status = $2 WHERE b.id = ANY($1) AND b.status <> $2
+        AND NOT EXISTS (SELECT 1 FROM service_orders o WHERE o.booking_id = b.id AND o.status = $3)`,
+      [retained, BookingStatus.CANCELLED, ServiceOrderStatus.COMPLETED]);
+      counts.retained_bookings = retained.length;
+    }
     await m.query('DELETE FROM technician_cooperations WHERE technician_id = ANY($1)', [users]);
     const area = UAT_AREAS['AREA-PAUSED'];
     await m.query('UPDATE service_areas SET is_active = true WHERE province_code = $1 AND district_code = $2', [area.provinceCode, area.districtCode]);
@@ -427,8 +457,9 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
       ?? await m.save(CustomerWallet, m.create(CustomerWallet, { userId: user('KH-A'), balance: 0 }));
     const customerWithdrawal = await m.save(CustomerWithdrawalRequest, m.create(CustomerWithdrawalRequest, { walletId: customerWallet.id,
       customerId: user('KH-A'), amount: 100000, bankBin: '000000', bankName: 'Ngân hàng UAT (giả)', bankAccountNumber: '000000000002',
-      bankAccountName: 'UAT KH A', status: WithdrawalStatus.REJECTED, requestedAt: day(-2, 10), failureReason: 'UAT: khoản thử, không chi tiền thật' }));
-    catalog.fixtures['WITHDRAWAL-A'] = { id: techWithdrawal.id, note: `Lệnh rút đã từ chối của KTV-A (tab thợ) và của KH-A ${customerWithdrawal.id} (tab khách); tiền giả, không qua cổng chi` };
+      // A customer withdrawal has no approval step: its table allows PROCESSING, SUCCESS and FAILED only.
+      bankAccountName: 'UAT KH A', status: WithdrawalStatus.FAILED, requestedAt: day(-2, 10), failureReason: 'UAT: khoản thử, không chi tiền thật' }));
+    catalog.fixtures['WITHDRAWAL-A'] = { id: techWithdrawal.id, note: `Lệnh rút đã từ chối của KTV-A (tab thợ) và lệnh rút không thành của KH-A ${customerWithdrawal.id} (tab khách); tiền giả, không qua cổng chi` };
   });
 
   await seedExits(db, catalog, reserveVnd);
