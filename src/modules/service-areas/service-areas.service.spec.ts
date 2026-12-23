@@ -51,6 +51,15 @@ describe('ServiceAreasService', () => {
     );
   });
 
+  describe('findUnmapped (FINAL F05)', () => {
+    it('lists only rows whose code is not in the current administrative list', async () => {
+      const ward = { ...mockArea, id: 'ward', districtCode: '00004' };
+      serviceAreaRepo.find.mockResolvedValue([mockArea, ward]);
+      const result = await serviceAreasService.findUnmapped();
+      expect(result.map((a) => a.id)).toEqual(['area-uuid-1']);
+    });
+  });
+
   describe('findAll', () => {
     it('returns service areas list', async () => {
       const result = await serviceAreasService.findAll({ provinceCode: '01' });

@@ -2173,6 +2173,60 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get(path, f.owner).expect(200)).body)[0].status).toBe('voided');
     });
 
+    it('FINAL F05: a paused service area refuses every new repair order, never an existing order or its warranty (PO 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const { VIETNAM_ADMINISTRATIVE_AREAS } = runtimeRequire('./dist/shared/utils/administrative-areas.js');
+      const hcm = VIETNAM_ADMINISTRATIVE_AREAS.find((p: { code: string }) => p.code === '79');
+      const [ward, neighbour] = hcm.districts;
+      const area = (code: string, name: string, active: boolean) => db.query(
+        `INSERT INTO service_areas (province_code, province_name, district_code, district_name, is_active) VALUES ('79', $1, $2, $3, $4)
+         ON CONFLICT (province_code, district_code) DO UPDATE SET is_active = EXCLUDED.is_active`, [hcm.name, code, name, active]);
+      await db.getRepository('Address').update(f.address.id, { provinceCode: '79', districtCode: ward.code, province: hcm.name, district: ward.name });
+      const nearby = await save('Address', { userId: f.owner.user.id, line1: '2 Test Street', provinceCode: '79', districtCode: neighbour.code, province: hcm.name, district: neighbour.name, lat: 10.77, lng: 106.69 });
+      await area(ward.code, ward.name, true);
+      await area(neighbour.code, neighbour.name, true);
+      const { order, booking: done, invoice } = await completedOrder(f);
+      await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
+      await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner).expect(200);
+      const open = await f.create();
+      const statusOf = async (id: string) => (await db.query('SELECT status FROM bookings WHERE id = $1', [id]))[0].status;
+      const before = await statusOf(open.id);
+
+      await area(ward.code, ward.name, false);
+      const paused = (response: request.Response) => {
+        expect(response.status, JSON.stringify(response.body)).toBe(422);
+        expect(response.body.error).toMatchObject({ code: 'SERVICE_AREA_PAUSED',
+          message: 'Khu vực của địa chỉ này đang tạm dừng nhận đơn sửa chữa mới. Vui lòng chọn địa chỉ khác.' });
+      };
+      const bookingsBefore = Number((await db.query('SELECT COUNT(*) FROM bookings WHERE customer_id = $1', [f.owner.user.id]))[0].count);
+      // Scheduled and urgent, and a rebook of the finished order: each one is a new independent repair order.
+      paused(await post('/bookings', f.owner, f.body));
+      paused(await post('/bookings', f.owner, { serviceId: f.service.id, addressId: f.address.id, description: 'Gấp', quantity: 1, mode: 'urgent' }));
+      paused(await post(`/bookings/${done.id}/rebook`, f.owner, { preferredStartAt: f.body.preferredStartAt, preferredEndAt: f.body.preferredEndAt }));
+      expect(Number((await db.query('SELECT COUNT(*) FROM bookings WHERE customer_id = $1', [f.owner.user.id]))[0].count)).toBe(bookingsBefore);
+      // Nothing that already exists changes: the open booking keeps its state and the old order's warranty goes on.
+      expect(await statusOf(open.id)).toBe(before);
+      const [coverage] = unwrap((await get(`/service-orders/${order.id}/warranties`, f.owner).expect(200)).body);
+      const { sessions } = unwrap((await get(`/service-orders/${order.id}/warranty-claims/available-slots`, f.owner).expect(200)).body);
+      const picked = sessions.find((s: { available: boolean }) => s.available);
+      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước', preferredDate: picked.date, preferredSlot: picked.slot });
+      expect(claim.status, JSON.stringify(claim.body)).toBe(201);
+      // The neighbouring ward still takes orders; an address with no canonical code is never inferred paused.
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [open.id]);
+      const next = await post('/bookings', f.owner, { ...f.body, addressId: nearby.id });
+      expect(next.status, JSON.stringify(next.body)).toBe(201);
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [unwrap(next.body).id]);
+      const legacy = await save('Address', { userId: f.owner.user.id, line1: '3 Test Street', provinceCode: '79', districtCode: '760', province: hcm.name, district: 'Quận 1', lat: 10.77, lng: 106.69 });
+      await db.query(`INSERT INTO service_areas (province_code, province_name, district_code, district_name, is_active) VALUES ('79', $1, '760', 'Quận 1', false)
+        ON CONFLICT (province_code, district_code) DO UPDATE SET is_active = false`, [hcm.name]);
+      const unmapped = await post('/bookings', f.owner, { ...f.body, addressId: legacy.id });
+      expect(unmapped.status, JSON.stringify(unmapped.body)).toBe(201);
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [unwrap(unmapped.body).id]);
+      // Reopened: new orders are taken again.
+      await area(ward.code, ward.name, true);
+      expect((await post('/bookings', f.owner, f.body)).status).toBe(201);
+    });
+
     it('announces every committed change live to the people allowed to see it, and nothing that rolled back (PO 18/10/2026)', async () => {
       const f = await fixture(), db = context().db;
       const { MessagingGateway } = runtimeRequire('./dist/modules/messaging/messaging.gateway.js');
