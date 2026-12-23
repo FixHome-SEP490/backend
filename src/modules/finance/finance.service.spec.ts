@@ -59,7 +59,16 @@ const makeFinanceService = (options: {
     findOneBy: vi.fn().mockResolvedValue(settlement),
   };
   const commissionDueRepository = { find: vi.fn(), findOne: vi.fn() };
-  const platformDueRepository = { findAndCount: vi.fn() };
+  const platformDueQb = {
+    leftJoinAndMapOne: vi.fn().mockReturnThis(),
+    select: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    offset: vi.fn().mockReturnThis(),
+    limit: vi.fn().mockReturnThis(),
+    where: vi.fn().mockReturnThis(),
+    getManyAndCount: vi.fn().mockResolvedValue([[], 0]),
+  };
+  const platformDueRepository = { findAndCount: vi.fn(), createQueryBuilder: vi.fn(() => platformDueQb) };
   const paymentRepository = {
     findOne: vi.fn(),
     create: vi.fn((val) => val),
@@ -489,5 +498,27 @@ describe('Dues follow the invoice formula', () => {
     await expect(settle({
       commissionRateSnapshot: 1.1, commissionAmount: 110000,
     }, cash)).rejects.toThrow();
+  });
+});
+
+describe('Admin platform due list', () => {
+  it('returns the order code from one joined query and filters by status', async () => {
+    const { service, platformDueRepository } = makeFinanceService({});
+    const qb = platformDueRepository.createQueryBuilder();
+    qb.getManyAndCount.mockResolvedValueOnce([[{
+      id: 'due-1', invoiceId: 'inv-1', serviceOrderId: 'order-1', laborTotalSnapshot: '100000', fixHomePartsTotalSnapshot: '0',
+      commissionRateSnapshot: '0.1', commissionAmountSnapshot: '10000', dueAmount: '10000', status: 'PENDING', settledAt: null,
+      serviceOrder: { id: 'order-1', code: 'FH-20261222-ABCD1234' },
+    }, { id: 'due-2', invoiceId: 'inv-2', serviceOrderId: 'order-2', laborTotalSnapshot: '0', fixHomePartsTotalSnapshot: '0',
+      commissionRateSnapshot: '0', commissionAmountSnapshot: '0', dueAmount: '0', status: 'PENDING', settledAt: null, serviceOrder: null }], 2]);
+    const result = await service.listPlatformDues({ status: 'PENDING', skip: 20, limit: 10 } as any);
+    expect(qb.select).toHaveBeenCalledWith(['due', 'so.id', 'so.code']);
+    expect(qb.offset).toHaveBeenCalledWith(20);
+    expect(qb.limit).toHaveBeenCalledWith(10);
+    expect(qb.where).toHaveBeenCalledWith('due.status = :status', { status: 'PENDING' });
+    expect(result.total).toBe(2);
+    expect(result.data[0]).toMatchObject({ id: 'due-1', orderCode: 'FH-20261222-ABCD1234', dueAmount: 10000 });
+    expect(result.data[0]).not.toHaveProperty('serviceOrder');
+    expect(result.data[1].orderCode).toBeNull();
   });
 });

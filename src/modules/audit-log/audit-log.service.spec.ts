@@ -29,10 +29,12 @@ describe('AuditLogService', () => {
     mockAuditRepo = {
       insert: vi.fn().mockResolvedValue(undefined),
       createQueryBuilder: vi.fn().mockReturnValue({
+        leftJoinAndMapOne: vi.fn().mockReturnThis(),
+        select: vi.fn().mockReturnThis(),
         andWhere: vi.fn().mockReturnThis(),
         orderBy: vi.fn().mockReturnThis(),
-        skip: vi.fn().mockReturnThis(),
-        take: vi.fn().mockReturnThis(),
+        offset: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
         getManyAndCount: vi.fn().mockResolvedValue([logs, logs.length]),
       }),
       findOneBy: vi.fn().mockImplementation(({ id }: { id: string }) =>
@@ -140,6 +142,15 @@ describe('AuditLogService', () => {
       expect(mockAuditRepo.createQueryBuilder().andWhere).toHaveBeenCalledWith(
         'log.action <> :privateAction', { privateAction: 'SM_LEGACY_PARTS_MANUAL_REVIEW' },
       );
+    });
+    it('adds the actor name and email from one joined query, never the actor object itself', async () => {
+      const qb = mockAuditRepo.createQueryBuilder();
+      qb.getManyAndCount.mockResolvedValueOnce([[{ ...makeLog(), actor: { id: 'actor-uuid', fullName: 'Admin FixHome', email: 'admin@example.test' } }, { ...makeLog(), actorUserId: null, actor: null }], 2]);
+      const result = await auditLogService.findAll({ page: 1, limit: 10 });
+      expect(qb.select).toHaveBeenCalledWith(['log', 'actor.id', 'actor.fullName', 'actor.email']);
+      expect(result.data[0]).toMatchObject({ actorName: 'Admin FixHome', actorEmail: 'admin@example.test' });
+      expect(result.data[0]).not.toHaveProperty('actor');
+      expect(result.data[1]).toMatchObject({ actorName: null, actorEmail: null });
     });
     it('returns paginated results', async () => {
       const result = await auditLogService.findAll({ page: 1, limit: 10 });

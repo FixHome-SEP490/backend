@@ -2213,13 +2213,24 @@ export class FinanceService {
   async listPlatformDues(
     query: PlatformDueQueryDto,
   ): Promise<{ data: PlatformDueResponseDto[]; total: number }> {
-    const [dues, total] = await this.platformDueRepository.findAndCount({
-      where: query.status ? { status: query.status } : {},
-      order: { createdAt: 'DESC' },
-      skip: query.skip,
-      take: query.limit,
-    });
-    return { data: dues.map(toPlatformDueResponse), total };
+    // The order code comes from the same query (the console showed only "Xem đơn"). One order per due, so
+    // offset/limit pages correctly without the extra DISTINCT query skip/take would add.
+    const qb = this.platformDueRepository
+      .createQueryBuilder('due')
+      .leftJoinAndMapOne('due.serviceOrder', ServiceOrder, 'so', 'so.id = due.serviceOrderId')
+      .select(['due', 'so.id', 'so.code'])
+      .orderBy('due.createdAt', 'DESC')
+      .offset(query.skip)
+      .limit(query.limit);
+    if (query.status) qb.where('due.status = :status', { status: query.status });
+    const [dues, total] = await qb.getManyAndCount();
+    return {
+      data: dues.map((due) => ({
+        ...toPlatformDueResponse(due),
+        orderCode: (due as PlatformDue & { serviceOrder?: Pick<ServiceOrder, 'code'> | null }).serviceOrder?.code ?? null,
+      })),
+      total,
+    };
   }
 
   /**

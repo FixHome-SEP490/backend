@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 09:36 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r3
+> Cập nhật lần cuối: 2026-12-23 09:43 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/audit-log-actor-name
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -628,6 +628,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 09:43 (UTC+7) | ToanAltF4 | fix/audit-log-actor-name | Admin: nhật ký thao tác kèm tên người làm, Thanh toán trả chuỗi tiền theo ngày + số hoàn/huỷ, Phí sàn trả mã đơn (đều trong cùng truy vấn)
 - 2026-12-23 09:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | FINAL Wave A: chặn đơn mới ở khu vực tạm dừng (`SERVICE_AREA_PAUSED`, `/service-areas/unmapped`), duyệt khuôn mặt cần đủ ảnh đúng bản ghi, một luật thợ đủ điều kiện cho danh sách và lúc giao lại bảo hành (search/paging, lý do); không migration.
 - 2026-12-23 02:35 (UTC+7) | Hgnv11 | dev | Thêm `POST /admin/technicians/:id/clear-job-ban` (quyền `user:lock`, audit `TECHNICIAN_JOB_BAN_CLEARED`), `newJobBannedUntil` ở thư mục thợ của SM, và `refundPreview` {paid, refunded, maxRefund, technicianDebitIfAll} trong view bảo hành của nhân viên (yêu cầu mở sau lần giao lại đầu); danh sách thợ để giao lại có `averageRating` và `openClaims`; thông báo khách khi xét lý do không hợp lệ và khi thợ đề xuất kết luận; đếm `pendingWarrantyClaims` ở bảng việc của SM; không migration mới; chưa commit.
 - 2026-12-22 23:25 (UTC+7) | Hgnv11 | dev | Cấm nhận đơn mới khi từ chối bảo hành không chính đáng: cột riêng `technician_profiles.new_job_banned_until` (không dùng work_suspended_until nên lời mời/lịch/giao bảo hành vẫn đến), cấu hình `warranty.decline_ban_days` (7, 0 = tắt) và `warranty.customer_slot_expire_days` vào whitelist admin; thợ ghi `order_part_declarations.warranty_days` (bắt buộc với linh kiện thợ mua, 0 = không bảo hành, chỉ để đối chiếu tranh chấp). Migration 1798800000004 chưa chạy (cần đồng ý).
@@ -667,4 +668,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-16 18:43 (UTC+7) | hoangtruong01 | hoang_help | Khách hủy cả lượt nhiều thiết bị miễn trừ điểm khi thợ báo trễ, `canRelease` trong `overrun-release`, bước phát hành DEV cho migration 1797400000000.
 - 2026-12-16 16:50 (UTC+7) | hoangtruong01 | hoang_help | Service Manager đợt 1: snapshot khi quản lý huỷ, hạn chờ của khách, cảnh báo và huỷ cả lượt, Boost theo đúng lượt, thông báo sau commit; migration 1797400000000.
 - 2026-12-15 00:35 (UTC+7) | Nguyen Hoai Anh | anh_sm | Thêm `GET /support/cases/:id/workbench` chỉ đọc cho SM và lọc `stopOrReplace`, `unassigned`, `overdue` cho hàng đợi hồ sơ hỗ trợ; chưa chạy CI hay UAT.
-- 2026-12-14 13:02 (UTC+7) | Hgnv11 | feat/live-tracking | Thêm theo dõi thợ có ETA, lộ trình và push "sắp đến"/"nhắc check-in" (MapTiler Directions), API route/route-preview/travel-stats, migration 1797200000000.

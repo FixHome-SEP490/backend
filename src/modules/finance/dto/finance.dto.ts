@@ -380,6 +380,9 @@ export class PlatformDueResponseDto {
   @ApiProperty({ format: 'uuid' })
   id: string;
 
+  @ApiProperty({ type: String, nullable: true, required: false, example: 'FH-20261222-ABCD1234', description: 'Order code (admin list only).' })
+  orderCode?: string | null;
+
   @ApiProperty({ format: 'uuid' })
   invoiceId: string;
 
