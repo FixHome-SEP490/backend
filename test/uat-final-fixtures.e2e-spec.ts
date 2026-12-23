@@ -12,6 +12,7 @@ import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ReturnRequestStatus } from '../src/modules/technician-cooperation/entities/technician-return-request.entity';
+import { CashSettlementStatus, SupportCaseType, WithdrawalStatus } from '../src/shared/enums';
 import type { HoldState } from '../src/modules/technician-cooperation/entities/technician-security-hold.entity';
 
 const runtimeRequire = createRequire(resolve('package.json'));
@@ -25,6 +26,7 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
   let admin: Client;
   let db: DataSource;
   let F: Any;
+  let faceEvidenceGaps: (manager: unknown, rows: unknown[]) => Promise<string[]>;
   const credentials = {
     host: process.env.DATABASE_HOST || '127.0.0.1',
     port: Number(process.env.DATABASE_PORT || 5432),
@@ -47,6 +49,7 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
     }).initialize();
     await db.runMigrations();
     F = runtimeRequire('./dist/database/seeds/uat-final-fixtures.js');
+    ({ faceEvidenceGaps } = runtimeRequire('./dist/modules/service-orders/checkin-face-review.service.js'));
   }, 300000);
 
   afterAll(async () => {
@@ -74,7 +77,8 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       expect(Object.keys(catalog.accounts).sort()).toEqual(['ADM-A', 'EXIT-CLEAR', 'EXIT-OPEN-CLAIM', 'EXIT-SECOND', 'KH-A', 'KH-B',
         'KTV-A', 'KTV-B', 'KTV-C', 'KYC-PENDING', 'RETURN-PENDING', 'SM-A', 'SM-L']);
       for (const alias of ['AREA-ACTIVE', 'AREA-PAUSED', 'SKILL-A', 'SKILL-B', 'ORDER-SOLO', 'VISIT-GROUP', 'ORDER-ONGOING', 'ORDER-WARRANTY',
-        'WARRANTY-READY', 'WARRANTY-TRANSFER', 'WALLET-A', 'WALLET-B', 'KYC-PENDING', 'EXIT-OPEN-CLAIM', 'EXIT-CLEAR', 'EXIT-SECOND', 'RETURN-PENDING']) {
+        'WARRANTY-READY', 'WARRANTY-TRANSFER', 'WALLET-A', 'WALLET-B', 'KYC-PENDING', 'EXIT-OPEN-CLAIM', 'EXIT-CLEAR', 'EXIT-SECOND', 'RETURN-PENDING',
+        'CASE-CHAT', 'CASE-CASH', 'FACE-READY', 'FACE-MISSING', 'WITHDRAWAL-A']) {
         expect(catalog.fixtures[alias]?.id, alias).toEqual(expect.any(String));
       }
       expect(catalog.fakeMoney.note).toContain('Tiền giả');
@@ -86,6 +90,20 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       expect(await count(`SELECT count(*)::int AS n FROM technician_security_reserves WHERE technician_id = $1 AND hold_id IS NOT NULL`, [second])).toBe(2);
       expect((await db.query(`SELECT value FROM system_configs WHERE key = 'technician.cooperation_reserve_sandbox'`))[0].value).toBe('off');
       expect(await count(`SELECT count(*)::int AS n FROM technician_return_requests WHERE status = $1`, [REQUESTED])).toBe(1);
+      // CASE-CHAT: one unread message on each thread; CASE-CASH: a disputed cash settlement behind the case.
+      expect(await db.query(`SELECT channel FROM support_case_messages WHERE case_id = $1 ORDER BY channel`, [catalog.fixtures['CASE-CHAT'].id]))
+        .toEqual([{ channel: 'customer' }, { channel: 'technician' }]);
+      expect(await count(`SELECT count(*)::int AS n FROM cash_settlements s JOIN support_cases c ON c.service_order_id = s.service_order_id
+        WHERE c.id = $1 AND c.case_type = $2 AND s.status = $3`, [catalog.fixtures['CASE-CASH'].id, SupportCaseType.CASH_MISMATCH, CashSettlementStatus.DISPUTED])).toBe(1);
+      // FACE-READY passes the F03 evidence rule, FACE-MISSING lacks both photos.
+      const reviewRow = (id: string) => db.getRepository('CheckinFaceReview').findOneByOrFail({ id });
+      expect(await faceEvidenceGaps(db.manager, [await reviewRow(catalog.fixtures['FACE-READY'].id)])).toEqual([]);
+      expect((await faceEvidenceGaps(db.manager, [await reviewRow(catalog.fixtures['FACE-MISSING'].id)])).sort())
+        .toEqual(['checkin_photo_missing', 'registered_photo_missing']);
+      // WITHDRAWAL-A: finished rows only, nothing a payout reconciler would pick up.
+      expect(await count(`SELECT (SELECT count(*) FROM withdrawal_requests WHERE technician_id = ANY($1) AND status <> $2)
+        + (SELECT count(*) FROM customer_withdrawal_requests WHERE customer_id = ANY($1) AND status <> $2) AS n`,
+      [Object.values(catalog.accounts).map((a: Any) => a.id), WithdrawalStatus.REJECTED])).toBe(0);
 
       const ids = Object.values(catalog.accounts).map((a: Any) => a.id);
       await F.resetUatFixtures(db, env);
@@ -93,6 +111,10 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       expect(await count('SELECT count(*)::int AS n FROM bookings WHERE customer_id = ANY($1)', [ids])).toBe(0);
       expect(await count('SELECT count(*)::int AS n FROM technician_exit_episodes WHERE technician_id = ANY($1)', [ids])).toBe(0);
       expect(await count('SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = ANY($1)', [ids])).toBe(0);
+      for (const table of ['support_cases', 'checkin_face_reviews', 'technician_verifications', 'withdrawal_requests']) {
+        expect(await count(`SELECT count(*)::int AS n FROM ${table} WHERE technician_id = ANY($1)`, [ids]), table).toBe(0);
+      }
+      expect(await count('SELECT count(*)::int AS n FROM customer_withdrawal_requests WHERE customer_id = ANY($1)', [ids])).toBe(0);
       expect(await count(`SELECT count(*)::int AS n FROM service_areas WHERE district_code = '00008' AND NOT is_active`)).toBe(0);
       expect(await F.verifyUatLogins(db, env.UAT_FIXTURE_PASSWORD)).toEqual([]);
     }
