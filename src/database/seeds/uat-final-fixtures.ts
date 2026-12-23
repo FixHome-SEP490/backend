@@ -21,7 +21,8 @@ import * as bcrypt from 'bcrypt';
 import { DataSource, type EntityManager } from 'typeorm';
 import {
   AccountStatus, BookingStatus, CashSettlementStatus, DocumentType, EvidenceType, PaymentStatus, Role, ServiceOrderStatus,
-  ServicePricingMode, SupportCaseStatus, SupportCaseType, VerificationStatus, WarrantyClaimStatus, WarrantyStatus, WithdrawalStatus,
+  ServicePricingMode, SupportCaseStatus, SupportCaseType, VerificationStatus, WalletTransactionType, WarrantyClaimStatus, WarrantyStatus,
+  WithdrawalStatus,
 } from '../../shared/enums';
 import { AuditLogService } from '../../modules/audit-log/audit-log.service';
 import { AuditLog } from '../../modules/audit-log/entities/audit-log.entity';
@@ -49,11 +50,15 @@ import { Address } from '../../modules/users/entities/address.entity';
 import { VisitGroup } from '../../modules/visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../../modules/visit-groups/entities/visit-group-item.entity';
 import { CustomerWithdrawalRequest } from '../../modules/wallet/entities/customer-withdrawal-request.entity';
+import { MIN_WITHDRAWAL_AMOUNT } from '../../modules/wallet/dto/withdrawal.dto';
 import { Wallet } from '../../modules/wallet/entities/wallet.entity';
+import { WalletTransaction } from '../../modules/wallet/entities/wallet-transaction.entity';
 import { WithdrawalRequest } from '../../modules/wallet/entities/withdrawal-request.entity';
 
 export const UAT_EMAIL_DOMAIN = 'uat-fixture.fixhome.invalid';
 export const UAT_MARKER_KEY = 'uat.fixtures_allowed';
+/** The most a fixture may withdraw: one đồng under the smallest withdrawal, so no fixture can request a payout. */
+export const UAT_MAX_WITHDRAWABLE_VND = MIN_WITHDRAWAL_AMOUNT - 1;
 const emailOf = (alias: string) => `${alias.toLowerCase()}@${UAT_EMAIL_DOMAIN}`;
 
 /** AREA-ACTIVE / AREA-PAUSED: two canonical Hà Nội wards (2025 codes); reset reopens the paused one. */
@@ -84,6 +89,11 @@ const ACCOUNTS: Account[] = [
 export async function assertUatTarget(db: DataSource, env: Env = process.env): Promise<void> {
   if (env.FIXHOME_UAT_FIXTURES !== '1') throw new Error('Refusing UAT fixtures: set FIXHOME_UAT_FIXTURES=1 for this command only');
   if ((env.FIXHOME_ENV ?? '').trim().toLowerCase() === 'production') throw new Error('Refusing UAT fixtures: FIXHOME_ENV is production');
+  // Fixture wallets hold fake money; with a real payout channel that money must never be withdrawable. The operator
+  // confirms the payOS keys of this stack are a sandbox (or that withdrawals stay blocked) before seeding.
+  if ((env.PAYOUT_PROVIDER ?? '').trim().toLowerCase() === 'payos' && env.UAT_PAYOUT_SANDBOX_CONFIRMED !== '1') {
+    throw new Error('Refusing UAT fixtures: PAYOUT_PROVIDER=payos; set UAT_PAYOUT_SANDBOX_CONFIRMED=1 only after checking the payout keys are not live');
+  }
   const rows = await db.query('SELECT value FROM system_configs WHERE key = $1', [UAT_MARKER_KEY]) as Array<{ value: string }>;
   if (rows[0]?.value !== 'on') throw new Error(`Refusing UAT fixtures: this database has no ${UAT_MARKER_KEY}=on marker (UAT only)`);
 }
@@ -135,11 +145,35 @@ async function deleteTree(m: EntityManager, roots: Array<{ table: string; ids: s
     }
   }
   const counts: Record<string, number> = {};
-  for (const n of nullify) await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)`, [n.ids]);
+  // A row that is deleted anyway is never unlinked first: some tables check that a link stays (a HELD reserve keeps its
+  // hold), so only rows that survive the reset lose a nullable reference.
+  for (const n of nullify) {
+    const doomed = [...(seen.get(n.table) ?? [])];
+    await m.query(`UPDATE "${n.table}" SET "${n.column}" = NULL WHERE "${n.column}" = ANY($1)${doomed.length ? ' AND NOT (id = ANY($2))' : ''}`,
+      doomed.length ? [n.ids, doomed] : [n.ids]);
+  }
   for (const l of leafDeletes) await m.query(`DELETE FROM "${l.table}" WHERE "${l.column}" = ANY($1)`, [l.ids]);
-  for (const step of [...plan].reverse()) {
-    await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
-    counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
+  // Children first (reverse discovery). A nullable link between two deleted rows can still point the other way, so a
+  // step a foreign key refuses (23503) is rolled back to its savepoint and retried after the others; nothing is unlinked.
+  let pending = [...plan].reverse();
+  while (pending.length) {
+    const blocked: typeof pending = [];
+    let lastError: unknown = null;
+    for (const [i, step] of pending.entries()) {
+      await m.query(`SAVEPOINT uat_reset_${i}`);
+      try {
+        await m.query(`DELETE FROM "${step.table}" WHERE id = ANY($1)`, [step.ids]);
+        await m.query(`RELEASE SAVEPOINT uat_reset_${i}`);
+        counts[step.table] = (counts[step.table] ?? 0) + step.ids.length;
+      } catch (error) {
+        await m.query(`ROLLBACK TO SAVEPOINT uat_reset_${i}`);
+        if ((error as { code?: string }).code !== '23503') throw error;
+        blocked.push(step);
+        lastError = error;
+      }
+    }
+    if (blocked.length === pending.length) throw lastError;
+    pending = blocked;
   }
   return counts;
 }
@@ -165,6 +199,9 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
       { table: 'technician_verifications', ids: await ids('SELECT id::text AS id FROM technician_verifications WHERE technician_id = ANY($1)') },
       { table: 'withdrawal_requests', ids: await ids('SELECT id::text AS id FROM withdrawal_requests WHERE technician_id = ANY($1)') },
       { table: 'customer_withdrawal_requests', ids: await ids('SELECT id::text AS id FROM customer_withdrawal_requests WHERE customer_id = ANY($1)') },
+      // No fixture account keeps a payout destination: without one nothing can be withdrawn (defence in depth).
+      { table: 'technician_bank_accounts', ids: await ids('SELECT id::text AS id FROM technician_bank_accounts WHERE technician_id = ANY($1)') },
+      { table: 'customer_bank_accounts', ids: await ids('SELECT id::text AS id FROM customer_bank_accounts WHERE customer_id = ANY($1)') },
       { table: 'warranty_claims', ids: await ids('SELECT id::text AS id FROM warranty_claims WHERE customer_id = ANY($1)') },
       { table: 'bookings', ids: await ids('SELECT id::text AS id FROM bookings WHERE customer_id = ANY($1)') },
       { table: 'visit_groups', ids: await ids('SELECT id::text AS id FROM visit_groups WHERE customer_id = ANY($1)') },
@@ -189,12 +226,16 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
   const password = env.UAT_FIXTURE_PASSWORD ?? '';
   if (password.length < 10) throw new Error('UAT_FIXTURE_PASSWORD (10+ characters) is required; it is never stored in the repository');
   const reserveVnd = env.UAT_FIXTURE_RESERVE_VND ? Number(env.UAT_FIXTURE_RESERVE_VND) : null;
-  if (reserveVnd !== null && (!Number.isSafeInteger(reserveVnd) || reserveVnd <= 0)) throw new Error('UAT_FIXTURE_RESERVE_VND must be a positive integer (fake money)');
+  if (reserveVnd !== null && (!Number.isSafeInteger(reserveVnd) || reserveVnd <= 0 || reserveVnd > UAT_MAX_WITHDRAWABLE_VND)) {
+    throw new Error(`UAT_FIXTURE_RESERVE_VND must be a positive integer up to ${UAT_MAX_WITHDRAWABLE_VND} (fake money, below the withdrawal minimum)`);
+  }
   await resetUatFixtures(db, env);
   const passwordHash = await bcrypt.hash(password, 12);
   const minimum = Number((await db.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`))[0]?.value ?? 200000);
-  // Fake balances: enough to take jobs and, when a fake security amount is given, to hold it.
-  const walletVnd = minimum + 2 * (reserveVnd ?? 0) + 100000;
+  // Fake balances: the job minimum plus less than the smallest withdrawal, so a fixture can take jobs and (with a fake
+  // security amount up to that margin) hold it, but can never ask for a payout. KTV-B is the "short" case of U29.
+  const walletVnd = minimum + UAT_MAX_WITHDRAWABLE_VND;
+  const shortWalletVnd = minimum + Math.max((reserveVnd ?? 0) - 1, 0);
   const catalog: UatCatalog = {
     accounts: {}, fixtures: {},
     fakeMoney: { walletVnd, reserveVnd, note: 'Tiền giả cho UAT. Không phải mức chính sách, không phải tiền thật.' },
@@ -264,12 +305,11 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
           await m.save(TechnicianSchedule, m.create(TechnicianSchedule, { technicianId: profile.id, dayOfWeek, startTime: '07:00', endTime: '22:00' }));
         }
       }
-      const wallet = await m.findOneBy(Wallet, { technicianId: user(alias) });
-      if (!wallet) await m.save(Wallet, m.create(Wallet, { technicianId: user(alias), balance: walletVnd }));
+      await setFakeBalance(m, user(alias), alias === 'KTV-B' ? shortWalletVnd : walletVnd);
     }
     for (const [alias, owner] of [['WALLET-A', 'KTV-A'], ['WALLET-B', 'KTV-B']] as const) {
       const wallet = await m.findOneByOrFail(Wallet, { technicianId: user(owner) });
-      catalog.fixtures[alias] = { id: wallet.id, note: `Ví của ${owner} (số dư giả, chỉ gán khi tạo ví lần đầu)` };
+      catalog.fixtures[alias] = { id: wallet.id, note: `Ví của ${owner}: số dư giả = mức tối thiểu + ${owner === 'KTV-B' ? 'dưới mức bảo đảm (ca thiếu)' : `${UAT_MAX_WITHDRAWABLE_VND} đ`}; không đủ mức rút tối thiểu` };
     }
     catalog.fixtures['KYC-PENDING'] = { id: user('KYC-PENDING'), note: 'Hồ sơ kỹ thuật viên chờ duyệt (chưa có ảnh giấy tờ)' };
 
@@ -393,6 +433,21 @@ export async function seedUatFixtures(db: DataSource, env: Env = process.env): P
 
   await seedExits(db, catalog, reserveVnd);
   return catalog;
+}
+
+/**
+ * Brings a fixture technician's wallet to a fake balance through an ADJUSTMENT line (balance before/after recorded), so the
+ * wallet history stays consistent with the balance (U16). A new wallet starts at 0. Never runs on a non-fixture account.
+ */
+async function setFakeBalance(m: EntityManager, technicianId: string, target: number): Promise<void> {
+  const existing = await m.findOne(Wallet, { where: { technicianId }, lock: { mode: 'pessimistic_write' } });
+  const wallet = existing ?? await m.save(Wallet, m.create(Wallet, { technicianId, balance: 0 }));
+  const before = Number(wallet.balance);
+  if (before === target) return;
+  await m.save(WalletTransaction, m.create(WalletTransaction, { walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT,
+    amount: Math.abs(target - before), balanceBefore: before, balanceAfter: target, referenceType: 'UAT_FIXTURE', referenceId: null,
+    idempotencyKey: `uat-fixture:${wallet.id}:${randomUUID()}`, description: 'UAT: đặt số dư giả của tài khoản fixture (không phải tiền thật)' }));
+  await m.update(Wallet, { id: wallet.id }, { balance: target });
 }
 
 async function upsertCategory(m: EntityManager): Promise<ServiceCategory> {
