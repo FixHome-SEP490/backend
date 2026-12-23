@@ -250,6 +250,38 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     expect(cooperation.state).toBe(winners[0].request.status === 'APPROVED' ? 'ACTIVE' : 'EXITED');
   }, 60000);
 
+  it('L06 (b): an answer to NEEDS_INFO races a rejection: one wins, and a guarded answer never becomes a new request', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-answer');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-answer');
+    const manager = { id: sm.id, role: Role.SERVICE_MANAGER };
+    const { receipt } = await exitNow(technician.id);
+    const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    const asked = await S.coopA.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ.', expectedVersion: 0, commandId: randomUUID() }, manager);
+    expect(asked.request).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    const answer = { reason: 'Đã bổ sung giấy tờ theo yêu cầu của FixHome.', requestId: randomUUID(), episodeId: receipt.episodeId, expectedVersion: 1 };
+    const [sent, rejected] = await Promise.all([
+      S.coopA.requestReturn(technician.id, answer).catch((error: unknown) => error),
+      S.coopB.decide(request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, manager)
+        .catch((error: unknown) => error),
+    ]);
+    const rows = async () => dbA.query('SELECT id, status, version FROM technician_return_requests WHERE episode_id = $1', [receipt.episodeId]);
+    const [row, ...more] = await rows();
+    expect(more).toEqual([]);
+    if ((sent as Any)?.request) {
+      // The answer came first: the rejection was against the version before it and reloads.
+      expect(codeOf(rejected)).toBe('COOPERATION_VERSION_CHANGED');
+      expect(row).toMatchObject({ id: request.id, status: 'REQUESTED', version: 2 });
+    } else {
+      expect(codeOf(sent)).toBe('COOPERATION_VERSION_CHANGED');
+      expect(row).toMatchObject({ id: request.id, status: 'REJECTED', version: 2 });
+    }
+    // Another exit is refused and writes nothing.
+    const wrongExit = await S.coopA.requestReturn(technician.id, { ...answer, requestId: randomUUID(), episodeId: randomUUID(), expectedVersion: 2 })
+      .catch((error: unknown) => error);
+    expect(codeOf(wrongExit)).toBe('COOPERATION_VERSION_CHANGED');
+    expect(await rows()).toHaveLength(1);
+  }, 60000);
+
   it('V6 COOP-03/02: an exit counts only its own orders (and late claims on them), never work taken after a return', async () => {
     const { readObligations } = load('modules/technician-cooperation/cooperation-reads.js');
     const technician = await user(Role.TECHNICIAN, 'tech-scope');
@@ -296,7 +328,7 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
 
       // L06: the preview says sandbox and writes nothing.
       const preview = await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' });
-      expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: FAKE_AMOUNT, live: false, sufficient: true, sandbox: true });
+      expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: FAKE_AMOUNT, live: false, sufficient: true, sandbox: true, sharedHold: null });
       expect((await dbA.query('SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = $1', [technician.id]))[0].n).toBe(0);
       const one = await exitNow(technician.id);
       expect(one.receipt.reserve).toMatchObject({ state: 'HELD', sandbox: true, amountVnd: FAKE_AMOUNT });
@@ -315,6 +347,8 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       const second = await order();
       await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [second.id, technician.id]);
       await dbA.query(`UPDATE system_configs SET value = '400000' WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`);
+      // L06: the preview shows the hold the exit will share (its own amount, not the new policy amount).
+      expect((await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' })).reserve.sharedHold).toEqual({ id: holdId, amountVnd: FAKE_AMOUNT });
       const two = await exitNow(technician.id);
       expect(two.receipt.reserve).toMatchObject({ state: 'HELD', holdId, amountVnd: FAKE_AMOUNT });
       const holdRow = async () => (await dbA.query(`SELECT state, pending_reason, last_checked_at, review_required, review_reason

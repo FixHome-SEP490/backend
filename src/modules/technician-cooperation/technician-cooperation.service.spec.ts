@@ -124,7 +124,7 @@ describe('V3 C technician cooperation: exit', () => {
     const preview = await h.service.preview(TECH, { reasonCode: 'OTHER', reasonText: '  Về quê chăm con  ' });
     expect(preview).toMatchObject({ policyVersion: COOPERATION_POLICY_VERSION, reasonText: 'Về quê chăm con',
       obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 } });
-    expect(preview.reserve).toEqual({ status: 'NOT_APPLIED', amountVnd: 0, live: false, sufficient: null, sandbox: false });
+    expect(preview.reserve).toEqual({ status: 'NOT_APPLIED', amountVnd: 0, live: false, sufficient: null, sandbox: false, sharedHold: null });
     expect(h.tables.TechnicianCooperation).toHaveLength(0);
     const { receipt, replayed } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
     expect(replayed).toBe(false);
@@ -256,6 +256,47 @@ describe('V3 C technician cooperation: return', () => {
     await expect(ask()).resolves.toMatchObject({ request: { status: 'REQUESTED', version: 0 } });
   });
 
+  it('L06 (b): an answer typed while a manager decided is refused (409, nothing written) when the app sends what it showed', async () => {
+    await exit(h);
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const shown = await h.service.getMine(TECH);
+    const episodeId = shown.currentReceipt!.episodeId;
+    expect(shown.returnRequest).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    // Another manager rejects while the technician is typing the answer.
+    await h.service.decide(request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answer)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest).toHaveLength(1);
+    expect(h.tables.TechnicianReturnRequest[0]).toMatchObject({ status: 'REJECTED', version: 2 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(1);
+    // Another exit, or a version for a request that is not there: refused too.
+    await expect(h.service.requestReturn(TECH, { ...answer, requestId: randomUUID(), episodeId: randomUUID(), expectedVersion: 2 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    // After reloading, the technician asks again knowingly: a new request.
+    const again = await h.service.requestReturn(TECH, { ...answer, requestId: randomUUID(), expectedVersion: 2 });
+    expect(again.request).toMatchObject({ status: 'REQUESTED', version: 0 });
+    expect(again.request.id).not.toBe(request.id);
+  });
+
+  it('L06 (b): the right version answers NEEDS_INFO as before; resends replay, and an older app without the fields is unchanged', async () => {
+    await exit(h);
+    const fresh = randomUUID();
+    await expect(h.service.requestReturn(TECH, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: fresh, expectedVersion: 0 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, expectedVersion: 1 };
+    const sent = await h.service.requestReturn(TECH, answer);
+    expect(sent).toMatchObject({ replayed: false, request: { id: request.id, status: 'REQUESTED', version: 2 } });
+    // The same command resent (version moved by itself) replays; the same requestId with another version is another command.
+    await expect(h.service.requestReturn(TECH, answer)).resolves.toMatchObject({ replayed: true, request: { id: request.id } });
+    await expect(h.service.requestReturn(TECH, { ...answer, expectedVersion: 2 })).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+    // An older app (no fields) gets the old answers: one open request at a time.
+    await expect(ask()).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+  });
+
   it('only a service manager decides', async () => {
     await exit(h);
     const { request } = await ask();
@@ -360,7 +401,7 @@ describe('FINAL F11 one security hold per technician on the sandbox ledger (fake
     const h = harness();
     sandbox(h);
     const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
-    expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: 300000, live: false, sufficient: true, sandbox: true });
+    expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: 300000, live: false, sufficient: true, sandbox: true, sharedHold: null });
     expect(preview.reserve).not.toHaveProperty('balanceVnd');
     expect(h.tables.TechnicianSecurityHold).toHaveLength(0);
     const { receipt } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
@@ -414,6 +455,24 @@ describe('FINAL F11 one security hold per technician on the sandbox ledger (fake
     expect(h.tables.TechnicianSecurityHold).toHaveLength(1);
     expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ amountVnd: 300000, reviewRequired: true, reviewReason: 'AMOUNT_BELOW_POLICY' });
     expect(h.tables.TechnicianSandboxLedgerEntry.filter((e) => e.kind === 'HOLD')).toHaveLength(1);
+  });
+
+  it('L06: the preview shows the hold the exit would share; a hold released before the confirmation makes the preview stale', async () => {
+    const h = harness();
+    sandbox(h);
+    const first = await exit(h);
+    await returnNow(h);
+    const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    expect(preview.reserve).toMatchObject({ sandbox: true, sharedHold: { id: first.receipt.reserve!.holdId, amountVnd: 300000 } });
+    h.tables.TechnicianSecurityHold[0].state = 'RELEASED';
+    await expect(h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE' } });
+    expect(h.tables.TechnicianExitEpisode).toHaveLength(1);
+    const again = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    expect(again.reserve.sharedHold).toBeNull();
+    const { receipt } = await h.service.confirm(TECH, { previewId: again.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
+    expect(receipt.reserve!.holdId).not.toBe(first.receipt.reserve!.holdId);
+    expect(h.state.locks).toContain('TechnicianSecurityHold');
   });
 
   it('releases only when the union of the exits is clear, records why not and when, and releases exactly once (U30)', async () => {
