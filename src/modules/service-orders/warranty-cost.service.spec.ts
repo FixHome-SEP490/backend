@@ -171,7 +171,7 @@ describe('handover money', () => {
 
   it('gives the charge back once', async () => {
     const { service, manager, walletService } = make();
-    manager.query.mockResolvedValueOnce([{ sequence: 1, advance_amount: '500000' }]).mockResolvedValueOnce([]);
+    manager.query.mockResolvedValueOnce([[{ sequence: 1, advance_amount: '500000' }], 1]).mockResolvedValueOnce([[], 0]);
     await service.refundHandover(manager, 'claim-1', 'tech-1');
     expect(walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({
       walletId: 'wallet-of-tech-1', amount: 500_000, idempotencyKey: 'WARRANTY_HANDOVER_REFUND:claim-1:1',

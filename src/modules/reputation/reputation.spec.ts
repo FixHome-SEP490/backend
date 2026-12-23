@@ -159,7 +159,8 @@ describe('ReputationService.penalizeWarranty', () => {
     const profileUpdate = s.updates.find(([e]) => e === TechnicianProfile)?.[2] as { newJobBannedUntil?: Date; workSuspendedUntil?: unknown };
     expect(profileUpdate.newJobBannedUntil!.getTime()).toBeGreaterThanOrEqual(before + 7 * 86_400_000 - 1000);
     expect('workSuspendedUntil' in profileUpdate).toBe(false);
-    expect(String((event as { penalty?: string }).penalty)).toContain('7 ngày');
+    expect(String((event as { penalty?: string }).penalty ?? '').length).toBeLessThanOrEqual(40); // the column is varchar(40)
+    expect(String(s.inserted[0].message)).toContain('7 ngày');
     expect(String(s.inserted[0].message)).toContain('bảo hành vẫn nhận bình thường');
   });
 

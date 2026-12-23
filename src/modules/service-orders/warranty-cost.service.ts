@@ -154,12 +154,13 @@ export class WarrantyCostService {
   /** The manager judged the technician's reason valid after the claim was handed over: give the charge back, once. */
   async refundHandover(manager: EntityManager, claimId: string, technicianId: string | null): Promise<void> {
     if (!technicianId) return;
-    const rows = await manager.query(
+    // For UPDATE ... RETURNING the Postgres driver answers [rows, rowCount], not the rows.
+    const [rows] = await manager.query(
       `UPDATE warranty_handovers SET refunded_at = now()
         WHERE warranty_claim_id = $1 AND from_technician_id = $2 AND charged AND refunded_at IS NULL
         RETURNING sequence, advance_amount`,
       [claimId, technicianId],
-    ) as Array<{ sequence: number; advance_amount: string }>;
+    ) as [Array<{ sequence: number; advance_amount: string }>, number];
     for (const row of rows) {
       const wallet = await this.walletService.getOrCreateWallet(technicianId, manager);
       await this.walletService.mutateBalance({

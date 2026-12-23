@@ -126,7 +126,9 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     const before = user.reputationPoints ?? REPUTATION_START;
     const after = clampPoints(before - cost);
     await manager.update(User, user.id, { reputationPoints: after });
-    let penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    const penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    // The event's penalty column is varchar(40): the ban sentence goes into the notification only.
+    let banNote = '';
     // PO 22/12/2026: an unjustified decline also bars new jobs for a while (its own column: warranty claims keep reaching the technician).
     const banDays = input.cause === 'decline' ? await this.configService.getInt('warranty.decline_ban_days', 7) : 0;
     if (banDays > 0) {
@@ -134,7 +136,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       if (profile) {
         const until = new Date(Date.now() + banDays * 86_400_000);
         await manager.update(TechnicianProfile, profile.id, { newJobBannedUntil: profile.newJobBannedUntil && profile.newJobBannedUntil > until ? profile.newJobBannedUntil : until });
-        penalty = `${penalty ? penalty + ' ' : ''}Tạm ngưng nhận đơn mới ${banDays} ngày (bảo hành vẫn nhận bình thường).`;
+        banNote = `Tạm ngưng nhận đơn mới ${banDays} ngày (bảo hành vẫn nhận bình thường).`;
       }
     }
     const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
@@ -144,7 +146,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     }));
     await manager.insert(Notification, { userId: user.id,
       title: 'Điểm uy tín sau xem xét bảo hành',
-      message: `Quản lý đã xác nhận bạn chưa hoàn thành nghĩa vụ bảo hành (${input.reason}): trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
+      message: `Quản lý đã xác nhận bạn chưa hoàn thành nghĩa vụ bảo hành (${input.reason}): trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}${banNote ? ' ' + banNote : ''}`,
       type: 'REPUTATION_CHANGED', referenceType: 'WARRANTY_CLAIM', referenceId: input.claimId, isRead: false });
     return event;
   }
