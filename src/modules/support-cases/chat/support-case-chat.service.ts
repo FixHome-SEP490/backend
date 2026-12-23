@@ -51,6 +51,9 @@ export interface SupportChatChannelView {
   lastMessage: { id: string; senderRole: SupportChatSenderRole; preview: string; createdAt: Date } | null;
   lastReadAt: Date | null;
   counterpartLastReadAt: Date | null;
+  /** FINAL F06: the message each read mark stops at (V6 cursor); null for a mark written by an older app (time only). */
+  lastReadMessageId: string | null;
+  counterpartLastReadMessageId: string | null;
 }
 
 export interface SupportChatSendResult {
@@ -193,6 +196,8 @@ export class SupportCaseChatService {
         : null,
       lastReadAt: mine?.lastReadAt ?? null,
       counterpartLastReadAt: theirs?.lastReadAt ?? null,
+      lastReadMessageId: mine?.lastReadMessageId ?? null,
+      counterpartLastReadMessageId: theirs?.lastReadMessageId ?? null,
     };
   }
 

@@ -738,6 +738,11 @@ export class BookingsService {
       })
       .andWhere('(tp.newJobBannedUntil IS NULL OR tp.newJobBannedUntil < :now)')
       .andWhere('user.status = :active', { active: 'active' });
+    // FINAL F08: the confirm step (SM invitation) and ACCEPT both refuse a technician whose phone is not
+    // verified while auth.require_phone_verified=1, so the list must not offer one either.
+    if ((await this.configService.getInt('auth.require_phone_verified', 0)) === 1) {
+      qb.andWhere('user.isPhoneVerified = :phoneVerified', { phoneVerified: true });
+    }
 
     const withSkill = await qb.getMany();
 
