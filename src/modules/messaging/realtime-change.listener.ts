@@ -551,12 +551,11 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       [ids],
     );
     for (const row of rows) {
-      this.gateway.emitToUsers([row.customer_id], CHAT_EVENTS.BOOKING_UPDATED, {
-        bookingId: row.id,
-        status: row.status,
-        serviceOrderId: row.service_order_id,
-        at,
-      });
+      const payload = { bookingId: row.id, status: row.status, serviceOrderId: row.service_order_id, at };
+      this.gateway.emitToUsers([row.customer_id], CHAT_EVENTS.BOOKING_UPDATED, payload);
+      // The SM matching queue and drawer follow invitation and booking moves without a reload (L01):
+      // ids and status only, like ORDER_UPDATED; the console refetches through its permission-checked reads.
+      this.gateway.emitToStaff(CHAT_EVENTS.BOOKING_UPDATED, payload);
     }
   }
 

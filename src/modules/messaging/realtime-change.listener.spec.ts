@@ -252,6 +252,37 @@ describe('RealtimeChangeListener', () => {
     // Admin finance screens follow wallet moves too (PO 23/12/2026).
     expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'technician' }));
     expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'customer' }));
+    // L01: the SM queue and drawer refresh on booking moves too.
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.BOOKING_UPDATED, expect.objectContaining({ bookingId: BOOKING, status: 'matched', serviceOrderId: ORDER }));
+  });
+
+  it('L01: an invitation change alone tells staff and the customer the booking moved, ids and status only', async () => {
+    const { listener, emitToUsers, emitToStaff } = setup({
+      'FROM bookings b': [{ id: BOOKING, status: 'matching', customer_id: CUSTOMER, service_order_id: null }],
+      'FROM booking_invitations': [{ id: 'i1', booking_id: BOOKING, status: 'pending', technician_id: TECH }],
+    });
+    await listener.publish(groupChanges([{ t: 'booking_invitations', op: 'insert', id: 'i1', b: BOOKING, tech: TECH } as any]));
+    const staffBookings = emitToStaff.mock.calls.filter(([event]) => event === CHAT_EVENTS.BOOKING_UPDATED);
+    expect(staffBookings).toHaveLength(1);
+    expect(Object.keys(staffBookings[0][1]).sort()).toEqual(['at', 'bookingId', 'serviceOrderId', 'status']);
+    expect(staffBookings[0][1]).toMatchObject({ bookingId: BOOKING, status: 'matching', serviceOrderId: null });
+    expect(emitToUsers).toHaveBeenCalledWith([CUSTOMER], CHAT_EVENTS.BOOKING_UPDATED, expect.objectContaining({ bookingId: BOOKING, status: 'matching' }));
+    expect(emitToUsers).toHaveBeenCalledWith([TECH], CHAT_EVENTS.INVITATION_UPDATED, expect.objectContaining({ status: 'pending' }));
+    expect(emitToStaff).not.toHaveBeenCalledWith(CHAT_EVENTS.INVITATION_UPDATED, expect.anything());
+  });
+
+  it('L01: a visit group sends one staff booking event per child booking, none when the booking cannot be read', async () => {
+    const { listener, emitToStaff } = setup({
+      'FROM bookings b': [
+        { id: BOOKING, status: 'matched', customer_id: CUSTOMER, service_order_id: ORDER },
+        { id: 'b2', status: 'matched', customer_id: CUSTOMER, service_order_id: 'o2' },
+      ],
+    });
+    await listener.publish(groupChanges([{ t: 'bookings', op: 'update', id: BOOKING }, { t: 'bookings', op: 'update', id: 'b2' }]));
+    expect(emitToStaff.mock.calls.filter(([event]) => event === CHAT_EVENTS.BOOKING_UPDATED)).toHaveLength(2);
+    const empty = setup({ 'FROM bookings b': [] });
+    await empty.listener.publish(groupChanges([{ t: 'bookings', op: 'update', id: BOOKING }]));
+    expect(empty.emitToStaff).not.toHaveBeenCalled();
   });
 
   it('keeps going when one kind of record cannot be read', async () => {
