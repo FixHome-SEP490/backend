@@ -123,7 +123,8 @@ describe('V3 C technician cooperation: exit', () => {
   it('previews without any effect, then confirms with a receipt; the reserve is display only (off, amount 0)', async () => {
     const preview = await h.service.preview(TECH, { reasonCode: 'OTHER', reasonText: '  Về quê chăm con  ' });
     expect(preview).toMatchObject({ policyVersion: COOPERATION_POLICY_VERSION, reasonText: 'Về quê chăm con',
-      obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 }, reserve: { status: 'NOT_APPLIED', amountVnd: 0, live: false } });
+      obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 } });
+    expect(preview.reserve).toEqual({ status: 'NOT_APPLIED', amountVnd: 0, live: false, sufficient: null, sandbox: false });
     expect(h.tables.TechnicianCooperation).toHaveLength(0);
     const { receipt, replayed } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
     expect(replayed).toBe(false);
@@ -354,6 +355,17 @@ describe('FINAL F11 one security hold per technician on the sandbox ledger (fake
   };
   beforeEach(() => { process.env.COOPERATION_RESERVE_SANDBOX = '1'; });
   afterEach(() => { delete process.env.COOPERATION_RESERVE_SANDBOX; });
+
+  it('L06: the preview tells the client the quote is sandbox (fake money) and still hides the balance breakdown', async () => {
+    const h = harness();
+    sandbox(h);
+    const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: 300000, live: false, sufficient: true, sandbox: true });
+    expect(preview.reserve).not.toHaveProperty('balanceVnd');
+    expect(h.tables.TechnicianSecurityHold).toHaveLength(0);
+    const { receipt } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
+    expect(receipt.reserve).toMatchObject({ state: 'HELD', sandbox: true });
+  });
 
   it('holds once on the sandbox ledger, never locks or writes the wallet, and replays the same requestId', async () => {
     const h = harness();

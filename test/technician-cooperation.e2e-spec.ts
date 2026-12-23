@@ -294,9 +294,17 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       const first = await order();
       await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [first.id, technician.id]);
 
+      // L06: the preview says sandbox and writes nothing.
+      const preview = await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' });
+      expect(preview.reserve).toEqual({ status: 'QUOTED', amountVnd: FAKE_AMOUNT, live: false, sufficient: true, sandbox: true });
+      expect((await dbA.query('SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = $1', [technician.id]))[0].n).toBe(0);
       const one = await exitNow(technician.id);
       expect(one.receipt.reserve).toMatchObject({ state: 'HELD', sandbox: true, amountVnd: FAKE_AMOUNT });
       const holdId = one.receipt.reserve.holdId;
+      // L06: the technician's own read shows the one hold (sandbox ledger); another technician sees none.
+      expect(await S.coopA.getMine(technician.id)).toMatchObject({ state: 'EXITED', jobMinimumBalanceVnd: expect.any(Number),
+        securityHold: { id: holdId, ledger: 'SANDBOX', state: 'HELD', amountVnd: FAKE_AMOUNT } });
+      expect((await S.coopA.getMine(other.id)).securityHold).toBeNull();
       // The partial unique index allows a single HELD hold per technician.
       await expect(dbA.query(`INSERT INTO technician_security_holds (technician_id, ledger, state, amount_vnd, hold_key, held_at)
         VALUES ($1, 'SANDBOX', 'HELD', 1, $2, now())`, [technician.id, randomUUID()])).rejects.toMatchObject({ code: '23505' });
