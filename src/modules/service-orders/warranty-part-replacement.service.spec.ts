@@ -85,6 +85,14 @@ describe('WarrantyPartReplacementService', () => {
     expect(s.manager.save.mock.calls[0][1]).toEqual([s.fresh, s.old]);
   });
 
+  it('saves the typed fields without finishing the record', async () => {
+    const s = setup();
+    const view = await s.service.save('c1', 'new', tech, { serial: ' sn-new ', noOldPart: false, oldPartDisposition: 'customer_kept' as never });
+    expect(s.fresh).toMatchObject({ serial: 'sn-new', status: 'approved' });
+    expect(s.old.status).toBe('installed');
+    expect(view.status).toBe('approved');
+  });
+
   it('keeps the old record installed while the new one is incomplete, and says what is missing', async () => {
     const s = setup({ photos: { part_installed: 0 } });
     await expect(s.service.install('c1', 'new', tech, {})).rejects.toMatchObject({ status: 409, response: { code: 'PART_RECORD_INCOMPLETE', details: { missing: ['PART_INSTALLED_PHOTO'] } } });

@@ -311,6 +311,18 @@ export class WarrantyClaimsTechnicianController {
     return { data: await this.replacements.deletePhoto(claimId, declId, evidenceId, req.user) };
   }
 
+  @Patch(':claimId/part-replacements/:declId')
+  @RequirePermission('evidence:upload')
+  @ApiOperation({ summary: 'Technician: save the serial and old-part details typed so far (autosave); does not finish the record' })
+  async saveReplacement(
+    @Param('claimId', ParseUUIDPipe) claimId: string,
+    @Param('declId', ParseUUIDPipe) declId: string,
+    @Body() dto: PatchPartDeclarationDto,
+    @Req() req: Req,
+  ) {
+    return { data: await this.replacements.save(claimId, declId, req.user, dto) };
+  }
+
   @Post(':claimId/part-replacements/:declId/install')
   @RequirePermission('evidence:upload')
   @HttpCode(HttpStatus.OK)

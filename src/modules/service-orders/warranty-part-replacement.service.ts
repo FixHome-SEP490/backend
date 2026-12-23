@@ -124,6 +124,17 @@ export class WarrantyPartReplacementService {
     return view;
   }
 
+  /** Saves the fields typed so far without finishing, so an unfinished record comes back as it was left. */
+  async save(claimId: string, declId: string, technician: OrderActor, input: PartPatchInput): Promise<PartDeclarationView> {
+    return this.dataSource.transaction(async manager => {
+      const claim = await this.guard(manager, claimId, technician);
+      const decl = await this.openRecord(manager, claim, declId);
+      applyPartPatch(decl, input);
+      await manager.save(OrderPartDeclaration, decl);
+      return this.partRecords.viewOf(manager, decl);
+    });
+  }
+
   /** Finishes the record once it is complete; the old record turns replaced in the same transaction and its content is untouched. */
   async install(claimId: string, declId: string, technician: OrderActor, input: PartPatchInput): Promise<PartDeclarationView> {
     return this.dataSource.transaction(async manager => {

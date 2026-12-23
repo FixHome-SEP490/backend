@@ -91,6 +91,7 @@ function makeService(options: {
       if (entity.name === 'WarrantyClaim') return claim;
       if (entity.name === 'CheckinFaceReview') return options.latestFaceReview ?? null;
       if (entity.name === 'WarrantyVisitEvidence') {
+        if (opts?.where?.id === 'after-1') return { id: 'after-1', warrantyVisitId: 'visit-1', type: WarrantyEvidenceType.AFTER, mediaUrl: 'cloudinary://evidence/after' };
         return opts?.where?.id === 'face-1'
           ? { id: 'face-1', warrantyVisitId: 'visit-1', type: WarrantyEvidenceType.CHECKIN_FACE, mediaUrl: 'cloudinary://evidence/face' }
           : { id: 'ev-1', warrantyVisitId: 'visit-1', type: WarrantyEvidenceType.BEFORE, mediaUrl: 'cloudinary://evidence/before' };
@@ -435,6 +436,16 @@ describe('WarrantyVisitProofService', () => {
       service.uploadEvidence('claim-1', TECH, { type: WarrantyEvidenceType.BEFORE }, VALID_PNG),
     ).rejects.toThrow('db failure');
     expect(evidenceStorage.delete).toHaveBeenCalledWith('cloudinary://evidence/visit-1/tech-1/abc');
+  });
+
+  it('lets an after photo go until the re-service is reported done, and no longer', async () => {
+    const visit = { id: 'visit-1', warrantyClaimId: 'claim-1', technicianId: TECH.id, status: WarrantyVisitStatus.INSPECTED };
+    const open = makeService({ claim: { id: 'claim-1', technicianId: TECH.id, status: WarrantyClaimStatus.IN_PROGRESS }, visit });
+    await expect(open.service.deleteEvidence('claim-1', 'after-1', TECH)).resolves.toBeUndefined();
+    expect(open.evidenceStorage.delete).toHaveBeenCalledWith('cloudinary://evidence/after');
+
+    const done = makeService({ claim: { id: 'claim-1', technicianId: TECH.id, status: WarrantyClaimStatus.AWAITING_CUSTOMER }, visit: { ...visit, status: WarrantyVisitStatus.COMPLETED } });
+    await expect(done.service.deleteEvidence('claim-1', 'after-1', TECH)).rejects.toMatchObject({ response: { code: ErrorCodes.ORDER_INVALID_TRANSITION } });
   });
 
   it('rejects deleting CHECKIN_FACE evidence', async () => {

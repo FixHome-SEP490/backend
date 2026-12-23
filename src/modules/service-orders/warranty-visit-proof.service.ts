@@ -648,14 +648,15 @@ export class WarrantyVisitProofService {
       if (found.type === WarrantyEvidenceType.CHECKIN_FACE) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Ảnh khuôn mặt check-in không xoá được.');
       }
-      if (
-        found.type !== WarrantyEvidenceType.BEFORE ||
-        claim.status !== WarrantyClaimStatus.ACCEPTED ||
-        visit.status !== WarrantyVisitStatus.CHECKED_IN
-      ) {
+      // A photo can go until its step is sent: the before photos until the proposal, the after photos until the re-service is reported done.
+      const removableBefore = found.type === WarrantyEvidenceType.BEFORE
+        && claim.status === WarrantyClaimStatus.ACCEPTED && visit.status === WarrantyVisitStatus.CHECKED_IN;
+      const removableAfter = found.type === WarrantyEvidenceType.AFTER
+        && claim.status === WarrantyClaimStatus.IN_PROGRESS && visit.status === WarrantyVisitStatus.INSPECTED;
+      if (!removableBefore && !removableAfter) {
         throw new BusinessException(
           ErrorCodes.ORDER_INVALID_TRANSITION,
-          'Ảnh chỉ được xoá khi là ảnh trước xử lý và chưa gửi đề xuất.',
+          'Ảnh chỉ được xoá khi bước của ảnh đó chưa được gửi.',
         );
       }
 
