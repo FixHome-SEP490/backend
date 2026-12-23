@@ -182,7 +182,7 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       return S.eligibility.technicianEligibility(manager, technician.id, { id: randomUUID(), visitGroupId: null });
     });
     expect(result).toEqual({ eligible: false, reason: S.eligibility.COOPERATION_EXITED_REASON });
-    expect((await S.warranty.eligibleTechnicians()).map((r: Any) => r.id)).not.toContain(technician.id);
+    expect((await S.warranty.eligibleTechnicians()).data.map((r: Any) => r.id)).not.toContain(technician.id);
   }, 60000);
 
   it('work first, exit after: the job taken during the exit makes the preview stale, then counts as an old obligation', async () => {
@@ -276,4 +276,33 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     const [episode] = await dbA.query('SELECT obligations_cleared_at FROM technician_exit_episodes WHERE id = $1', [receipt.episodeId]);
     expect(episode.obligations_cleared_at).toBeNull();
   }, 60000);
+
+  it('FINAL F04: one rule for the hand-over list and the re-check, searchable and paged past 200 technicians', async () => {
+    const tag = randomUUID().slice(0, 8);
+    const ids: string[] = (await dbA.query(`INSERT INTO users (email, password_hash, full_name, role, status, is_active)
+      SELECT 'f04-' || g || '-' || $1 || '@coop.invalid', 'synthetic', 'F04 ' || $1 || ' ' || lpad(g::text, 3, '0'), 'technician', 'active', true
+      FROM generate_series(1, 205) g RETURNING id`, [tag])).map((r: Any) => r.id);
+    await dbA.query(`INSERT INTO technician_profiles (user_id, verification_status, is_available) SELECT unnest($1::uuid[]), 'verified', true`, [ids]);
+    await dbA.query(`INSERT INTO wallets (technician_id, balance) SELECT unnest($1::uuid[]), 1000000`, [ids]);
+    const poor = ids[0];
+    await dbA.query('UPDATE wallets SET balance = 0 WHERE technician_id = $1', [poor]);
+
+    const first = await S.warranty.eligibleTechnicians(undefined, { search: `F04 ${tag}`, limit: 200, offset: 0 });
+    expect(first).toMatchObject({ total: 204, limit: 200, offset: 0 });
+    expect(first.data).toHaveLength(200);
+    const second = await S.warranty.eligibleTechnicians(undefined, { search: `F04 ${tag}`, limit: 200, offset: 200 });
+    expect(second.data).toHaveLength(4);
+    const listed = new Set([...first.data, ...second.data].map((r: Any) => r.id));
+    expect(listed.size).toBe(204);
+    expect(listed.has(poor)).toBe(false);
+    // The same rule, re-read for one technician, names the criterion the list applied.
+    const { warrantyIneligibility } = load('modules/service-orders/warranty-technician-eligibility.js');
+    const ctx = { serviceId: null, holderId: null, declinedById: null, serviceOrderId: null, claimId: null };
+    expect(await warrantyIneligibility(dbA.manager, ctx, ids[1])).toBeNull();
+    expect(await warrantyIneligibility(dbA.manager, ctx, poor)).toMatchObject({ criterion: 'funded' });
+    await dbA.query(`UPDATE technician_profiles SET is_available = false WHERE user_id = $1`, [ids[2]]);
+    expect(await warrantyIneligibility(dbA.manager, ctx, ids[2])).toMatchObject({ criterion: 'available' });
+    expect((await S.warranty.eligibleTechnicians(undefined, { search: `F04 ${tag}` })).total).toBe(203);
+  }, 60000);
 });
+

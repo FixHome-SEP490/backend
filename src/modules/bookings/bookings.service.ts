@@ -52,6 +52,7 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { BookingInvitation } from './entities/booking-invitation.entity';
 import { InvitationStatus, ServiceOrderStatus } from '../../shared/enums';
 import { resolveServiceArea } from '../../shared/utils/administrative-areas';
+import { assertServiceAreaOpen } from './service-area-gate';
 import { AiDiagnosis } from '../ai-diagnosis/entities/ai-diagnosis.entity';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import {
@@ -296,6 +297,8 @@ export class BookingsService {
     const inTransaction = <T>(work: (manager: EntityManager) => Promise<T>): Promise<T> =>
       group ? work(group.manager) : this.dataSource.transaction(work);
     const saved = await inTransaction(async (manager) => {
+      // FINAL F05: every new repair order (urgent, scheduled, group child, rebook) passes here.
+      await assertServiceAreaOpen(manager, { provinceCode: provinceSnapshot, districtCode: districtSnapshot, addressId: dto.addressId });
       // Only actual children share the parent's already-checked logical slot.
       // Solo recovery also supplies a manager, but must still take/check quota.
       if (!group?.visitGroupId) {

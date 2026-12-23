@@ -41,6 +41,16 @@ export class ServiceAreasController {
     return this.serviceAreasService.findAll(query);
   }
 
+  @Get('unmapped')
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @RequirePermission('service:manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin/SM: service areas whose code is not in the current administrative list (never treated as paused)' })
+  async findUnmapped() {
+    return this.serviceAreasService.findUnmapped();
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get service area details by ID' })
   @ApiResponse({ status: 200, description: 'Service area details' })

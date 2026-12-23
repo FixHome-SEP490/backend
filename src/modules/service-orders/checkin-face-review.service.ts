@@ -1,11 +1,11 @@
 import { ConflictException, forwardRef, Inject, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, IsNull, LessThan, Repository } from 'typeorm';
+import { DataSource, EntityManager, IsNull, LessThan, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { startBackgroundJob } from '../../common/background-job';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { DocumentType, Role } from '../../shared/enums';
+import { DocumentType, EvidenceType, Role, WarrantyEvidenceType } from '../../shared/enums';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
@@ -36,6 +36,41 @@ export type CheckinFaceReviewListItem = {
   technicianId: string;
   technicianName: string;
 };
+
+/** FINAL F03: what an approval needs and is missing; both photos are required, nothing is inferred for older rows. */
+export type FaceEvidenceGap = 'checkin_photo_missing' | 'registered_photo_missing';
+export const FACE_EVIDENCE_INCOMPLETE_MESSAGE =
+  'Chưa đủ ảnh để xác nhận khuôn mặt (thiếu ảnh check-in hoặc ảnh đăng ký). Hãy yêu cầu kỹ thuật viên chụp lại.';
+
+/** The check-in photo this row was decided on: the evidence it names, of the same order or visit, by the same technician. */
+async function checkinEvidenceOf(manager: EntityManager, row: CheckinFaceReview): Promise<RepairEvidence | WarrantyVisitEvidence | null> {
+  if (!row.evidenceId) return null;
+  return row.warrantyVisitId
+    ? manager.findOneBy(WarrantyVisitEvidence, { id: row.evidenceId, warrantyVisitId: row.warrantyVisitId, uploaderId: row.technicianId, type: WarrantyEvidenceType.CHECKIN_FACE })
+    : row.serviceOrderId
+      ? manager.findOneBy(RepairEvidence, { id: row.evidenceId, serviceOrderId: row.serviceOrderId, uploaderId: row.technicianId, type: EvidenceType.CHECKIN_FACE })
+      : null;
+}
+
+/** The registered face the check-in was compared with: the technician's newest face photo stored no later than the row. */
+async function registeredFaceOf(manager: EntityManager, row: CheckinFaceReview): Promise<VerificationDocument | null> {
+  return manager.getRepository(VerificationDocument).createQueryBuilder('d').innerJoin('d.verification', 'v')
+    .where('v.technician_id = :technicianId', { technicianId: row.technicianId })
+    .andWhere('d.document_type = :type', { type: DocumentType.FACE_PHOTO })
+    .andWhere('d.storage_object_path IS NOT NULL')
+    .andWhere('d.created_at <= :at', { at: row.createdAt })
+    .orderBy('d.created_at', 'DESC')
+    .getOne();
+}
+
+export async function faceEvidenceGaps(manager: EntityManager, rows: CheckinFaceReview[]): Promise<FaceEvidenceGap[]> {
+  const gaps = new Set<FaceEvidenceGap>();
+  for (const row of rows) {
+    if (!(await checkinEvidenceOf(manager, row))) gaps.add('checkin_photo_missing');
+    if (!(await registeredFaceOf(manager, row))) gaps.add('registered_photo_missing');
+  }
+  return [...gaps];
+}
 
 const BATCH = 20;
 const MINUTE_MS = 60_000;
@@ -165,23 +200,20 @@ export class CheckinFaceReviewService implements OnModuleInit, OnModuleDestroy {
     const [order, technician, evidence, registered, retakeCount] = await Promise.all([
       resolvedOrderId ? this.dataSource.manager.findOneBy(ServiceOrder, { id: resolvedOrderId }) : null,
       this.dataSource.manager.findOneBy(User, { id: review.technicianId }),
-      review.evidenceId
-        ? isWarranty
-          ? this.dataSource.manager.findOneBy(WarrantyVisitEvidence, { id: review.evidenceId })
-          : this.dataSource.manager.findOneBy(RepairEvidence, { id: review.evidenceId })
-        : null,
-      this.documents.createQueryBuilder('d').innerJoin('d.verification', 'v')
-        .where('v.technician_id = :technicianId', { technicianId: review.technicianId })
-        .andWhere('d.document_type = :type', { type: DocumentType.FACE_PHOTO })
-        .andWhere('d.storage_object_path IS NOT NULL')
-        .orderBy('d.created_at', 'DESC')
-        .getOne(),
+      checkinEvidenceOf(this.dataSource.manager, review),
+      registeredFaceOf(this.dataSource.manager, review),
       this.retakesBefore(review),
     ]);
     const checkinPhotoUrl = evidence ? await this.evidenceStorage.signedUrl(evidence.mediaUrl).catch(() => null) : null;
     const registeredPhotoUrl = registered?.storageObjectPath
       ? await this.kyc.createSignedAccess(registered.storageObjectPath, review.technicianId).then(a => a.signedUrl).catch(() => null)
       : null;
+    // FINAL F03: 'missing' = no record to show (approval refused); 'unreadable' = the record exists but its file could not be signed now (retry).
+    const photoState = (has: boolean, url: string | null) => (!has ? 'missing' : url ? 'ready' : 'unreadable') as 'missing' | 'ready' | 'unreadable';
+    const missing: FaceEvidenceGap[] = [
+      ...(evidence ? [] : ['checkin_photo_missing' as const]),
+      ...(registered ? [] : ['registered_photo_missing' as const]),
+    ];
     return {
       id: review.id,
       kind: isWarranty ? ('warranty' as const) : ('order' as const),
@@ -198,6 +230,10 @@ export class CheckinFaceReviewService implements OnModuleInit, OnModuleDestroy {
       technicianName: technician?.fullName ?? '',
       checkinPhotoUrl,
       registeredPhotoUrl,
+      checkinPhotoState: photoState(!!evidence, checkinPhotoUrl),
+      registeredPhotoState: photoState(!!registered, registeredPhotoUrl),
+      missing,
+      canApprove: review.status === 'pending' && missing.length === 0,
     };
   }
 
@@ -212,6 +248,12 @@ export class CheckinFaceReviewService implements OnModuleInit, OnModuleDestroy {
       const row = await manager.findOne(CheckinFaceReview, { where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!row) throw new NotFoundException('Không tìm thấy yêu cầu xác nhận khuôn mặt');
       if (row.status !== 'pending') throw new ConflictException('Yêu cầu này đã được xử lý.');
+      if (input.approve) {
+        // FINAL F03: every order of the visit needs its own check-in photo and the registered face it was compared with.
+        const group = await manager.find(CheckinFaceReview, { where: { groupId: row.groupId, status: 'pending' } });
+        const gaps = await faceEvidenceGaps(manager, group.length ? group : [row]);
+        if (gaps.length) throw new BusinessException(ErrorCodes.CHECKIN_FACE_EVIDENCE_INCOMPLETE, FACE_EVIDENCE_INCOMPLETE_MESSAGE, { gaps });
+      }
       await manager.update(CheckinFaceReview, { groupId: row.groupId, status: 'pending' }, {
         status: input.approve ? 'approved' : 'rejected',
         reviewedBy: reviewerId,

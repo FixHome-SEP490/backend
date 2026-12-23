@@ -59,6 +59,10 @@ export const ErrorCodes = {
 
   // Service & Rebook
   SERVICE_INACTIVE: 'SERVICE_INACTIVE',
+  /** FINAL F05: the address lies in a paused service area; new repair orders are refused there. */
+  SERVICE_AREA_PAUSED: 'SERVICE_AREA_PAUSED',
+  /** FINAL F03: a check-in face cannot be approved without its check-in photo and the registered face it was compared with. */
+  CHECKIN_FACE_EVIDENCE_INCOMPLETE: 'CHECKIN_FACE_EVIDENCE_INCOMPLETE',
   REBOOK_SOURCE_NOT_FOUND: 'REBOOK_SOURCE_NOT_FOUND',
 
   // Chat
@@ -157,6 +161,8 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.PARTS_SOURCE_UNAVAILABLE]: 409,
   [ErrorCodes.WARRANTY_CANNOT_SHORTEN]: 409,
   [ErrorCodes.BOOKING_SUSPENDED]: 403,
+  [ErrorCodes.SERVICE_AREA_PAUSED]: 422,
+  [ErrorCodes.CHECKIN_FACE_EVIDENCE_INCOMPLETE]: 409,
   [ErrorCodes.PHONE_NOT_VERIFIED]: 403,
   [ErrorCodes.WORK_SUSPENDED]: 403,
   [ErrorCodes.TECHNICIAN_NOT_ELIGIBLE]: 409,
