@@ -372,4 +372,55 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     await move(null, new Date('2026-12-22T05:00:00Z'));
     expect(await unread()).toBe(0);
   }, 60000);
+
+  it('FINAL F03: a check-in face is approved only with its own check-in photo and the registered face it was compared with', async () => {
+    const { CheckinFaceReviewService } = load('modules/service-orders/checkin-face-review.service.js');
+    const { CheckinFaceReview } = load('modules/service-orders/entities/checkin-face-review.entity.js');
+    const { VerificationDocument } = load('modules/technician-verifications/entities/verification-document.entity.js');
+    const sent: unknown[] = [];
+    const faces = new CheckinFaceReviewService(dbA.getRepository(CheckinFaceReview), dbA.getRepository(VerificationDocument), dbA,
+      { createNotification: async (n: unknown) => { sent.push(n); }, createManyNotifications: async () => undefined },
+      { getInt: async () => 10 }, { signedUrl: async () => 'https://storage.invalid/checkin' },
+      { createSignedAccess: async () => ({ signedUrl: 'https://storage.invalid/registered' }) });
+    const manager = await user(Role.SERVICE_MANAGER, 'f03-sm');
+    const customer = await user(Role.CUSTOMER, 'f03-customer');
+    const tech = await user(Role.TECHNICIAN, 'f03-tech');
+    const late = await user(Role.TECHNICIAN, 'f03-late');
+    const [mine, other] = [await order(customer, new Date()), await order(customer, new Date())];
+    const registered = async (technicianId: string, at: Date) => {
+      const [v] = await dbA.query(`INSERT INTO technician_verifications (technician_id, status) VALUES ($1, 'approved') RETURNING id`, [technicianId]);
+      await dbA.query(`INSERT INTO verification_documents (verification_id, document_type, storage_object_path, file_name, file_size, mime_type, created_at)
+        VALUES ($1, 'face_photo', 'kyc/synthetic/face.jpg', 'face.jpg', 1, 'image/jpeg', $2)`, [v.id, at]);
+    };
+    const evidence = async (orderId: string, uploaderId: string) => (await dbA.query(`INSERT INTO repair_evidences (service_order_id, uploader_id, type, media_url)
+      VALUES ($1, $2, 'checkin_face', 'storage://synthetic/checkin') RETURNING id`, [orderId, uploaderId]))[0].id as string;
+    const review = async (orderId: string, technicianId: string, evidenceId: string | null) => (await dbA.query(`INSERT INTO checkin_face_reviews
+      (group_id, service_order_id, technician_id, evidence_id, similarity, status, created_at) VALUES (gen_random_uuid(), $1, $2, $3, 60, 'pending', now())
+      RETURNING id`, [orderId, technicianId, evidenceId]))[0].id as string;
+    const statusOf = async (id: string) => (await dbA.query('SELECT status FROM checkin_face_reviews WHERE id = $1', [id]))[0].status;
+    const refused = async (id: string) => {
+      await expect(faces.review(id, manager.id, { approve: true })).rejects.toMatchObject({ response: { code: 'CHECKIN_FACE_EVIDENCE_INCOMPLETE' } });
+      expect(await statusOf(id)).toBe('pending');
+    };
+
+    await registered(tech.id, new Date(Date.now() - 60_000));
+    // Complete: approved.
+    const ok = await review(mine.id, tech.id, await evidence(mine.id, tech.id));
+    expect(await faces.detail(ok)).toMatchObject({ canApprove: true, missing: [], checkinPhotoState: 'ready', registeredPhotoState: 'ready' });
+    await faces.review(ok, manager.id, { approve: true });
+    expect(await statusOf(ok)).toBe('approved');
+    // An older row with no evidence reference is not matched to any photo: it cannot be approved, it can be sent back.
+    const legacy = await review(mine.id, tech.id, null);
+    expect(await faces.detail(legacy)).toMatchObject({ canApprove: false, missing: ['checkin_photo_missing'], checkinPhotoState: 'missing', checkinPhotoUrl: null });
+    await refused(legacy);
+    await faces.review(legacy, manager.id, { approve: false, note: 'Thiếu ảnh check-in, chụp lại giúp' });
+    expect(await statusOf(legacy)).toBe('rejected');
+    // A photo of another order is not this order's evidence.
+    await refused(await review(mine.id, tech.id, await evidence(other.id, tech.id)));
+    // A registered face stored after the check-in is not the one it was compared with.
+    await registered(late.id, new Date(Date.now() + 60_000));
+    const early = await review(mine.id, late.id, await evidence(mine.id, late.id));
+    expect(await faces.detail(early)).toMatchObject({ canApprove: false, missing: ['registered_photo_missing'], registeredPhotoUrl: null });
+    await refused(early);
+  });
 });
