@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Role } from '../../shared/enums';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Role, WarrantyStatus } from '../../shared/enums';
+import { heldReserveTotal, readObligations } from './cooperation-reads';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 import { COOPERATION_POLICY_VERSION } from './cooperation.types';
 
@@ -18,6 +19,7 @@ function harness() {
     User: [{ id: TECH, role: Role.TECHNICIAN, fullName: 'Kỹ thuật viên A' }],
     Wallet: [], TechnicianCooperation: [], TechnicianExitPreview: [], TechnicianExitEpisode: [],
     TechnicianSecurityReserve: [], TechnicianReturnRequest: [], AuditLog: [],
+    TechnicianSecurityHold: [], TechnicianSandboxLedgerEntry: [],
   };
   const state = {
     config: { 'technician.cooperation_exit_enabled': 'on', 'wallet.technician_cooperation_security_reserve_vnd': '0', 'technician.cooperation_reserve_live': 'off' } as Record<string, string>,
@@ -54,6 +56,12 @@ function harness() {
           .sort((a, b) => key(a)[0] - key(b)[0] || key(a)[1].localeCompare(key(b)[1]))
           .filter((r) => !after || key(r)[0] > after[0] || (key(r)[0] === after[0] && key(r)[1] > after[1]))
           .slice(0, params[2] as number).map((r) => ({ id: r.id, confirmedAt: r.confirmedAt }));
+      }
+      if (sql.includes('FROM technician_security_holds h')) {
+        // FINAL F11: HELD holds none of whose exits is still pending.
+        return tables.TechnicianSecurityHold.filter((h) => h.state === 'HELD' && !tables.TechnicianSecurityReserve
+          .some((r) => r.holdId === h.id && tables.TechnicianExitEpisode.some((e) => e.id === r.episodeId && e.obligationsClearedAt == null)))
+          .slice(0, params[0] as number).map((h) => ({ id: h.id }));
       }
       if (sql.includes('FROM withdrawal_requests')) return [{ total: state.pendingWithdrawal }];
       if (sql.includes("key = 'wallet.minimum_balance'")) return [{ value: String(state.minimum) }];
@@ -330,5 +338,146 @@ describe('V3 C manager list', () => {
     const [sql, params] = h.manager.query.mock.calls[1];
     expect(sql).toContain('e.ended_at IS NULL');
     expect(params).toEqual(['REQUESTED', '%50\\%\\_a%', 20, 20]);
+  });
+});
+
+describe('FINAL F11 one security hold per technician on the sandbox ledger (fake money)', () => {
+  const FAKE_AMOUNT = '300000'; // test-only fake amount, not a policy value
+  const sandbox = (h: ReturnType<typeof harness>, balance = '900000') => {
+    h.state.config['technician.cooperation_reserve_sandbox'] = 'on';
+    h.state.config['wallet.technician_cooperation_security_reserve_vnd'] = FAKE_AMOUNT;
+    h.tables.Wallet.push({ id: 'wallet-1', technicianId: TECH, balance });
+  };
+  const returnNow = async (h: ReturnType<typeof harness>) => {
+    const { request } = await h.service.requestReturn(TECH, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    await h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 0, commandId: randomUUID() }, SM);
+  };
+  beforeEach(() => { process.env.COOPERATION_RESERVE_SANDBOX = '1'; });
+  afterEach(() => { delete process.env.COOPERATION_RESERVE_SANDBOX; });
+
+  it('holds once on the sandbox ledger, never locks or writes the wallet, and replays the same requestId', async () => {
+    const h = harness();
+    sandbox(h);
+    const requestId = randomUUID();
+    const { receipt } = await exit(h, requestId);
+    expect(receipt.reserve).toMatchObject({ state: 'HELD', amountVnd: 300000, live: false, sandbox: true, holdId: expect.any(String) });
+    expect(h.tables.TechnicianSecurityHold).toHaveLength(1);
+    expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ ledger: 'SANDBOX', state: 'HELD', amountVnd: 300000, holdKey: requestId });
+    expect(h.tables.TechnicianSandboxLedgerEntry).toEqual([expect.objectContaining({ kind: 'HOLD', amountVnd: 300000, idempotencyKey: `${requestId}:hold` })]);
+    expect(h.tables.TechnicianSecurityReserve[0]).toMatchObject({ walletId: null, holdId: h.tables.TechnicianSecurityHold[0].id });
+    expect(h.state.locks).not.toContain('Wallet');
+    expect(h.manager.update.mock.calls.some(([entity]: [{ name: string }]) => entity?.name === 'Wallet')).toBe(false);
+    await h.service.confirm(TECH, { previewId: h.tables.TechnicianExitPreview[0].id, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId });
+    expect(h.tables.TechnicianSandboxLedgerEntry).toHaveLength(1);
+  });
+
+  it('needs the server env flag as well as the key; without it the reserve stays display only', async () => {
+    delete process.env.COOPERATION_RESERVE_SANDBOX;
+    const h = harness();
+    sandbox(h);
+    const { receipt } = await exit(h);
+    expect(receipt.reserve).toMatchObject({ state: 'NONE', quoteStatus: 'NOT_APPLIED', holdId: null });
+    expect(h.tables.TechnicianSecurityHold).toHaveLength(0);
+  });
+
+  it('short of the amount: OWNER_REVIEW, the exit goes through, nothing is held or collected (U40)', async () => {
+    const h = harness();
+    sandbox(h, '250000');
+    const { receipt } = await exit(h);
+    expect(receipt.reserve).toMatchObject({ state: 'OWNER_REVIEW', holdId: null });
+    expect(h.tables.TechnicianCooperation[0].state).toBe('EXITED');
+    expect(h.tables.TechnicianSecurityHold).toHaveLength(0);
+    expect(h.tables.TechnicianSandboxLedgerEntry).toHaveLength(0);
+  });
+
+  it('return then exit again shares the same hold; a policy above the hold flags review, never tops it up (U39/U40)', async () => {
+    const h = harness();
+    sandbox(h);
+    const first = await exit(h);
+    await returnNow(h);
+    expect(h.tables.TechnicianSecurityHold[0].state).toBe('HELD'); // returning never releases it
+    h.state.config['wallet.technician_cooperation_security_reserve_vnd'] = '400000';
+    const second = await exit(h);
+    expect(second.receipt.reserve).toMatchObject({ state: 'HELD', holdId: first.receipt.reserve!.holdId, amountVnd: 300000 });
+    expect(h.tables.TechnicianSecurityHold).toHaveLength(1);
+    expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ amountVnd: 300000, reviewRequired: true, reviewReason: 'AMOUNT_BELOW_POLICY' });
+    expect(h.tables.TechnicianSandboxLedgerEntry.filter((e) => e.kind === 'HOLD')).toHaveLength(1);
+  });
+
+  it('releases only when the union of the exits is clear, records why not and when, and releases exactly once (U30)', async () => {
+    const h = harness();
+    sandbox(h);
+    const first = await exit(h);
+    await returnNow(h);
+    await exit(h);
+    const [e1, e2] = h.tables.TechnicianExitEpisode;
+    e1.confirmedAt = new Date('2026-12-01T00:00:00Z');
+    e2.confirmedAt = new Date('2026-12-10T00:00:00Z');
+    // The first exit's own orders are done; an open (overdue or handed-over) claim remains on an order of the second.
+    h.state.obligationsFor = (_t, cutoff) => cutoff && cutoff > e1.confirmedAt
+      ? { activeOrders: 0, activeWarranties: 0, openClaims: 1 } : { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    const at = new Date('2026-12-20T00:00:00Z');
+    expect(await h.service.reconcile(50, at)).toEqual({ cleared: 1, released: 0 });
+    expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ state: 'HELD', pendingReason: 'OPEN_CLAIMS', lastCheckedAt: at });
+    expect(h.state.obligationCutoffs).toContainEqual(e2.confirmedAt); // the hold reads up to the latest exit
+    await expect(h.service.detail(TECH)).resolves.toMatchObject({ securityHolds: [{ state: 'HELD', pendingReason: 'OPEN_CLAIMS',
+      lastCheckedAt: at.toISOString(), episodeIds: [e1.id, e2.id] }] });
+
+    h.state.obligationsFor = null;
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    expect(await h.service.reconcile(50, at)).toEqual({ cleared: 1, released: 1 });
+    expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ state: 'RELEASED', releaseKey: `${first.receipt.reserve!.holdId}:release`,
+      releaseReason: 'OBLIGATIONS_CLEARED', pendingReason: null });
+    expect(h.tables.TechnicianSecurityReserve.map((r) => r.state)).toEqual(['RELEASED', 'RELEASED']);
+    expect(h.tables.TechnicianSandboxLedgerEntry.map((e) => e.kind)).toEqual(['HOLD', 'RELEASE']);
+    expect(await h.service.reconcile(50, at)).toEqual({ cleared: 0, released: 0 });
+    expect(h.tables.TechnicianSandboxLedgerEntry).toHaveLength(2);
+  });
+
+  it('a failed read is recorded on the hold and never releases it; a hold left with every exit clear is swept', async () => {
+    const h = harness();
+    sandbox(h);
+    await exit(h);
+    h.state.obligationFails = true;
+    expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
+    expect(h.tables.TechnicianSecurityHold[0]).toMatchObject({ state: 'HELD', pendingReason: 'READ_FAILED' });
+    expect(h.tables.TechnicianSecurityHold[0].lastCheckedAt).toBeInstanceOf(Date);
+    // The exit got marked clear but the hold check failed: the next run sweeps it.
+    h.state.obligationFails = false;
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    h.tables.TechnicianExitEpisode[0].obligationsClearedAt = new Date();
+    expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 1 });
+    expect(h.tables.TechnicianSecurityHold[0].state).toBe('RELEASED');
+  });
+
+  it('the technician sees the job threshold and the security hold apart; an admin reads the ledger', async () => {
+    const h = harness();
+    sandbox(h);
+    await exit(h);
+    await expect(h.service.getMine(TECH)).resolves.toMatchObject({ jobMinimumBalanceVnd: 200000,
+      securityHold: { ledger: 'SANDBOX', state: 'HELD', amountVnd: 300000, pendingReason: null, lastCheckedAt: null } });
+    const holdId = h.tables.TechnicianSecurityHold[0].id;
+    await expect(h.service.holdLedger(holdId)).resolves.toMatchObject({ holdId, ledger: 'SANDBOX', entries: [{ kind: 'HOLD', amountVnd: 300000 }] });
+    await expect(h.service.holdLedger(randomUUID())).rejects.toThrow('Không tìm thấy khoản bảo đảm');
+  });
+});
+
+describe('FINAL F11 obligation reads (decision 2)', () => {
+  it('counts pending and active warranties, and open claims by the original order whoever holds them now', async () => {
+    const query = vi.fn(async () => [{ activeOrders: 0, activeWarranties: 0, openClaims: 0 }]);
+    const cutoff = new Date('2026-12-01T00:00:00Z');
+    await readObligations({ query } as never, TECH, new Date(), cutoff);
+    const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(params[4]).toEqual([WarrantyStatus.PENDING, WarrantyStatus.ACTIVE]);
+    expect(sql).toContain('c.status::text = ANY($5::text[])');
+    expect(sql).not.toContain("c.status::text = 'active'");
+    expect(sql).toMatch(/warranty_claims w WHERE w\.status::text = ANY\(\$3::text\[\]\)\s+AND \(EXISTS/);
+    expect(params[3]).toBe(cutoff);
+  });
+
+  it('sandbox holds are fake money: they never lower what can be withdrawn', async () => {
+    const query = vi.fn(async () => [{ total: '0' }]);
+    await heldReserveTotal({ query } as never, TECH);
+    expect((query.mock.calls[0] as unknown as [string])[0]).toContain("state = 'HELD' AND hold_id IS NULL");
   });
 });

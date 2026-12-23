@@ -112,6 +112,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'technician.cooperation_exit_enabled': { type: 'enum', enumValues: ['off', 'on'] },
   'wallet.technician_cooperation_security_reserve_vnd': { type: 'bigint', min: 0, max: 100000000 },
   'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off'] },
+  // FINAL F11: fake-money ledger for UAT; has no effect unless the server also sets COOPERATION_RESERVE_SANDBOX=1.
+  'technician.cooperation_reserve_sandbox': { type: 'enum', enumValues: ['off', 'on'] },
 };
 
 /**
@@ -140,6 +142,10 @@ const KEY_EFFECT: Record<
   'technician.cooperation_reserve_live': {
     status: 'NOT_IMPLEMENTED',
     evidence: 'Real holding is coded behind this flag but locked to off until D01–D03 are settled; the reserve is display only.',
+  },
+  'technician.cooperation_reserve_sandbox': {
+    status: 'ACTIVE',
+    evidence: 'Sandbox ledger only (fake money, no wallet row); ignored unless the server env sets COOPERATION_RESERVE_SANDBOX=1.',
   },
   'wallet.minimum_balance': {
     status: 'ACTIVE',

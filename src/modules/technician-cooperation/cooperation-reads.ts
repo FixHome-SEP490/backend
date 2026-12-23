@@ -1,6 +1,6 @@
 import type { EntityManager } from 'typeorm';
-import { WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
-import { COOPERATION_CONFIG_KEYS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
+import { WARRANTY_CLAIM_ACTIVE_STATUSES, WarrantyStatus } from '../../shared/enums';
+import { COOPERATION_CONFIG_KEYS, COOPERATION_SANDBOX_ENV, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
 
 const on = (value: string | undefined) => (value ?? '').trim().toLowerCase() === 'on';
 const amount = (value: string | undefined) => {
@@ -26,6 +26,9 @@ export async function readCooperationConfig(manager: EntityManager): Promise<Exi
     exitEnabled: on(value(COOPERATION_CONFIG_KEYS.exitEnabled)),
     reserveAmountVnd: amount(value(COOPERATION_CONFIG_KEYS.reserveAmount)),
     reserveLive: on(value(COOPERATION_CONFIG_KEYS.reserveLive)),
+    // FINAL F11: the fake-money ledger needs the key on AND the server env flag, and never runs next to live money.
+    reserveSandbox: on(value(COOPERATION_CONFIG_KEYS.reserveSandbox)) && process.env[COOPERATION_SANDBOX_ENV] === '1'
+      && !on(value(COOPERATION_CONFIG_KEYS.reserveLive)),
     updatedAt,
   };
 }
@@ -33,8 +36,10 @@ export async function readCooperationConfig(manager: EntityManager): Promise<Exi
 /**
  * C04 adapter: the technician's old obligations, from data (never from a fixed number of days).
  * - orders: active assignments on orders still accepted, en route or under repair;
- * - warranties: orders whose last assignment is this technician with a coverage active and not past its date;
- * - claims: warranty claims held by this technician in an active status (a claim opened late still counts).
+ * - warranties: orders whose last assignment is this technician with a coverage not ended (pending or active) and not
+ *   past its date (FINAL F11: a pending coverage is a warranty still to run);
+ * - claims: open warranty claims (an overdue one included) on this technician's orders, whoever holds them now (FINAL
+ *   F11, decision 2: handing a claim to another technician does not end the obligation), or held by this technician.
  * V6 COOP-03: with `episodeConfirmedAt` the count is scoped to one exit: only orders this technician was assigned at or
  * before that confirmation (no new work could be handed out after it). Work taken after a return is never mixed into
  * an older exit; a claim opened late on one of those orders still counts. Without it: everything up to now (preview).
@@ -50,12 +55,13 @@ export async function readObligations(manager: EntityManager, technicianId: stri
        (SELECT count(DISTINCT c.service_order_id)::int FROM warranty_coverages c
          CROSS JOIN LATERAL (SELECT a.technician_id, a.assigned_at FROM technician_assignments a WHERE a.service_order_id = c.service_order_id
                  ORDER BY a.assigned_at DESC LIMIT 1) last
-         WHERE c.status::text = 'active' AND c.expires_at > $2 AND last.technician_id = $1
+         WHERE c.status::text = ANY($5::text[]) AND c.expires_at > $2 AND last.technician_id = $1
            AND ($4::timestamptz IS NULL OR last.assigned_at <= $4::timestamptz)) AS "activeWarranties",
-       (SELECT count(*)::int FROM warranty_claims w WHERE w.technician_id = $1 AND w.status::text = ANY($3::text[])
-           AND ($4::timestamptz IS NULL OR EXISTS (SELECT 1 FROM technician_assignments a WHERE a.service_order_id = w.service_order_id
-                 AND a.technician_id = $1 AND a.assigned_at <= $4::timestamptz))) AS "openClaims"`,
-    [technicianId, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES], episodeConfirmedAt],
+       (SELECT count(*)::int FROM warranty_claims w WHERE w.status::text = ANY($3::text[])
+           AND (EXISTS (SELECT 1 FROM technician_assignments a WHERE a.service_order_id = w.service_order_id
+                 AND a.technician_id = $1 AND ($4::timestamptz IS NULL OR a.assigned_at <= $4::timestamptz))
+             OR (w.technician_id = $1 AND ($4::timestamptz IS NULL OR w.created_at <= $4::timestamptz)))) AS "openClaims"`,
+    [technicianId, now, [...WARRANTY_CLAIM_ACTIVE_STATUSES], episodeConfirmedAt, [WarrantyStatus.PENDING, WarrantyStatus.ACTIVE]],
   ) as Array<{ activeOrders: number; activeWarranties: number; openClaims: number }>;
   if (!row) throw new Error('Obligation read returned nothing');
   const count = (n: unknown) => {
@@ -75,8 +81,10 @@ export const obligationsClear = (o: ObligationSnapshot) => o.activeOrders === 0 
  */
 export async function quoteReserve(manager: EntityManager, technicianId: string, config: ExitConfigSnapshot,
   wallet: { id: string; balance: number | string } | null): Promise<ReserveQuote> {
-  const base = { amountVnd: config.reserveAmountVnd, live: config.reserveLive };
-  if (!config.reserveLive || config.reserveAmountVnd <= 0) {
+  // FINAL F11: the sandbox quotes like live (same spendable formula, wallet read only, never locked or written).
+  const sandbox = !config.reserveLive && config.reserveSandbox === true;
+  const base = { amountVnd: config.reserveAmountVnd, live: config.reserveLive, ...(sandbox ? { sandbox: true } : {}) };
+  if ((!config.reserveLive && !sandbox) || config.reserveAmountVnd <= 0) {
     return { ...base, status: 'NOT_APPLIED', balanceVnd: null, pendingWithdrawalVnd: null, minimumBalanceVnd: null, spendableVnd: null, sufficient: null };
   }
   const balance = wallet ? Number(wallet.balance) : NaN;
@@ -94,10 +102,13 @@ export async function quoteReserve(manager: EntityManager, technicianId: string,
     spendableVnd: spendable, sufficient: spendable >= config.reserveAmountVnd };
 }
 
-/** Held reserves lower what a technician can withdraw (never the balance, never the job minimum: D03). */
+/**
+ * Held reserves lower what a technician can withdraw (never the balance, never the job minimum: D03). FINAL F11: a reserve
+ * on a sandbox hold (hold_id) is fake money and never counts here.
+ */
 export async function heldReserveTotal(manager: EntityManager, technicianId: string): Promise<number> {
   const [row] = await manager.query(
-    `SELECT COALESCE(sum(amount_vnd), 0)::bigint AS total FROM technician_security_reserves WHERE technician_id = $1 AND state = 'HELD'`,
+    `SELECT COALESCE(sum(amount_vnd), 0)::bigint AS total FROM technician_security_reserves WHERE technician_id = $1 AND state = 'HELD' AND hold_id IS NULL`,
     [technicianId],
   ) as Array<{ total: string | number }> | undefined ?? [];
   const total = Number(row?.total ?? 0);
