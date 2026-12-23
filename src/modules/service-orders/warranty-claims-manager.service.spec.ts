@@ -51,10 +51,20 @@ const makeVisit = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?: unknown; queryRows?: unknown[][]; exited?: boolean } = {}) => {
+const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?: unknown; queryRows?: unknown[][]; exited?: boolean; failing?: string } = {}) => {
   const claimTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const userTx = { findOne: vi.fn().mockResolvedValue({ id: 'tech-2' }) };
-  const exitedQuery = vi.fn(async () => (options.exited ? [{ '?column?': 1 }] : []));
+  // FINAL F04: inside the assign transaction the shared eligibility rule is re-read for the chosen technician.
+  const criteria = ['active', 'verified', 'available', 'notSuspended', 'funded', 'skilled', 'notHolder', 'notDecliner', 'neverHeld', 'cooperating'];
+  const exitedQuery = vi.fn(async (sql: string) => {
+    if (sql.includes('b.service_id')) return [{ serviceId: 'svc-1' }];
+    if (sql.includes('wallet.minimum_balance')) return [{ value: '200000' }];
+    if (sql.includes('WITH c AS')) {
+      return [{ id: 'tech-2', fullName: 'Kỹ thuật viên B', ...Object.fromEntries(criteria.map((k) => [k,
+        !((options.exited && k === 'cooperating') || options.failing === k)])) }];
+    }
+    return [];
+  });
   const visitTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const rows = [...(options.queryRows ?? [])];
   const queryBuilder = {
@@ -183,16 +193,17 @@ describe('eligible technicians', () => {
       queryRows: [[{ serviceId: 'svc-1' }], [{ value: '300000' }], [{ id: 'tech-2', fullName: 'Kỹ thuật viên B' }]],
     });
 
-    const result = await service.eligibleTechnicians('claim-1');
+    const result = await service.eligibleTechnicians('claim-1', { search: 'B_%', limit: 500, offset: 0 });
 
     const [sql, params] = (claimRepo.manager.query as any).mock.calls[2] as [string, unknown[]];
     expect(sql).toContain("verification_status = 'verified'");
     expect(sql).toContain('technician_skills');
-    expect(params).toEqual([300000, 'svc-1', 'tech-1', 'tech-9', 'order-1', 'claim-1']);
+    // FINAL F04: no hard cap of 200 rows without a way on; the name search escapes LIKE wildcards; the cap clamps to 200.
+    expect(params).toEqual([300000, 'svc-1', 'tech-1', 'tech-9', 'order-1', 'claim-1', null, '%B\\_\\%%', 200, 0]);
     // V3 C02: technicians who stopped are left out unless they worked on this order.
     expect(sql).toContain("tc.state = 'EXITED'");
     expect(sql).toContain('ta.service_order_id = $5::uuid');
-    expect(result).toEqual([{ id: 'tech-2', fullName: 'Kỹ thuật viên B' }]);
+    expect(result).toEqual({ data: [{ id: 'tech-2', fullName: 'Kỹ thuật viên B', averageRating: undefined, openClaims: undefined }], total: 0, limit: 200, offset: 0 });
   });
 });
 
@@ -258,10 +269,22 @@ describe('manager assign', () => {
       response: { code: ErrorCodes.TECHNICIAN_COOPERATION_EXITED },
     });
     expect(userTx.findOne).toHaveBeenCalledWith({ where: { id: 'tech-2' }, lock: { mode: 'pessimistic_read' } });
-    const [sql, params] = exitedQuery.mock.calls[0];
-    expect(sql).toContain('NOT EXISTS (SELECT 1 FROM technician_assignments ta');
-    expect(params).toEqual(['tech-2', 'order-1']);
+    const [sql, params] = exitedQuery.mock.calls.find(([q]: [string]) => q.includes('WITH c AS'));
+    expect(sql).toContain('EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $5::uuid');
+    expect(params).toEqual([200000, 'svc-1', 'tech-1', null, 'order-1', 'claim-1', 'tech-2']);
     expect(claimTx.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['funded', 'số dư ví dưới mức tối thiểu'], ['skilled', 'chưa có kỹ năng'], ['verified', 'chưa được xác minh'],
+    ['notSuspended', 'tạm ngưng'], ['available', 'tắt nhận việc'], ['notDecliner', 'đã từ chối'],
+  ])('FINAL F04: re-checks the list rule at assign and refuses a technician no longer %s, with the reason, writing nothing', async (criterion, reason) => {
+    const { service, claimTx, cost } = makeService({ failing: criterion }) as any;
+    await expect(service.assign('claim-1', { technicianId: 'tech-2' }, SM)).rejects.toMatchObject({
+      response: { code: ErrorCodes.TECHNICIAN_NOT_ELIGIBLE, message: expect.stringContaining(reason) },
+    });
+    expect(claimTx.update).not.toHaveBeenCalled();
+    expect(cost.handover).not.toHaveBeenCalled();
   });
 
   it('refuses a claim past inspection, a non-technician, and a lost race', async () => {

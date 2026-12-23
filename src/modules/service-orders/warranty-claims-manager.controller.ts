@@ -75,8 +75,14 @@ export class WarrantyClaimsManagerController {
   @RateClassOf('heavy')
   @Get('eligible-technicians')
   @ApiOperation({ summary: 'Manager: active technicians a claim can be assigned to' })
-  async eligibleTechnicians(@Query('claimId') claimId?: string) {
-    return { data: await this.service.eligibleTechnicians(claimId && /^[0-9a-f-]{36}$/i.test(claimId) ? claimId : undefined) };
+  async eligibleTechnicians(
+    @Query('claimId') claimId?: string, @Query('search') search?: string, @Query('limit') limit?: string, @Query('offset') offset?: string,
+  ) {
+    const number = (v?: string) => (v && /^\d{1,6}$/.test(v) ? Number(v) : undefined);
+    // FINAL F04: `data` keeps its old shape; `meta` adds the full count so a list past one page can be searched and paged.
+    const { data, total, limit: take, offset: skip } = await this.service.eligibleTechnicians(claimId && /^[0-9a-f-]{36}$/i.test(claimId) ? claimId : undefined,
+      { search: typeof search === 'string' ? search.slice(0, 100) : null, limit: number(limit), offset: number(offset) });
+    return { data, meta: { total, limit: take, offset: skip } };
   }
 
   @Get(':claimId/evidence')

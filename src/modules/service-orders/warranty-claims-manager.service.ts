@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -29,6 +29,7 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { listEligibleWarrantyTechnicians, warrantyIneligibility, type WarrantyEligibilityContext } from './warranty-technician-eligibility';
 import type { OrderActor } from './order-access';
 
 const MIN_SAMPLE = 10;
@@ -113,35 +114,27 @@ export class WarrantyClaimsManagerService {
   /**
    * Technicians a manager may hand a claim to: active, verified and taking jobs, offering the service, above the wallet
    * minimum, not the one holding it and not one who already declined it. Calendar clashes are checked when the customer
-   * picks the new session.
+   * picks the new session. FINAL F04: the same rule is re-checked at assign; the list is searchable and paged.
    */
-  async eligibleTechnicians(claimId?: string): Promise<{ id: string; fullName: string; reason?: string; averageRating?: number | null; openClaims?: number }[]> {
+  async eligibleTechnicians(
+    claimId?: string, page: { search?: string | null; limit?: number; offset?: number } = {},
+  ): Promise<{ data: { id: string; fullName: string; averageRating?: number | null; openClaims?: number }[]; total: number; limit: number; offset: number }> {
     const claim = claimId ? await this.claimRepo.findOne({ where: { id: claimId } }) : null;
+    const limit = Math.min(Math.max(Math.trunc(page.limit ?? 200), 1), 200);
+    const offset = Math.max(Math.trunc(page.offset ?? 0), 0);
+    const { rows, total } = await listEligibleWarrantyTechnicians(this.claimRepo.manager, await this.eligibilityContext(this.claimRepo.manager, claim),
+      { search: page.search, limit, offset });
+    return { data: rows.map(r => ({ id: r.id, fullName: r.fullName, averageRating: r.averageRating, openClaims: r.openClaims })), total, limit, offset };
+  }
+
+  private async eligibilityContext(manager: EntityManager, claim: WarrantyClaim | null): Promise<WarrantyEligibilityContext> {
     const booking = claim
-      ? await this.claimRepo.manager.query(
+      ? await manager.query(
         `SELECT b.service_id AS "serviceId" FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1`, [claim.serviceOrderId],
       ) as Array<{ serviceId: string }>
       : [];
-    const minimum = await this.claimRepo.manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
-    const rows = await this.claimRepo.manager.query(
-      `SELECT u.id, u.full_name AS "fullName", p.average_rating::float AS "averageRating",
-              (SELECT count(*)::int FROM warranty_claims wc WHERE wc.technician_id = u.id AND wc.status NOT IN ('resolved', 'rejected')) AS "openClaims"
-         FROM users u
-         JOIN technician_profiles p ON p.user_id = u.id AND p.verification_status = 'verified' AND p.is_available
-              AND (p.work_suspended_until IS NULL OR p.work_suspended_until < now())
-         JOIN wallets w ON w.technician_id = u.id AND w.balance >= $1
-        WHERE u.role = 'technician' AND u.status = 'active' AND u.is_active
-          AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM technician_skills s WHERE s.technician_id = p.id AND s.service_id = $2::uuid AND s.is_active AND s.verification_status = 'verified'))
-          AND ($3::uuid IS NULL OR u.id <> $3::uuid)
-          AND ($4::uuid IS NULL OR u.id <> $4::uuid)
-          AND ($6::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM warranty_handovers h WHERE h.warranty_claim_id = $6::uuid AND (h.from_technician_id = u.id OR h.to_technician_id = u.id)))
-          -- V3 C02: a technician who stopped cooperating gets no other technician's claim; the order's own technician still may.
-          AND (NOT EXISTS (SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = u.id AND tc.state = 'EXITED')
-            OR ($5::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $5::uuid AND ta.technician_id = u.id)))
-        ORDER BY u.full_name ASC LIMIT 200`,
-      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null, claim?.serviceOrderId ?? null, claim?.id ?? null],
-    ) as Array<{ id: string; fullName: string; averageRating: number | null; openClaims: number }>;
-    return rows;
+    return { serviceId: booking[0]?.serviceId ?? null, holderId: claim?.technicianId ?? null, declinedById: claim?.declinedByTechnicianId ?? null,
+      serviceOrderId: claim?.serviceOrderId ?? null, claimId: claim?.id ?? null };
   }
 
   async get(claimId: string): Promise<StaffWarrantyClaimDto> {
@@ -179,13 +172,14 @@ export class WarrantyClaimsManagerService {
       // V3 C02: the chosen technician's User row is locked (shared) before the check, so an exit confirmation
       // (User FOR UPDATE) and this assignment serialize. Only a claim of another technician's order is refused.
       await tx.getRepository(User).findOne({ where: { id: technician.id }, lock: { mode: 'pessimistic_read' } });
-      const exited = await tx.query(
-        `SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = $1 AND tc.state = 'EXITED'
-           AND NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = $2 AND ta.technician_id = $1)`,
-        [technician.id, claim.serviceOrderId],
-      ) as unknown[];
-      if (exited?.length) {
+      // FINAL F04: the list's rule, re-read on current data, so a technician who stopped qualifying since the list was shown is refused.
+      const failed = await warrantyIneligibility(tx, await this.eligibilityContext(tx, claim), technician.id);
+      if (failed?.criterion === 'cooperating') {
         throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận yêu cầu bảo hành mới.');
+      }
+      if (failed) {
+        throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE,
+          `Kỹ thuật viên không còn đủ điều kiện nhận yêu cầu này: ${failed.reason}. Vui lòng chọn người khác.`, { criterion: failed.criterion });
       }
       const updated = await tx.getRepository(WarrantyClaim).update(
         // technicianId is part of the guard: two managers assigning at once must not both pass on a stale holder.
