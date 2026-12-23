@@ -66,3 +66,25 @@ describe('ReputationService.previewViolation', () => {
     expect(h.manager.findOne).not.toHaveBeenCalled();
   });
 });
+
+describe('ReputationService.penalize notice (L02 review)', () => {
+  const notified = (h: ReturnType<typeof harness>) => h.manager.insert.mock.calls
+    .map((call) => (call as unknown[])[1] as { message?: string })
+    .find((row) => typeof row?.message === 'string')?.message ?? '';
+
+  it('keeps the default wording when the caller names no situation', async () => {
+    const h = harness(100);
+    await h.service.penalize(h.manager as never, { userId: 'u1', role: Role.CUSTOMER, reason: 'x', serviceOrderId: 'o1' }, { cost: 10, rules: DEFAULT_PENALTY_RULES });
+    expect(notified(h)).toBe('Huỷ đơn đã có thợ nhận: trừ 10 điểm, còn 90/100.');
+    const t = harness(100);
+    await t.service.penalize(t.manager as never, { userId: 'u1', role: Role.TECHNICIAN, reason: 'x', serviceOrderId: 'o1' }, { cost: 10, rules: DEFAULT_PENALTY_RULES });
+    expect(notified(t)).toBe('Huỷ đơn đã có khách đặt: trừ 10 điểm, còn 90/100.');
+  });
+
+  it('uses the situation the caller names, and the deduction is unchanged', async () => {
+    const h = harness(100);
+    await h.service.penalize(h.manager as never, { userId: 'u1', role: Role.CUSTOMER, reason: 'x', serviceOrderId: 'o1', notice: 'Huỷ đơn đang chờ thợ thay thế' }, { cost: 10, rules: DEFAULT_PENALTY_RULES });
+    expect(notified(h)).toBe('Huỷ đơn đang chờ thợ thay thế: trừ 10 điểm, còn 90/100.');
+    expect(h.saved[0]).toMatchObject({ delta: -10, pointsAfter: 90 });
+  });
+});

@@ -15,6 +15,8 @@ vi.mock('./overrun-release', async (original) => ({ ...(await original<object>()
 
 import { findArrival } from './arrival-evidence';
 import { hasOnsiteInterruption } from './onsite-interruption';
+import { checkOverrunRelease } from './overrun-release';
+import { PaymentStatus } from '../../shared/enums';
 import { assertCancelPreviewFresh, cancelPreviewToken, previewOrderCancel, previewVisitCancel, type CancelPreviewDeps } from './cancel-preview';
 
 // L02 (SM UAT closure 23/12/2026): the preview mirrors cancel -> cancelLocked for each actor, read only.
@@ -32,25 +34,31 @@ function deps(points = 75): CancelPreviewDeps & { reputation: { previewViolation
   };
 }
 
-function manager(holder: { id: string; technicianId: string } | null) {
+function manager(holder: { id: string; technicianId: string } | null, extraActive = 0) {
   const writes = { update: vi.fn(), save: vi.fn(), insert: vi.fn(), query: vi.fn() };
+  const row = (where: Record<string, unknown>) => ({ ...holder!, serviceOrderId: where.serviceOrderId, isActive: true, assignedAt: new Date('2026-12-01T00:00:00Z') });
   return {
     ...writes,
     findOneBy: vi.fn(async (entity: unknown, where: Record<string, unknown>) => {
       if (entity !== TechnicianAssignment || !holder) return null;
       if (where.technicianId && where.technicianId !== holder.technicianId) return null;
-      return { ...holder, serviceOrderId: where.serviceOrderId, isActive: true, assignedAt: new Date('2026-12-01T00:00:00Z') };
+      return row(where);
+    }),
+    find: vi.fn(async (entity: unknown, options: { where: Record<string, unknown> }) => {
+      if (entity !== TechnicianAssignment || !holder) return [];
+      return [row(options.where), ...Array.from({ length: extraActive }, (_, i) => ({ ...row(options.where), id: `assign-extra-${i}` }))];
     }),
   };
 }
 
-const order = (status: ServiceOrderStatus) => ({ id: 'order-1', bookingId: 'booking-1', status, delayNoticedAt: null, delayDecision: null }) as unknown as ServiceOrder;
+const order = (status: ServiceOrderStatus, extra: Record<string, unknown> = {}) => ({ id: 'order-1', bookingId: 'booking-1', status, delayNoticedAt: null, delayDecision: null, paymentStatus: PaymentStatus.UNPAID, ...extra }) as unknown as ServiceOrder;
 const booking = (visitGroupId: string | null = null) => ({ id: 'booking-1', customerId: 'cust-1', visitGroupId }) as unknown as Booking;
 const HOLDER = { id: 'assign-1', technicianId: 'tech-1' };
 
 beforeEach(() => {
   vi.mocked(findArrival).mockResolvedValue(null);
   vi.mocked(hasOnsiteInterruption).mockResolvedValue(false);
+  vi.mocked(checkOverrunRelease).mockResolvedValue({ block: null } as never);
 });
 
 describe('previewOrderCancel', () => {
@@ -58,11 +66,12 @@ describe('previewOrderCancel', () => {
     const m = manager(HOLDER);
     const d = deps(75);
     const p = await previewOrderCancel(m as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, d);
+    // Which assignment holds the order is staff information: null for the customer (the token still covers it).
     expect(p).toMatchObject({ allowed: true, blockedReason: null, technicianHolds: true, ordersAffected: 1, snapshot: null, priorityBoostIfOnBehalf: null,
-      orders: [{ orderId: 'order-1', status: ServiceOrderStatus.ACCEPTED, activeAssignmentId: 'assign-1' }] });
+      orders: [{ orderId: 'order-1', status: ServiceOrderStatus.ACCEPTED, activeAssignmentId: null }] });
     expect(p.penalty).toEqual({ penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', configuredPoints: 10,
       pointsBefore: 75, delta: -10, pointsAfter: 65, consequence: { kind: 'suspend', hours: 72, label: expect.any(String), target: 'booking' } });
-    expect(p.waivers).toEqual([{ code: 'DELAY_NOTICE_CANCEL', available: false }]);
+    expect(p.waivers).toEqual([{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }]);
     expect(p.previewToken).toMatch(/^[0-9a-f]{64}$/);
     for (const write of [m.update, m.save, m.insert, m.query]) expect(write).not.toHaveBeenCalled();
   });
@@ -77,7 +86,8 @@ describe('previewOrderCancel', () => {
     vi.mocked(findArrival).mockResolvedValue({ id: 'checkin' } as never);
     const d = deps();
     const p = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.EN_ROUTE), booking(), SM, d);
-    expect(p).toMatchObject({ allowed: true, priorityBoostIfOnBehalf: true, snapshot: { expectedStatus: ServiceOrderStatus.EN_ROUTE, expectedAssignmentId: 'assign-1' }, waivers: [] });
+    expect(p).toMatchObject({ allowed: true, priorityBoostIfOnBehalf: true, snapshot: { expectedStatus: ServiceOrderStatus.EN_ROUTE, expectedAssignmentId: 'assign-1' }, waivers: [],
+      orders: [{ orderId: 'order-1', activeAssignmentId: 'assign-1' }] });
     expect(p.penalty).toMatchObject({ applies: false, rule: 'STAFF_CANCEL_NO_POINTS', delta: null });
     expect(d.reputation.previewViolation).not.toHaveBeenCalled();
   });
@@ -113,6 +123,46 @@ describe('previewOrderCancel', () => {
     expect(p.allowed).toBe(true);
   });
 
+  it('L02 review: staff with two active assignments is refused, as the staff cancel always is', async () => {
+    const d = deps();
+    const p = await previewOrderCancel(manager(HOLDER, 1) as never, order(ServiceOrderStatus.ACCEPTED), booking(), SM, d);
+    expect(p).toMatchObject({ allowed: false, blockedReason: 'MULTIPLE_ACTIVE_ASSIGNMENTS', ordersAffected: 0, penalty: { applies: false, rule: 'NO_POINTS' } });
+    expect(await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), SM, d)).toMatchObject({ allowed: true });
+  });
+
+  it('L02 review: a technician withdrawing from a paid order is sent to a manager, never promised a withdrawal', async () => {
+    const d = deps();
+    const paid = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, { paymentStatus: PaymentStatus.PAID }), booking(), TECH, d);
+    expect(paid).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false, rule: 'NO_POINTS' } });
+    expect(d.reputation.previewViolation).not.toHaveBeenCalled();
+    // Arrival still wins (the same order of refusals as the command).
+    vi.mocked(findArrival).mockResolvedValue({ id: 'checkin' } as never);
+    expect(await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.EN_ROUTE, { paymentStatus: PaymentStatus.PAID }), booking(), TECH, d))
+      .toMatchObject({ blockedReason: 'TECHNICIAN_ARRIVED' });
+  });
+
+  it('L02 review: the delay-notice waiver is offered only when decide-delay would cancel, and names its order', async () => {
+    const noticed = { delayNoticedAt: new Date('2026-12-02T00:00:00Z'), delayDecision: null };
+    const open = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, noticed), booking(), CUSTOMER, deps());
+    expect(open.waivers).toEqual([{ code: 'DELAY_NOTICE_CANCEL', available: true, orderId: 'order-1' }]);
+    // The notice came from an earlier technician, or was already answered: no waiver.
+    const predated = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, { ...noticed, delayNoticedAt: new Date('2026-11-30T00:00:00Z') }), booking(), CUSTOMER, deps());
+    expect(predated.waivers[0]).toMatchObject({ available: false, orderId: null });
+    const answered = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, { ...noticed, delayDecision: 'wait' }), booking(), CUSTOMER, deps());
+    expect(answered.waivers[0].available).toBe(false);
+    // The technician arrived meanwhile, or the cancel itself is refused: no waiver either.
+    vi.mocked(checkOverrunRelease).mockResolvedValue({ block: 'ALREADY_ARRIVED' } as never);
+    expect((await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, noticed), booking(), CUSTOMER, deps())).waivers[0].available).toBe(false);
+    vi.mocked(checkOverrunRelease).mockResolvedValue({ block: null } as never);
+    vi.mocked(hasOnsiteInterruption).mockResolvedValue(true);
+    expect((await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, noticed), booking(), CUSTOMER, deps())).waivers[0].available).toBe(false);
+    // An order of a visit: no single-order waiver (the visit preview carries it).
+    vi.mocked(hasOnsiteInterruption).mockResolvedValue(false);
+    expect((await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, noticed), booking('g-1'), CUSTOMER, deps())).waivers).toEqual([]);
+    // The waiver is part of the token.
+    expect(open.previewToken).not.toBe(predated.previewToken);
+  });
+
   it('never shows 0 when the points cannot be computed', async () => {
     const p = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, { reputation: null, terms: null, delayWindowMinutes: 180 });
     expect(p.penalty).toMatchObject({ penaltyKnown: false, applies: true, pointsBefore: null, delta: null, pointsAfter: null });
@@ -124,7 +174,10 @@ describe('preview token', () => {
     const a = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
     const b = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
     expect(b.previewToken).toBe(a.previewToken);
-    expect(cancelPreviewToken({ ...a, computedAt: 'x' } as never)).toBe(a.previewToken);
+    // The token covers what staff see; the customer's copy hides the assignment id, so it cannot be recomputed from it.
+    const staff = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), SM, deps(75));
+    expect(cancelPreviewToken({ ...staff, computedAt: 'x' } as never)).toBe(staff.previewToken);
+    expect(cancelPreviewToken({ ...a, computedAt: 'x' } as never)).not.toBe(a.previewToken);
     const points = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(74));
     const holder = await previewOrderCancel(manager({ id: 'assign-2', technicianId: 'tech-2' }) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
     const none = await previewOrderCancel(manager(null) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
@@ -167,6 +220,37 @@ describe('previewVisitCancel', () => {
     expect(d.reputation.previewViolation).toHaveBeenCalledTimes(1);
     expect(d.reputation.previewViolation.mock.calls[0][1]).toMatchObject({ userId: 'cust-1', role: Role.CUSTOMER, serviceOrderId: 'o-lead' });
     expect(p.penalty).toMatchObject({ applies: true, delta: -10, pointsAfter: 65 });
+  });
+
+  it('L02 review: a delay notice on one device offers the free whole-visit cancel only when every device still waits', async () => {
+    const noticed = { delayNoticedAt: new Date('2026-12-02T00:00:00Z'), delayDecision: null };
+    const orders = (extra: Record<string, unknown> = {}, lead: Record<string, unknown> = {}) => ({
+      'b-lead': { id: 'o-lead', status: ServiceOrderStatus.ACCEPTED, ...lead },
+      'b-2': { id: 'o-2', status: ServiceOrderStatus.ACCEPTED, ...noticed, ...extra },
+    }) as never;
+    vi.mocked(checkOverrunRelease).mockClear();
+    const open = await previewVisitCancel(visitManager(orders()) as never, 'g-1', CUSTOMER, deps());
+    expect(open.waivers).toEqual([{ code: 'DELAY_NOTICE_CANCEL', available: true, orderId: 'o-2' }]);
+    // The plain visit cancel still costs one cancellation; the waiver is the separate decide-delay answer.
+    expect(open.penalty).toMatchObject({ applies: true, rule: 'CUSTOMER_CANCEL_HELD_ORDER' });
+    expect(vi.mocked(checkOverrunRelease).mock.calls.map((call) => (call[1] as { id: string }).id)).toEqual(['o-2', 'o-lead']);
+
+    // Another device's technician is already at the door: cancelDelayedVisit refuses, so no waiver.
+    vi.mocked(checkOverrunRelease).mockImplementation(async (_m, o) => ({ block: (o as { id: string }).id === 'o-lead' ? 'ALREADY_ARRIVED' : null }) as never);
+    expect((await previewVisitCancel(visitManager(orders()) as never, 'g-1', CUSTOMER, deps())).waivers)
+      .toEqual([{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }]);
+    vi.mocked(checkOverrunRelease).mockResolvedValue({ block: null } as never);
+    // Already answered, no notice at all, or no technician on a device: no waiver.
+    expect((await previewVisitCancel(visitManager(orders({ delayDecision: 'wait' })) as never, 'g-1', CUSTOMER, deps())).waivers[0].available).toBe(false);
+    expect((await previewVisitCancel(visitManager(orders({ delayNoticedAt: null })) as never, 'g-1', CUSTOMER, deps())).waivers[0].available).toBe(false);
+    expect((await previewVisitCancel(visitManager(orders(), false) as never, 'g-1', CUSTOMER, deps())).waivers[0].available).toBe(false);
+    // The visit cancel itself is refused (a repair under way): no waiver.
+    expect((await previewVisitCancel(visitManager(orders({}, { status: ServiceOrderStatus.UNDER_REPAIR })) as never, 'g-1', CUSTOMER, deps())).waivers[0].available).toBe(false);
+    // The waiver is part of the token.
+    const answered = await previewVisitCancel(visitManager(orders({ delayDecision: 'wait' })) as never, 'g-1', CUSTOMER, deps());
+    expect(answered.previewToken).not.toBe(open.previewToken);
+    // The customer never reads assignment ids.
+    expect(open.orders.every((row) => row.activeAssignmentId === null)).toBe(true);
   });
 
   it('no technician yet: the booking-only cancel, no points', async () => {
