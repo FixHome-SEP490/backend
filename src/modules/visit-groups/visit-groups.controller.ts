@@ -4,7 +4,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { ReasonDto } from '../service-orders/order-command.dto';
+import { ReasonDto, VisitCancelDto } from '../service-orders/order-command.dto';
 import { ScheduleBookingDto, ShortlistDto } from '../bookings/booking.dto';
 import { toBookingInvitationResponse } from '../bookings/booking-privacy.dto';
 import { CreateVisitGroupDto, VisitGroupConsultationDto } from './visit-group.dto';
@@ -173,10 +173,17 @@ export class VisitGroupsController {
     return { data: await this.finance.confirmVisitCash(id, dto, req.user) };
   }
 
+  @Get(':id/cancel-preview')
+  @RequirePermission('booking:create')
+  @ApiOperation({ summary: 'Customer: what cancelling the whole visit would do (L02)', description: 'Read only. Orders affected, whether a technician holds the visit, the reputation points of the one cancellation (before, delta, after, consequence) and a previewToken to send with the cancel.' })
+  async cancelPreview(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthedRequest) {
+    return { data: await this.visitGroups.cancelPreview(id, req.user) };
+  }
+
   @Post(':id/cancel')
   @RequirePermission('booking:create')
-  @ApiOperation({ summary: 'Customer: cancel the whole visit', description: 'Before a technician holds it the bookings are cancelled; after, every order is cancelled by the order rules (not during repair), with the points of one cancellation.' })
-  async cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReasonDto, @Req() req: AuthedRequest) {
-    return { data: await this.visitGroups.cancel(id, dto.reason, req.user) };
+  @ApiOperation({ summary: 'Customer: cancel the whole visit', description: 'Before a technician holds it the bookings are cancelled; after, every order is cancelled by the order rules (not during repair), with the points of one cancellation. With previewToken, a changed preview is refused with 409 CANCEL_PREVIEW_STALE.' })
+  async cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: VisitCancelDto, @Req() req: AuthedRequest) {
+    return { data: await this.visitGroups.cancel(id, dto.reason, req.user, dto.previewToken) };
   }
 }

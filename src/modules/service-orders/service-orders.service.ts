@@ -3,7 +3,7 @@ import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pe
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
 import { BadRequestException, Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
-import { ReputationService } from '../reputation/reputation.service';
+import { ReputationService, type ViolationTerms } from '../reputation/reputation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { randomUUID } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -88,6 +88,7 @@ import { OrderEvidenceStorage, EvidenceFile, evidenceStampText } from '../media/
 import { expireAdditionalCosts } from './expire-additional-costs';
 import { presentCoverages } from './warranty-coverage-status';
 import { authorizeOrder } from './order-access';
+import { assertCancelPreviewFresh, type CancelPreview, type CancelPreviewDeps, noticePredates, previewOrderCancel, previewVisitCancel } from './cancel-preview';
 import { assertNoOnsiteInterruption, hasOnsiteInterruption, ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION, validAssignmentCheckIn, verifiedOnsiteInterruption } from './onsite-interruption';
 import { loadOnsiteStopFinance } from './onsite-stop-finance';
 import { groupSiblings, mirrorGroupStatus, recordVisitOutcome, refuseLoneGroupedBookingAction } from '../bookings/visit-group-guard';
@@ -151,7 +152,47 @@ export type CancellationListItem = Cancellation & {
   reputationDelta: number | null;
   /** The manager may still grant a Priority Boost for it (BRX-034); false once reviewed. */
   boostEligible: boolean;
+  /** L02: the technician who held the order when it was cancelled, from the recorded assignment only (never guessed). */
+  technicianAtCancel: TechnicianAtCancel;
 };
+
+/**
+ * L02: how the cancellation names the assignment it ended.
+ * recorded: the assignment id saved with it belongs to this order. mismatch: an id is saved but it is not this
+ * order's. none_at_cancel: recorded while nobody held the order. not_recorded: an older row saved before
+ * cancellations kept this (show "Không có dữ liệu lịch sử", do not infer from timestamps).
+ */
+export type AssignmentAtCancelStatus = 'recorded' | 'mismatch' | 'none_at_cancel' | 'not_recorded';
+export interface TechnicianAtCancel {
+  status: AssignmentAtCancelStatus;
+  assignmentId: string | null;
+  technicianId: string | null;
+  technicianName: string | null;
+  assignedAt: Date | null;
+  unassignedAt: Date | null;
+}
+export interface CancellationListFilter { actor?: CancelActor; boostPending?: boolean }
+export interface CancellationCounts {
+  all: number;
+  byActor: Record<CancelActor, number>;
+  /** Not reviewed yet and eligible for a Priority Boost (the list's boostEligible). */
+  boostReviewPending: number;
+}
+/** isPriorityBoostEligible plus "not reviewed, assignment recorded", in SQL: one fragment for the filter and the count. */
+const BOOST_PENDING_SQL = `c.reviewed_by_user_id IS NULL AND c.technician_assignment_id IS NOT NULL AND c.reason <> 'SUPPORT_REBOOK_CONSENT'
+  AND (c.compensation_status = '${CompensationStatus.ELIGIBLE}' OR (c.actor = '${CancelActor.CUSTOMER}' AND c.state_at_cancel = '${ServiceOrderStatus.UNDER_REPAIR}'))`;
+
+export function assignmentAtCancel(
+  row: Pick<Cancellation, 'serviceOrderId' | 'technicianAssignmentId' | 'assignmentRecorded'>,
+  assignment: Pick<TechnicianAssignment, 'id' | 'serviceOrderId' | 'technicianId' | 'assignedAt' | 'unassignedAt'> | null | undefined,
+  name: string | null,
+): TechnicianAtCancel {
+  const empty = { assignmentId: null, technicianId: null, technicianName: null, assignedAt: null, unassignedAt: null };
+  if (!row.technicianAssignmentId) return { status: row.assignmentRecorded ? 'none_at_cancel' : 'not_recorded', ...empty };
+  if (!assignment || assignment.serviceOrderId !== row.serviceOrderId) return { status: 'mismatch', ...empty, assignmentId: row.technicianAssignmentId };
+  return { status: 'recorded', assignmentId: assignment.id, technicianId: assignment.technicianId, technicianName: name,
+    assignedAt: assignment.assignedAt ?? null, unassignedAt: assignment.unassignedAt ?? null };
+}
 
 /** A strike as the review list shows it: whose, and from which order. */
 export type StrikeListItem = CancellationStrike & {
@@ -205,9 +246,6 @@ const DELAY_DECISION_LABELS: Record<DelayDecision, string> = { wait: 'đợi th�
 const delayNoticeView = (order: ServiceOrder): DelayNoticeView | null => order.delayNoticedAt && order.delayNoticeMinutes
   ? { minutes: order.delayNoticeMinutes, noticedAt: order.delayNoticedAt, decision: order.delayDecision ?? null, reasonCode: order.delayReasonCode ?? null,
     waitUntil: order.delayDecision === 'wait' ? order.delayWaitUntil ?? null : null } : null;
-/** A delay notice speaks for the technician who sent it, not for whoever took the order afterwards. */
-const noticePredates = (order: ServiceOrder, assignment: TechnicianAssignment | null): boolean =>
-  !!order.delayNoticedAt && !!assignment?.assignedAt && new Date(order.delayNoticedAt) < new Date(assignment.assignedAt);
 
 @Injectable()
 export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
@@ -501,7 +539,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         await this.commitTransition(manager, order, ServiceOrderStatus.CANCELLED, { id: null, role: 'system' }, reason);
         await closeBookingForCancelledOrder(manager, booking.id);
         await manager.update(TechnicianAssignment, { serviceOrderId: order.id, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: reason });
-        const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: order.id, actor: CancelActor.TECHNICIAN, actorUserId: assignment!.technicianId, technicianAssignmentId: assignment!.id, reason, stateAtCancel: ServiceOrderStatus.ACCEPTED, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
+        const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: order.id, actor: CancelActor.TECHNICIAN, actorUserId: assignment!.technicianId, technicianAssignmentId: assignment!.id, assignmentRecorded: true, reason, stateAtCancel: ServiceOrderStatus.ACCEPTED, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
         cancellationId ||= cancellation.id;
       }
       const { booking, order, assignment } = members[0];
@@ -1495,7 +1533,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
 
-  async cancel(orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean; expectedAssignmentId?: string | null; expectedStatus?: ServiceOrderStatus }, actor: { id: string; role: string }): Promise<ServiceOrder> {
+  async cancel(orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean; expectedAssignmentId?: string | null; expectedStatus?: ServiceOrderStatus; previewToken?: string }, actor: { id: string; role: string }): Promise<ServiceOrder> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
     // R-2 (retest 14/11): the SM web asks for 10 to 2,000 characters; the API must hold the same floor for staff.
     if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role) && body.reason.trim().length < 10) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lý do hủy đơn cần ít nhất 10 ký tự.');
@@ -1505,6 +1543,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Thiếu thông tin đơn đang xem. Vui lòng tải lại đơn rồi thử lại.');
     }
     const reference = await authorizeOrder(this.dataSource.manager, orderId, actor);
+    // L02: a previewed cancel reads the reputation terms once, so the preview check and the deduction use the same values.
+    const deps = body.previewToken === undefined ? null : await this.cancelPreviewDeps();
     const notices: OrderNotice[] = [];
     const result = await this.dataSource.transaction(async manager => {
       const source = await manager.findOneByOrFail(Booking, { id: reference.bookingId });
@@ -1513,11 +1553,58 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       // A one-child VisitGroup exception must use the audited SupportCase command.
       // The normal endpoint cannot safely distinguish money/custody exposure.
       refuseLoneGroupedBookingAction(booking);
+      if (deps && body.previewToken !== undefined) await this.assertOrderCancelPreview(manager, booking, orderId, body.previewToken, actor, deps);
       if (staff) await this.assertCancelSnapshot(manager, orderId, body, actor);
-      return this.cancelLocked(manager, booking, orderId, body, actor, undefined, false, notices);
+      return this.cancelLocked(manager, booking, orderId, body, actor, undefined, false, notices, deps?.terms);
     });
     this.publish(notices);
     return result;
+  }
+
+  /**
+   * L02: what cancelling would do for the caller, from the rules the cancel command applies. Read only: no lock,
+   * no write, no sweep. The returned previewToken, sent back with the cancel, refuses a confirm once anything shown changed.
+   */
+  async cancelPreview(orderId: string, actor: { id: string; role: string }): Promise<CancelPreview> {
+    const manager = this.dataSource.manager;
+    const order = await authorizeOrder(manager, orderId, actor, actor.role === Role.TECHNICIAN ? 'technician' : 'read');
+    const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
+    return previewOrderCancel(manager, order, booking, actor, await this.cancelPreviewDeps());
+  }
+
+  /** L02: the customer's whole-visit cancel preview (owner only). */
+  async visitCancelPreview(groupId: string, actor: { id: string; role: string }): Promise<CancelPreview> {
+    return previewVisitCancel(this.dataSource.manager, groupId, actor, await this.cancelPreviewDeps());
+  }
+
+  /** The values one cancel command previews and applies: reputation terms read once, the delay-notice window. */
+  async cancelPreviewDeps(): Promise<CancelPreviewDeps> {
+    return {
+      reputation: this.reputationService ?? null,
+      terms: this.reputationService ? await this.reputationService.violationTerms() : null,
+      delayWindowMinutes: await this.configService.getInt(OVERRUN_RELEASE_WINDOW_KEY, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES),
+    };
+  }
+
+  /**
+   * The confirm of a previewed cancel: refuse (409, nothing written) when the order, its technician or the points
+   * no longer match what the caller saw. Locks in the cancel path's order: booking (held), order, then the user
+   * whose points move, so the compared points are the ones the deduction reads. A repeated confirm of an order
+   * already cancelled keeps its usual answer.
+   */
+  private async assertOrderCancelPreview(
+    manager: EntityManager, booking: Booking, orderId: string, previewToken: string, actor: { id: string; role: string }, deps: CancelPreviewDeps,
+  ): Promise<void> {
+    const order = await manager.findOneOrFail(ServiceOrder, { where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
+    if (order.status === ServiceOrderStatus.CANCELLED) return;
+    if (actor.role === Role.TECHNICIAN) await manager.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [actor.id]);
+    assertCancelPreviewFresh(previewToken, await previewOrderCancel(manager, order, booking, actor, deps));
+  }
+
+  /** L02: the visit-group booking-only cancel checks its preview token inside its own transaction, rows locked. */
+  async assertVisitCancelPreview(manager: EntityManager, groupId: string, previewToken: string | undefined, actor: { id: string; role: string }, deps: CancelPreviewDeps): Promise<void> {
+    if (previewToken === undefined) return;
+    assertCancelPreviewFresh(previewToken, await previewVisitCancel(manager, groupId, actor, deps));
   }
 
   /** Staff cancel the order they confirmed on screen, not whatever it has become since. Booking row already locked. */
@@ -1543,11 +1630,19 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    * booking. Each order is cancelled by the single-order rules; points are taken
    * and people are told once for the visit, not once per device.
    */
-  async cancelVisit(groupId: string, body: { reason: string }, actor: { id: string; role: string }): Promise<ServiceOrder[]> {
+  async cancelVisit(groupId: string, body: { reason: string; previewToken?: string }, actor: { id: string; role: string }): Promise<ServiceOrder[]> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
     if (actor.role !== Role.CUSTOMER && actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Order not found or access denied');
+    // L02: only the customer's visit cancel has a preview; the reputation terms are read once for check and deduction.
+    if (body.previewToken !== undefined && actor.role !== Role.CUSTOMER) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'previewToken chỉ dùng cho khách huỷ cả lượt.');
+    const deps = body.previewToken === undefined ? null : await this.cancelPreviewDeps();
     const notices: OrderNotice[] = [];
-    const cancelled = await this.dataSource.transaction(manager => this.cancelVisitLocked(manager, groupId, body, actor, notices));
+    // Every row is locked when `before` runs (the customer's own user row first), so the preview compares what is written.
+    const before = !deps ? undefined : async (_held: unknown, manager: EntityManager) => {
+      assertCancelPreviewFresh(body.previewToken, await previewVisitCancel(manager, groupId, actor, deps));
+      return { waivePenalty: false };
+    };
+    const cancelled = await this.dataSource.transaction(manager => this.cancelVisitLocked(manager, groupId, body, actor, notices, before, deps?.terms));
     this.publish(notices);
     return cancelled;
   }
@@ -1558,7 +1653,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    */
   private async cancelVisitLocked(
     manager: EntityManager, groupId: string, body: { reason: string }, actor: { id: string; role: string }, notices: OrderNotice[],
-    before?: (held: Array<{ booking: Booking; order: ServiceOrder }>) => Promise<{ waivePenalty: boolean }>,
+    before?: (held: Array<{ booking: Booking; order: ServiceOrder }>, manager: EntityManager) => Promise<{ waivePenalty: boolean }>,
+    terms?: ViolationTerms | null,
   ): Promise<ServiceOrder[]> {
     const source = await manager.findOneBy(VisitGroup, { id: groupId });
     if (!source) throw new ForbiddenException('Order not found or access denied');
@@ -1585,10 +1681,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (own && await findArrival(manager, order.id, { ...own, technicianId: actor.id })) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'After arrival, request Service Manager exception handling');
       if (actor.role === Role.CUSTOMER && order.status === ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'During repair, request Service Manager exception handling');
     }
-    const { waivePenalty } = before ? await before(held) : { waivePenalty: false };
+    const { waivePenalty } = before ? await before(held, manager) : { waivePenalty: false };
     const results: ServiceOrder[] = [];
     for (const [index, { booking, order }] of held.entries()) {
-      results.push(await this.cancelLocked(manager, booking, order.id, body, actor, { primary: index === held.length - 1 }, waivePenalty, notices));
+      results.push(await this.cancelLocked(manager, booking, order.id, body, actor, { primary: index === held.length - 1 }, waivePenalty, notices, terms));
     }
     if (actor.role === Role.CUSTOMER) await manager.update(VisitGroup, groupId, { status: 'cancelled' });
     return results;
@@ -1602,7 +1698,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    */
   private async cancelLocked(
     manager: EntityManager, booking: Booking, orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean }, actor: { id: string; role: string },
-    visit?: { primary: boolean }, waivePenalty = false, notices: OrderNotice[] = [],
+    visit?: { primary: boolean }, waivePenalty = false, notices: OrderNotice[] = [], terms?: ViolationTerms | null,
   ): Promise<ServiceOrder> {
     const secondary = visit?.primary === false;
     const order = await authorizeOrder(manager, orderId, actor, actor.role === Role.TECHNICIAN ? 'technician' : 'read', true);
@@ -1620,14 +1716,14 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const from = order.status;
     if (actor.role === Role.TECHNICIAN && [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(from)) {
       await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: body.reason });
-      const withdrawal = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, reason: body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
+      const withdrawal = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, technicianAssignmentId: assignment?.id ?? null, assignmentRecorded: true, reason: body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
       if (secondary) {
         // Another device of the visit: the lead booking's rematch below finds the replacement for all.
         await manager.insert(OrderStatusHistory, { serviceOrderId: orderId, fromStatus: from, toStatus: from, actorUserId: actor.id, actorRole: actor.role, reason: 'Kỹ thuật viên rút trước khi tới, đang xử lý phân công lại cả lượt. Lý do: ' + body.reason });
         await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'TECHNICIAN_WITHDRAWAL_REMATCH', resourceType: 'service_order', resourceId: orderId, after: { reason: body.reason, strikeApplied: false, visitGroupId: booking.visitGroupId } });
         return order;
       }
-      await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.TECHNICIAN, reason: `Huỷ nhận đơn #${order.code}: ${body.reason}`, serviceOrderId: orderId, cancellationId: withdrawal.id });
+      await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.TECHNICIAN, reason: `Huỷ nhận đơn #${order.code}: ${body.reason}`, serviceOrderId: orderId, cancellationId: withdrawal.id }, terms ?? undefined);
       // BUG_DETECTOR_WITHDRAW_OUTCOME: customer notice only after matching decision.
       const previous = await manager.find(BookingInvitation, { where: { bookingId: booking.id }, order: { priorityOrder: 'ASC' } });
       const last = Math.max(0, ...previous.filter(inv => inv.status === InvitationStatus.ACCEPTED).map(inv => inv.priorityOrder));
@@ -1700,11 +1796,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // cancels at the customer's request after the technician checked in, the record stays a staff
     // cancellation (who pressed it) but is marked eligible so the manager can grant the Priority Boost.
     const forCustomer = Boolean(body.onBehalfOfCustomer) && [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
-    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, technicianAssignmentId: assignment?.id ?? null, reason: forCustomer ? `Theo yêu cầu của khách: ${body.reason}` : body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: forCustomer && arrived ? CompensationStatus.ELIGIBLE : CompensationStatus.NOT_ELIGIBLE }));
+    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, technicianAssignmentId: assignment?.id ?? null, assignmentRecorded: true, reason: forCustomer ? `Theo yêu cầu của khách: ${body.reason}` : body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: forCustomer && arrived ? CompensationStatus.ELIGIBLE : CompensationStatus.NOT_ELIGIBLE }));
     // A customer who cancels an order a technician already holds loses points (PO 08/10/2026); staff cancellations cost nobody points.
     // A visit cancelled together costs the points of one cancellation.
     // waivePenalty: the customer cancels because the technician told them they would be late (PO 31/10/2026).
-    if (actor.role === Role.CUSTOMER && !secondary && !waivePenalty) await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.CUSTOMER, reason: `Huỷ đơn #${order.code} đã có thợ nhận: ${body.reason}`, serviceOrderId: orderId, cancellationId: cancellation.id });
+    // F3: the same rule while the order waits for a replacement technician; only the wording says so.
+    if (actor.role === Role.CUSTOMER && !secondary && !waivePenalty) await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.CUSTOMER, reason: `Huỷ đơn #${order.code} ${assignment ? 'đã có thợ nhận' : 'đang chờ thợ thay thế'}: ${body.reason}`, serviceOrderId: orderId, cancellationId: cancellation.id }, terms ?? undefined);
     await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: body.reason });
     await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: arrived ? 'CANCELLATION_REQUIRES_REVIEW' : 'ORDER_CANCEL', resourceType: 'service_order', resourceId: orderId, after: { reason: body.reason, strikeApplied: false } });
     if (!secondary) {
@@ -2069,8 +2166,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const orderId = order.id;
     const reason = `Kỹ thuật viên đang làm đơn #${currentOrderCode} chưa xong, không kịp tới buổi hẹn`;
     const from = order.status;
+    // L02: the release records which assignment it ended, like every other cancellation writer of this service.
+    const held = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: orderId, isActive: true });
     await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: reason });
-    await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
+    await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: CancelActor.TECHNICIAN, actorUserId: actor.id, technicianAssignmentId: held?.id ?? null, assignmentRecorded: true, reason, stateAtCancel: from, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
     // Khách tự chọn thợ khác: dọn lượt mời còn treo và đóng lượt ghép, để không bị
     // coi là "hết thợ nhận lời mời" (thông báo sai) mà vẫn mở được danh sách mới.
     await manager.update(BookingInvitation, { bookingId: booking.id, status: In([InvitationStatus.PENDING, InvitationStatus.STANDBY]) }, { status: InvitationStatus.CANCELLED, respondedAt: new Date() });
@@ -2327,29 +2426,110 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   async getCancellations(options: {
     page?: number;
     limit?: number;
-  }): Promise<{ data: CancellationListItem[]; total: number }> {
+  } & CancellationListFilter): Promise<{ data: CancellationListItem[]; total: number; counts: CancellationCounts }> {
     const page = options.page || 1;
     const limit = Math.min(options.limit || 20, 100);
-
-    const [rows, total] = await this.cancellationRepo.findAndCount({
-      order: { createdAt: 'DESC' },
-      skip: (page - 1) * limit,
-      take: limit,
-    });
+    const qb = this.cancellationFilter(this.cancellationRepo.createQueryBuilder('c'), options)
+      .orderBy('c.createdAt', 'DESC').addOrderBy('c.id', 'DESC')
+      .skip((page - 1) * limit).take(limit);
+    const [[rows, total], counts] = await Promise.all([qb.getManyAndCount(), this.cancellationCounts()]);
+    const assignmentIds = [...new Set(rows.map((row) => row.technicianAssignmentId).filter((id): id is string => !!id))];
+    const assignments = assignmentIds.length
+      ? await this.dataSource.getRepository(TechnicianAssignment).find({
+        where: { id: In(assignmentIds) },
+        select: { id: true, serviceOrderId: true, technicianId: true, assignedAt: true, unassignedAt: true },
+      })
+      : [];
+    const byId = new Map(assignments.map((assignment) => [assignment.id, assignment]));
+    // One user lookup for the people who cancelled and the technicians who held the orders.
     const [people, codes, points] = await Promise.all([
-      this.namesOf(rows.map((row) => row.actorUserId)),
+      this.namesOf([...rows.map((row) => row.actorUserId), ...assignments.map((assignment) => assignment.technicianId)]),
       this.orderCodesOf(rows.map((row) => row.serviceOrderId)),
       this.reputationCostOf(rows.map((row) => row.id)),
     ]);
-    const data = rows.map((row) => ({
-      ...row,
-      actorName: people.get(row.actorUserId)?.fullName ?? null,
-      actorRole: people.get(row.actorUserId)?.role ?? null,
-      orderCode: codes.get(row.serviceOrderId) ?? null,
-      reputationDelta: points.get(row.id) ?? null,
-      boostEligible: !row.reviewedByUserId && !!row.technicianAssignmentId && isPriorityBoostEligible(row),
-    }));
-    return { data, total };
+    const data = rows.map((row) => {
+      const held = row.technicianAssignmentId ? byId.get(row.technicianAssignmentId) : null;
+      return {
+        ...row,
+        actorName: people.get(row.actorUserId)?.fullName ?? null,
+        actorRole: people.get(row.actorUserId)?.role ?? null,
+        orderCode: codes.get(row.serviceOrderId) ?? null,
+        reputationDelta: points.get(row.id) ?? null,
+        boostEligible: !row.reviewedByUserId && !!row.technicianAssignmentId && isPriorityBoostEligible(row),
+        technicianAtCancel: assignmentAtCancel(row, held, held ? people.get(held.technicianId)?.fullName ?? null : null),
+      };
+    });
+    return { data, total, counts };
+  }
+
+  /** The cancellations page's filters (its mini cards): who cancelled, and Boost reviews still pending. */
+  private cancellationFilter(qb: SelectQueryBuilder<Cancellation>, filter: CancellationListFilter): SelectQueryBuilder<Cancellation> {
+    if (filter.actor) qb.andWhere('c.actor = :actor', { actor: filter.actor });
+    if (filter.boostPending) qb.andWhere(`(${BOOST_PENDING_SQL})`);
+    return qb;
+  }
+
+  /** Every card's count in one pass over the whole list (before paging), with the same fragments as the filters. */
+  private async cancellationCounts(): Promise<CancellationCounts> {
+    const actors = Object.values(CancelActor);
+    const perActor = actors.map((actor, i) => 'COUNT(*) FILTER (WHERE c.actor = $' + (i + 1) + ')::int AS "' + actor + '"').join(', ');
+    const rows: Array<Record<string, number>> = await this.dataSource.query(
+      'SELECT COUNT(*)::int AS "all", ' + perActor + ', COUNT(*) FILTER (WHERE ' + BOOST_PENDING_SQL + ')::int AS "boostReviewPending" FROM cancellations c',
+      actors,
+    );
+    const row = rows[0] ?? {};
+    return {
+      all: Number(row.all ?? 0),
+      byActor: Object.fromEntries(actors.map((actor) => [actor, Number(row[actor] ?? 0)])) as Record<CancelActor, number>,
+      boostReviewPending: Number(row.boostReviewPending ?? 0),
+    };
+  }
+
+  /**
+   * L02: every technician who held the order, oldest first, and which one each cancellation ended (Service
+   * Manager / Admin). Read only; names and ids only, no contact or address. The assignment a cancellation ended
+   * comes only from the id saved with it, never from timestamps.
+   */
+  async assignmentHistory(orderId: string) {
+    const order = await this.dataSource.getRepository(ServiceOrder).findOne({ where: { id: orderId }, select: { id: true, code: true, status: true } });
+    if (!order) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy đơn.');
+    const [assignments, cancellations] = await Promise.all([
+      this.dataSource.getRepository(TechnicianAssignment).find({
+        where: { serviceOrderId: orderId },
+        select: { id: true, serviceOrderId: true, technicianId: true, assignedAt: true, unassignedAt: true, unassignReason: true, isActive: true, createdAt: true },
+        order: { assignedAt: 'ASC', createdAt: 'ASC', id: 'ASC' },
+      }),
+      this.cancellationRepo.find({ where: { serviceOrderId: orderId }, order: { createdAt: 'ASC', id: 'ASC' } }),
+    ]);
+    const people = await this.namesOf([...assignments.map((a) => a.technicianId), ...cancellations.map((c) => c.actorUserId)]);
+    const byId = new Map(assignments.map((a) => [a.id, a]));
+    const active = assignments.filter((a) => a.isActive);
+    return {
+      orderId: order.id,
+      orderCode: order.code,
+      status: order.status,
+      currentAssignmentId: active.length === 1 ? active[0].id : null,
+      assignments: assignments.map((a) => ({
+        id: a.id,
+        technician: { id: a.technicianId, fullName: people.get(a.technicianId)?.fullName ?? null },
+        assignedAt: a.assignedAt,
+        unassignedAt: a.unassignedAt ?? null,
+        unassignReason: a.unassignReason ?? null,
+        isActive: a.isActive,
+      })),
+      cancellations: cancellations.map((c) => {
+        const held = c.technicianAssignmentId ? byId.get(c.technicianAssignmentId) : null;
+        return {
+          id: c.id,
+          actor: c.actor,
+          actorName: people.get(c.actorUserId)?.fullName ?? null,
+          reason: c.reason,
+          stateAtCancel: c.stateAtCancel,
+          createdAt: c.createdAt,
+          assignmentAtCancel: assignmentAtCancel(c, held, held ? people.get(held.technicianId)?.fullName ?? null : null),
+        };
+      }),
+    };
   }
 
   /**

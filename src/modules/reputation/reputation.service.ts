@@ -8,7 +8,7 @@ import { BusinessConfigService } from '../system-config/business-config.service'
 import { AccountStatus, Role } from '../../shared/enums';
 import { startBackgroundJob } from '../../common/background-job';
 import { ReputationEvent } from './entities/reputation-event.entity';
-import { banLabel, clampPoints, DEFAULT_PENALTY_RULES, PENALTY_RULE_KEYS, penaltyFor, penaltyRulesProblem, REPUTATION_START, suspensionEnd, type PenaltyRules } from './reputation-rules';
+import { banLabel, clampPoints, DEFAULT_PENALTY_RULES, PENALTY_RULE_KEYS, penaltyFor, penaltyRulesProblem, REPUTATION_START, suspensionEnd, violationOutcome, type PenaltyRules, type ViolationOutcome } from './reputation-rules';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { REPUTATION_STATES, REPUTATION_STATE_WHERE, toReputationStats, type ReputationState, type ReputationStats } from './reputation-stats';
 
@@ -22,6 +22,18 @@ export interface ReputationViolation {
   reason: string;
   serviceOrderId?: string | null;
   cancellationId?: string | null;
+}
+
+/** The violation cost and penalty steps in force, read once for a preview and the deduction it promises. */
+export interface ViolationTerms {
+  cost: number;
+  rules: PenaltyRules;
+}
+
+export interface ViolationPreview {
+  applies: boolean;
+  exemption: 'TECHNICIAN_REPLACEMENT_REPORTED' | null;
+  outcome: ViolationOutcome | null;
 }
 
 /** Reputation points of customers and technicians (PO 08/10/2026), see reputation-rules.ts. */
@@ -50,22 +62,17 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
    * penalty of the new score. A technician's replacement report reserves its
    * own SM responsibility review; cancellation must not infer fault from it.
    */
-  async penalize(manager: EntityManager, v: ReputationViolation): Promise<ReputationEvent | null> {
+  async penalize(manager: EntityManager, v: ReputationViolation, terms?: ViolationTerms): Promise<ReputationEvent | null> {
     if (v.role !== Role.CUSTOMER && v.role !== Role.TECHNICIAN) return null;
-    if (v.role === Role.TECHNICIAN && v.serviceOrderId) {
-      const reported = await manager.query(
-        `SELECT 1 FROM "support_cases" WHERE "service_order_id" = $1 AND "created_by_user_id" = $2 AND "case_type" = 'technician_replacement' LIMIT 1`,
-        [v.serviceOrderId, v.userId],
-      );
-      if (reported.length) return null;
-    }
+    if (await this.replacementReported(manager, v)) return null;
     const user = await manager.findOne(User, { where: { id: v.userId }, lock: { mode: 'pessimistic_write' } });
     if (!user) return null;
-    const cost = await this.configService.getInt('reputation.violation_points', 10);
+    // A caller that showed a preview passes the terms it showed, so the deduction is exactly what was previewed (L02).
+    const { cost, rules } = terms ?? await this.violationTerms();
     const before = user.reputationPoints ?? REPUTATION_START;
-    const after = clampPoints(before - cost);
+    const after = violationOutcome(before, cost, rules).pointsAfter;
     await manager.update(User, user.id, { reputationPoints: after });
-    const penalty = await this.applyPenalty(manager, user, v.role, after);
+    const penalty = await this.applyPenalty(manager, user, v.role, after, rules);
     const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
       userId: user.id, kind: 'violation', delta: after - before, pointsAfter: after, reason: v.reason,
       penalty, serviceOrderId: v.serviceOrderId ?? null, cancellationId: v.cancellationId ?? null, actorUserId: null,
@@ -80,6 +87,33 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       isRead: false,
     });
     return event;
+  }
+
+  /** The cost of one violation and the penalty steps, read once so a preview and its deduction use the same values. */
+  async violationTerms(): Promise<ViolationTerms> {
+    return { cost: await this.configService.getInt('reputation.violation_points', 10), rules: await this.penaltyRules() };
+  }
+
+  /**
+   * What `penalize` would do now, without writing or locking anything (L02 cancel preview). Null when penalize
+   * would not deduct at all for this role; `applies: false` when a replacement report exempts the technician.
+   */
+  async previewViolation(manager: EntityManager, v: Pick<ReputationViolation, 'userId' | 'role' | 'serviceOrderId'>, terms: ViolationTerms): Promise<ViolationPreview | null> {
+    if (v.role !== Role.CUSTOMER && v.role !== Role.TECHNICIAN) return null;
+    if (await this.replacementReported(manager, v)) return { applies: false, exemption: 'TECHNICIAN_REPLACEMENT_REPORTED', outcome: null };
+    const user = await manager.findOne(User, { where: { id: v.userId }, select: { id: true, reputationPoints: true } });
+    if (!user) return null;
+    return { applies: true, exemption: null, outcome: violationOutcome(user.reputationPoints ?? REPUTATION_START, terms.cost, terms.rules) };
+  }
+
+  /** A technician who reported the order for replacement is reviewed by a manager instead of losing points here. */
+  private async replacementReported(manager: EntityManager, v: Pick<ReputationViolation, 'userId' | 'role' | 'serviceOrderId'>): Promise<boolean> {
+    if (v.role !== Role.TECHNICIAN || !v.serviceOrderId) return false;
+    const reported = await manager.query(
+      `SELECT 1 FROM "support_cases" WHERE "service_order_id" = $1 AND "created_by_user_id" = $2 AND "case_type" = 'technician_replacement' LIMIT 1`,
+      [v.serviceOrderId, v.userId],
+    );
+    return reported.length > 0;
   }
 
   /** Caller locks the typed case first and owns the transaction. The unique case index is the final backstop. */
@@ -168,8 +202,8 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Suspends or locks by the new score; returns a short Vietnamese description, or null. */
-  private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number): Promise<string | null> {
-    const penalty = penaltyFor(points, await this.penaltyRules());
+  private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number, rules?: PenaltyRules): Promise<string | null> {
+    const penalty = penaltyFor(points, rules ?? await this.penaltyRules());
     if (penalty.kind === 'none') return null;
     if (penalty.kind === 'lock') {
       await manager.update(User, user.id, { status: AccountStatus.LOCKED });
