@@ -101,6 +101,9 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.customer_slot_expire_days': { type: 'int', min: 1, max: 60 },
   'warranty.decline_ban_days':          { type: 'int', min: 0, max: 90 },
   'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
+  // Reputation points (PO 08/10/2026): the discipline rule in force, read by ReputationService.
+  'reputation.violation_points':        { type: 'int', min: 1, max: 100 },
+  'reputation.reset_months':            { type: 'int', min: 1, max: 24 },
   'office.support_phone':               { type: 'phone' },
   'support.hotline':                    { type: 'phone' },
   'office.max_missed_visits':           { type: 'int', min: 1, max: 5 },
@@ -189,6 +192,9 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: null,
   },
+  // ACTIVE: read by ReputationService on every violation and on the periodic reset.
+  'reputation.violation_points': { status: 'ACTIVE', evidence: null },
+  'reputation.reset_months': { status: 'ACTIVE', evidence: null },
   // ACTIVE: read and enforced via BusinessConfigService
   'evidence.before.min_count': {
     status: 'ACTIVE',
@@ -211,35 +217,35 @@ const KEY_EFFECT: Record<
     evidence:
       'src/modules/technician-verifications/ DTO (and likely media upload DTOs) hard-code a 10 MB size limit rather than reading this key from BusinessConfigService. Wire into file-validation middleware/DTO to make ACTIVE.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.window.days': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.customer.threshold': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.technician.threshold': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'customer.suspension.hours': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'technician.suspension.hours': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'cancel.grace_minutes_after_accept': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
   // STALE_REVIEW: v1.4 §4 removed monetary Customer-arrival-cancellation compensation.
   // Value corrected to 0; key preserved for any reader.

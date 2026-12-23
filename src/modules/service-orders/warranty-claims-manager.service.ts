@@ -488,7 +488,8 @@ export class WarrantyClaimsManagerService {
               COUNT(*) FILTER (WHERE final_result = 'not_covered') AS not_covered,
               COUNT(*) FILTER (WHERE final_result IS NOT NULL AND sm_overrode_proposal) AS overridden,
               COUNT(*) FILTER (WHERE final_result IS NOT NULL) AS decided,
-              COUNT(*) FILTER (WHERE customer_response = 'disputed') AS disputed
+              COUNT(*) FILTER (WHERE customer_response = 'disputed') AS disputed,
+              COUNT(*) FILTER (WHERE customer_response IS NOT NULL) AS responded
          FROM warranty_claims
         WHERE technician_id IS NOT NULL AND submitted_at >= $1
         GROUP BY technician_id`,
@@ -520,6 +521,7 @@ export class WarrantyClaimsManagerService {
         const decided = Number(c?.decided ?? 0);
         const overridden = Number(c?.overridden ?? 0);
         const disputed = Number(c?.disputed ?? 0);
+        const responded = Number(c?.responded ?? 0);
         const declineCount = declinesById.get(id) ?? 0;
         return {
           technicianId: id,
@@ -534,7 +536,8 @@ export class WarrantyClaimsManagerService {
           overridden,
           overriddenRate: ratio(overridden, decided),
           disputed,
-          disputedRate: ratio(disputed, notCovered),
+          // Customers also dispute at completion, so the base is every answer they gave, not the not-covered claims.
+          disputedRate: ratio(disputed, responded),
           declines: declineCount,
           declineRate: ratio(declineCount, claimCount + declineCount),
           lowSample: ordersWithWarranty < MIN_SAMPLE,
