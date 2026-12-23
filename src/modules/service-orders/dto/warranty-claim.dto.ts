@@ -781,6 +781,8 @@ export class TechnicianWarrantyStatDto {
   fullName: string;
   ordersWithWarranty: number;
   claims: number;
+  /** Orders with warranty in the window that got at least one claim (claimRate = claimedOrders / ordersWithWarranty). */
+  claimedOrders: number;
   claimRate: number | null;
   covered: number;
   notCovered: number;

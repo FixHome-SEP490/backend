@@ -1288,7 +1288,11 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap(payments.body)).toEqual([expect.objectContaining({
         purpose: 'invoice', provider: 'wallet', status: 'verified', amount: total, orderCode, payerId: f.owner.user.id, payerRole: 'customer',
       })]);
-      expect(payments.body.meta.summary).toMatchObject({ verifiedAmount: total, verified: 1 });
+      expect(payments.body.meta.summary).toMatchObject({ verifiedAmount: total, verified: 1, refunded: 0, cancelled: 0 });
+      // The chart series is the verified money per Vietnam day, not the rows on the current page.
+      expect(payments.body.meta.trend).toEqual([{ day: today, amount: total, count: 1 }]);
+      const failedOnly = await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&status=failed`, admin).expect(200);
+      expect(failedOnly.body.meta.trend).toEqual([]);
       expect(unwrap((await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&status=failed`, admin).expect(200)).body)).toEqual([]);
       expect(unwrap((await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&provider=vnpay`, admin).expect(200)).body)).toEqual([]);
       const yesterday = new Date(Date.now() + 7 * 3_600_000 - 86_400_000).toISOString().slice(0, 10);

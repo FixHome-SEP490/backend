@@ -598,7 +598,7 @@ describe('technician warranty rates', () => {
   it('computes rates from the aggregates and flags small samples', async () => {
     const { service } = makeService({
       queryRows: [
-        [{ technician_id: 'tech-1', orders: '20' }, { technician_id: 'tech-2', orders: '4' }],
+        [{ technician_id: 'tech-1', orders: '20', claimed_orders: '4' }, { technician_id: 'tech-2', orders: '4', claimed_orders: '1' }],
         [
           { technician_id: 'tech-1', claims: '4', covered: '2', not_covered: '2', overridden: '1', decided: '4', disputed: '1' },
           { technician_id: 'tech-2', claims: '1', covered: '0', not_covered: '1', overridden: '0', decided: '1', disputed: '0' },
@@ -624,6 +624,18 @@ describe('technician warranty rates', () => {
       lowSample: false,
     });
     expect(stats[0]).toMatchObject({ technicianId: 'tech-2', claimRate: 0.25, lowSample: true });
+  });
+
+  it('rates orders that had a claim, never claims per order, so it stays within 0–100%', async () => {
+    const { service } = makeService({
+      queryRows: [
+        [{ technician_id: 'tech-1', orders: '1', claimed_orders: '1' }],
+        [{ technician_id: 'tech-1', claims: '5', covered: '1', not_covered: '0', overridden: '0', decided: '1', disputed: '0' }],
+        [],
+      ],
+    });
+    const [row] = await service.technicianStats(90);
+    expect(row).toMatchObject({ ordersWithWarranty: 1, claims: 5, claimedOrders: 1, claimRate: 1 });
   });
 
   it('returns an empty list and no rates without a denominator', async () => {

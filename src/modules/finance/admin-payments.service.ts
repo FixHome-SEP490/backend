@@ -51,15 +51,32 @@ export class AdminPaymentsService {
       LEFT JOIN "commission_dues" cd ON cd."id" = p."commission_due_id"
       LEFT JOIN "service_orders" so ON so."id" = COALESCE(i."service_order_id", cd."service_order_id")
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
-    const [totals] = await this.dataSource.query(
-      `SELECT COUNT(*)::int AS "total",
-              COALESCE(SUM(p."amount") FILTER (WHERE p."status" = 'verified'), 0)::bigint AS "verifiedAmount",
-              COUNT(*) FILTER (WHERE p."status" = 'verified')::int AS "verified",
-              COUNT(*) FILTER (WHERE p."status" = 'pending')::int AS "pending",
-              COUNT(*) FILTER (WHERE p."status" = 'failed')::int AS "failed"
-         ${from}`,
-      params,
-    );
+    // Verified money per Vietnam day since 1 January three years back, same filters as the list: the console
+    // chart sums it into 7 days, 12 months or 4 years (it used to sum only the 20 rows on screen).
+    const trendWhere = [...where, `p."status" = 'verified'`,
+      `COALESCE(p."verified_at", p."requested_at") >= make_date(EXTRACT(YEAR FROM now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::int - 3, 1, 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'`];
+    // Filter values are bind parameters, so the only WHERE in `from` is the clause itself.
+    const trendFrom = `${from.split('WHERE')[0]} WHERE ${trendWhere.join(' AND ')}`;
+    const [[totals], trend] = await Promise.all([
+      this.dataSource.query(
+        `SELECT COUNT(*)::int AS "total",
+                COALESCE(SUM(p."amount") FILTER (WHERE p."status" = 'verified'), 0)::bigint AS "verifiedAmount",
+                COUNT(*) FILTER (WHERE p."status" = 'verified')::int AS "verified",
+                COUNT(*) FILTER (WHERE p."status" = 'pending')::int AS "pending",
+                COUNT(*) FILTER (WHERE p."status" = 'failed')::int AS "failed",
+                COUNT(*) FILTER (WHERE p."status" = 'refunded')::int AS "refunded",
+                COUNT(*) FILTER (WHERE p."status" = 'cancelled')::int AS "cancelled"
+           ${from}`,
+        [...params],
+      ),
+      this.dataSource.query(
+        `SELECT to_char((COALESCE(p."verified_at", p."requested_at") AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, 'YYYY-MM-DD') AS "day",
+                SUM(p."amount")::bigint AS "amount", COUNT(*)::int AS "count"
+           ${trendFrom}
+          GROUP BY 1 ORDER BY 1`,
+        [...params],
+      ),
+    ]);
     const rows = await this.dataSource.query(
       `SELECT p."id", p."purpose", p."amount", p."currency", p."mode", p."provider", p."status",
               p."provider_reference" AS "providerReference", p."failure_code" AS "failureCode",
@@ -76,7 +93,11 @@ export class AdminPaymentsService {
       data: rows.map((r: Record<string, unknown>) => ({ ...r, amount: Number(r.amount) })),
       meta: {
         page, limit, total, totalPages: Math.ceil(total / limit),
-        summary: { verifiedAmount: Number(totals.verifiedAmount), verified: totals.verified, pending: totals.pending, failed: totals.failed },
+        summary: {
+          verifiedAmount: Number(totals.verifiedAmount), verified: totals.verified, pending: totals.pending, failed: totals.failed,
+          refunded: totals.refunded, cancelled: totals.cancelled,
+        },
+        trend: (trend as Array<Record<string, unknown>>).map((t) => ({ day: String(t.day), amount: Number(t.amount), count: Number(t.count) })),
       },
     };
   }

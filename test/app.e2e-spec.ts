@@ -807,7 +807,12 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       .expect(200);
     expect(filtered.body.meta.total).toBe(1);
     expect(filtered.body.data).toHaveLength(1);
-    expect(filtered.body.data[0]).toMatchObject({ actorUserId: legacyId, resourceId: 'legacy-actor-check' });
+    expect(filtered.body.data[0]).toMatchObject({ actorUserId: legacyId, resourceId: 'legacy-actor-check', actorName: 'Seed Admin Legacy' });
+    expect(filtered.body.data[0].actorEmail).toMatch(/@example\.test$/);
+    expect(filtered.body.data[0]).not.toHaveProperty('actor');
+    expect(JSON.stringify(filtered.body)).not.toContain('unused-hash');
+    const unknownActor = await http().get('/api/v1/admin/audit-logs').query({ actorUserId: otherId }).set('Authorization', bearer(admin)).expect(200);
+    expect(unknownActor.body.data[0]).toMatchObject({ actorUserId: otherId, actorName: null, actorEmail: null });
     await http()
       .get('/api/v1/admin/audit-logs')
       .query({ actorUserId: legacyId.toUpperCase() })

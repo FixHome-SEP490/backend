@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 10:36 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r3
+> Cập nhật lần cuối: 2026-12-23 11:21 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/audit-log-actor-name
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -631,6 +631,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 11:21 (UTC+7) | ToanAltF4 | fix/audit-log-actor-name | Nhật ký kiểm toán trả tên người thực hiện; thanh toán admin có xu hướng theo ngày và số hoàn/huỷ; phí nền tảng có mã đơn; tỷ lệ bảo hành theo đơn có yêu cầu (không vượt 100%)
 - 2026-12-23 10:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: lệnh rút của khách dùng FAILED (bảng không có REJECTED); reset giữ lại và đóng booking có hoá đơn thay vì xoá.
 - 2026-12-23 10:24 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: reset không gỡ liên kết dòng sẽ bị xoá (xoá theo savepoint), chặn rút tiền cho fixture (số dư dưới mức rút, cổng PAYOUT_PROVIDER, xoá tài khoản ngân hàng khi reset).
 - 2026-12-23 10:20 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Sửa ca PG F08 (khách đã xác thực SĐT); fixture UAT thêm ca chat, ca tiền mặt, duyệt khuôn mặt, lệnh rút đã từ chối; hàng duyệt hồ sơ thêm `hasVisit`.
@@ -670,4 +671,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 12:36 (UTC+7) | hoangtruong01 | hoang_sm_ux | Hồ sơ của Khách/KTV có thêm `waitingOn` và `nextStep` để biết đang chờ ai và bước tiếp theo.
 - 2026-12-18 12:35 (UTC+7) | hoangtruong01 | hoang_sm_ux | Hồ sơ đang mở không còn trả ghi chú nội bộ của quản lý (`resolutionReason`) cho Khách/KTV; `stop-replace-request` trả bản của khách.
 - 2026-12-17 16:47 (UTC+7) | Codex | foxonworld/fixhome-sm-v2-1712-be | Quản lý hồ sơ hỗ trợ chỉ được kết luận hồ sơ do mình phụ trách và phát hiện phiên bản đã đổi khi client gửi workflowVersion.
-- 2026-12-17 12:20 (UTC+7) | Hgnv11 | dev | Bảo hành ngoại lệ giai đoạn 1 và 2: nhắc thợ 12 giờ, cờ 24 giờ, thợ báo không đến được, quản lý duyệt lý do, khách chọn lại buổi hẹn, giao lại thợ kèm trừ ví, trả công thợ mới.
