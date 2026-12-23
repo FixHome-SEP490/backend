@@ -72,6 +72,13 @@ export class ServiceManagerTechnicianCooperationController {
     return this.cooperation.list(query);
   }
 
+  @Get('holds/:holdId/ledger')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Admin: sandbox ledger lines of one security hold (fake money, read only)' })
+  holdLedger(@Param('holdId', ParseUUIDPipe) holdId: string) {
+    return this.cooperation.holdLedger(holdId);
+  }
+
   @Get(':technicianId')
   @ApiOperation({ summary: 'Staff: exits, reserves, return requests and live obligations of one technician (read only)' })
   detail(@Param('technicianId', ParseUUIDPipe) technicianId: string) {

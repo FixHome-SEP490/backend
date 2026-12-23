@@ -18,12 +18,18 @@ export const COOPERATION_CONFIG_KEYS = {
   exitEnabled: 'technician.cooperation_exit_enabled',
   reserveAmount: 'wallet.technician_cooperation_security_reserve_vnd',
   reserveLive: 'technician.cooperation_reserve_live',
+  reserveSandbox: 'technician.cooperation_reserve_sandbox',
 } as const;
+
+/** FINAL F11: the sandbox key only works on a server that also sets this env flag (never set on production). */
+export const COOPERATION_SANDBOX_ENV = 'COOPERATION_RESERVE_SANDBOX';
 
 export interface ExitConfigSnapshot {
   exitEnabled: boolean;
   reserveAmountVnd: number;
   reserveLive: boolean;
+  /** FINAL F11: fake-money ledger (config on, env flag set, live off). Optional for snapshots stored before F11. */
+  reserveSandbox?: boolean;
   /** system_configs.updated_at of each key read (audit only; not part of the fingerprint). */
   updatedAt: Record<string, string | null>;
 }
@@ -46,6 +52,8 @@ export interface ReserveQuote {
   status: 'NOT_APPLIED' | 'QUOTED' | 'UNKNOWN';
   amountVnd: number;
   live: boolean;
+  /** FINAL F11: quoted for the sandbox ledger (fake money); absent on quotes stored before F11. */
+  sandbox?: boolean;
   balanceVnd: number | null;
   pendingWithdrawalVnd: number | null;
   minimumBalanceVnd: number | null;

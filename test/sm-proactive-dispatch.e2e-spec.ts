@@ -604,6 +604,8 @@ describe('R4.42 native two-connection PostgreSQL concurrency & VisitGroup races'
   it('FINAL F08: with phone verification required, the SM candidate list and the confirm step agree; requestId replays by booking', async () => {
     const f = await seedScenario();
     const userRepo = dbA!.getRepository(Entities.User);
+    // The customer gate runs first under the strict rule; only the technician side is under test here.
+    await userRepo.update({ id: f.customer.id }, { isPhoneVerified: true });
     await userRepo.update({ id: f.tech1.user.id }, { isPhoneVerified: true });
     await userRepo.update({ id: f.tech2.user.id }, { isPhoneVerified: false });
     const strictConfig = {
