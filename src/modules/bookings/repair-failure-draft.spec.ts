@@ -53,6 +53,25 @@ describe('repair-failure draft contract', () => {
     expect(manager.update).not.toHaveBeenCalled();
   });
 
+  it('FINAL F05: lists every saved address, the paused area marked, and keeps draft.address', async () => {
+    const { service, customer, rows } = fixture();
+    rows.Address.push(
+      { id: 'paused', userId: 'customer', label: 'Nhà cũ', line1: 'Số 1', ward: 'Phúc Xá', district: 'Ba Đình', province: 'Hà Nội', provinceCode: '01', districtCode: '00004', isDefault: true },
+      { id: 'someone-else', userId: 'stranger', line1: 'Không hiện', district: 'X', province: 'Y' },
+    );
+    rows.ServiceArea = [{ provinceCode: '01', districtCode: '00004', isActive: false }];
+    const result = await (service as any).repairFailureDraft('booking-1', customer);
+    expect(result.address).toEqual({ id: 'address', text: 'Test address, Test district, Test province' });
+    expect(result.addresses).toEqual(expect.arrayContaining([
+      { id: 'address', label: null, text: 'Test address, Test district, Test province', isDefault: false, areaPaused: false },
+      { id: 'paused', label: 'Nhà cũ', text: 'Số 1, Phúc Xá, Ba Đình, Hà Nội', isDefault: true, areaPaused: true },
+    ]));
+    expect(result.addresses).toHaveLength(2);
+
+    rows.ServiceArea[0].isActive = true;
+    expect((await (service as any).repairFailureDraft('booking-1', customer)).addresses.every((a: any) => !a.areaPaused)).toBe(true);
+  });
+
   it.each([1, 2, 3])('routes %i failed devices to the correct new booking type, including a failed lead', async count => {
     const { service, customer } = fixture(Array(count).fill('failed'));
     const result = await (service as any).repairFailureDraft('booking-0', customer);

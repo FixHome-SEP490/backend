@@ -132,7 +132,7 @@ function fakeDataSource(c: SupportCase | null, messages: SupportCaseMessage[] = 
     }),
   };
   const dataSource: any = { manager, transaction: vi.fn(async (work: (tx: unknown) => unknown) => work(manager)) };
-  return { dataSource, manager, messages };
+  return { dataSource, manager, messages, reads };
 }
 
 const gateway = () => ({ emitToCase: vi.fn(), emitToUser: vi.fn() });
@@ -253,6 +253,17 @@ describe('SupportCaseChatService.markRead', () => {
     const { service, manager } = make();
     await service.send(CASE_ID, 'customer', SM, { content: 'Chào chị', clientMessageId: 'c-9' });
     expect(manager.query.mock.calls.filter(([sql]: [string]) => sql.includes('INSERT INTO support_case_chat_reads'))).toHaveLength(0);
+  });
+});
+
+describe('FINAL F06: the channel names the message each read mark stops at', () => {
+  it('gives the customer the manager mark (time and message id) and its own, null ids for a mark of an older app', async () => {
+    const f = fakeDataSource(openCase(), []);
+    f.reads.push({ caseId: CASE_ID, channel: 'customer', userId: SM.id, lastReadAt: new Date('2026-12-23T01:00:00Z'), lastReadMessageId: 'm-7' } as never);
+    f.reads.push({ caseId: CASE_ID, channel: 'customer', userId: CUSTOMER.id, lastReadAt: new Date('2026-12-23T00:00:00Z'), lastReadMessageId: null } as never);
+    const [view] = await new SupportCaseChatService(f.dataSource, undefined, undefined).listChannels(CASE_ID, CUSTOMER);
+    expect(view).toMatchObject({ counterpartLastReadMessageId: 'm-7', counterpartLastReadAt: new Date('2026-12-23T01:00:00Z'),
+      lastReadMessageId: null, lastReadAt: new Date('2026-12-23T00:00:00Z') });
   });
 });
 
