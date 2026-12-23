@@ -4,14 +4,12 @@ import { REPUTATION_START } from './reputation-rules';
  * Account states the Service Manager filters the reputation list by (BUG 318).
  * Each is read from the score and the ban columns the penalty rules write:
  *   deducted  -> score below 100 in the current period
- *   low       -> score below 70, the first suspension threshold
+ *   low       -> score below the first suspension threshold (70 by default, admin config)
  *   suspended -> a booking ban (customer) or job ban (technician) still running, account not locked
  *   locked    -> account status locked
  */
 export const REPUTATION_STATES = ['deducted', 'low', 'suspended', 'locked'] as const;
 export type ReputationState = (typeof REPUTATION_STATES)[number];
-
-export const REPUTATION_LOW_BELOW = 70;
 
 /**
  * SQL predicates over users "u" left-joined to technician_profiles "tp", in
@@ -20,7 +18,8 @@ export const REPUTATION_LOW_BELOW = 70;
  */
 export const REPUTATION_STATE_WHERE: Record<ReputationState, string> = {
   deducted: `u.reputationPoints < ${REPUTATION_START}`,
-  low: `u.reputationPoints < ${REPUTATION_LOW_BELOW}`,
+  // The first suspension threshold is admin config (reputation.penalty_1_below_points): callers bind :lowBelow.
+  low: 'u.reputationPoints < :lowBelow',
   suspended: `u.status <> 'locked' AND ((u.role = 'customer' AND u.bookingSuspendedUntil > now()) OR (u.role = 'technician' AND tp.workSuspendedUntil > now()))`,
   locked: `u.status = 'locked'`,
 };

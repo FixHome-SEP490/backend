@@ -206,6 +206,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CHAT_READ_MESSAGE_DEV_RELEASE=1 backend node dist/database/support-chat-read-message-dev-release.js
             # FINAL F11: technician_security_holds + sandbox ledger + hold_id on reserves + sandbox key (off); no wallet change; same reason as above.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_SECURITY_HOLDS_DEV_RELEASE=1 backend node dist/database/technician-security-holds-dev-release.js
+            # Reputation penalty steps (PO 23/12/2026): six system_configs rows only, no schema change; applied before the KYC/cash gates.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e REPUTATION_PENALTY_STEPS_DEV_RELEASE=1 backend node dist/database/reputation-penalty-steps-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js

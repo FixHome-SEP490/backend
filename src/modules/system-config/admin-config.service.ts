@@ -8,6 +8,7 @@ import { DataSource } from 'typeorm';
 import { BusinessConfigService } from './business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { SystemConfig } from './entities/system-config.entity';
+import { DEFAULT_PENALTY_RULES, PENALTY_HOURS_MAX, PENALTY_RULE_KEYS, penaltyRulesProblem, type PenaltyRules } from '../reputation/reputation-rules';
 
 /**
  * Effect status of a config key at runtime.
@@ -104,6 +105,13 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   // Reputation points (PO 08/10/2026): the discipline rule in force, read by ReputationService.
   'reputation.violation_points':        { type: 'int', min: 1, max: 100 },
   'reputation.reset_months':            { type: 'int', min: 1, max: 24 },
+  // Penalty steps (PO 23/12/2026); the order between them is checked by validateReputationSteps.
+  'reputation.penalty_1_below_points':  { type: 'int', min: 3, max: 100 },
+  'reputation.penalty_1_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
+  'reputation.penalty_2_below_points':  { type: 'int', min: 2, max: 99 },
+  'reputation.penalty_2_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
+  'reputation.penalty_3_at_most_points': { type: 'int', min: 1, max: 98 },
+  'reputation.penalty_3_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
   'office.support_phone':               { type: 'phone' },
   'support.hotline':                    { type: 'phone' },
   'office.max_missed_visits':           { type: 'int', min: 1, max: 5 },
@@ -195,6 +203,12 @@ const KEY_EFFECT: Record<
   // ACTIVE: read by ReputationService on every violation and on the periodic reset.
   'reputation.violation_points': { status: 'ACTIVE', evidence: null },
   'reputation.reset_months': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_1_below_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_1_hours': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_2_below_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_2_hours': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_3_at_most_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_3_hours': { status: 'ACTIVE', evidence: null },
   // ACTIVE: read and enforced via BusinessConfigService
   'evidence.before.min_count': {
     status: 'ACTIVE',
@@ -401,6 +415,7 @@ export class AdminConfigService {
     // Per-key typed validation
     this.validateValue(key, value, current.valueType);
     this.validateWarrantyPair(key, value, all);
+    this.validateReputationSteps(key, value, all);
 
     const before = { key, value: current.value };
 
@@ -454,6 +469,19 @@ export class AdminConfigService {
     }
 
     this.validateByType(key, value, rule.type, rule);
+  }
+
+  /** The three penalty steps stay in order with the new value in place (PO 23/12/2026). */
+  private validateReputationSteps(key: string, value: string, all: Array<{ key: string; value: string }>): void {
+    const fields = Object.keys(PENALTY_RULE_KEYS) as Array<keyof PenaltyRules>;
+    if (!fields.some((f) => PENALTY_RULE_KEYS[f] === key)) return;
+    const read = (f: keyof PenaltyRules) => {
+      const raw = PENALTY_RULE_KEYS[f] === key ? value : all.find((c) => c.key === PENALTY_RULE_KEYS[f])?.value;
+      const n = Number(raw);
+      return raw === undefined || raw === null || !Number.isFinite(n) ? DEFAULT_PENALTY_RULES[f] : n;
+    };
+    const problem = penaltyRulesProblem(Object.fromEntries(fields.map((f) => [f, read(f)])) as unknown as PenaltyRules);
+    if (problem) throw new BadRequestException(problem);
   }
 
   /** Bảo hành mặc định không được vượt bảo hành tối đa (và ngược lại). */

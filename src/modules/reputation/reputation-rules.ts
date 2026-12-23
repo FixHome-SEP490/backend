@@ -9,6 +9,9 @@
  *   0          -> account locked for good
  * Every `reputation.reset_months` (2) months the score goes back to 100; a
  * locked account stays locked.
+ * Since 23/12/2026 the admin sets the three thresholds and ban lengths in
+ * system config (reputation.penalty_*); the values above are the defaults.
+ * Reaching 0 always locks the account.
  */
 export type ReputationPenalty =
   | { kind: 'none' }
@@ -17,11 +20,61 @@ export type ReputationPenalty =
 
 export const REPUTATION_START = 100;
 
-export function penaltyFor(points: number): ReputationPenalty {
+/** The three penalty steps: below `suspendBelow`, below `longBelow`, at or below `maxAtMost` (points). */
+export interface PenaltyRules {
+  suspendBelow: number;
+  suspendHours: number;
+  longBelow: number;
+  longHours: number;
+  maxAtMost: number;
+  maxHours: number;
+}
+
+export const DEFAULT_PENALTY_RULES: PenaltyRules = {
+  suspendBelow: 70, suspendHours: 72,
+  longBelow: 40, longHours: 7 * 24,
+  maxAtMost: 20, maxHours: 30 * 24,
+};
+
+/** System config key of each step value, read by ReputationService and validated by the admin config page. */
+export const PENALTY_RULE_KEYS: Record<keyof PenaltyRules, string> = {
+  suspendBelow: 'reputation.penalty_1_below_points',
+  suspendHours: 'reputation.penalty_1_hours',
+  longBelow: 'reputation.penalty_2_below_points',
+  longHours: 'reputation.penalty_2_hours',
+  maxAtMost: 'reputation.penalty_3_at_most_points',
+  maxHours: 'reputation.penalty_3_hours',
+};
+
+export const PENALTY_HOURS_MAX = 8760;
+
+/**
+ * Why a set of steps cannot apply, or null. The steps must go down in points
+ * (100 >= first > second > third >= 1) and never get shorter as the score falls.
+ */
+export function penaltyRulesProblem(r: PenaltyRules): string | null {
+  const ints = Object.values(r).every((v) => Number.isInteger(v));
+  if (!ints) return 'Các mức phạt phải là số nguyên.';
+  if (!(r.suspendBelow <= REPUTATION_START && r.suspendBelow > r.longBelow && r.longBelow > r.maxAtMost && r.maxAtMost >= 1)) {
+    return 'Ngưỡng điểm phải giảm dần: mức 1 > mức 2 > mức 3, trong khoảng 1 đến 100.';
+  }
+  if (!(r.suspendHours >= 1 && r.suspendHours <= r.longHours && r.longHours <= r.maxHours && r.maxHours <= PENALTY_HOURS_MAX)) {
+    return `Thời gian khoá phải tăng dần theo mức (mức 1 ≤ mức 2 ≤ mức 3), từ 1 đến ${PENALTY_HOURS_MAX} giờ.`;
+  }
+  return null;
+}
+
+/** "72 giờ", "7 ngày": whole days from 4 days up, hours below that (the wording the rules used before 23/12/2026). */
+export function banLabel(hours: number): string {
+  return hours > 72 && hours % 24 === 0 ? `${hours / 24} ngày` : `${hours} giờ`;
+}
+
+export function penaltyFor(points: number, rules: PenaltyRules = DEFAULT_PENALTY_RULES): ReputationPenalty {
+  const step = (hours: number): ReputationPenalty => ({ kind: 'suspend', hours, label: banLabel(hours) });
   if (points <= 0) return { kind: 'lock' };
-  if (points <= 20) return { kind: 'suspend', hours: 30 * 24, label: '30 ngày' };
-  if (points < 40) return { kind: 'suspend', hours: 7 * 24, label: '7 ngày' };
-  if (points < 70) return { kind: 'suspend', hours: 72, label: '72 giờ' };
+  if (points <= rules.maxAtMost) return step(rules.maxHours);
+  if (points < rules.longBelow) return step(rules.longHours);
+  if (points < rules.suspendBelow) return step(rules.suspendHours);
   return { kind: 'none' };
 }
 

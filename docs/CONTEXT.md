@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-23 14:10 (UTC+7) · Người cập nhật (git): Hgnv11 · Nhánh: dev
+> Cập nhật lần cuối: 2026-12-23 16:00 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/reputation-thresholds-cfg
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -631,6 +631,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-23 16:00 (UTC+7) | ToanAltF4 | feat/reputation-thresholds-cfg | Admin chỉnh được ba mức phạt điểm uy tín (reputation.penalty_*: ngưỡng điểm và số giờ khoá, kiểm thứ tự khi lưu), /reputation/me và /reputation/stats trả luật đang áp dụng; sự kiện ví gửi thêm cho phòng staff để trang tài chính admin cập nhật realtime
 - 2026-12-23 14:10 (UTC+7) | Hgnv11 | dev | Bảo hành: đề xuất kết luận "được bảo hành" phải kèm `lineFindings` (lý do ≥10 ký tự và 1–3 ảnh) cho từng hạng mục công trong `coveredCoverageIds` và từng linh kiện trong `faultyPartIds`; không bảo hành thì không gửi; lưu ở `warranty_visits.line_findings` (migration `1799000000001`, chưa chạy), trả trong view thợ/SM và `inspection` của khách; claim cũ dùng `findings` chung. SM chỉ duyệt kết luận không bảo hành hoặc gửi sau hạn. `findings` không bắt buộc khi có `lineFindings` (backend ghép các lý do thành `findings`); không bảo hành vẫn bắt buộc. Báo hoàn tất: mỗi công lỗi ghi "đã làm lại gì" (≥5 ký tự) và 1–3 ảnh sau riêng (`lineCompletions`, cột `warranty_visits.line_completions`, migration 1799000000002); `notes` chung không bắt buộc khi có.
 - 2026-12-23 12:31 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi; trang cấu hình: khoá kỷ luật cũ đánh dấu không còn dùng, mở 2 khoá điểm uy tín đang áp dụng
 - 2026-12-23 12:14 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi (không vượt 100%)
@@ -670,4 +671,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-18 12:54 (UTC+7) | hoangtruong01 | hoang_sm_ux | Ghi rủi ro: bộ lọc lỗi chung bỏ `details`, liệt kê các hợp đồng bị ảnh hưởng.
 - 2026-12-18 12:53 (UTC+7) | hoangtruong01 | hoang_sm_ux | Sự kiện `support-chat:message` ở phòng nhân viên mang `clientMessageId` để quản lý gửi ghép được tin đang chờ.
 - 2026-12-18 12:52 (UTC+7) | hoangtruong01 | hoang_sm_ux | Thêm chat theo hồ sơ hỗ trợ (B7): route nhân viên và khách/KTV, sự kiện `support-chat:*`, thông báo `SUPPORT_CHAT_MESSAGE`, migration 1797700000000 kèm bước deploy DEV; ghi bước deploy của 1797600000000.
-- 2026-12-18 12:40 (UTC+7) | hoangtruong01 | hoang_sm_ux | Thêm `POST /support/cases/from-order` cho quản lý mở hoặc dùng lại hồ sơ từ đơn, trường `contactSource` và migration 1797600000000.
