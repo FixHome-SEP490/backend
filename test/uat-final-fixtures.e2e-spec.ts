@@ -12,7 +12,7 @@ import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ReturnRequestStatus } from '../src/modules/technician-cooperation/entities/technician-return-request.entity';
-import { CashSettlementStatus, SupportCaseType, WithdrawalStatus } from '../src/shared/enums';
+import { CashSettlementStatus, ServiceOrderStatus, SupportCaseType, WithdrawalStatus } from '../src/shared/enums';
 import { MIN_WITHDRAWAL_AMOUNT } from '../src/modules/wallet/dto/withdrawal.dto';
 import type { HoldState } from '../src/modules/technician-cooperation/entities/technician-security-hold.entity';
 
@@ -123,19 +123,27 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
         + (SELECT count(*) FROM customer_bank_accounts WHERE customer_id = ANY($1)) AS n`, [fixtureIds])).toBe(0);
       // WITHDRAWAL-A: finished rows only, nothing a payout reconciler would pick up.
       expect(await count(`SELECT (SELECT count(*) FROM withdrawal_requests WHERE technician_id = ANY($1) AND status <> $2)
-        + (SELECT count(*) FROM customer_withdrawal_requests WHERE customer_id = ANY($1) AND status <> $2) AS n`,
-      [Object.values(catalog.accounts).map((a: Any) => a.id), WithdrawalStatus.REJECTED])).toBe(0);
+        + (SELECT count(*) FROM customer_withdrawal_requests WHERE customer_id = ANY($1) AND status <> $3) AS n`,
+      [Object.values(catalog.accounts).map((a: Any) => a.id), WithdrawalStatus.REJECTED, WithdrawalStatus.FAILED])).toBe(0);
 
       const ids = Object.values(catalog.accounts).map((a: Any) => a.id);
-      await F.resetUatFixtures(db, env);
+      const counts = await F.resetUatFixtures(db, env);
       expect(await count('SELECT count(*)::int AS n FROM users WHERE id = ANY($1)', [ids])).toBe(ids.length);
-      expect(await count('SELECT count(*)::int AS n FROM bookings WHERE customer_id = ANY($1)', [ids])).toBe(0);
+      // Invoices are immutable history: the CASE-CASH booking of each round is kept and retired, everything else goes.
+      expect(counts.retained_bookings).toBe(round + 1);
+      expect(await count(`SELECT count(*)::int AS n FROM bookings b WHERE b.customer_id = ANY($1) AND NOT EXISTS
+        (SELECT 1 FROM service_orders o JOIN invoices i ON i.service_order_id = o.id WHERE o.booking_id = b.id)`, [ids])).toBe(0);
+      expect(await count(`SELECT count(*)::int AS n FROM service_orders o JOIN bookings b ON b.id = o.booking_id
+        WHERE b.customer_id = ANY($1) AND o.status <> $2`, [ids, ServiceOrderStatus.CANCELLED])).toBe(0);
+      expect(await count(`SELECT count(*)::int AS n FROM technician_assignments a JOIN service_orders o ON o.id = a.service_order_id
+        JOIN bookings b ON b.id = o.booking_id WHERE b.customer_id = ANY($1) AND a.is_active`, [ids])).toBe(0);
       expect(await count('SELECT count(*)::int AS n FROM technician_exit_episodes WHERE technician_id = ANY($1)', [ids])).toBe(0);
       expect(await count('SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = ANY($1)', [ids])).toBe(0);
       for (const table of ['support_cases', 'checkin_face_reviews', 'technician_verifications', 'withdrawal_requests']) {
         expect(await count(`SELECT count(*)::int AS n FROM ${table} WHERE technician_id = ANY($1)`, [ids]), table).toBe(0);
       }
       expect(await count('SELECT count(*)::int AS n FROM customer_withdrawal_requests WHERE customer_id = ANY($1)', [ids])).toBe(0);
+      expect(await count(`SELECT count(*)::int AS n FROM support_cases WHERE customer_id = ANY($1)`, [ids])).toBe(0);
       expect(await count(`SELECT count(*)::int AS n FROM service_areas WHERE district_code = '00008' AND NOT is_active`)).toBe(0);
       expect(await F.verifyUatLogins(db, env.UAT_FIXTURE_PASSWORD)).toEqual([]);
     }
