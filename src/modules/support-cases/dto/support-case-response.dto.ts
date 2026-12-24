@@ -117,6 +117,10 @@ export class SupportCaseSummaryDto {
   unreadMessageCount?: number;
   @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'C06: the closed case this follow-up continues; null otherwise.' })
   parentCaseId?: string | null;
+  @ApiPropertyOptional({ enum: ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'], description: 'N01/L03: general case or historical appeal; ORDER for every order-flow case.' })
+  scope?: 'ORDER' | 'GENERAL' | 'HISTORICAL_APPEAL';
+  @ApiPropertyOptional({ nullable: true, description: 'N01: topic of a general case; null otherwise.' })
+  category?: string | null;
 
   @ApiPropertyOptional({ nullable: true, description: 'Shared logical visit incident; group queue rows by commandId' })
   groupIncident?: { groupId: string; commandId: string; incidentPath: string; childCaseIds: string[]; financialFollowupRequired: true } | null;

@@ -196,19 +196,31 @@ describe('SupportCasesService own-case reads', () => {
 });
 
 describe('support case route metadata for own-case reads', () => {
-  it('allows only customer/technician on mine routes with the order permission', () => {
+  it('allows only customer/technician on mine routes with the order permission or, for general cases (E1), the own-profile one', () => {
     for (const handler of [
       SupportCasesController.prototype.findMine,
       SupportCasesController.prototype.findMineOne,
+      SupportCasesController.prototype.myThreads,
+      SupportCasesController.prototype.createGeneral,
     ]) {
       expect(Reflect.getMetadata(ROLES_KEY, handler)).toEqual([
         Role.CUSTOMER,
         Role.TECHNICIAN,
       ]);
       expect(Reflect.getMetadata(PERMISSION_KEY, handler)).toEqual([
-        'order:read_related',
+        'order:read_related', 'profile:read_own',
       ]);
     }
+    expect(Reflect.getMetadata(ROLES_KEY, SupportCasesController.prototype.createHistoricalAppeal)).toEqual([Role.TECHNICIAN]);
+    // The order-case routes keep the order permission alone.
+    expect(Reflect.getMetadata(PERMISSION_KEY, SupportCasesController.prototype.create)).toEqual(['order:read_related']);
+    expect(Reflect.getMetadata(PERMISSION_KEY, SupportCasesController.prototype.followUp)).toEqual(['order:read_related']);
+  });
+
+  it('E6: mine/threads is declared before mine/:id, so "threads" never reaches the UUID pipe', () => {
+    const names = Object.getOwnPropertyNames(SupportCasesController.prototype);
+    expect(names.indexOf('myThreads')).toBeGreaterThan(-1);
+    expect(names.indexOf('myThreads')).toBeLessThan(names.indexOf('findMineOne'));
   });
 });
 

@@ -119,6 +119,12 @@ export class MySupportCaseDto {
 
   @ApiProperty({ description: 'C06: the reader may open a follow-up of this case now (POST /support/cases/mine/:id/follow-up). Computed by the same rule as the command; no flag, no button.' })
   canFollowUp: boolean;
+
+  @ApiProperty({ enum: ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'], description: 'N01/L03: tell general cases and appeals apart by this, not by caseType.' })
+  scope: 'ORDER' | 'GENERAL' | 'HISTORICAL_APPEAL';
+
+  @ApiPropertyOptional({ nullable: true, description: 'N01: topic of a general case; null otherwise.' })
+  category: string | null;
 }
 
 const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);

@@ -25,7 +25,7 @@ export class SupportCaseChatController {
 
   @Get('mine/:id/chat')
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own') // E1: own general cases need no order permission
   @ApiOperation({ summary: 'Customer/Technician: my thread on my support case' })
   async mineChannel(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: Actor) {
     const [channel] = await this.chat.listChannels(id, actor);
@@ -34,7 +34,7 @@ export class SupportCaseChatController {
 
   @Get('mine/:id/chat/messages')
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own') // E1: own general cases need no order permission
   @ApiOperation({ summary: 'Customer/Technician: page through my thread (newest first)' })
   async mineMessages(
     @Param('id', ParseUUIDPipe) id: string,
@@ -49,7 +49,7 @@ export class SupportCaseChatController {
   @Post('mine/:id/chat/messages')
   @HttpCode(HttpStatus.OK)
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own') // E1: own general cases need no order permission
   @RiskLimit('message-write')
   @ApiOperation({ summary: 'Customer/Technician: send a text message to FixHome on my support case' })
   async mineSend(
@@ -65,7 +65,7 @@ export class SupportCaseChatController {
   @Post('mine/:id/chat/read')
   @HttpCode(HttpStatus.OK)
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own') // E1: own general cases need no order permission
   @ApiOperation({ summary: 'Customer/Technician: mark my thread read' })
   async mineRead(@Param('id', ParseUUIDPipe) id: string, @Body() body: MarkSupportChatReadDto | undefined, @CurrentUser() actor: Actor) {
     const channel = await this.chat.partyChannel(id, actor);

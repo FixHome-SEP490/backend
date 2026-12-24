@@ -1,3 +1,4 @@
+import { scopeView, type SupportCaseScopeView } from './support-case-scope';
 import { ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { DataSource } from 'typeorm';
@@ -26,6 +27,8 @@ export interface SupportInboxRow {
   assignment: { isMine: boolean; displayName: string | null } | null;
   context: { serviceOrderId: string | null; orderCode: string | null; bookingId: string | null; orderStatus: string | null };
   counterpart: { displayName: string | null; role: SupportChatChannel };
+  /** N01/L03: what the thread is about; a general case or an appeal has no order flow. */
+  subject: { scope: SupportCaseScopeView; category: string | null; caseType: string };
   lastMessage: { id: string; preview: string; createdAt: string; senderRole: SupportChatSenderRole };
   unreadCount: number;
 }
@@ -145,6 +148,7 @@ export class SupportInboxService {
     const rows: Array<Record<string, unknown>> = total > (page - 1) * limit ? await this.dataSource.query(
       `SELECT c.id AS case_id, ch.channel, c.status::text AS case_status, c.assigned_manager_id, am.full_name AS manager_name,
               c.service_order_id, c.booking_id, o.code AS order_code, o.status::text AS order_status, p.full_name AS party_name,
+              c.case_type::text AS case_type, c.case_scope, c.support_category,
               lm.id AS message_id, lm.preview, lm.created_at AS message_at, lm.sender_role, un.n AS unread
        ${from}
        ORDER BY lm.created_at DESC, lm.id DESC, c.id ASC, ch.channel ASC
@@ -163,6 +167,8 @@ export class SupportInboxService {
         orderStatus: orders ? (row.order_status as string | null) ?? null : null,
       },
       counterpart: { displayName: names ? (row.party_name as string | null) ?? null : null, role: row.channel as SupportChatChannel },
+      subject: { scope: scopeView(row.case_scope as string | null), category: (row.support_category as string | null) ?? null,
+        caseType: String(row.case_type) },
       lastMessage: {
         id: String(row.message_id),
         preview: String(row.preview ?? ''),

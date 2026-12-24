@@ -286,7 +286,7 @@ describe('support case chat request contract', () => {
     expect(Reflect.getMetadata(ROLES_KEY, proto.messages)).toEqual([Role.SERVICE_MANAGER, Role.ADMIN]);
     expect(Reflect.getMetadata(PERMISSION_KEY, proto.messages)).toEqual(['support:read_all']);
     expect(Reflect.getMetadata(ROLES_KEY, proto.mineSend)).toEqual([Role.CUSTOMER, Role.TECHNICIAN]);
-    expect(Reflect.getMetadata(PERMISSION_KEY, proto.mineSend)).toEqual(['order:read_related']);
+    expect(Reflect.getMetadata(PERMISSION_KEY, proto.mineSend)).toEqual(['order:read_related', 'profile:read_own']);
   });
 });
 

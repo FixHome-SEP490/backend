@@ -30,6 +30,8 @@ export const RISK_RATE_LIMITS = {
   // L07(b) B3: exact phone/email lookups in the SM directory. Rows come back masked; the window is longer than a
   // minute so a busy shift is refused (429) without counting towards a temporary security block.
   'contact-lookup': { limit: 30, windowMs: 10 * MINUTE_MS },
+  // N01/L03: a customer or technician opening general support cases or historical appeals. The database cap is the real bound.
+  'support-case-create': { limit: 10, windowMs: 10 * MINUTE_MS },
 } as const;
 
 export type RiskRateLimitBucket = keyof typeof RISK_RATE_LIMITS;

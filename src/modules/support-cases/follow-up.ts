@@ -6,12 +6,14 @@ import { allowedCaseTypes } from './support-case-policy';
 
 export const OPEN_CASE_STATUSES = [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW];
 type Reader = { id: string; role: string };
-type ParentFacts = Pick<SupportCase, 'status' | 'caseType' | 'customerId' | 'technicianId'>;
+type ParentFacts = Pick<SupportCase, 'status' | 'caseType' | 'customerId' | 'technicianId'> & Partial<Pick<SupportCase, 'caseScope'>>;
 
-/** Closed, not a technician delay report, and the reader is its customer or its technician (a replaced one included). */
+/** Closed, not a technician delay report, not a general case or appeal, and the reader is its customer or its technician (a replaced one included). */
 export function isFollowUpParent(parent: ParentFacts, reader: Reader): boolean {
   if (![SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(parent.status)) return false;
   if (parent.caseType === SupportCaseType.TECHNICIAN_DELAY) return false;
+  // E2: a general case is asked again as a new general case; a historical appeal has no follow-up (it would add the customer).
+  if (parent.caseScope) return false;
   return reader.role === Role.CUSTOMER ? parent.customerId === reader.id
     : reader.role === Role.TECHNICIAN ? parent.technicianId === reader.id : false;
 }

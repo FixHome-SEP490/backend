@@ -10,6 +10,7 @@ import { AdminResponseService, ADMIN_RESPONDED_CODE } from './admin-response.ser
 import { SafetyPauseService } from './safety-pause.service';
 import { assertNoSafetyPauseOnCase } from './safety-pause';
 import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-up';
+import { GENERAL_RESOLUTION_CODES, scopeView } from './support-case-scope';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
@@ -409,6 +410,7 @@ export class SupportCasesService {
           serviceOrderId: contextOrder.id,
           createdByUserId: actor.id,
           status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
+          caseScope: IsNull(), // E3: a historical appeal is bounded by its own index
         },
       });
       if (openCount >= SUPPORT_CASE_MAX_OPEN_PER_ORDER) {
@@ -682,6 +684,8 @@ export class SupportCasesService {
       rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
       parentCaseId: supportCase.parentCaseId ?? null,
       canFollowUp,
+      scope: scopeView(supportCase.caseScope),
+      category: supportCase.supportCategory ?? null,
     };
   }
 
@@ -913,6 +917,12 @@ export class SupportCasesService {
           throw new ConflictException('Support case is already terminal');
         }
         this.assertReviewOwner(supportCase, actor);
+        // N01/L03: a general case or a historical appeal records an outcome only; it never prices, refunds, reassigns or cancels.
+        if (supportCase.caseScope && (!(GENERAL_RESOLUTION_CODES as readonly string[]).includes(resolutionCode)
+          || dto.amount !== undefined || dto.liableParty !== undefined || dto.grossRefundVnd !== undefined)) {
+          throw new BusinessException(ErrorCodes.SUPPORT_ACTION_UNAVAILABLE,
+            `Hồ sơ này chỉ ghi kết quả: ${GENERAL_RESOLUTION_CODES.join(', ')}, không có tiền hay thay đổi đơn.`);
+        }
         await assertGenericRebookClosureAllowed(manager, id);
         if (supportCase.reasonClass || supportCase.interruptionCommandId) {
           if (!canCloseAdminIncident(supportCase, actor.id) || resolutionCode !== 'no_action'
@@ -1420,6 +1430,8 @@ export class SupportCasesService {
       ...this.resolutionPresentation(supportCase),
       id: supportCase.id,
       parentCaseId: supportCase.parentCaseId ?? null,
+      scope: scopeView(supportCase.caseScope),
+      category: supportCase.supportCategory ?? null,
       serviceOrderCode,
       caseType: supportCase.caseType,
       status: supportCase.status,
