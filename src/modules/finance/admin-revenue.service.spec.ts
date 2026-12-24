@@ -40,6 +40,7 @@ describe('Admin revenue report', () => {
     expect(result.meta.summary).toEqual({
       orders: 2, paidOrders: 1, orderValue: 1150000, laborTotal: 700000, partsTotal: 400000,
       commission: 70000, partsOpsFee: 6000, platformFee: 76000, technicianNet: 1014000, unpaidPlatformFee: 35000,
+      guaranteePlatformShare: 0,
     });
     // The rows add up to the cards.
     expect(result.data.reduce((s, r) => s + r.platformFee, 0)).toBe(result.meta.summary.platformFee);

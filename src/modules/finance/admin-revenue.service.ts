@@ -76,7 +76,11 @@ export class AdminRevenueService {
                 COALESCE(SUM(m.commission), 0)::bigint AS commission,
                 COALESCE(SUM(m.parts_ops_fee), 0)::bigint AS parts_ops_fee,
                 COALESCE(SUM(m.shipping_share), 0)::bigint AS shipping_share,
-                COALESCE(SUM(m.commission + m.parts_ops_fee) FILTER (WHERE NOT m.paid), 0)::bigint AS unpaid_platform_fee
+                COALESCE(SUM(m.commission + m.parts_ops_fee) FILTER (WHERE NOT m.paid), 0)::bigint AS unpaid_platform_fee,
+                -- Guarantees a manager decided to keep: the platform's part, on the day of the decision. Not an order fee.
+                (SELECT COALESCE(SUM(g.platform_share_vnd), 0)::bigint FROM booking_guarantees g WHERE g.status = 'RETAINED'
+                    AND g.settled_at >= ($1::date)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'
+                    AND g.settled_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')) AS guarantee_platform_share
            FROM (SELECT ${money} ${scope}) m`,
         [from, to],
       ),
@@ -144,6 +148,7 @@ export class AdminRevenueService {
           platformFee: commission + partsOpsFee,
           technicianNet: laborTotal + partsTotal - commission - partsOpsFee - shippingShare,
           unpaidPlatformFee: n(totals.unpaid_platform_fee),
+          guaranteePlatformShare: n(totals.guarantee_platform_share),
         },
         trend: (trend as Array<Record<string, unknown>>).map((t) => ({ day: String(t.day), orders: n(t.orders), orderValue: n(t.order_value), platformFee: n(t.platform_fee) })),
       },

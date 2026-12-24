@@ -29,6 +29,7 @@ import {
 } from './payment-verification.port';
 import { UnconfiguredPaymentVerificationAdapter } from './unconfigured-payment-verification.adapter';
 import { VouchersModule } from '../vouchers/vouchers.module';
+import { GUARANTEE_SETTLER } from '../booking-guarantee/booking-guarantee';
 
 import { InspectionFeeController } from './inspection-fee.controller';
 @Module({
@@ -54,6 +55,7 @@ import { InspectionFeeController } from './inspection-fee.controller';
   controllers: [FinanceController, FundedFinanceController, CashIntentController, VnpayController, CustomerWalletController, AdminPaymentsController, AdminRevenueController, InspectionFeeController],
   providers: [
     FinanceService,
+    { provide: GUARANTEE_SETTLER, useExisting: FinanceService },
     AdminPaymentsService,
     AdminRevenueService,
     UnconfiguredPaymentVerificationAdapter,
@@ -62,6 +64,6 @@ import { InspectionFeeController } from './inspection-fee.controller';
       useExisting: UnconfiguredPaymentVerificationAdapter,
     },
   ],
-  exports: [FinanceService],
+  exports: [FinanceService, GUARANTEE_SETTLER],
 })
 export class FinanceModule {}

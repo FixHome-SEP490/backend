@@ -271,6 +271,14 @@ export class InvoiceResponseDto {
   /** What the customer actually pays: grandTotal minus voucherDiscount. */
   @ApiPropertyOptional()
   amountDue?: number;
+
+  /** Part of this invoice the booking guarantee pays (will pay, while it is held); 0 when there is none. */
+  @ApiProperty()
+  guaranteeAppliedVnd: number;
+
+  /** What is left for the customer after the voucher and then the booking guarantee. */
+  @ApiProperty()
+  amountDueVnd: number;
 }
 
 export class PaymentResponseDto {
@@ -437,7 +445,7 @@ export const toInvoiceItemResponse = (item: InvoiceItem): InvoiceItemResponseDto
   warrantyDaysSnapshot: Number(item.warrantyDaysSnapshot),
 });
 
-export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0): InvoiceResponseDto => ({
+export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0, guaranteeAppliedVnd = 0): InvoiceResponseDto => ({
   id: invoice.id,
   serviceOrderId: invoice.serviceOrderId,
   kind: invoice.kind ?? InvoiceKind.REPAIR,
@@ -484,6 +492,8 @@ export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0): Invoic
   items: (invoice.items ?? []).map(toInvoiceItemResponse),
   voucherDiscount,
   amountDue: Math.max(0, Number(invoice.grandTotal) - voucherDiscount),
+  guaranteeAppliedVnd,
+  amountDueVnd: Math.max(0, Number(invoice.grandTotal) - voucherDiscount - guaranteeAppliedVnd),
 });
 
 export const toPaymentResponse = (payment: Payment): PaymentResponseDto => ({

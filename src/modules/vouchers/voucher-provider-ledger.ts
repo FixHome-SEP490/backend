@@ -8,6 +8,7 @@ import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
 import { ReservationState } from './voucher.types';
 import { evaluateSignedVoucherVnpayCallback, type SignedVoucherVnpayResult } from './voucher-vnpay-evidence';
+import { linkCollected } from './voucher-collectible';
 import { lockVoucherFundingReservation } from './voucher-funding-lock';
 
 const QUARANTINE: SignedVoucherVnpayResult = Object.freeze({
@@ -54,7 +55,7 @@ export async function recordSignedVoucherVnpayOutcome(
   if (entries.some(entry => entry.kind === 'QUARANTINED')) return QUARANTINE;
   const evaluated = evaluateSignedVoucherVnpayCallback({
     attemptId: link.providerTxnRef,
-    customerDueVnd: link.customerDueVnd,
+    customerDueVnd: linkCollected(link),
     reservedAt: reservation.reservedAt,
     expiresAt: reservation.expiresAt,
     initiatedAt: link.providerInitiatedAt,
@@ -96,7 +97,7 @@ export async function canReleaseVoucherReservation(
   if (!link || link.rail !== 'VNPAY' || link.reservationId !== reservation.id ||
       link.attemptId !== reservation.attemptId || link.customerId !== reservation.customerId ||
       link.scopeId !== reservation.scopeId || !link.providerTxnRef ||
-      !Number.isSafeInteger(link.customerDueVnd) || link.customerDueVnd <= 0) return false;
+      !Number.isSafeInteger(linkCollected(link)) || linkCollected(link) <= 0) return false;
   const entries = await manager.find(VoucherFundingEntry, { where: { linkId: link.id } });
   const pending = entries.filter(entry => entry.kind === 'PROVIDER_PENDING');
   const failed = entries.filter(entry => entry.kind === 'PROVIDER_FAILED');
@@ -112,7 +113,7 @@ export async function canReleaseVoucherReservation(
     return !!payment && payment.provider === 'vnpay' &&
       payment.requestedByUserId === reservation.customerId &&
       payment.idempotencyKey === link.providerTxnRef &&
-      Number(payment.amount) === link.customerDueVnd &&
+      Number(payment.amount) === linkCollected(link) &&
       [PaymentAttemptStatus.FAILED, PaymentAttemptStatus.CANCELLED].includes(payment.status);
   }
   if (link.visitGroupPaymentId && !link.paymentId) {
@@ -123,7 +124,7 @@ export async function canReleaseVoucherReservation(
       payment.visitGroupId === reservation.scopeId &&
       payment.requestedByUserId === reservation.customerId &&
       payment.idempotencyKey === link.providerTxnRef &&
-      Number(payment.amount) === link.customerDueVnd &&
+      Number(payment.amount) === linkCollected(link) &&
       ['failed', 'cancelled'].includes(payment.status);
   }
   return false;

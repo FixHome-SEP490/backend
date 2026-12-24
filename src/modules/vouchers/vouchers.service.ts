@@ -8,8 +8,10 @@ import {
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { plainToInstance } from 'class-transformer';
 import { createHash } from 'node:crypto';
 import { isUUID, validateSync } from 'class-validator';
@@ -18,6 +20,7 @@ import { AccountStatus, Role } from '../../shared/enums';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { User } from '../users/entities/user.entity';
+import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { startBackgroundJob } from '../../common/background-job';
 import { REPAIR_FAILURE_ACTION } from '../service-orders/repair-failure-incident';
 import { VoucherEvidence } from './voucher.ports';
@@ -59,6 +62,9 @@ import {
   VoucherReservation,
 } from './entities/voucher.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
+import { collectibleAfterVoucher, linkCollected } from './voucher-collectible';
+import { allocateVoucherFunding } from './voucher-funding-allocation';
+import { GUARANTEE_SETTLER, type GuaranteeSettler } from '../booking-guarantee/booking-guarantee';
 
 /** Audit action that closes a voucher Admin granted by hand (voucher rows cannot be deleted). */
 export const REVOKE_GRANT = 'REVOKE_GRANT';
@@ -79,6 +85,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(DataSource) private readonly dataSource: DataSource,
     @Inject(VoucherEvidence) private readonly evidence: VoucherEvidence,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   async createCampaign(
@@ -689,7 +696,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
   ): Promise<CustomerVoucherReservationDto> {
     this.role(actor, Role.CUSTOMER);
     for (const id of [dto.claimId, dto.scopeId, dto.attemptId]) this.uuid(id);
-    return this.transaction(async (manager) => {
+    const reserved = await this.transaction(async (manager) => {
       const claim = await manager.findOne(VoucherClaim, {
         where: { id: dto.claimId, customerId: actor.id },
       });
@@ -761,6 +768,18 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       });
       return customerReservation(reservation);
     });
+    // The voucher may leave nothing beyond what the booking guarantee pays: the invoice then closes by itself.
+    // FinanceModule imports this module, so its service is looked up when needed.
+    await this.settler()?.settleCoveredByGuarantee(dto.scopeId);
+    return reserved;
+  }
+
+  private settler(): GuaranteeSettler | null {
+    try {
+      return this.moduleRef?.get<GuaranteeSettler>(GUARANTEE_SETTLER, { strict: false }) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Read-only pricing preview. It is deliberately not a reservable payment quote. */
@@ -802,6 +821,10 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
           price.reasonCodes.some(code => ['INVALID_INVOICE_EXCLUDED', 'MALFORMED_LINE_EXCLUDED', 'FOREIGN_LINE_EXCLUDED'].includes(code))) {
         this.conflict();
       }
+      // Voucher first, then the booking guarantee: what the customer is asked for is what is left after both.
+      const priced = price.fixHomeDiscountSubsidyVnd > 0 ? allocateVoucherFunding({ policy, invoices: facts.invoices }).invoices
+        : facts.invoices.map(invoice => ({ invoiceId: invoice.invoiceId, customerDueVnd: invoice.originalGrossVnd }));
+      const due = await collectibleAfterVoucher(manager, scopeId, !!await manager.findOneBy(VisitGroup, { id: scopeId }), priced);
       return {
         scopeId, claimId,
         previewOnly: true as const,
@@ -810,7 +833,8 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
         originalGrossVnd: price.originalGrossVnd,
         eligibleBaseVnd: price.eligibleBaseVnd,
         fixHomeDiscountSubsidyVnd: price.fixHomeDiscountSubsidyVnd,
-        customerDueVnd: price.customerDueVnd,
+        guaranteeAppliedVnd: due.held?.appliedVnd ?? 0,
+        customerDueVnd: due.held ? due.dueVnd : price.customerDueVnd,
         reasonCodes: price.reasonCodes,
       };
     });
@@ -901,7 +925,7 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
             link.attemptId !== reservation.attemptId ||
             link.customerId !== reservation.customerId || link.scopeId !== reservation.scopeId ||
             (link.paymentId ?? link.visitGroupPaymentId) !== settlementId ||
-            !Number.isSafeInteger(link.customerDueVnd) || link.customerDueVnd <= 0 ||
+            !Number.isSafeInteger(linkCollected(link)) || linkCollected(link) <= 0 ||
             !(link.providerInitiatedAt instanceof Date) ||
             +link.providerInitiatedAt < +reservation.reservedAt ||
             +link.providerInitiatedAt >= +reservation.expiresAt ||

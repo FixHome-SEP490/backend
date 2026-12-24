@@ -6,6 +6,7 @@ import {
   ServiceOrderStatus, ServicePricingMode,
 } from '../../shared/enums';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
+import { guaranteeOf } from '../booking-guarantee/booking-guarantee';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
 import { ArrivalCheckIn } from '../service-orders/entities/arrival-check-in.entity';
@@ -47,6 +48,8 @@ export async function inspectionFeeBasis(manager: EntityManager, serviceOrderId:
   const terms = readInspectionFeeTerms(booking?.inspectionFeeTerms);
   // 4. The fee the customer agreed to, on an inspection-required device only.
   if (!booking || !terms || booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED) return null;
+  // A booking with a guarantee never pays an inspection fee as well.
+  if (await guaranteeOf(manager, booking)) return null;
 
   // 1. Cancelled by the customer refusing the quotation: status, history and cancellation agree.
   const [history] = await manager.find(OrderStatusHistory, {

@@ -15,6 +15,7 @@ import { Wallet } from '../wallet/entities/wallet.entity';
 import { WalletTransaction } from '../wallet/entities/wallet-transaction.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
 import { ReservationState } from './voucher.types';
+import { invoiceCollected, linkCollected } from './voucher-collectible';
 import { lockVoucherFundingReservation } from './voucher-funding-lock';
 import type { SettlementFacts } from './voucher.types';
 
@@ -79,6 +80,7 @@ async function inspectVoucherSettlementFacts(
       !Array.isArray(link.allocationSnapshot) || link.allocationSnapshot.length === 0 ||
       voucherAllocationDigest(link.allocationSnapshot) !== link.allocationSha256 ||
       amount(link.originalGrossVnd) - amount(link.subsidyVnd) !== amount(link.customerDueVnd)) inconsistent();
+  const collected = amount(linkCollected(link));
   if (!reservation || reservation.id !== link.reservationId ||
       reservation.attemptId !== link.attemptId || reservation.customerId !== link.customerId ||
       reservation.scopeId !== link.scopeId ||
@@ -105,7 +107,7 @@ async function inspectVoucherSettlementFacts(
     });
     if (!group || group.id !== settlementId || group.visitGroupId !== link.scopeId ||
         group.rail !== link.rail.toLowerCase() || group.status !== 'verified' ||
-        amount(group.amount) !== amount(link.customerDueVnd) ||
+        amount(group.amount) !== collected ||
         (link.rail !== 'CASH' && group.requestedByUserId !== link.customerId) ||
         !Array.isArray(group.allocations) || group.allocations.length !== link.allocationSnapshot.length ||
         !date(group.verifiedAt) || !date(group.requestedAt)) inconsistent();
@@ -115,7 +117,7 @@ async function inspectVoucherSettlementFacts(
         +group.requestedAt !== +link.providerInitiatedAt)) inconsistent();
     if (link.rail === 'WALLET') {
       await verifyWalletDebit(manager, group.providerReference, link.customerId,
-        'VISIT_GROUP', link.scopeId, amount(link.customerDueVnd));
+        'VISIT_GROUP', link.scopeId, collected);
     }
   } else if (link.scopeKind === 'SOLO' && ['WALLET', 'VNPAY'].includes(link.rail)) {
     const payment = await manager.findOne(Payment, {
@@ -126,7 +128,7 @@ async function inspectVoucherSettlementFacts(
         payment.currency !== 'VND' || payment.status !== PaymentAttemptStatus.VERIFIED ||
         payment.provider !== link.rail.toLowerCase() ||
         payment.requestedByUserId !== link.customerId ||
-        amount(payment.amount) !== amount(link.customerDueVnd) ||
+        amount(payment.amount) !== collected ||
         payment.invoiceId !== link.allocationSnapshot[0]?.invoiceId ||
         !date(payment.verifiedAt) || !date(payment.requestedAt)) inconsistent();
     settledAt = payment.verifiedAt;
@@ -135,7 +137,7 @@ async function inspectVoucherSettlementFacts(
         +payment.requestedAt !== +link.providerInitiatedAt)) inconsistent();
     if (link.rail === 'WALLET') {
       await verifyWalletDebit(manager, payment.providerReference, link.customerId,
-        'SOLO', payment.invoiceId, amount(link.customerDueVnd));
+        'SOLO', payment.invoiceId, collected);
     }
   } else if (link.scopeKind === 'SOLO' && link.rail === 'CASH') {
     const cash = await manager.findOne(CashSettlement, {
@@ -144,13 +146,13 @@ async function inspectVoucherSettlementFacts(
     if (!cash || cash.id !== settlementId || cash.serviceOrderId !== link.scopeId ||
         cash.status !== CashSettlementStatus.CONFIRMED ||
         cash.confirmedByCustomerId !== link.customerId ||
-        amount(cash.confirmedAmount) !== amount(link.customerDueVnd) ||
-        amount(cash.declaredAmount) !== amount(link.customerDueVnd) ||
+        amount(cash.confirmedAmount) !== collected ||
+        amount(cash.declaredAmount) !== collected ||
         !cash.declaredByTechnicianId || !date(cash.confirmedAt) || !date(cash.declaredAt)) inconsistent();
     settledAt = cash.confirmedAt;
     requestedAt = cash.declaredAt;
     cashTechnicians.set(link.allocationSnapshot[0].invoiceId, cash.declaredByTechnicianId);
-  } else if (link.rail !== 'ZERO' || link.customerDueVnd !== 0 ||
+  } else if (link.rail !== 'ZERO' || collected !== 0 ||
       link.paymentId || link.cashSettlementId || link.visitGroupPaymentId) inconsistent();
 
   let gross = 0;
@@ -188,7 +190,7 @@ async function inspectVoucherSettlementFacts(
     if (group) {
       const split = group.allocations.filter(item => item.invoiceId === invoice.id);
       if (split.length !== 1 || split[0].serviceOrderId !== invoice.serviceOrderId ||
-          amount(split[0].amount) !== allocation.customerDueVnd) inconsistent();
+          amount(split[0].amount) !== invoiceCollected(link, allocation)) inconsistent();
       if (link.rail === 'CASH') {
         const cash = await manager.findOne(CashSettlement, {
           where: { serviceOrderId: invoice.serviceOrderId }, lock: { mode: 'pessimistic_read' },
@@ -196,8 +198,8 @@ async function inspectVoucherSettlementFacts(
         if (!cash || cash.status !== CashSettlementStatus.CONFIRMED ||
             cash.confirmedByCustomerId !== link.customerId ||
             cash.declaredByTechnicianId !== group.requestedByUserId ||
-            amount(cash.declaredAmount) !== allocation.customerDueVnd ||
-            amount(cash.confirmedAmount) !== allocation.customerDueVnd ||
+            amount(cash.declaredAmount) !== invoiceCollected(link, allocation) ||
+            amount(cash.confirmedAmount) !== invoiceCollected(link, allocation) ||
             !date(cash.confirmedAt) || +cash.confirmedAt !== +settledAt) inconsistent();
         cashTechnicians.set(invoice.id, cash.declaredByTechnicianId);
       } else {
@@ -209,7 +211,7 @@ async function inspectVoucherSettlementFacts(
             child.purpose !== PaymentPurpose.INVOICE || child.mode !== PaymentMode.LIVE ||
             child.currency !== 'VND' || child.provider !== link.rail.toLowerCase() ||
             child.requestedByUserId !== link.customerId ||
-            amount(child.amount) !== allocation.customerDueVnd ||
+            amount(child.amount) !== invoiceCollected(link, allocation) ||
             !date(child.verifiedAt) || +child.verifiedAt !== +settledAt) inconsistent();
       }
     }

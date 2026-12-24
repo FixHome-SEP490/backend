@@ -8,6 +8,7 @@ import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.
 import type { WalletService } from '../wallet/wallet.service';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
 import { ReservationState } from './voucher.types';
+import { invoiceCollected, linkCollected } from './voucher-collectible';
 import { lockVoucherFundingReservation } from './voucher-funding-lock';
 
 function inconsistent(): never {
@@ -48,7 +49,7 @@ export async function commitConfirmedCashVoucherFunding(
     }) : null;
   if (link.scopeKind === 'VISIT_GROUP' &&
       (!group || group.visitGroupId !== link.scopeId || group.rail !== 'cash' ||
-        group.status !== 'verified' || vnd(group.amount) !== vnd(link.customerDueVnd) ||
+        group.status !== 'verified' || vnd(group.amount) !== vnd(linkCollected(link)) ||
         !Array.isArray(group.allocations) || group.allocations.length !== link.allocationSnapshot.length)) inconsistent();
   if (link.scopeKind === 'SOLO' && (!link.cashSettlementId || link.visitGroupPaymentId)) inconsistent();
 
@@ -85,13 +86,13 @@ export async function commitConfirmedCashVoucherFunding(
         (link.scopeKind === 'SOLO' && invoice.serviceOrderId !== link.scopeId) ||
         (link.scopeKind === 'VISIT_GROUP' &&
           (!groupAllocation || groupAllocation.serviceOrderId !== invoice.serviceOrderId ||
-            vnd(groupAllocation.amount) !== allocation.customerDueVnd ||
+            vnd(groupAllocation.amount) !== invoiceCollected(link, allocation) ||
             cash.declaredByTechnicianId !== group.requestedByUserId)) ||
         cash.status !== CashSettlementStatus.CONFIRMED ||
         cash.confirmedByCustomerId !== link.customerId ||
         !cash.declaredByTechnicianId ||
-        vnd(cash.declaredAmount) !== allocation.customerDueVnd ||
-        vnd(cash.confirmedAmount) !== allocation.customerDueVnd ||
+        vnd(cash.declaredAmount) !== invoiceCollected(link, allocation) ||
+        vnd(cash.confirmedAmount) !== invoiceCollected(link, allocation) ||
         !(cash.confirmedAt instanceof Date) ||
         +cash.confirmedAt < +reservation.reservedAt ||
         +cash.confirmedAt >= +reservation.expiresAt) inconsistent();
