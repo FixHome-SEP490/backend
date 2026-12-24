@@ -425,3 +425,48 @@ Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không c�
 - Mỗi dòng của `GET /support/cases/inbox` có thêm `subject: { scope, category, caseType }`. Case chung không có đơn, nên web hiện `category` thay cho nhãn "Đơn sửa chữa".
 - `mine`, `mine/:id` và `mine/:id/chat*` nhận `order:read_related` **hoặc** `profile:read_own`.
 - Thông báo lưu DB khi có case mới chỉ gửi cho SM đang hoạt động và có `support:read_all`.
+
+## D3 · Hoàn tiền hai người: đề xuất và duyệt (SM UAT closure 23/12, 24/12/2026)
+
+Theo DECISIONS_R4 A2–A5 và C1–C10. Migration `1799200000003-SupportCaseRefundProposals`.
+
+Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài khoản SM**, qua `PUT /admin/rbac/service-manager/accounts/:userId/permissions/:code`. Hai mã này không có trên màn bật quyền cho cả role; PUT cho cả role trả 422. Mỗi lệnh đọc lại quyền của chính tài khoản trong transaction, nên quyền vừa thu hồi có hiệu lực ngay.
+
+**`POST /support/cases/:id/refund-proposals`** (SM phụ trách hồ sơ; cần `refund:propose`, `support:resolve`, `support:read_all`, `invoice:read_related`):
+
+```json
+{ "commandId": "<uuid v4>", "expectedVersion": 3, "amount": 150000, "liableParty": "platform", "reason": "Bảo hành không khắc phục được", "evidenceRefs": [] }
+```
+
+- Chỉ áp dụng cho hồ sơ `warranty_dispute` đang mở, có đơn và có khách, hoá đơn đã thanh toán, không phải case chung hay khiếu nại sau hủy, không đang tạm dừng an toàn, không có phương án đặt lại đang chạy.
+- Hoá đơn có voucher: bắt buộc gửi `grossRefundVnd`, `amount` (phần khách thực nhận) được phép bằng 0. Hoá đơn thường: không gửi `grossRefundVnd`, `amount > 0`.
+- `amount` không vượt phần còn hoàn được = tổng hoá đơn − đã hoàn − các đề xuất khác đang chờ của cùng đơn.
+- Đề xuất **không chuyển tiền**. `workflowVersion` của hồ sơ tăng 1; đề xuất hết hạn sau 72 giờ.
+- 201 `{ data: { receipt }, meta: { replayed } }`. Mỗi hồ sơ có tối đa một đề xuất đang chờ và một đề xuất đã thực hiện.
+
+**`POST …/refund-proposals/:pid/approve`** `{ commandId }` (cần `refund:approve`, `support:read_all`, `order:read_related`, `invoice:read_related`; **không** phải người đề xuất, **không** phải SM phụ trách hồ sơ):
+
+- Thực hiện hoàn tiền ngay trong cùng transaction, đóng hồ sơ `RESOLVED` / `refund_to_wallet`. `assignedManagerId` vẫn là người đề xuất.
+- 200 `receipt.kind = REFUND_EXECUTED`, có `customerWalletTransactionId` (null với hoá đơn có voucher).
+- 409 `REFUND_PROPOSAL_STALE`: hồ sơ, hoá đơn hoặc số đã hoàn của đơn đã đổi sau khi đề xuất. Đề xuất vẫn chờ; nên rút và đề xuất lại.
+- 409 `REFUND_EXECUTION_FAILED`: quy tắc hoàn tiền từ chối (ví dụ vượt số khách đã trả). Đề xuất chuyển `FAILED` kèm `failureCode`, không có tiền nào chuyển.
+- 503: hệ thống bận (khoá, deadlock). Gửi lại cùng `commandId`.
+- Gửi lại cùng `commandId` thì trả đúng kết quả cũ (`meta.replayed`).
+
+**`POST …/:pid/reject`** `{ commandId, note (10–500) }`: cùng điều kiện với người duyệt. **`POST …/:pid/withdraw`** `{ commandId }`: chỉ người đề xuất.
+
+**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước). Mỗi dòng:
+
+```json
+{ "id": "…", "caseId": "…", "status": "PENDING", "amountVnd": 150000, "grossRefundVnd": null, "funded": false, "liableParty": "platform",
+  "reason": "…", "invoiceGrandTotalVnd": 400000, "refundedBeforeVnd": 0, "remainingRefundableVnd": 400000,
+  "proposedBy": "…", "proposedAt": "…", "expiresAt": "…", "decidedBy": null, "decidedAt": null, "decisionNote": null, "failureCode": null,
+  "customerWalletTransactionId": null, "capabilities": { "canWithdraw": false, "canApprove": true, "canReject": true } }
+```
+
+`status`: `PENDING | EXECUTED | REJECTED | WITHDRAWN | EXPIRED | FAILED`. Đề xuất quá hạn hiện `EXPIRED` ngay cả khi chưa có lệnh nào đánh dấu.
+
+**Resolve chung** (`POST /support/cases/:id/resolve`):
+- Hồ sơ có đề xuất đang chờ còn hạn → 409 với mọi kết luận.
+- Hồ sơ đã từng có đề xuất → không dùng được `refund_to_wallet`.
+- Hồ sơ chưa từng có đề xuất giữ nguyên hành vi cũ (chờ owner quyết, câu 2).

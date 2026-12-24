@@ -222,6 +222,7 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CANCELLATION_ASSIGNMENT_RECORDED_DEV_RELEASE=1 backend node dist/database/cancellation-assignment-recorded-dev-release.js
             # N01 + L03 (SM UAT closure 23/12/2026): support_cases case_scope/support_category/request_fingerprint (additive, no new table or permission); same reason as above.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SCOPE_DEV_RELEASE=1 backend node dist/database/support-case-scope-dev-release.js
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_REFUND_PROPOSALS_DEV_RELEASE=1 backend node dist/database/support-case-refund-proposals-dev-release.js
             # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
