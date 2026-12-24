@@ -1,6 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX } from './cancel-reasons';
+import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX, SYSTEM_CANCEL_REASONS } from './cancel-reasons';
 import { customerHighRiskMap, isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
@@ -254,6 +254,13 @@ const DELAY_DECISION_LABELS: Record<DelayDecision, string> = { wait: 'đợi th�
 const delayNoticeView = (order: ServiceOrder): DelayNoticeView | null => order.delayNoticedAt && order.delayNoticeMinutes
   ? { minutes: order.delayNoticeMinutes, noticedAt: order.delayNoticedAt, decision: order.delayDecision ?? null, reasonCode: order.delayReasonCode ?? null,
     waitUntil: order.delayDecision === 'wait' ? order.delayWaitUntil ?? null : null } : null;
+
+/** The fixed texts mean the server found no fault with the customer; a person cancelling writes their own words. */
+function refuseSystemCancelReason(reason: string): void {
+  if (SYSTEM_CANCEL_REASONS.includes(reason.trim())) {
+    throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Vui lòng ghi lý do hủy bằng lời của bạn. Nếu kỹ thuật viên báo trễ, hãy trả lời ở thông báo báo trễ.');
+  }
+}
 
 @Injectable()
 export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
@@ -1597,6 +1604,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
   async cancel(orderId: string, body: { reason: string; onBehalfOfCustomer?: boolean; expectedAssignmentId?: string | null; expectedStatus?: ServiceOrderStatus; previewToken?: string }, actor: { id: string; role: string }): Promise<ServiceOrder> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
+    refuseSystemCancelReason(body.reason);
     // R-2 (retest 14/11): the SM web asks for 10 to 2,000 characters; the API must hold the same floor for staff.
     if ([Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role) && body.reason.trim().length < 10) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Lý do hủy đơn cần ít nhất 10 ký tự.');
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
@@ -1696,6 +1704,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
    */
   async cancelVisit(groupId: string, body: { reason: string; previewToken?: string }, actor: { id: string; role: string }): Promise<ServiceOrder[]> {
     if (!body.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cancellation reason required');
+    refuseSystemCancelReason(body.reason);
     if (actor.role !== Role.CUSTOMER && actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Order not found or access denied');
     // L02: only the customer's visit cancel has a preview; the reputation terms are read once for check and deduction.
     if (body.previewToken !== undefined && actor.role !== Role.CUSTOMER) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'previewToken chỉ dùng cho khách huỷ cả lượt.');

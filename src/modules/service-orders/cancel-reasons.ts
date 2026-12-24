@@ -12,3 +12,5 @@ export const SUPPORT_REBOOK_CONSENT_REASON = 'SUPPORT_REBOOK_CONSENT';
 export const ON_BEHALF_OF_CUSTOMER_PREFIX = 'Theo yêu cầu của khách: ';
 /** A manager found the quotation unreasonable while the order was open (PO 24/12/2026): closed free of charge, never the customer's fault. */
 export const QUOTE_UNREASONABLE_REASON = 'Quản lý dịch vụ kết luận báo giá không hợp lý';
+/** Texts only the server writes, for an end that is never the customer's fault: a cancel typed by a person may not use them. */
+export const SYSTEM_CANCEL_REASONS: string[] = [DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, SUPPORT_REBOOK_CONSENT_REASON];
