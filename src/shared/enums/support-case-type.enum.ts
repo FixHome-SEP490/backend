@@ -16,4 +16,6 @@ export enum SupportCaseType {
   TECHNICIAN_REPLACEMENT = 'technician_replacement',
   /** Technician still on another job reports the next order will be late or released (PO 31/10/2026); system-opened, the manager only reads it. */
   TECHNICIAN_DELAY = 'technician_delay',
+  /** The customer or the technician disputes a quotation, or a refused one holds a booking guarantee (PO 24/12/2026). */
+  QUOTE_DISPUTE = 'quote_dispute',
 }

@@ -17,7 +17,57 @@ export interface CustomerWalletEntry {
   description?: string | null;
 }
 
-const INCOMING: CustomerWalletTransactionType[] = ['top_up', 'refund', 'adjustment_credit', 'withdrawal_refund'];
+const INCOMING: CustomerWalletTransactionType[] = ['top_up', 'refund', 'adjustment_credit', 'withdrawal_refund', 'guarantee_release'];
+
+async function getOrCreateCustomerWallet(manager: EntityManager, userId: string): Promise<CustomerWallet> {
+  await manager.query(
+    `INSERT INTO "customer_wallets" ("user_id") VALUES ($1) ON CONFLICT ("user_id") DO NOTHING`,
+    [userId],
+  );
+  return manager.findOneOrFail(CustomerWallet, { where: { userId } });
+}
+
+/**
+ * Applies one entry inside the caller's transaction. A plain function so that code with only a transaction at hand
+ * (booking guarantees, settled by many ending paths) posts through this same ledger.
+ */
+export async function applyCustomerWalletEntry(manager: EntityManager, entry: CustomerWalletEntry): Promise<CustomerWalletTransaction> {
+  if (!Number.isSafeInteger(entry.amount) || entry.amount <= 0) {
+    throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Số tiền phải là số nguyên dương');
+  }
+  const existing = await manager.findOne(CustomerWalletTransaction, { where: { idempotencyKey: entry.idempotencyKey } });
+  if (existing) return existing;
+  const { id } = await getOrCreateCustomerWallet(manager, entry.userId);
+  const wallet = await manager.findOneOrFail(CustomerWallet, { where: { id }, lock: { mode: 'pessimistic_write' } });
+  // Checked again under the lock: two concurrent retries must not both apply.
+  const raced = await manager.findOne(CustomerWalletTransaction, { where: { idempotencyKey: entry.idempotencyKey } });
+  if (raced) return raced;
+  const before = Number(wallet.balance);
+  const after = INCOMING.includes(entry.type) ? before + entry.amount : before - entry.amount;
+  if (after < 0) {
+    const message = entry.type === 'adjustment_debit'
+      ? 'Số dư ví khách không đủ để trừ số tiền này'
+      : entry.type === 'withdrawal'
+        ? 'Số dư ví không đủ để rút số tiền này'
+        : 'Số dư ví không đủ để thanh toán, vui lòng nạp thêm';
+    throw new BusinessException(ErrorCodes.VALIDATION_FAILED, message, {
+      balance: before,
+      required: entry.amount,
+    });
+  }
+  await manager.update(CustomerWallet, wallet.id, { balance: after });
+  return manager.save(CustomerWalletTransaction, manager.create(CustomerWalletTransaction, {
+    walletId: wallet.id,
+    type: entry.type,
+    amount: entry.amount,
+    balanceBefore: before,
+    balanceAfter: after,
+    referenceType: entry.referenceType ?? null,
+    referenceId: entry.referenceId ?? null,
+    idempotencyKey: entry.idempotencyKey,
+    description: entry.description ?? null,
+  }));
+}
 
 /**
  * The customer wallet ledger (PO 08/10/2026). Money comes in by top-up or
@@ -34,50 +84,12 @@ export class CustomerWalletService {
   ) {}
 
   async getOrCreate(manager: EntityManager, userId: string): Promise<CustomerWallet> {
-    await manager.query(
-      `INSERT INTO "customer_wallets" ("user_id") VALUES ($1) ON CONFLICT ("user_id") DO NOTHING`,
-      [userId],
-    );
-    return manager.findOneOrFail(CustomerWallet, { where: { userId } });
+    return getOrCreateCustomerWallet(manager, userId);
   }
 
   /** Applies one entry inside the caller's transaction. */
   async apply(manager: EntityManager, entry: CustomerWalletEntry): Promise<CustomerWalletTransaction> {
-    if (!Number.isSafeInteger(entry.amount) || entry.amount <= 0) {
-      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Số tiền phải là số nguyên dương');
-    }
-    const existing = await manager.findOne(CustomerWalletTransaction, { where: { idempotencyKey: entry.idempotencyKey } });
-    if (existing) return existing;
-    const { id } = await this.getOrCreate(manager, entry.userId);
-    const wallet = await manager.findOneOrFail(CustomerWallet, { where: { id }, lock: { mode: 'pessimistic_write' } });
-    // Checked again under the lock: two concurrent retries must not both apply.
-    const raced = await manager.findOne(CustomerWalletTransaction, { where: { idempotencyKey: entry.idempotencyKey } });
-    if (raced) return raced;
-    const before = Number(wallet.balance);
-    const after = INCOMING.includes(entry.type) ? before + entry.amount : before - entry.amount;
-    if (after < 0) {
-      const message = entry.type === 'adjustment_debit'
-        ? 'Số dư ví khách không đủ để trừ số tiền này'
-        : entry.type === 'withdrawal'
-          ? 'Số dư ví không đủ để rút số tiền này'
-          : 'Số dư ví không đủ để thanh toán, vui lòng nạp thêm';
-      throw new BusinessException(ErrorCodes.VALIDATION_FAILED, message, {
-        balance: before,
-        required: entry.amount,
-      });
-    }
-    await manager.update(CustomerWallet, wallet.id, { balance: after });
-    return manager.save(CustomerWalletTransaction, manager.create(CustomerWalletTransaction, {
-      walletId: wallet.id,
-      type: entry.type,
-      amount: entry.amount,
-      balanceBefore: before,
-      balanceAfter: after,
-      referenceType: entry.referenceType ?? null,
-      referenceId: entry.referenceId ?? null,
-      idempotencyKey: entry.idempotencyKey,
-      description: entry.description ?? null,
-    }));
+    return applyCustomerWalletEntry(manager, entry);
   }
 
   /** Total already refunded against one service order, so refunds never exceed what was paid. */
@@ -91,7 +103,7 @@ export class CustomerWalletService {
 
   async summary(userId: string, page = 1, pageSize = 20) {
     const wallet = await this.walletRepo.findOne({ where: { userId } });
-    if (!wallet) return { balance: 0, transactions: [], meta: { page: 1, limit: pageSize, total: 0, totalPages: 0 } };
+    if (!wallet) return { balance: 0, heldVnd: 0, transactions: [], meta: { page: 1, limit: pageSize, total: 0, totalPages: 0 } };
     const safePage = Math.max(1, Math.floor(page) || 1);
     const limit = Math.min(100, Math.max(1, Math.floor(pageSize) || 20));
     const [rows, total] = await this.txRepo.findAndCount({
@@ -100,8 +112,12 @@ export class CustomerWalletService {
       skip: (safePage - 1) * limit,
       take: limit,
     });
+    // Money set aside by booking guarantees: already out of `balance`, still the customer's until it is settled.
+    const [held] = await this.dataSource.query(
+      `SELECT COALESCE(SUM(amount_vnd), 0)::bigint AS held FROM booking_guarantees WHERE customer_id = $1 AND status IN ('HELD', 'REVIEW_PENDING')`, [userId]) as Array<{ held: string }>;
     return {
       balance: Number(wallet.balance),
+      heldVnd: Number(held?.held ?? 0),
       transactions: rows.map((t) => ({
         id: t.id, type: t.type, amount: Number(t.amount), balanceAfter: Number(t.balanceAfter),
         description: t.description, referenceType: t.referenceType, referenceId: t.referenceId, createdAt: t.createdAt,

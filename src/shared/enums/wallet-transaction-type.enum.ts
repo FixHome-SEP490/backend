@@ -6,4 +6,6 @@ export enum WalletTransactionType {
   ONLINE_EARNING = 'ONLINE_EARNING',
   PLATFORM_FEE = 'PLATFORM_FEE',
   ADJUSTMENT = 'ADJUSTMENT',
+  /** The technician's share of a booking guarantee a service manager decided to keep (PO 24/12/2026). */
+  GUARANTEE_COMPENSATION = 'guarantee_compensation',
 }

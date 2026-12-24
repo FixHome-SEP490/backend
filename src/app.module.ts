@@ -38,6 +38,7 @@ import { SupportCasesModule } from './modules/support-cases/support-cases.module
 import { CustomerRiskModule } from './modules/customer-risk/customer-risk.module';
 import { QuoteReportModule } from './modules/quote-report/quote-report.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { BookingGuaranteeModule } from './modules/booking-guarantee/booking-guarantee.controller';
 import { MailModule } from './modules/mail/mail.module';
 import { SmsModule } from './modules/sms/sms.module';
 import { GeoModule } from './modules/geo/geo.module';
@@ -101,6 +102,7 @@ import { FinanceTraceModule } from './modules/service-order-finance-trace/financ
     CustomerRiskModule,
     QuoteReportModule,
     FinanceModule,
+    BookingGuaranteeModule,
     WalletModule,
     VouchersModule,
     MailModule,

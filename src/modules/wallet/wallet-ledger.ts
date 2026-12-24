@@ -32,7 +32,8 @@ export interface LedgerFilters {
   referenceId?: string;
 }
 
-const CREDIT_TYPES = [WalletTransactionType.TOP_UP, WalletTransactionType.ONLINE_EARNING, WalletTransactionType.WITHDRAW_REFUND];
+const CREDIT_TYPES = [WalletTransactionType.TOP_UP, WalletTransactionType.ONLINE_EARNING, WalletTransactionType.WITHDRAW_REFUND,
+  WalletTransactionType.GUARANTEE_COMPENSATION];
 const DEBIT_TYPES = [WalletTransactionType.WITHDRAW, WalletTransactionType.PLATFORM_FEE];
 
 const trimmed = (value: string | undefined) => (typeof value === 'string' && value.trim() ? value.trim() : undefined);

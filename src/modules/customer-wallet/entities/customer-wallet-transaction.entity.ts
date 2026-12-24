@@ -10,7 +10,11 @@ export type CustomerWalletTransactionType =
   /** Sent to the customer's bank (PO 14/10/2026). */
   | 'withdrawal'
   /** A withdrawal the bank did not take, returned to the wallet. */
-  | 'withdrawal_refund';
+  | 'withdrawal_refund'
+  /** Optional booking guarantee (PO 24/12/2026): set aside at booking, still the customer's money. */
+  | 'guarantee_hold'
+  /** What a guarantee did not use, back to the balance. */
+  | 'guarantee_release';
 
 /** One balance change, never edited afterwards; the idempotency key makes a retry a no-op. */
 @Entity('customer_wallet_transactions')

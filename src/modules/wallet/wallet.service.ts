@@ -39,6 +39,7 @@ import {
   WalletTransaction,
   WithdrawalRequest,
 } from './entities';
+import { postWalletEntry } from './wallet-entry';
 import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { effectivePermissions } from '../rbac/rbac.service';
@@ -225,20 +226,9 @@ export class WalletService {
     debit?: boolean;
     manager?: EntityManager;
   }): Promise<{ wallet: Wallet; transaction: WalletTransaction }> {
-    const {
-      walletId,
-      type,
-      amount,
-      referenceType,
-      referenceId,
-      idempotencyKey,
-      description,
-      allowNegative = false,
-      debit = false,
-      manager: externalManager,
-    } = params;
+    const { manager: externalManager, ...entry } = params;
 
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
+    if (!Number.isSafeInteger(entry.amount) || entry.amount <= 0) {
       throw new BusinessException(
         ErrorCodes.VALIDATION_FAILED,
         'Giao dịch ví yêu cầu số tiền nguyên dương hợp lệ',
@@ -246,76 +236,13 @@ export class WalletService {
     }
 
     const runInManager = async (manager: EntityManager) => {
-      const walletRepo = manager.getRepository(Wallet);
-      const txRepo = manager.getRepository(WalletTransaction);
-
-      // 1. Check idempotency
-      const existingTx = await txRepo.findOne({
-        where: { idempotencyKey },
-      });
-      if (existingTx) {
+      const { wallet, transaction: savedTx, duplicate, balanceBefore, balanceAfter } = await postWalletEntry(manager, entry);
+      if (duplicate) {
         this.logger.warn(
-          `Idempotent duplicate ignored: ${idempotencyKey} already posted`,
+          `Idempotent duplicate ignored: ${entry.idempotencyKey} already posted`,
         );
-        const currentWallet = await walletRepo.findOneByOrFail({ id: walletId });
-        return { wallet: currentWallet, transaction: existingTx };
+        return { wallet, transaction: savedTx };
       }
-
-      // 2. Lock wallet row exclusively
-      const wallet = await walletRepo.findOne({
-        where: { id: walletId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!wallet) {
-        throw new NotFoundException('Ví không tồn tại');
-      }
-
-      const balanceBefore = Number(wallet.balance);
-      let balanceAfter = balanceBefore;
-
-      switch (type) {
-        case WalletTransactionType.TOP_UP:
-        case WalletTransactionType.ONLINE_EARNING:
-        case WalletTransactionType.WITHDRAW_REFUND:
-          balanceAfter = balanceBefore + amount;
-          break;
-        case WalletTransactionType.WITHDRAW:
-        case WalletTransactionType.PLATFORM_FEE:
-          balanceAfter = balanceBefore - amount;
-          break;
-        case WalletTransactionType.ADJUSTMENT:
-          // The amount is always positive; the direction shows in balanceBefore/After.
-          balanceAfter = debit ? balanceBefore - amount : balanceBefore + amount;
-          break;
-        default:
-          throw new BusinessException(
-            ErrorCodes.VALIDATION_FAILED,
-            'Loại giao dịch ví không được hỗ trợ',
-          );
-      }
-
-      if (!allowNegative && balanceAfter < 0) {
-        throw new BusinessException(
-          ErrorCodes.VALIDATION_FAILED,
-          'Số dư ví không đủ để thực hiện giao dịch này',
-        );
-      }
-
-      wallet.balance = balanceAfter;
-      const updatedWallet = await walletRepo.save(wallet);
-
-      const transaction = txRepo.create({
-        walletId: wallet.id,
-        type,
-        amount,
-        balanceBefore,
-        balanceAfter,
-        referenceType: referenceType ?? null,
-        referenceId: referenceId ?? null,
-        idempotencyKey,
-        description: description ?? null,
-      });
-      const savedTx = await txRepo.save(transaction);
 
       // Threshold crossing notification
       const minimumBalance = await this.getMinimumBalance();
@@ -344,7 +271,7 @@ export class WalletService {
         }
       }
 
-      return { wallet: updatedWallet, transaction: savedTx };
+      return { wallet, transaction: savedTx };
     };
 
     if (externalManager) {

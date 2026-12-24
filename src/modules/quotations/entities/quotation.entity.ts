@@ -39,6 +39,14 @@ export class Quotation extends BaseEntity {
   @Column({ name: 'decided_at', type: 'timestamptz', nullable: true })
   decidedAt?: Date | null;
 
+  /** The customer's words when declining (PO 24/12/2026). */
+  @Column({ name: 'decline_reason', type: 'varchar', length: 300, nullable: true })
+  declineReason?: string | null;
+
+  /** The technician has read that the customer declined; changes no order and no money. */
+  @Column({ name: 'decline_acknowledged_at', type: 'timestamptz', nullable: true })
+  declineAcknowledgedAt?: Date | null;
+
   @OneToMany(() => QuotationItem, (item) => item.quotation)
   items: QuotationItem[];
 }

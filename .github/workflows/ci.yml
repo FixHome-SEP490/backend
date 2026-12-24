@@ -70,6 +70,11 @@ jobs:
         run: npx vitest run src/modules/technicians/contact-reveal.postgres.spec.ts
         env:
           CONTACT_REVEAL_ISOLATED_PG: '1'
+      - name: Isolated booking guarantee PostgreSQL gate
+        # Fresh database with every migration, real booking, wallet, quotation, cancel and finance code: hold with the booking, one terminal settlement, invoice application, quote disputes, two-connection races.
+        run: npx vitest run src/modules/booking-guarantee/booking-guarantee.postgres.spec.ts
+        env:
+          BOOKING_GUARANTEE_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
@@ -252,6 +257,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e REFUND_ADMIN_APPROVAL_DEV_RELEASE=1 backend node dist/database/refund-admin-approval-dev-release.js
             # D4 contact reveal (SM UAT closure 23/12/2026): two permission codes granted per account only (additive).
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CONTACT_REVEAL_PERMISSIONS_DEV_RELEASE=1 backend node dist/database/contact-reveal-permissions-dev-release.js
+            # Booking guarantee + quote disputes (PO 24/12/2026): two tables, two quotation columns, enum/ledger types, five config rows seeded OFF (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e BOOKING_GUARANTEE_DEV_RELEASE=1 backend node dist/database/booking-guarantee-dev-release.js
             # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
             # Inspection fee: invoices.kind + bookings.inspection_fee_terms + guard triggers + two config keys seeded OFF; applied here because the KYC/cash gates refuse any other pending migration.

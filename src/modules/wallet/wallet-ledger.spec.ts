@@ -313,7 +313,7 @@ describe('L08 wallet ledger: summary', () => {
 
   it('F8: the integrity check is per row (amount > 0, |after − before| = amount, direction matches the type), not a chain', () => {
     expect(LEDGER_PERIOD_SQL).toContain('t.amount > 0 AND abs(t.d) = t.amount');
-    expect(LEDGER_PERIOD_SQL).toMatch(/WHEN t\.type IN \('TOP_UP', 'ONLINE_EARNING', 'WITHDRAW_REFUND'\) THEN t\.d > 0/);
+    expect(LEDGER_PERIOD_SQL).toMatch(/WHEN t\.type IN \('TOP_UP', 'ONLINE_EARNING', 'WITHDRAW_REFUND', 'guarantee_compensation'\) THEN t\.d > 0/);
     expect(LEDGER_PERIOD_SQL).toMatch(/WHEN t\.type IN \('WITHDRAW', 'PLATFORM_FEE'\) THEN t\.d < 0/);
     expect(LEDGER_PERIOD_SQL).not.toMatch(/ORDER BY|LAG\(|LEAD\(/);
   });

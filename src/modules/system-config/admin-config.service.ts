@@ -130,6 +130,12 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
   'inspection_fee.enabled':             { type: 'boolean' },
   'inspection_fee.amount_vnd':          { type: 'int', min: 5000, max: 1000000 },
+  // Optional booking guarantee (PO 24/12/2026): seeded OFF; the amount and share are frozen on each guarantee.
+  'booking_guarantee.enabled':          { type: 'boolean' },
+  'booking_guarantee.amount_vnd':       { type: 'int', min: 10000, max: 1000000 },
+  'booking_guarantee.cohort':           { type: 'enum', enumValues: ['high_risk', 'all'] },
+  'booking_guarantee.technician_share_bps': { type: 'int', min: 0, max: 10000 },
+  'invitation_contact.enabled':         { type: 'boolean' },
 };
 
 /**
@@ -166,6 +172,12 @@ const KEY_EFFECT: Record<
   // Read for new bookings only; each booking keeps the terms it agreed to.
   'inspection_fee.enabled': { status: 'ACTIVE', evidence: null },
   'inspection_fee.amount_vnd': { status: 'ACTIVE', evidence: null },
+  // Read for new bookings only; each guarantee keeps the terms it was held with.
+  'booking_guarantee.enabled': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.amount_vnd': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.cohort': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.technician_share_bps': { status: 'ACTIVE', evidence: null },
+  'invitation_contact.enabled': { status: 'ACTIVE', evidence: null },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,
