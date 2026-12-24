@@ -401,6 +401,9 @@ Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không c�
 { "requestId": "<uuid v4>", "serviceOrderId": "<uuid>", "reason": "Tôi đã đến đúng giờ nhưng đơn bị hủy" }
 ```
 
+- `evidenceRefs` (tùy chọn): 0–3 link ảnh khác nhau do `POST /media/upload` trả về. Link khác → 400. Không có ảnh thì bỏ trường này. Ảnh là một phần nội dung của `requestId`: gửi lại cùng id với ảnh khác → 409 `SUPPORT_COMMAND_REUSED`.
+- SM đọc ảnh ở `evidenceRefs` của `GET /support/cases/:id`: đây là link ảnh mở trực tiếp, không phải id nên không gọi `GET /support/cases/:id/evidence/:evidenceId`. Khách không thấy.
+- Khi trả `reused: true`, ảnh và lý do của lần gửi mới không được ghi.
 - Chỉ áp dụng cho đơn **đã hủy** mà thợ từng nhận nhưng không còn phụ trách.
 - Đơn không tồn tại, hoặc thợ chưa từng nhận đơn → 404 `OWNERSHIP_DENIED` (hai trường hợp trả giống nhau).
 - Đơn chưa hủy, hoặc thợ vẫn đang phụ trách → 409 `SUPPORT_ACTION_UNAVAILABLE`.

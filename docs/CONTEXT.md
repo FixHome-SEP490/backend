@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 20:24 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_support_filters
+> Cập nhật lần cuối: 2026-12-24 20:27 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_support_filters
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -549,7 +549,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
-- N01 + L03 còn nợ (điều phối ghi 24/12/2026): workbench chưa có `subject`/`recentCases`/`allowedResolutionCodes` cho case general (tên chỉ lấy qua đơn nên đang null); bộ lọc `scope`/`category` đã có trên `GET /support/cases` và `/counts`, chưa có trên `GET /support/cases/inbox`; appeal chưa nhận `evidenceRefs` (ảnh của chính thợ trên đơn) nên detail luôn trả null, SM xem ảnh đơn qua `GET /service-orders/:id/evidence`.
+- N01 + L03 còn nợ (điều phối ghi 24/12/2026): workbench chưa có `subject`/`recentCases`/`allowedResolutionCodes` cho case general (tên chỉ lấy qua đơn nên đang null); bộ lọc `scope`/`category` đã có trên `GET /support/cases` và `/counts`, chưa có trên `GET /support/cases/inbox`; appeal nhận `evidenceRefs` 0–3 link từ `POST /media/upload` (kiểm dạng link; route đó không lưu người tải nên không kiểm được chủ ảnh), SM đọc ở detail.
 - D3 còn mở (SM UAT 23/12/2026): Admin làm người duyệt chờ owner (câu 3); resolve chung `refund_to_wallet` cho hồ sơ chưa từng có đề xuất vẫn mở như cũ, chờ owner (câu 2); chỗ chưa nhất quán hủy bảo hành funded/ordinary trong `refundToWallet` ghi câu hỏi cho Ngô Hoàng (C9); chưa có test PG/HTTP cho D3 (hai người duyệt tranh nhau, cap dưới khoá hoá đơn, thu hồi quyền khi đang duyệt). Báo Phạm Toàn: mã quyền chỉ cấp theo tài khoản chạm Admin RBAC.
 - D2 còn mở (SM UAT 23/12/2026): "availability" chỉ là buổi hợp lệ + vùng mở + còn lượt chờ, không phải lịch rảnh của thợ (báo PO, D13); SM thấy địa chỉ đầy đủ đã lưu của khách trong hồ sơ mình phụ trách (câu PO số 8 trong WS0); TTL 48 giờ theo D9; chưa có test PG/HTTP cho D2 (hai thiết bị accept cùng lúc, vùng tạm dừng, đủ 2 lượt chờ, đổi giá sau propose); web/mobile chưa có màn.
 - Nợ B7 tìm SĐT (SM UAT 23/12/2026, L07): `GET /service-manager/customers|technicians?search=` vẫn khớp một phần số điện thoại. Chỉ bỏ phần khớp SĐT ở backend khi web đã chuyển sang `POST …/contact-lookup`; backend và web phải release cùng lúc, nếu không màn tìm cũ mất kết quả.
@@ -658,6 +658,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 20:27 (UTC+7) | hoangtruong01 | hoang_support_filters | `POST /support/cases/historical-appeals` nhận `evidenceRefs` tùy chọn (0–3 ảnh đã tải lên), tính vào fingerprint của `requestId`; SM thấy trong detail.
 - 2026-12-24 20:24 (UTC+7) | hoangtruong01 | hoang_support_filters | `GET /support/cases` và `/counts` nhận `scope`, `category`; danh sách nhận `statusGroup=closed`, total bằng thẻ "Đã đóng"; gửi cùng `status` thì 400.
 - 2026-12-24 15:27 (UTC+7) | hoangtruong01 | hoang_quote_report | Phần B: `GET /service-manager/reports/quote-refusals` (quyền mới `quote_report:read`, mặc định SM+Admin, bật/tắt theo tài khoản SM; Phần A thêm `customer_risk:read` và `customer_risk:override` chỉ theo tài khoản — báo Phạm Toàn). Định nghĩa CHỜ PO xác nhận: quotations = số đơn có báo giá chính thức (sent/approved/rejected/superseded, sửa lại tính 1), refused = đơn có báo giá REJECTED (superseded không tính), mỗi máy 1 đơn; flagged = tỉ lệ ≥ 0.5 và ≥ 5 đơn (`quote-report-rules.ts`); phí kiểm tra đã thu tính cho thợ của báo giá bị từ chối. Drawer thợ SM có `quoteStats30d`.
 - 2026-12-24 15:25 (UTC+7) | hoangtruong01 | hoang_risk_dispute | Cờ rủi ro khách: hoá đơn phí kiểm tra đang khiếu nại (case khách mở, chưa resolved/rejected) không tính nợ; đóng case mà chưa trả thì tính lại theo `issued_at`.
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-23 12:31 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi; trang cấu hình: khoá kỷ luật cũ đánh dấu không còn dùng, mở 2 khoá điểm uy tín đang áp dụng
 - 2026-12-23 12:14 (UTC+7) | ToanAltF4 | fix/warranty-dispute-rate | Tỷ lệ khách phản đối bảo hành tính trên số lần khách đã phản hồi (không vượt 100%)
 - 2026-12-23 11:21 (UTC+7) | ToanAltF4 | fix/audit-log-actor-name | Nhật ký kiểm toán trả tên người thực hiện; thanh toán admin có xu hướng theo ngày và số hoàn/huỷ; phí nền tảng có mã đơn; tỷ lệ bảo hành theo đơn có yêu cầu (không vượt 100%)
-- 2026-12-23 10:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: lệnh rút của khách dùng FAILED (bảng không có REJECTED); reset giữ lại và đóng booking có hoá đơn thay vì xoá.

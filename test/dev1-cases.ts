@@ -406,7 +406,8 @@ export function registerDev1Cases(context: () => Context) {
     it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
       const f = await fixture();
       const { order } = await accept(f);
-      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' };
+      const photo = 'https://res.cloudinary.com/demo/image/upload/v17/fixhome/media/appeal.jpg';
+      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy', evidenceRefs: [photo] };
       // While the order is live it is not an appeal.
       expect((await post('/support/cases/historical-appeals', f.tech, body)).status).toBe(409);
       await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
@@ -417,6 +418,12 @@ export function registerDev1Cases(context: () => Context) {
       const second = await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID() }).expect(201);
       expect(unwrap(second.body)).toMatchObject({ id: appeal.id, reused: true });
       expect((await get(`/support/cases/mine/${appeal.id}`, f.owner)).status).toBe(404);
+      // The photos reach the manager's detail; the same request id with other photos is refused.
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      expect(unwrap((await get(`/support/cases/${appeal.id}`, manager).expect(200)).body)).toMatchObject({ scope: 'HISTORICAL_APPEAL', evidenceRefs: [photo] });
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, evidenceRefs: undefined })).status).toBe(409);
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID(), evidenceRefs: ['https://evil.test/a.jpg'] })).status).toBe(400);
       // A technician who never held the order gets the same answer as for a missing one.
       expect((await post('/support/cases/historical-appeals', f.spare, { ...body, requestId: randomUUID() })).status).toBe(404);
       expect((await post('/support/cases/historical-appeals', f.owner, { ...body, requestId: randomUUID() })).status).toBe(403);

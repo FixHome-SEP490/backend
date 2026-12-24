@@ -1,8 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, IsUUID, Length } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength } from 'class-validator';
 import { PaginationDto } from '../../../shared/dto';
-import { SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
+import { SUPPORT_CASE_MAX_EVIDENCE_REF_LENGTH, SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
 import { SUPPORT_GENERAL_CATEGORIES, type SupportCaseScopeView, type SupportGeneralCategory } from '../support-case-scope';
 
 const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
@@ -19,6 +19,13 @@ export class CreateGeneralSupportCaseDto {
   @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) message: string;
 }
 
+export const HISTORICAL_APPEAL_MAX_PHOTOS = 3;
+/**
+ * A photo returned by `POST /media/upload` (public Cloudinary storage, folder fixhome/media). That upload keeps no owner, so
+ * the shape of the link is all that can be checked; a link to any other site is refused, since a manager opens it.
+ */
+const UPLOADED_PHOTO = /^https:\/\/res\.cloudinary\.com\/[\w-]+\/image\/upload\/(?:v\d+\/)?fixhome\/media\/[\w.-]+$/;
+
 /** L03: a technician who no longer holds a cancelled order asks the service manager to review its cancellation. */
 export class CreateHistoricalAppealDto {
   @ApiProperty({ format: 'uuid', description: 'Idempotency key: the same request returns the same case.' })
@@ -29,6 +36,13 @@ export class CreateHistoricalAppealDto {
 
   @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too.' })
   @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) reason: string;
+
+  @ApiPropertyOptional({ type: [String], maxItems: HISTORICAL_APPEAL_MAX_PHOTOS, description: 'Optional photos from POST /media/upload, seen by service managers only. Leave out when there is none.' })
+  @IsOptional() @IsArray() @ArrayMaxSize(HISTORICAL_APPEAL_MAX_PHOTOS, { message: `Tối đa ${HISTORICAL_APPEAL_MAX_PHOTOS} ảnh cho một khiếu nại.` })
+  @ArrayUnique({ message: 'Ảnh khiếu nại bị trùng.' })
+  @IsString({ each: true }) @MaxLength(SUPPORT_CASE_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Matches(UPLOADED_PHOTO, { each: true, message: 'Ảnh khiếu nại chưa hợp lệ, hãy tải ảnh lên trước khi gửi.' })
+  evidenceRefs?: string[] | null;
 }
 
 export const SUPPORT_SCOPE_FILTERS = ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'] as const satisfies readonly SupportCaseScopeView[];
