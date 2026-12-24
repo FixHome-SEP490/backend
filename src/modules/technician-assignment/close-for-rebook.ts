@@ -10,7 +10,7 @@ import type { Booking } from '../bookings/entities/booking.entity';
 import { closeBookingForCancelledOrder } from '../service-orders/close-cancelled-booking';
 
 /** B01: the fixed Cancellation reason of a customer-consented rebook, so counts and Priority Boost can leave it out. */
-export const SUPPORT_REBOOK_CONSENT_REASON = 'SUPPORT_REBOOK_CONSENT';
+export { SUPPORT_REBOOK_CONSENT_REASON } from '../service-orders/cancel-reasons';
 
 /**
  * The writes of closing an interrupted order for a new booking, shared by the manager's legacy CLOSE_FOR_REBOOK and

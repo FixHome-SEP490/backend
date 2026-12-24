@@ -27,7 +27,7 @@ describe('cancel a visit left without a technician', () => {
     const audit = { logWithManager: vi.fn().mockResolvedValue(undefined) };
     const service = new VisitGroupsService(dataSource as never, {} as never, {} as never, {} as never, {} as never, {} as never, audit as never, {} as never, { cancelVisit, cancelPreviewDeps, assertVisitCancelPreview } as never);
     vi.spyOn(service as unknown as { detail: () => Promise<unknown> }, 'detail').mockResolvedValue({ id: 'g1', status: 'cancelled' });
-    return { service, dataSource, cancelVisit, update, count, manager, assertVisitCancelPreview, cancelPreviewDeps };
+    return { service, dataSource, cancelVisit, update, count, manager, assertVisitCancelPreview, cancelPreviewDeps, audit };
   }
 
   it('only counts orders a technician still holds', async () => {
@@ -63,5 +63,15 @@ describe('cancel a visit left without a technician', () => {
     await none.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' });
     expect(none.cancelPreviewDeps).not.toHaveBeenCalled();
     expect(none.assertVisitCancelPreview).not.toHaveBeenCalled();
+  });
+
+  it('customer-risk: the audit says whether every open device was already closed (no technician found)', async () => {
+    const closed = build(0);
+    await closed.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' });
+    expect(closed.audit.logWithManager.mock.calls[0][1]).toMatchObject({ action: 'VISIT_GROUP_CANCEL', after: { fromStatus: BookingStatus.CLOSED } });
+    const waiting = build(0);
+    waiting.manager.find.mockResolvedValue([{ id: 'b1', status: BookingStatus.CLOSED }, { id: 'b2', status: BookingStatus.MATCHING }]);
+    await waiting.service.cancel('g1', 'Khách huỷ', { id: 'c1', role: 'customer' });
+    expect(waiting.audit.logWithManager.mock.calls[0][1]).toMatchObject({ after: { fromStatus: 'submitted' } });
   });
 });

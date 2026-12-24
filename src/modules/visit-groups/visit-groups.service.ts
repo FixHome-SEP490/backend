@@ -472,6 +472,8 @@ export class VisitGroupsService {
       // L02: every row is locked; a technician who took the visit since the preview makes it stale (409, nothing written).
       if (deps) await this.serviceOrders.assertVisitCancelPreview(manager, groupId, previewToken, customer, deps);
       const ids = children.map((child) => child.id);
+      const stillOpen = children.filter((child) => child.status !== BookingStatus.CANCELLED);
+      const visitFromStatus = stillOpen.length && stillOpen.every((child) => child.status === BookingStatus.CLOSED) ? BookingStatus.CLOSED : group.status;
       if (ids.length && await manager.count(ServiceOrder, { where: { bookingId: In(ids), status: Not(ServiceOrderStatus.CANCELLED) } })) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Thợ đã nhận lượt sửa này, vui lòng huỷ từ đơn sửa chữa.');
       }
@@ -498,7 +500,8 @@ export class VisitGroupsService {
         action: 'VISIT_GROUP_CANCEL',
         resourceType: 'visit_group',
         resourceId: groupId,
-        after: { reason, bookingIds: ids },
+        // fromStatus 'closed': every open device was already closed for want of a technician (customer-risk leaves it out).
+        after: { reason, bookingIds: ids, fromStatus: visitFromStatus },
       });
     });
     return this.detail(groupId, customer);

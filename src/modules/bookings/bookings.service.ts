@@ -1115,6 +1115,8 @@ export class BookingsService {
           [bookingId],
         );
       }
+      // fromStatus: a booking the system already closed (no technician) is not counted against the customer (customer-risk).
+      const fromStatus = booking.status;
       booking.status = BookingStatus.CANCELLED;
       await this.auditLogService.logWithManager(manager, {
         actorUserId: customer.id,
@@ -1122,7 +1124,7 @@ export class BookingsService {
         action: 'BOOKING_CANCEL',
         resourceType: 'booking',
         resourceId: bookingId,
-        after: { reason },
+        after: { reason, fromStatus },
       });
       return manager.save(booking);
     });

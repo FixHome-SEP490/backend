@@ -1,7 +1,11 @@
 import { Logger } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
-import { CancelActor, InvoiceKind, PaymentStatus, Role } from '../../shared/enums';
-import { CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_RULES, type CustomerRiskReason } from './customer-risk-rules';
+import { CancelActor, CashSettlementStatus, InvoiceKind, PaymentStatus, Role } from '../../shared/enums';
+import { CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_EXCLUDED_FROM_STATUSES, CUSTOMER_RISK_RULES, type CustomerRiskReason } from './customer-risk-rules';
+
+/** A technician's cash declaration still waiting for the customer, or confirmed: the fee is not owed as a debt. */
+export const DECLARED_CASH_STATUSES: readonly string[] = [CashSettlementStatus.PENDING_CONFIRMATION, CashSettlementStatus.CONFIRMED];
+export const DECLARED_VISIT_CASH_STATUSES: readonly string[] = ['pending_confirmation', 'verified'];
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -53,8 +57,13 @@ export async function customerHighRiskMap(manager: Pick<EntityManager, 'query'>,
            FROM invoices i
            JOIN service_orders so ON so.id = i.service_order_id
            JOIN bookings b ON b.id = so.booking_id
-          WHERE b.customer_id = ANY($1::uuid[]) AND i.kind = $2 AND i.payment_status::text = $3`,
-        [ids, InvoiceKind.INSPECTION, PaymentStatus.UNPAID],
+          WHERE b.customer_id = ANY($1::uuid[]) AND i.kind = $2 AND i.payment_status::text = $3
+            AND NOT EXISTS (SELECT 1 FROM cash_settlements cs
+                             WHERE cs.service_order_id = i.service_order_id AND cs.status::text = ANY($4::text[]))
+            AND NOT EXISTS (SELECT 1 FROM visit_group_payments vp
+                             WHERE vp.rail = 'cash' AND vp.status = ANY($5::text[])
+                               AND vp.allocations @> jsonb_build_array(jsonb_build_object('invoiceId', i.id::text)))`,
+        [ids, InvoiceKind.INSPECTION, PaymentStatus.UNPAID, DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES],
       ) as Promise<Rows<{ customerId: string; issuedAt: Date | string }>>,
       // After a technician took the job: cancellations rows by the customer. Before: the customer's own
       // booking or booking-only visit cancel, recorded in the audit log. The same visit counts once.
@@ -69,8 +78,9 @@ export async function customerHighRiskMap(manager: Pick<EntityManager, 'query'>,
          SELECT a.actor_user_id AS "customerId", COALESCE(b.visit_group_id::text, a.resource_id) AS "key", a.created_at AS "at", false AS "afterAccept"
            FROM audit_logs a
            LEFT JOIN bookings b ON a.resource_type = 'booking' AND b.id::text = a.resource_id
-          WHERE a.actor_user_id = ANY($1::uuid[]) AND a.actor_role = '${Role.CUSTOMER}' AND a.action IN ('BOOKING_CANCEL', 'VISIT_GROUP_CANCEL') AND a.created_at >= $3`,
-        [ids, CancelActor.CUSTOMER, windowStart, CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS],
+          WHERE a.actor_user_id = ANY($1::uuid[]) AND a.actor_role = '${Role.CUSTOMER}' AND a.action IN ('BOOKING_CANCEL', 'VISIT_GROUP_CANCEL') AND a.created_at >= $3
+            AND NOT (COALESCE(a."after"->>'fromStatus', '') = ANY($5::text[]))`,
+        [ids, CancelActor.CUSTOMER, windowStart, CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_EXCLUDED_FROM_STATUSES],
       ) as Promise<Rows<{ customerId: string; key: string; at: Date | string; afterAccept: boolean }>>,
       manager.query(
         `SELECT id, reputation_points AS "points" FROM users WHERE id = ANY($1::uuid[])`,
