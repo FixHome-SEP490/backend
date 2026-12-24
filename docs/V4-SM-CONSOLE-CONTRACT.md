@@ -303,12 +303,13 @@ Theo DECISIONS_R4 F6–F9.
 **Danh sách** `GET /service-manager/wallets/:technicianId/transactions` và `GET /technician/wallet/transactions`
 (envelope cũ, thêm tham số và trường, đều không bắt buộc):
 
-- `dateFrom` / `dateTo`: ISO instant, `[dateFrom, dateTo)` như `QueueDateField`. Web gửi 00:00 giờ VN **kèm múi giờ** (`…T00:00:00+07:00` hoặc `Z`). Backend đọc mốc một lần thành một thời điểm UTC, dùng chung cho SQL, phép so sánh và giá trị trả về `period.dateFrom/dateTo`. Dạng ISO không đọc được (tuần `2026-W49-1`, ngày thứ mấy trong năm `2026-335`) → 400. `dateFrom >= dateTo` → 400.
+- `dateFrom` / `dateTo`: ISO instant, `[dateFrom, dateTo)` như `QueueDateField`. Web gửi 00:00 giờ VN **kèm múi giờ** (`…T00:00:00+07:00` hoặc `Z`). Mốc phải có phần giờ và kết thúc bằng `Z` hoặc `±hh:mm`; chỉ có ngày (`2026-12-01`) hay có giờ mà không có múi giờ (`2026-12-01T00:00:00`) → 400. Backend đọc mốc một lần thành một thời điểm UTC, dùng chung cho SQL, phép so sánh và giá trị trả về `period.dateFrom/dateTo`. Dạng ISO không đọc được (tuần `2026-W49-1`, ngày thứ mấy trong năm `2026-335`) → 400. `dateFrom >= dateTo` → 400.
 - `serviceOrderId` (UUID, chữ hoa hay chữ thường đều được) hoặc `orderCode` (mã chính xác, đã trim, ≤ 40 ký tự). Không gửi cả hai (400).
   Lọc theo liên kết thật, không bao giờ theo mô tả:
   - `SERVICE_ORDER`: chính `referenceId`;
   - `WARRANTY_CLAIM`: đơn của yêu cầu bảo hành;
   - `VOUCHER_FUNDING`: đơn của hoá đơn trong dòng tài trợ voucher;
+  - `VOUCHER_REFUND`: đơn của hoá đơn trong dòng thu hồi tài trợ (`SUBSIDY_REVERSAL`) gắn với giao dịch đó, để `filtered.net` của một đơn trừ cả khoản thu hồi;
   - các loại khác không thuộc đơn nào.
   Cần cả `order:read_related` và `invoice:read_related` (đọc mới từ DB mỗi request). Thiếu một trong hai → **403** `RBAC_FORBIDDEN`.
 - `referenceType`: `SERVICE_ORDER | WARRANTY_CLAIM | WITHDRAWAL_REQUEST | TOP_UP | ADMIN_ADJUSTMENT | VOUCHER_FUNDING | VOUCHER_REFUND | UAT_FIXTURE | NONE`
@@ -325,6 +326,7 @@ Theo DECISIONS_R4 F6–F9.
   - `signedAmount = balanceAfter − balanceBefore`. Dấu lấy từ số dư, không suy từ `type` (ADJUSTMENT có thể cộng hoặc trừ).
   - `link.source`: một trong các loại trên, hoặc `UNKNOWN`.
   - Đơn, mã đơn và yêu cầu bảo hành chỉ có khi người xem đủ hai quyền và tham chiếu trỏ tới bản ghi có thật. Không thì `null`: web hiện `referenceId` dạng chữ, không có link.
+  - `voucherEntryKind`: loại dòng tài trợ voucher của giao dịch (`CASH_TECH_CREDIT` cho `VOUCHER_FUNDING`, `SUBSIDY_REVERSAL` cho `VOUCHER_REFUND`), các loại khác `null`.
   - `withdrawalRequestId`/`withdrawalStatus` (`PENDING|PROCESSING|SUCCESS|REJECTED|FAILED`) là trạng thái hiện tại của lệnh rút. Lệnh rút và tiền hoàn của nó trỏ cùng một lệnh.
   - Chỉ gắn nhãn "Admin" khi `link.source = ADMIN_ADJUSTMENT`.
   - Không tính số dư chạy từ các dòng kề nhau. Các dòng cùng transaction có cùng `createdAt`; dùng `balanceBefore`/`balanceAfter` của chính dòng đó.
@@ -354,8 +356,8 @@ Theo DECISIONS_R4 F6–F9.
   - Kiểm từng dòng: `amount > 0`, `|after − before| = amount`, chiều khớp loại (`TOP_UP`, `ONLINE_EARNING`, `WITHDRAW_REFUND` phải cộng; `WITHDRAW`, `PLATFORM_FEE` phải trừ).
   - Có dòng sai → `LEDGER_INCONSISTENT`; `openingBalance`, `closingBalance`, `balanceBeforeLedger` là `null`; `credits`/`debits` vẫn trả.
   - Số không chắc chắn là `null`, không bao giờ là 0.
-- `asOf` là thời điểm của snapshot. Khi phân trang, web cố định `dateTo = asOf` để dòng mới không làm xô trang. Một giao dịch bắt đầu trước `dateTo` nhưng commit sau vẫn có thể thêm dòng vào kỳ, nên số gần `asOf` là tạm.
-- Đọc lỗi → **503**, không trả số 0.
+- `asOf` là thời điểm của snapshot, làm tròn **lên** mili giây, nên `dateTo = asOf` không bỏ sót dòng cùng mili giây. Khi phân trang, web cố định `dateTo = asOf` để dòng mới không làm xô trang. Một giao dịch bắt đầu trước `dateTo` nhưng commit sau vẫn có thể thêm dòng vào kỳ, nên số gần `asOf` là tạm.
+- Đọc lỗi → **503**, không trả số 0. Danh sách giao dịch cũng trả 503 khi không đọc được trang hoặc liên kết.
 
 **Finance trace** (`GET /service-orders/:id/finance-trace`): `technicianWalletTransactions[]` và
 `warranty.claims[].walletTransactions[]` có thêm `walletId`. Trace qua đổi thợ có dòng của nhiều ví, nên web cộng theo `walletId`.
