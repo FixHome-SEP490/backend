@@ -126,7 +126,8 @@ function iso(value: unknown): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-function maskPhone(value: string | null): string | null {
+/** Also used by GET /users for a service manager (D4 B1). */
+export function maskPhone(value: string | null): string | null {
   if (!value) return null;
   const digits = value.replace(/\D/g, '');
   if (!digits) return null;
@@ -135,7 +136,7 @@ function maskPhone(value: string | null): string | null {
   return '••••';
 }
 
-function maskEmail(value: string | null): string | null {
+export function maskEmail(value: string | null): string | null {
   if (!value) return null;
   const at = value.lastIndexOf('@');
   if (at <= 0 || at === value.length - 1) return null;
