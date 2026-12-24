@@ -386,7 +386,7 @@ Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không c�
 { "requestId": "<uuid v4>", "category": "account_login", "message": "Tôi không đăng nhập được bằng số mới" }
 ```
 
-- `category`: `account_login | profile_kyc | app_issue | wallet_payment | booking_help | other`.
+- `category`: `account_login | profile_kyc | app_issue | wallet_payment | booking_help | other`. `booking_help` ("Đặt dịch vụ") chỉ dành cho khách (D10): thợ gửi → 400, không ghi gì.
 - `message`: 10–2000 ký tự sau trim. Nội dung này cũng là tin nhắn đầu tiên trên kênh chat của người gửi, nên SM thấy hội thoại ngay trong Hộp thư.
 - Gửi kèm trường đơn hoặc booking (`serviceOrderId`, `bookingId`…) → 400.
 - 201: `data` có cùng dạng `GET /support/cases/mine/:id`, thêm `firstMessageId` và `reused`. `meta.replayed` = true khi gửi lại cùng `requestId` với cùng nội dung.
