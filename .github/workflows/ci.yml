@@ -50,6 +50,11 @@ jobs:
         run: npx vitest run src/modules/vouchers/voucher-campaign.postgres.spec.ts
         env:
           VOUCHER_CAMPAIGN_ISOLATED_PG: '1'
+      - name: Isolated customer-risk PostgreSQL gate
+        # Fresh database with every migration: declared-cash NOT EXISTS (cash_settlements, visit_group_payments jsonb), excluded cancel reasons, audit fromStatus.
+        run: npx vitest run src/modules/customer-risk/customer-risk.postgres.spec.ts
+        env:
+          CUSTOMER_RISK_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
