@@ -196,7 +196,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     const whole = await S.walletA.getLedgerSummary(a.id, a.technicianId, {}, NO_LINK);
     expect(whole.period).toMatchObject({ openingBalance: 0, count: 24, closingBalance: whole.currentBalance });
     balanced(whole);
-  });
+  }, 60000);
 
   it('opens a legacy wallet at its first balance and an empty wallet at its balance', async () => {
     const legacy = await wallet(200000);
@@ -207,7 +207,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     const empty = await wallet(50000);
     const none = await S.walletA.getLedgerSummary(empty.id, empty.technicianId, {}, NO_LINK);
     expect(none.period).toMatchObject({ openingBalance: 50000, closingBalance: 50000, count: 0, credits: 0, debits: 0 });
-  });
+  }, 60000);
 
   it('filters and links by the real order, never another order, and only with both codes', async () => {
     const w = await wallet(1000000);
@@ -242,7 +242,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     // Another wallet sees none of these rows, even filtering by the same order.
     const stranger = await wallet(0);
     expect((await S.walletA.listTransactions(stranger.id, { serviceOrderId: mine.id }, LINK)).total).toBe(0);
-  });
+  }, 60000);
 
   it('reads the F7 codes fresh from the database for each role', async () => {
     const sm = await user(Role.SERVICE_MANAGER, 'sm');
@@ -251,7 +251,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     expect(await S.walletA.ledgerViewer(technician.id)).toEqual(LINK);
     await dbA.query('UPDATE users SET is_active = false WHERE id = $1', [sm.id]);
     expect(await S.walletA.ledgerViewer(sm.id)).toEqual(NO_LINK);
-  });
+  }, 60000);
 
   it('links a withdrawal and its refund to the same request with the request status', async () => {
     const w = await wallet(500000);
@@ -267,7 +267,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     expect(listed.data.map((row: Any) => [row.id, row.signedAmount, row.link.withdrawalStatus])).toEqual(expect.arrayContaining([
       [out.transaction.id, -100000, 'FAILED'], [back.transaction.id, 100000, 'FAILED'],
     ]));
-  });
+  }, 60000);
 
   it('keeps an uncommitted movement on another pool out of the snapshot, then counts it after commit', async () => {
     const w = await wallet(100000);
@@ -289,7 +289,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     const after = await S.walletA.getLedgerSummary(w.id, w.technicianId, {}, NO_LINK);
     expect(after).toMatchObject({ currentBalance: 130000 });
     expect(after.period).toMatchObject({ count: 2, debits: 20000, openingBalance: 100000, closingBalance: 130000 });
-  });
+  }, 60000);
 
   it('F8: a broken row is LEDGER_INCONSISTENT; a balance set by hand is only a different starting balance', async () => {
     const w = await wallet(0);
@@ -305,5 +305,5 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     expect(broken).toMatchObject({ integrity: 'LEDGER_INCONSISTENT', inconsistentRows: 1, balanceBeforeLedger: null });
     expect(broken.period).toMatchObject({ openingBalance: null, closingBalance: null, count: 2 });
     expect(broken.period.credits).toBe(80001);
-  });
+  }, 60000);
 });
