@@ -71,19 +71,19 @@ function fixture(caseType = SupportCaseType.QUALITY, extra: Record<string, unkno
     {} as any, new AuditLogService({} as any), {} as any, notifications as any, wallet as any,
   );
   return {
-    service, notifications, locks, state: () => ({ row, audits, walletBalance }),
+    service, notifications, locks, manager, state: () => ({ row, audits, walletBalance }),
     failAudit: () => { failAudit = true; }, failWallet: () => { failWallet = true; },
   };
 }
 
 describe('T12 support case truth', () => {
-  it.each(['warning_issued', 'escalate_admin', 'refund_to_wallet'])(
+  it.each(['warning_issued', 'escalate_admin', 'price_adjusted'])(
     'leaves another manager’s review untouched for %s',
     async resolutionCode => {
       const f = fixture();
       Object.assign(f.state().row, { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: 'sm-2' });
       const before = structuredClone(f.state());
-      const input = { ...command, resolutionCode, ...(resolutionCode === 'refund_to_wallet' ? { amount: 10000 } : {}) };
+      const input = { ...command, resolutionCode, ...(resolutionCode === 'price_adjusted' ? { amount: 10000 } : {}) };
       await expect(f.service.resolveCase('case-1', input, SM)).rejects.toBeInstanceOf(ConflictException);
       expect(f.state()).toEqual(before);
       expect(f.notifications.createManyNotifications).not.toHaveBeenCalled();
@@ -111,7 +111,7 @@ describe('T12 support case truth', () => {
       for (const code of ['worker_reassigned', 'order_cancelled_no_fee', 'price_adjusted', 'refund_recorded', 'refund_to_wallet', 'warranty_upheld']) {
         const f = fixture(SupportCaseType.OTHER, extra);
         await expect(f.service.resolveCase('case-1', { ...command, resolutionCode: code }, SM))
-          .rejects.toMatchObject({ response: expect.objectContaining({ code: 'SUPPORT_ACTION_UNAVAILABLE' }) });
+          .rejects.toMatchObject({ response: expect.objectContaining({ code: code === 'refund_to_wallet' ? 'REFUND_REQUIRES_APPROVAL' : 'SUPPORT_ACTION_UNAVAILABLE' }) });
       }
       const money = fixture(SupportCaseType.OTHER, extra);
       await expect(money.service.resolveCase('case-1', { ...command, resolutionCode: 'no_action', amount: 1000 } as never, SM)).rejects.toThrow();
@@ -171,16 +171,23 @@ describe('T12 support case truth', () => {
 
   it('reports a wallet refund executed only after the real command credits the wallet; failed command rolls back case and audit', async () => {
     const f = fixture(SupportCaseType.WARRANTY_DISPUTE);
-    const input = { ...command, resolutionCode: 'refund_to_wallet', amount: 10000 };
-    const result = await f.service.resolveCase('case-1', input, SM);
+    // PO 24/12/2026: the generic resolve is refused and changes nothing; an admin's approval runs the refund.
+    const before = structuredClone(f.state());
+    await expect(f.service.resolveCase('case-1', { ...command, resolutionCode: 'refund_to_wallet', amount: 10000 }, SM))
+      .rejects.toMatchObject({ status: 409, response: { code: 'REFUND_REQUIRES_APPROVAL' } });
+    expect(f.state()).toEqual(before);
+    const approve = (target: ReturnType<typeof fixture>) => target.manager.transaction((tx: any) => target.service.executeApprovedRefund(tx,
+      structuredClone(target.state().row), { id: 'proposal-1', amountVnd: 10000, grossRefundVnd: null, liableParty: 'platform',
+        reason: command.reason, evidenceRefs: null, proposedBy: SM.id }, { id: 'admin-1', role: Role.ADMIN }));
+    await approve(f);
     expect(f.state().walletBalance).toBe(10000);
-    expect(result).toMatchObject({ resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false, nextActor: null });
+    expect(await f.service.findById('case-1')).toMatchObject({ resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false, nextActor: null });
     expect(await f.service.findById('case-1')).toMatchObject({ resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED' });
     f.state().audits.length = 0;
     expect(await f.service.findById('case-1')).toMatchObject({ resolutionExecutionKind: 'EXECUTION_NOT_VERIFIED', needsManualAction: true });
     const failed = fixture(SupportCaseType.WARRANTY_DISPUTE);
     failed.failWallet();
-    await expect(failed.service.resolveCase('case-1', input, SM)).rejects.toThrow('wallet unavailable');
+    await expect(approve(failed)).rejects.toThrow('wallet unavailable');
     expect(failed.state().row).toMatchObject({ status: SupportCaseStatus.OPEN, holdCompletion: true });
     expect(failed.state().audits).toHaveLength(0);
     expect(failed.notifications.createManyNotifications).not.toHaveBeenCalled();

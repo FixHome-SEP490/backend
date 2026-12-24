@@ -426,11 +426,15 @@ Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không c�
 - `mine`, `mine/:id` và `mine/:id/chat*` nhận `order:read_related` **hoặc** `profile:read_own`.
 - Thông báo lưu DB khi có case mới chỉ gửi cho SM đang hoạt động và có `support:read_all`.
 
-## D3 · Hoàn tiền hai người: đề xuất và duyệt (SM UAT closure 23/12, 24/12/2026)
+## D3 · Hoàn tiền hai người: SM đề xuất, Admin duyệt (SM UAT closure 23/12, PO chốt lại 24/12/2026)
 
-Theo DECISIONS_R4 A2–A5 và C1–C10. Migration `1799200000003-SupportCaseRefundProposals`.
+Theo DECISIONS_R4 A2–A5 và C1–C10; quyết định PO 24/12/2026 thay C8: **SM đề xuất, ADMIN duyệt**, SM không duyệt nữa. Migration `1799200000003-SupportCaseRefundProposals` và `1799200000007-RefundAdminApproval`.
 
-Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài khoản SM**, qua `PUT /admin/rbac/service-manager/accounts/:userId/permissions/:code`. Hai mã này không có trên màn bật quyền cho cả role; PUT cho cả role trả 422. Mỗi lệnh đọc lại quyền của chính tài khoản trong transaction, nên quyền vừa thu hồi có hiệu lực ngay.
+Quyền:
+- `refund:propose` chỉ bật cho **từng tài khoản SM**, qua `PUT /admin/rbac/service-manager/accounts/:userId/permissions/:code`; không có trên màn bật quyền cho cả role (PUT cho cả role trả 422).
+- `refund:approve` là quyền của **role Admin**. Không bật được cho SM (PUT theo tài khoản hay cả role đều 422). Tài khoản SM còn thiết lập `refund:approve` cũ thì thiết lập đó không còn tác dụng: 403 ở hàng chờ, duyệt và từ chối.
+
+Mỗi lệnh đọc lại quyền của chính tài khoản trong transaction, nên quyền vừa thu hồi có hiệu lực ngay.
 
 **`POST /support/cases/:id/refund-proposals`** (SM phụ trách hồ sơ; cần `refund:propose`, `support:resolve`, `support:read_all`, `invoice:read_related`):
 
@@ -444,7 +448,7 @@ Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài kho
 - Đề xuất **không chuyển tiền**. `workflowVersion` của hồ sơ tăng 1; đề xuất hết hạn sau 72 giờ.
 - 201 `{ data: { receipt }, meta: { replayed } }`. Mỗi hồ sơ có tối đa một đề xuất đang chờ và một đề xuất đã thực hiện.
 
-**`POST …/refund-proposals/:pid/approve`** `{ commandId }` (cần `refund:approve`, `support:read_all`, `order:read_related`, `invoice:read_related`; **không** phải người đề xuất, **không** phải SM phụ trách hồ sơ):
+**`POST …/refund-proposals/:pid/approve`** `{ commandId }` (**chỉ Admin**; cần `refund:approve`, `support:read_all`, `order:read_related`, `invoice:read_related`; **không** phải người đề xuất, **không** phải SM phụ trách hồ sơ):
 
 - Thực hiện hoàn tiền ngay trong cùng transaction, đóng hồ sơ `RESOLVED` / `refund_to_wallet`. `assignedManagerId` vẫn là người đề xuất.
 - 200 `receipt.kind = REFUND_EXECUTED`, có `customerWalletTransactionId` (null với hoá đơn có voucher).
@@ -467,8 +471,8 @@ Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài kho
 - `hasVoucher: false`: không gửi `grossRefundVnd`; `amount` từ 1 đến `remainingRefundableVnd` (= tổng hoá đơn − đã hoàn − các đề xuất khác đang chờ của cùng đơn).
 - Hồ sơ không có hoá đơn: `invoiceId: null`, các số tiền null.
 
-**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước).
-- Ở danh sách theo hồ sơ, `capabilities.canApprove/canReject` được tính cho chính người gọi, từ quyền đọc mới của tài khoản: phải là SM có `refund:approve` (cùng `support:read_all`, `order:read_related`, `invoice:read_related`), không phải người đề xuất, không phải SM phụ trách hồ sơ. Admin luôn thấy `false`.
+**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ duyệt, **chỉ Admin** có `refund:approve`, cũ nhất trước).
+- Ở danh sách theo hồ sơ, `capabilities.canApprove/canReject` được tính cho chính người gọi, từ quyền đọc mới của tài khoản: phải là Admin có `refund:approve` (cùng `support:read_all`, `order:read_related`, `invoice:read_related`), không phải người đề xuất, không phải SM phụ trách hồ sơ. SM luôn thấy `false`, kể cả khi còn thiết lập `refund:approve` cũ.
 - `proposedByName` và `decidedByName` chỉ là tên hiển thị, không có SĐT hay email.
 
 Mỗi dòng:
@@ -484,8 +488,8 @@ Mỗi dòng:
 
 **Resolve chung** (`POST /support/cases/:id/resolve`):
 - Hồ sơ có đề xuất đang chờ còn hạn → 409 với mọi kết luận.
-- Hồ sơ đã từng có đề xuất → không dùng được `refund_to_wallet`.
-- Hồ sơ chưa từng có đề xuất giữ nguyên hành vi cũ (chờ owner quyết, câu 2).
+- `resolutionCode: refund_to_wallet` → 409 `REFUND_REQUIRES_APPROVAL` với **mọi** hồ sơ, dù đã từng có đề xuất hay chưa; hồ sơ và ví không đổi. Muốn hoàn tiền thì tạo đề xuất để Admin duyệt.
+- Các kết luận khác giữ nguyên.
 
 ## D2 · Bản nháp đặt lịch do SM soạn cho khách (SM UAT closure 23/12, 24/12/2026)
 

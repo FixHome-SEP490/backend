@@ -93,6 +93,8 @@ const PERMISSIONS: [string, string, string, string][] = [
   ['support:read_all', 'support', 'read_all', 'Read all support cases'],
   ['support:resolve', 'support', 'resolve', 'Resolve support cases'],
   ['support:admin_respond', 'support', 'admin_respond', 'Answer an escalated support case'],
+  // Wallet refunds (PO 24/12/2026): a manager proposes on their own account setting, an admin approves
+  ['refund:approve', 'refund', 'approve', 'Approve or reject a wallet refund proposal'],
   // Technician cooperation (V3 C)
   ['technician_cooperation:read', 'technician_cooperation', 'read', 'Read technician exits and return requests'],
   ['technician_cooperation:decide', 'technician_cooperation', 'decide', 'Decide technician return requests'],
@@ -194,6 +196,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'config:read', 'config:update',
     'audit:read',
     'support:read_all', 'support:admin_respond',
+    'refund:approve',
     'technician_cooperation:read',
     'dashboard:read_operational', 'dashboard:read_system',
   ],

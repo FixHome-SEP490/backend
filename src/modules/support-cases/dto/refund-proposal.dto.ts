@@ -8,7 +8,7 @@ import { SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
 const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
 const MAX_VND = 1_000_000_000;
 
-/** D3: the assigned service manager proposes a wallet refund; no money moves until another manager approves. */
+/** D3: the assigned service manager proposes a wallet refund; no money moves until an admin approves. */
 export class ProposeRefundDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID('4') commandId: string;
   @ApiProperty({ description: 'The case workflowVersion the manager saw.' }) @IsInt() @Min(0) @Max(2147483646) expectedVersion: number;

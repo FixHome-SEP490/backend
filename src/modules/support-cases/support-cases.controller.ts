@@ -394,7 +394,7 @@ export class SupportCasesController {
     description: 'Service Manager role and resolve permission required',
   })
   @ApiNotFoundResponse({ description: 'Support case not found' })
-  @ApiConflictResponse({ description: 'Support case is already terminal' })
+  @ApiConflictResponse({ description: 'Support case is already terminal; REFUND_REQUIRES_APPROVAL when resolutionCode is refund_to_wallet (propose a refund instead)' })
   async resolve(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ResolveSupportCaseDto,

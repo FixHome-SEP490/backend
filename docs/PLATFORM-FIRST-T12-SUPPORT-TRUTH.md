@@ -15,7 +15,9 @@ tài liệu này là addendum T12, tiếp nối cách bàn giao T11.
   hoặc sửa bảo hành. Giữ resolutionCode/history, số tiền ghi nhận và việc đóng
   hồ sơ/nhả hold đối với kết luận cuối thông thường. Thông báo nói rõ các thao tác
   nghiệp vụ chưa được thực hiện nếu chưa có xác nhận riêng.
-- `refund_to_wallet` và lệnh xác nhận tiền mặt hiện hữu vẫn gọi đúng specialized
+- Từ 24/12/2026 (PO) resolve chung không còn hoàn tiền: `refund_to_wallet` trả 409
+  `REFUND_REQUIRES_APPROVAL`; lệnh hoàn chạy khi Admin duyệt đề xuất (V4 mục D3), marker do
+  Admin ghi kèm `refundProposalId`. Lệnh xác nhận tiền mặt hiện hữu vẫn gọi đúng specialized
   command trong transaction cũ. Chỉ sau command thành công mới ghi strict audit
   `DOMAIN_ACTION_EXECUTED`. Detail xác minh marker cùng code/status/workflowVersion;
   thiếu bằng chứng mới, kể cả hồ sơ legacy đã đóng, trả `EXECUTION_NOT_VERIFIED`.

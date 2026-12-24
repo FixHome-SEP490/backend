@@ -123,6 +123,10 @@ const makeService = (
   };
 };
 
+const ADMIN = { id: 'admin-1', role: 'admin' };
+const approvedProposal = (extra: { amountVnd: number }) => ({ id: 'proposal-1', grossRefundVnd: null, liableParty: 'platform',
+  reason: 'Verified faulty part requires a refund.', evidenceRefs: null, proposedBy: 'manager-1', ...extra });
+
 describe('SupportCasesService', () => {
   it('keeps amount as customer NET for an invoice without voucher funding', async () => {
     const supportCase = makeCase({ caseType: SupportCaseType.WARRANTY_DISPUTE,
@@ -139,10 +143,13 @@ describe('SupportCasesService', () => {
           { id: 'order-1', code: 'ORDER-1' } : null),
       query: vi.fn(async () => []),
     });
-    await service.resolveCase(supportCase.id, {
+    // PO 24/12/2026: the refund runs only from an approved proposal; the generic resolve is refused and moves nothing.
+    await expect(service.resolveCase(supportCase.id, {
       finalStatus: SupportCaseStatus.RESOLVED, resolutionCode: 'refund_to_wallet',
       reason: 'Verified faulty part requires a refund.', amount: 30,
-    }, { id: 'manager-1', role: 'service_manager' });
+    }, { id: 'manager-1', role: 'service_manager' })).rejects.toMatchObject({ response: { code: 'REFUND_REQUIRES_APPROVAL' } });
+    expect(apply).not.toHaveBeenCalled();
+    await service.executeApprovedRefund(transactionManager as never, supportCase, approvedProposal({ amountVnd: 30 }), ADMIN);
     expect(apply).toHaveBeenCalledExactlyOnceWith(transactionManager,
       expect.objectContaining({ amount: 30, idempotencyKey: 'REFUND:CASE_case-1' }));
   });
@@ -159,10 +166,8 @@ describe('SupportCasesService', () => {
           paymentStatus: PaymentStatus.PAID } : null),
       query: vi.fn(async () => [{ id: 'funded-link-1' }]),
     });
-    await expect(service.resolveCase(supportCase.id, {
-      finalStatus: SupportCaseStatus.RESOLVED, resolutionCode: 'refund_to_wallet',
-      reason: 'Verified faulty part requires a refund.', amount: 100,
-    }, { id: 'manager-1', role: 'service_manager' })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.executeApprovedRefund(transactionManager as never, supportCase, approvedProposal({ amountVnd: 100 }), ADMIN))
+      .rejects.toBeInstanceOf(BadRequestException);
     expect(apply).not.toHaveBeenCalled();
     expect(auditLogService.logWithManagerStrict).not.toHaveBeenCalled();
   });
