@@ -4,6 +4,8 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import { SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
 import { SUPPORT_CASE_MAX_SEARCH_LENGTH } from '../support-case.constants';
+import { SUPPORT_GENERAL_CATEGORIES, type SupportCaseScopeView, type SupportGeneralCategory } from '../support-case-scope';
+import { SUPPORT_SCOPE_FILTERS } from './scoped-support-case.dto';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 
 const trimString = ({ value }: { value: unknown }): unknown =>
@@ -14,6 +16,9 @@ const queryFlag = ({ value }: { value: unknown }): unknown => {
   if (value === 'false' || value === '0') return false;
   return value;
 };
+
+export const SUPPORT_CASE_STATUS_GROUPS = ['closed'] as const;
+export type SupportCaseStatusGroup = (typeof SUPPORT_CASE_STATUS_GROUPS)[number];
 
 export class QuerySupportCasesDto extends PaginationDto {
   @ApiPropertyOptional({ enum: SupportCaseType })
@@ -51,6 +56,21 @@ export class QuerySupportCasesDto extends PaginationDto {
   @IsOptional()
   @IsEnum(SupportCaseStatus)
   status?: SupportCaseStatus;
+
+  @ApiPropertyOptional({ enum: SUPPORT_CASE_STATUS_GROUPS, description: 'closed = resolved + rejected (the "Đã đóng" card). Not together with status: 400.' })
+  @IsOptional()
+  @IsIn(SUPPORT_CASE_STATUS_GROUPS)
+  statusGroup?: SupportCaseStatusGroup;
+
+  @ApiPropertyOptional({ enum: SUPPORT_SCOPE_FILTERS, description: 'ORDER = every order-flow case, GENERAL = help with no order, HISTORICAL_APPEAL = appeal of a cancelled order; same values as the scope of each row' })
+  @IsOptional()
+  @IsIn(SUPPORT_SCOPE_FILTERS)
+  scope?: SupportCaseScopeView;
+
+  @ApiPropertyOptional({ enum: SUPPORT_GENERAL_CATEGORIES, description: 'Topic of a general case; only GENERAL cases carry one' })
+  @IsOptional()
+  @IsIn(SUPPORT_GENERAL_CATEGORIES)
+  category?: SupportGeneralCategory;
 
   @ApiPropertyOptional({ format: 'uuid', nullable: true })
   @IsOptional()

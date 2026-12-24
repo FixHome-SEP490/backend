@@ -424,6 +424,40 @@ export function registerDev1Cases(context: () => Context) {
       expect(row[0]).toEqual({ customer_id: null, booking_id: null, case_scope: 'historical_appeal' });
     }, 60000);
 
+    it('the "Đã đóng" card equals the list behind it, for every scope and topic', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f);
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      const appeal = unwrap((await post('/support/cases/historical-appeals', f.tech, {
+        requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' }).expect(201)).body);
+      const general = async (category: string) => unwrap((await post('/support/cases/general', f.owner, {
+        requestId: randomUUID(), category, message: 'Nhờ hỗ trợ giúp tôi việc này' }).expect(201)).body);
+      const wallet = await general('wallet_payment');
+      const app = await general('app_issue');
+      await general('wallet_payment');
+      // Only the stored status matters to these reads.
+      await db.query("UPDATE support_cases SET status = 'resolved' WHERE id = $1", [wallet.id]);
+      await db.query("UPDATE support_cases SET status = 'rejected' WHERE id = ANY($1::uuid[])", [[app.id, appeal.id]]);
+      const list = async (query: string) => (await get(`/support/cases?${query}`, manager).expect(200)).body;
+      const counts = async (query: string) => unwrap((await get(`/support/cases/counts?${query}`, manager).expect(200)).body);
+      for (const query of ['', 'scope=ORDER', 'scope=GENERAL', 'scope=HISTORICAL_APPEAL', 'category=wallet_payment', 'scope=GENERAL&category=app_issue']) {
+        const n = await counts(query);
+        expect((await list(`${query}&statusGroup=closed`)).meta.total, query).toBe(n.closed);
+        expect((await list(query)).meta.total, query).toBe(n.total);
+      }
+      const ids = async (query: string) => (await list(`${query}&limit=100`)).data.map((item: { id: string }) => item.id);
+      expect(await ids('statusGroup=closed&scope=HISTORICAL_APPEAL')).toContain(appeal.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).toContain(wallet.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).not.toContain(app.id);
+      expect(await ids('scope=ORDER')).not.toContain(appeal.id);
+      for (const path of ['/support/cases', '/support/cases/counts']) {
+        expect((await get(`${path}?status=open&statusGroup=closed`, manager)).status).toBe(400);
+        expect((await get(`${path}?scope=general`, manager)).status).toBe(400);
+      }
+    }, 60000);
+
     it('L02: previews a cancellation exactly as it then happens and keeps every technician who held the order (SM UAT 23/12/2026)', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();

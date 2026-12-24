@@ -553,7 +553,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 
 Quyền giống `GET /support/cases`: SM hoặc Admin có `support:read_all`. Thiếu quyền thì 403, không bao giờ trả số 0 thay cho lỗi.
 
-Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplace`, `unassigned`, `overdue`, `caseType`, `bookingId`, `serviceOrderId`, `assignedManagerId`, `code`, `search`. Bỏ qua `status`, `page`, `limit` và `sort`.
+Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplace`, `unassigned`, `overdue`, `caseType`, `bookingId`, `serviceOrderId`, `assignedManagerId`, `code`, `search`, `scope`, `category`. Bỏ qua `status`, `statusGroup`, `page`, `limit` và `sort`.
 
 - Số được đếm bằng một câu lệnh, nên 4 thẻ cùng một thời điểm.
 - `actionable=true` ("Đến lượt bạn") cần thêm `support:resolve` như danh sách, và trả `appliedScope: "actionable"`.
@@ -563,5 +563,6 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
 ```
 
 - Thẻ **Tổng** = `total`, **Đang mở** = `open`, **Đang rà soát** = `inReview`, **Đã đóng** = `closed` (= `resolved` + `rejected`).
-- Bấm thẻ "Đã đóng": danh sách chưa có bộ lọc gộp; dùng `status=resolved` hoặc `status=rejected`.
+- Bấm thẻ "Đã đóng": gọi danh sách với `statusGroup=closed` và cùng bộ lọc; `meta.total` bằng `closed`. Gửi cả `status` lẫn `statusGroup` thì 400 (cả hai route).
+- `scope`: `ORDER` (gắn đơn), `GENERAL` (hỗ trợ chung), `HISTORICAL_APPEAL` (khiếu nại sau hủy). `category`: chủ đề của hồ sơ `GENERAL` (`account_login`, `profile_kyc`, `app_issue`, `wallet_payment`, `booking_help`, `other`); ghép với scope khác thì rỗng.
 - Số 0 ở đây là số thật. Khi gọi lỗi, web hiện "Chưa tải được".

@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { PERMISSION_KEY } from '../../common/decorators';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
@@ -46,6 +47,69 @@ describe('GET /support/cases/counts', () => {
     expect(clauses.some((text) => text.includes('respondBy < CURRENT_TIMESTAMP'))).toBe(true);
     expect(clauses.some((text) => text.includes('ILIKE :search'))).toBe(true);
     expect(clauses.some((text) => text.includes('supportCase.status = :status'))).toBe(false);
+  });
+
+  /** A repository holding `rows`, whose query builder really applies the clauses the filters add. */
+  const store = (rows: Array<{ id: string; status: string; caseScope: string | null; supportCategory: string | null }>) => {
+    const supportRepository = {
+      createQueryBuilder: () => {
+        let kept = [...rows];
+        const qb: any = {
+          andWhere: (text: string, params: any = {}) => {
+            const apply: Record<string, (r: (typeof rows)[number]) => boolean> = {
+              'supportCase.caseScope IS NULL': (r) => r.caseScope === null,
+              'supportCase.caseScope = :caseScope': (r) => r.caseScope === params.caseScope,
+              'supportCase.supportCategory = :supportCategory': (r) => r.supportCategory === params.supportCategory,
+              'supportCase.status = :status': (r) => r.status === params.status,
+              'supportCase.status IN (:...closedStatuses)': (r) => params.closedStatuses.includes(r.status),
+            };
+            if (!apply[text]) throw new Error(`unexpected clause ${text}`);
+            kept = kept.filter(apply[text]);
+            return qb;
+          },
+          getRawMany: async () => [...new Set(kept.map((r) => r.status))].map((status) => ({ status, n: String(kept.filter((r) => r.status === status).length) })),
+          getManyAndCount: async () => [[], kept.length],
+        };
+        for (const name of ['select', 'addSelect', 'groupBy', 'orderBy', 'skip', 'take']) qb[name] = () => qb;
+        return qb;
+      },
+      manager: { query: vi.fn().mockResolvedValue([]), find: vi.fn().mockResolvedValue([]) },
+    };
+    return new SupportCasesService(supportRepository as any, {} as any, { find: vi.fn().mockResolvedValue([]) } as any,
+      {} as any, {} as any, {} as any, { log: vi.fn() } as any, { get: vi.fn() } as any);
+  };
+  const row = (id: string, status: string, caseScope: string | null = null, supportCategory: string | null = null) => ({ id, status, caseScope, supportCategory });
+  const rows = [
+    row('1', 'open'), row('2', 'resolved'), row('3', 'rejected'), row('4', 'resolved'),
+    row('5', 'resolved', 'general', 'wallet_payment'), row('6', 'open', 'general', 'wallet_payment'), row('7', 'rejected', 'general', 'app_issue'),
+    row('8', 'in_review', 'historical_appeal'), row('9', 'rejected', 'historical_appeal'),
+  ];
+
+  it.each([
+    [{}, 9, 6], [{ scope: 'ORDER' }, 4, 3], [{ scope: 'GENERAL' }, 3, 2], [{ scope: 'HISTORICAL_APPEAL' }, 2, 1],
+    [{ category: 'wallet_payment' }, 2, 1], [{ scope: 'GENERAL', category: 'app_issue' }, 1, 1], [{ scope: 'ORDER', category: 'app_issue' }, 0, 0],
+  ])('the cards equal the lists they open for %j', async (filters, total, closed) => {
+    const service = store(rows);
+    const query = (extra = {}) => plainToInstance(QuerySupportCasesDto, { ...filters, ...extra });
+    const counts = await service.countByStatus(query(), SM);
+    expect(counts).toMatchObject({ total, closed });
+    expect((await service.findAll(query(), SM)).total).toBe(counts.total);
+    expect((await service.findAll(query({ statusGroup: 'closed' }), SM)).total).toBe(counts.closed);
+    expect((await service.findAll(query({ status: 'open' }), SM)).total).toBe(counts.open);
+    expect((await service.findAll(query({ status: 'in_review' }), SM)).total).toBe(counts.inReview);
+    // The card numbers stay the same while its own list is open.
+    expect(await service.countByStatus(query({ statusGroup: 'closed' }), SM)).toEqual(counts);
+  });
+
+  it('refuses status together with statusGroup on both routes, and any unknown value', async () => {
+    const service = store(rows);
+    const both = plainToInstance(QuerySupportCasesDto, { status: 'open', statusGroup: 'closed' });
+    await expect(service.findAll(both, SM)).rejects.toMatchObject({ status: 400 });
+    await expect(service.countByStatus(both, SM)).rejects.toMatchObject({ status: 400 });
+    for (const bad of [{ statusGroup: 'open' }, { scope: 'general' }, { category: 'refund' }]) {
+      expect(await validate(plainToInstance(QuerySupportCasesDto, bad))).toHaveLength(1);
+    }
+    expect(await validate(plainToInstance(QuerySupportCasesDto, { statusGroup: 'closed', scope: 'GENERAL', category: 'other' }))).toEqual([]);
   });
 
   it('the "Đến lượt bạn" scope needs read and resolve, exactly like the list, and is echoed', async () => {
