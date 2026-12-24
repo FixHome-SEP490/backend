@@ -692,12 +692,15 @@ export class SupportCasesService {
   }
 
   /**
-   * The list filters of findAll except status and paging, shared with countByStatus so both read the same cases.
+   * The list filters of findAll except status (or statusGroup) and paging, shared with countByStatus so both read the same cases.
    * Returns whether the "Đến lượt bạn" scope was applied.
    */
   private async applyCaseListFilters(
     qb: SelectQueryBuilder<SupportCase>, query: QuerySupportCasesDto | undefined, actor?: SupportCaseActor,
   ): Promise<boolean> {
+    if (query?.status !== undefined && query.statusGroup !== undefined) {
+      throw new BadRequestException('Chỉ lọc theo status hoặc statusGroup, không dùng cả hai.');
+    }
     // V4b B1: the same predicate as the work-summary counter, applied before paging; the actor is the session's.
     const actionable = query?.actionable === true;
     if (actionable) {
@@ -729,6 +732,14 @@ export class SupportCasesService {
       qb.andWhere('supportCase.caseType = :caseType', {
         caseType: query.caseType,
       });
+    }
+    if (query?.scope === 'ORDER') {
+      qb.andWhere('supportCase.caseScope IS NULL');
+    } else if (query?.scope !== undefined) {
+      qb.andWhere('supportCase.caseScope = :caseScope', { caseScope: query.scope.toLowerCase() });
+    }
+    if (query?.category !== undefined) {
+      qb.andWhere('supportCase.supportCategory = :supportCategory', { supportCategory: query.category });
     }
     if (query?.bookingId) {
       qb.andWhere('supportCase.bookingId = :bookingId', {
@@ -769,7 +780,7 @@ export class SupportCasesService {
 
   /**
    * Hồ sơ tab cards (web wireframe 24/12): total, open, in review and closed (resolved + rejected) for the same filters as
-   * the list, in one statement so the numbers come from one snapshot. `status`, paging and sort are ignored.
+   * the list, in one statement so the numbers come from one snapshot. `status`, `statusGroup`, paging and sort are ignored.
    */
   async countByStatus(query: QuerySupportCasesDto, actor?: SupportCaseActor) {
     const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
@@ -782,7 +793,9 @@ export class SupportCasesService {
     const resolved = by(SupportCaseStatus.RESOLVED);
     const rejected = by(SupportCaseStatus.REJECTED);
     return {
-      total: open + inReview + resolved + rejected, open, inReview, resolved, rejected, closed: resolved + rejected,
+      total: open + inReview + resolved + rejected, open, inReview, resolved, rejected,
+      // The statuses the list keeps for statusGroup=closed, so the card and the list behind it agree.
+      closed: SUPPORT_CASE_FINAL_STATUSES.reduce((sum, status) => sum + by(status), 0),
       ...(actionable ? { appliedScope: 'actionable' as const } : {}),
     };
   }
@@ -798,6 +811,8 @@ export class SupportCasesService {
     const actionable = await this.applyCaseListFilters(qb, query, actor);
     if (query?.status !== undefined) {
       qb.andWhere('supportCase.status = :status', { status: query.status });
+    } else if (query?.statusGroup === 'closed') {
+      qb.andWhere('supportCase.status IN (:...closedStatuses)', { closedStatuses: [...SUPPORT_CASE_FINAL_STATUSES] });
     }
 
     if (query?.sort === 'priority') {

@@ -411,6 +411,9 @@ Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không c�
 { "requestId": "<uuid v4>", "serviceOrderId": "<uuid>", "reason": "Tôi đã đến đúng giờ nhưng đơn bị hủy" }
 ```
 
+- `evidenceRefs` (tùy chọn): 0–3 link ảnh khác nhau do `POST /media/upload` trả về. Link khác → 400. Không có ảnh thì bỏ trường này. Ảnh là một phần nội dung của `requestId`: gửi lại cùng id với ảnh khác → 409 `SUPPORT_COMMAND_REUSED`.
+- SM đọc ảnh ở `evidenceRefs` của `GET /support/cases/:id`: đây là link ảnh mở trực tiếp, không phải id nên không gọi `GET /support/cases/:id/evidence/:evidenceId`. Khách không thấy.
+- Khi trả `reused: true`, ảnh và lý do của lần gửi mới không được ghi.
 - Chỉ áp dụng cho đơn **đã hủy** mà thợ từng nhận nhưng không còn phụ trách.
 - Đơn không tồn tại, hoặc thợ chưa từng nhận đơn → 404 `OWNERSHIP_DENIED` (hai trường hợp trả giống nhau).
 - Đơn chưa hủy, hoặc thợ vẫn đang phụ trách → 409 `SUPPORT_ACTION_UNAVAILABLE`.
@@ -568,7 +571,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 
 Quyền giống `GET /support/cases`: SM hoặc Admin có `support:read_all`. Thiếu quyền thì 403, không bao giờ trả số 0 thay cho lỗi.
 
-Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplace`, `unassigned`, `overdue`, `caseType`, `bookingId`, `serviceOrderId`, `assignedManagerId`, `code`, `search`. Bỏ qua `status`, `page`, `limit` và `sort`.
+Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplace`, `unassigned`, `overdue`, `caseType`, `bookingId`, `serviceOrderId`, `assignedManagerId`, `code`, `search`, `scope`, `category`. Bỏ qua `status`, `statusGroup`, `page`, `limit` và `sort`.
 
 - Số được đếm bằng một câu lệnh, nên 4 thẻ cùng một thời điểm.
 - `actionable=true` ("Đến lượt bạn") cần thêm `support:resolve` như danh sách, và trả `appliedScope: "actionable"`.
@@ -578,5 +581,6 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
 ```
 
 - Thẻ **Tổng** = `total`, **Đang mở** = `open`, **Đang rà soát** = `inReview`, **Đã đóng** = `closed` (= `resolved` + `rejected`).
-- Bấm thẻ "Đã đóng": danh sách chưa có bộ lọc gộp; dùng `status=resolved` hoặc `status=rejected`.
+- Bấm thẻ "Đã đóng": gọi danh sách với `statusGroup=closed` và cùng bộ lọc; `meta.total` bằng `closed`. Gửi cả `status` lẫn `statusGroup` thì 400 (cả hai route).
+- `scope`: `ORDER` (gắn đơn), `GENERAL` (hỗ trợ chung), `HISTORICAL_APPEAL` (khiếu nại sau hủy). `category`: chủ đề của hồ sơ `GENERAL` (`account_login`, `profile_kyc`, `app_issue`, `wallet_payment`, `booking_help`, `other`); ghép với scope khác thì rỗng.
 - Số 0 ở đây là số thật. Khi gọi lỗi, web hiện "Chưa tải được".

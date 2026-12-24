@@ -90,7 +90,9 @@ export class ScopedSupportCasesService {
     if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Technician role required');
     const reason = dto.reason.trim();
     const serviceOrderId = dto.serviceOrderId.toLowerCase();
-    const fp = fingerprint({ kind: 'historical_appeal', actorId: actor.id, serviceOrderId, reason });
+    const photos = dto.evidenceRefs ?? [];
+    // Without photos the fingerprint is the one written before photos existed, so those requests still replay.
+    const fp = fingerprint({ kind: 'historical_appeal', actorId: actor.id, serviceOrderId, reason, ...(photos.length ? { evidenceRefs: photos } : {}) });
     let outcome: ScopedCaseOutcome;
     try {
       outcome = await this.create('historical_appeal', dto.requestId, fp, actor, async (tx) => {
@@ -110,11 +112,11 @@ export class ScopedSupportCasesService {
         return {
           fields: {
             caseType: SupportCaseType.CANCELLATION_REVIEW, caseScope: 'historical_appeal', supportCategory: null, reason,
-            customerId: null, technicianId: actor.id, bookingId: null, serviceOrderId,
+            customerId: null, technicianId: actor.id, bookingId: null, serviceOrderId, evidenceRefs: photos.length ? [...photos] : null,
           },
           channel: 'technician',
           content: reason,
-          audit: { action: 'SUPPORT_HISTORICAL_APPEAL_OPENED', after: { scope: 'historical_appeal', serviceOrderId, assignmentId: assignments[0].id } },
+          audit: { action: 'SUPPORT_HISTORICAL_APPEAL_OPENED', after: { scope: 'historical_appeal', serviceOrderId, assignmentId: assignments[0].id, photoCount: photos.length } },
         };
       });
     } catch (error) {
@@ -160,8 +162,8 @@ export class ScopedSupportCasesService {
         const planned = await plan(tx);
         if ('reuse' in planned) return { caseId: planned.reuse, firstMessageId: null, replayed: false, reused: true };
         const saved = await tx.save(SupportCase, tx.create(SupportCase, {
-          ...planned.fields, status: SupportCaseStatus.OPEN, description: null, createdByUserId: actor.id, assignedManagerId: null,
-          parentCaseId: null, requestId, requestFingerprint: fp, resolutionCode: null, resolutionReason: null, evidenceRefs: null,
+          evidenceRefs: null, ...planned.fields, status: SupportCaseStatus.OPEN, description: null, createdByUserId: actor.id, assignedManagerId: null,
+          parentCaseId: null, requestId, requestFingerprint: fp, resolutionCode: null, resolutionReason: null,
           resolvedAt: null, isUrgent: false, respondBy: null,
         }));
         const message = await tx.save(SupportCaseMessage, tx.create(SupportCaseMessage, {

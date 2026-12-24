@@ -188,6 +188,37 @@ describe('L03 historical appeal', () => {
     await expect(harness({ cases: [], messages: [] }).service.openHistoricalAppeal(appeal(), CUSTOMER)).rejects.toMatchObject({ status: 403 });
   });
 
+  const PHOTO = (n: number) => `https://res.cloudinary.com/demo/image/upload/v17/fixhome/media/photo-${n}.jpg`;
+
+  it('keeps the photos on the case, and they are part of the request id\'s content; without photos nothing changes', async () => {
+    const held = { id: 'as-1', serviceOrderId: ORDER, technicianId: TECH.id, isActive: false, assignedAt: new Date() };
+    const store: Store = { cases: [], messages: [], order: { id: ORDER, status: ServiceOrderStatus.CANCELLED }, assignments: [held] };
+    const h = harness(store);
+    const sent = { ...appeal(), evidenceRefs: [PHOTO(1), PHOTO(2)] };
+    const created = await h.service.openHistoricalAppeal(sent, TECH);
+    expect(store.cases[0].evidenceRefs).toEqual([PHOTO(1), PHOTO(2)]);
+    expect(h.audits[0]).toMatchObject({ after: { photoCount: 2 } });
+    expect(JSON.stringify(h.audits[0])).not.toContain('cloudinary');
+    await expect(h.service.openHistoricalAppeal(sent, TECH)).resolves.toMatchObject({ caseId: created.caseId, replayed: true });
+    for (const evidenceRefs of [[PHOTO(1)], [PHOTO(1), PHOTO(3)], undefined]) {
+      await expect(h.service.openHistoricalAppeal({ ...appeal(), evidenceRefs }, TECH)).rejects.toMatchObject({ status: 409 });
+    }
+    const plain: Store = { ...store, cases: [], messages: [] };
+    await harness(plain).service.openHistoricalAppeal(appeal(), TECH);
+    expect(plain.cases[0].evidenceRefs).toBeNull();
+    // An empty list is the same request as no list.
+    await expect(harness(plain).service.openHistoricalAppeal({ ...appeal(), evidenceRefs: [] }, TECH)).resolves.toMatchObject({ replayed: true });
+  });
+
+  it('takes 0 to 3 distinct photos uploaded to FixHome, nothing else', () => {
+    const errors = (evidenceRefs: unknown) => validateSync(plainToInstance(CreateHistoricalAppealDto, { ...appeal(), evidenceRefs })).length;
+    for (const good of [undefined, null, [], [PHOTO(1)], [PHOTO(1), PHOTO(2), PHOTO(3)]]) expect(errors(good)).toBe(0);
+    for (const bad of [PHOTO(1), [PHOTO(1), PHOTO(1)], [1, 2, 3, 4].map(PHOTO), ['file:///a.jpg'], [''], ['https://evil.test/fixhome/media/a.jpg'],
+      ['https://evil.test/?u=https://res.cloudinary.com/demo/image/upload/fixhome/media/a.jpg'], [`${PHOTO(1)}?x=1`], [ORDER], [7]]) {
+      expect(errors(bad), JSON.stringify(bad)).toBe(1);
+    }
+  });
+
   it('one open appeal per order and technician: a new request gets the open one (reused), also after losing the race', async () => {
     const existing = { id: 'open-appeal', serviceOrderId: ORDER, technicianId: TECH.id, caseScope: 'historical_appeal', status: SupportCaseStatus.IN_REVIEW };
     const h = harness({ cases: [existing], messages: [], order: cancelled, assignments: [held()] });

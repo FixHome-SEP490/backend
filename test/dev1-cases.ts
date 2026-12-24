@@ -406,7 +406,8 @@ export function registerDev1Cases(context: () => Context) {
     it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
       const f = await fixture();
       const { order } = await accept(f);
-      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' };
+      const photo = 'https://res.cloudinary.com/demo/image/upload/v17/fixhome/media/appeal.jpg';
+      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy', evidenceRefs: [photo] };
       // While the order is live it is not an appeal.
       expect((await post('/support/cases/historical-appeals', f.tech, body)).status).toBe(409);
       await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
@@ -417,11 +418,51 @@ export function registerDev1Cases(context: () => Context) {
       const second = await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID() }).expect(201);
       expect(unwrap(second.body)).toMatchObject({ id: appeal.id, reused: true });
       expect((await get(`/support/cases/mine/${appeal.id}`, f.owner)).status).toBe(404);
+      // The photos reach the manager's detail; the same request id with other photos is refused.
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      expect(unwrap((await get(`/support/cases/${appeal.id}`, manager).expect(200)).body)).toMatchObject({ scope: 'HISTORICAL_APPEAL', evidenceRefs: [photo] });
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, evidenceRefs: undefined })).status).toBe(409);
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID(), evidenceRefs: ['https://evil.test/a.jpg'] })).status).toBe(400);
       // A technician who never held the order gets the same answer as for a missing one.
       expect((await post('/support/cases/historical-appeals', f.spare, { ...body, requestId: randomUUID() })).status).toBe(404);
       expect((await post('/support/cases/historical-appeals', f.owner, { ...body, requestId: randomUUID() })).status).toBe(403);
       const row = await context().db.query('SELECT customer_id, booking_id, case_scope FROM support_cases WHERE id = $1', [appeal.id]);
       expect(row[0]).toEqual({ customer_id: null, booking_id: null, case_scope: 'historical_appeal' });
+    }, 60000);
+
+    it('the "Đã đóng" card equals the list behind it, for every scope and topic', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f);
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      const appeal = unwrap((await post('/support/cases/historical-appeals', f.tech, {
+        requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' }).expect(201)).body);
+      const general = async (category: string) => unwrap((await post('/support/cases/general', f.owner, {
+        requestId: randomUUID(), category, message: 'Nhờ hỗ trợ giúp tôi việc này' }).expect(201)).body);
+      const wallet = await general('wallet_payment');
+      const app = await general('app_issue');
+      await general('wallet_payment');
+      // Only the stored status matters to these reads.
+      await db.query("UPDATE support_cases SET status = 'resolved' WHERE id = $1", [wallet.id]);
+      await db.query("UPDATE support_cases SET status = 'rejected' WHERE id = ANY($1::uuid[])", [[app.id, appeal.id]]);
+      const list = async (query: string) => (await get(`/support/cases?${query}`, manager).expect(200)).body;
+      const counts = async (query: string) => unwrap((await get(`/support/cases/counts?${query}`, manager).expect(200)).body);
+      for (const query of ['', 'scope=ORDER', 'scope=GENERAL', 'scope=HISTORICAL_APPEAL', 'category=wallet_payment', 'scope=GENERAL&category=app_issue']) {
+        const n = await counts(query);
+        expect((await list(`${query}&statusGroup=closed`)).meta.total, query).toBe(n.closed);
+        expect((await list(query)).meta.total, query).toBe(n.total);
+      }
+      const ids = async (query: string) => (await list(`${query}&limit=100`)).data.map((item: { id: string }) => item.id);
+      expect(await ids('statusGroup=closed&scope=HISTORICAL_APPEAL')).toContain(appeal.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).toContain(wallet.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).not.toContain(app.id);
+      expect(await ids('scope=ORDER')).not.toContain(appeal.id);
+      for (const path of ['/support/cases', '/support/cases/counts']) {
+        expect((await get(`${path}?status=open&statusGroup=closed`, manager)).status).toBe(400);
+        expect((await get(`${path}?scope=general`, manager)).status).toBe(400);
+      }
     }, 60000);
 
     it('L02: previews a cancellation exactly as it then happens and keeps every technician who held the order (SM UAT 23/12/2026)', async () => {

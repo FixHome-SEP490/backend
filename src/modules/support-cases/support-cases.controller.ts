@@ -268,7 +268,7 @@ export class SupportCasesController {
   @Header('Cache-Control', 'no-store')
   @ApiOperation({
     summary: 'Hồ sơ tab cards: total / open / in review / closed (resolved + rejected) for the same filters as the list',
-    description: 'Same query parameters and permission as GET /support/cases; status, page, limit and sort are ignored. '
+    description: 'Same query parameters and permission as GET /support/cases; status, statusGroup, page, limit and sort are ignored. '
       + 'actionable=true needs support:read_all and support:resolve, like the list, and echoes appliedScope.',
   })
   @ApiBadRequestResponse({ description: 'Invalid support case filters' })
