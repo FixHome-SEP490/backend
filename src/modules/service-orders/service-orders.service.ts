@@ -95,7 +95,7 @@ import { assertNoOnsiteInterruption, hasOnsiteInterruption, ONSITE_INTERRUPTION_
 import { loadOnsiteStopFinance } from './onsite-stop-finance';
 import { loadVisitCharge } from '../finance/visit-charge';
 import {
-  guaranteeCoveredScopes, guaranteeOf, guaranteeView, lockGuaranteeCustomer, settleEndedGuarantee, sweepGuarantees, technicianGuarantees, UNKNOWN_GUARANTEE, visitScope,
+  guaranteeCoveredScopes, guaranteeOf, guaranteesOf, guaranteeView, lockGuaranteeCustomer, settleEndedGuarantee, sweepGuarantees, technicianGuarantees, UNKNOWN_GUARANTEE, visitScope,
 } from '../booking-guarantee/booking-guarantee';
 import { quoteDeclinedFor, withDisputes } from '../booking-guarantee/quote-dispute';
 import { inspectionFeeBasis } from '../finance/inspection-fee';
@@ -858,7 +858,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    if (role !== Role.TECHNICIAN) return { data: await this.presentOrders(data, [Role.SERVICE_MANAGER, Role.ADMIN].includes(role as Role)), total };
+    if (role !== Role.TECHNICIAN) {
+      // Each row carries the guarantee as its detail does, in one read for the page.
+      const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(role as Role);
+      const rows = await this.presentOrders(data, staff);
+      const bookings = data.length
+        ? await this.dataSource.manager.find(Booking, { where: { id: In(data.map(o => o.bookingId)) }, select: { id: true, visitGroupId: true } })
+        : [];
+      const held = await guaranteesOf(this.dataSource.manager, bookings);
+      return { data: rows.map(row => Object.assign(row, { guarantee: guaranteeView(held.get(row.bookingId) ?? null, staff) })), total };
+    }
     // A technician sees the full order only while holding it; one they stepped off is a short summary.
     const mine = data.length
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
