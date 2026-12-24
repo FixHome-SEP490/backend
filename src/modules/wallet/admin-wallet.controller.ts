@@ -41,7 +41,7 @@ export class AdminWalletController {
   @Get('wallets')
   @ApiOperation({ summary: 'Admin: Danh sách toàn bộ ví kỹ thuật viên' })
   async listWallets(@Query() query: QueryWalletsDto) {
-    const result = await this.walletService.listWallets(query);
+    const result = await this.walletService.listWallets(query, { fullContact: true });
     return {
       data: result.data,
       meta: {

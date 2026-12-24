@@ -283,7 +283,7 @@ khách, chi tiết thợ) và `warrantyVisits[]` (lịch thợ) thêm `context`.
 - 200 `{ "data": { "field": "phone", "value": "0901112233", "revealedAt": "…" } }`, `Cache-Control: no-store`. `value: null` khi tài khoản chưa có trường đó.
 - Audit nghiêm ngặt `SM_CONTACT_REVEAL` lưu xong mới trả: ai, xem của ai, trường nào, lý do, `requestId`; không bao giờ có SĐT/email. `requestId` để đối chiếu, không phải khoá chống lặp: gửi lại vẫn trả giá trị và ghi thêm một dòng audit.
 - Lỗi: 400 (body sai), 403 (chưa bật quyền), 404 (không có, hoặc không đúng vai của route), 422 `VALIDATION_FAILED` (lý do chứa SĐT hoặc email), 429 (10 lần / 10 phút mỗi người, không tính vào khoá bảo mật tạm), 503 (chưa ghi được audit, không kèm dữ liệu).
-- Danh bạ, tra cứu và mọi danh sách khác vẫn che như cũ. Web xoá giá trị khi đóng ngăn, đổi người xem hoặc đăng xuất; không lưu vào cache hay URL.
+- Danh bạ và tra cứu vẫn che như cũ. Từ 24/12/2026, `GET /service-manager/wallets` và `GET /service-manager/withdrawals` cũng trả `technician.phoneNumber`, `technician.email` đã che cho SM (Admin đầy đủ); `search` của SM ở `wallets` và `technician-cooperation` chỉ khớp họ tên, cần tìm theo số thì dùng contact-lookup. Lệnh rút của khách và các màn theo đơn, duyệt hồ sơ chưa đổi. Web xoá giá trị khi đóng ngăn, đổi người xem hoặc đăng xuất; không lưu vào cache hay URL.
 
 **L07(c) · số đếm theo ô của hàng chờ.** Query giống `GET /service-manager/matching/queue` nhưng bỏ `bucket`, `sort`,
 `page`, `pageSize` (gửi các tham số đó → 400).

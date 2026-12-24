@@ -39,6 +39,7 @@ import {
   WalletTransaction,
   WithdrawalRequest,
 } from './entities';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { effectivePermissions } from '../rbac/rbac.service';
 import {
@@ -565,10 +566,12 @@ export class WalletService {
   }
 
   /**
-   * List technician wallets for Service Manager & Admin.
+   * List technician wallets for Service Manager & Admin. D4 (DECISIONS_R4): without `fullContact` (every caller but an
+   * admin) phone and email come back masked and the search matches the name only, so a number cannot be guessed piece by piece.
    */
   async listWallets(
     query: QueryWalletsDto,
+    options: { fullContact?: boolean } = {},
   ): Promise<{ data: any[]; total: number }> {
     const page = query.page || 1;
     const limit = query.limit || 20;
@@ -579,7 +582,7 @@ export class WalletService {
       .leftJoinAndSelect('w.technician', 'u')
       .where('u.role = :role', { role: Role.TECHNICIAN });
 
-    andWhereTextMatches(qb, ['u.fullName', 'u.phoneNumber', 'u.email'], query.search);
+    andWhereTextMatches(qb, options.fullContact ? ['u.fullName', 'u.phoneNumber', 'u.email'] : ['u.fullName'], query.search);
 
     if (query.eligible === 'true') {
       qb.andWhere('w.balance >= :min', { min: minimumBalance });
@@ -605,8 +608,8 @@ export class WalletService {
           ? {
               id: w.technician.id,
               fullName: w.technician.fullName,
-              phoneNumber: w.technician.phoneNumber,
-              email: w.technician.email,
+              phoneNumber: options.fullContact ? w.technician.phoneNumber : maskPhone(w.technician.phoneNumber ?? null),
+              email: options.fullContact ? w.technician.email : maskEmail(w.technician.email ?? null),
               avatarUrl: w.technician.avatarUrl,
             }
           : null,

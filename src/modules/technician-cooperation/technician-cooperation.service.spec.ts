@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Role, WarrantyStatus } from '../../shared/enums';
 import { heldReserveTotal, readObligations } from './cooperation-reads';
+import { ServiceManagerTechnicianCooperationController } from './technician-cooperation.controllers';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 import { COOPERATION_POLICY_VERSION } from './cooperation.types';
 import { ReturnRequestDto } from './cooperation.dto';
@@ -466,6 +467,25 @@ describe('V3 C manager list', () => {
     const [sql, params] = h.manager.query.mock.calls[1];
     expect(sql).toContain('e.ended_at IS NULL');
     expect(params).toEqual(['REQUESTED', '%50\\%\\_a%', 20, 20]);
+  });
+
+  it('D4: the search matches the name only; phone and email are for an admin', async () => {
+    const sqlFor = async (options?: { contactSearch?: boolean }) => {
+      const h = harness();
+      h.manager.query.mockImplementationOnce(async () => [{ total: 0 }]).mockImplementationOnce(async () => []);
+      await h.service.list({ search: '0901112233' }, options);
+      return h.manager.query.mock.calls.map((call: unknown[]) => String(call[0])).join('\n');
+    };
+    for (const sql of [await sqlFor(), await sqlFor({ contactSearch: false })]) {
+      expect(sql).toContain('u.full_name ILIKE');
+      expect(sql).not.toMatch(/u\.(email|phone_number)/);
+    }
+    expect(await sqlFor({ contactSearch: true })).toMatch(/u\.full_name ILIKE \$1 OR u\.email ILIKE \$1 OR u\.phone_number ILIKE \$1/);
+    const list = vi.fn(async () => ({ data: [] }));
+    const controller = new ServiceManagerTechnicianCooperationController({ list } as never);
+    await controller.list({}, { user: { id: 'sm', role: 'service_manager' } });
+    await controller.list({}, { user: { id: 'admin', role: 'admin' } });
+    expect(list.mock.calls.map((call: unknown[]) => call[1])).toEqual([{ contactSearch: false }, { contactSearch: true }]);
   });
 });
 
