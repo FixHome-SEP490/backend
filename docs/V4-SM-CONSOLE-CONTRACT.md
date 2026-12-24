@@ -548,3 +548,20 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 ```
 
 **Loại thông báo:** `ASSISTED_BOOKING_DRAFT_PROPOSED`, `…_REVISED` và `…_WITHDRAWN` gửi cho khách; `…_ACCEPTED` và `…_DECLINED` gửi cho SM. Tất cả có `referenceType: SUPPORT_CASE` và `referenceId: caseId`.
+
+## Thẻ số tab "Hồ sơ" · `GET /support/cases/counts` (wireframe web 24/12/2026)
+
+Quyền giống `GET /support/cases`: SM hoặc Admin có `support:read_all`. Thiếu quyền thì 403, không bao giờ trả số 0 thay cho lỗi.
+
+Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplace`, `unassigned`, `overdue`, `caseType`, `bookingId`, `serviceOrderId`, `assignedManagerId`, `code`, `search`. Bỏ qua `status`, `page`, `limit` và `sort`.
+
+- Số được đếm bằng một câu lệnh, nên 4 thẻ cùng một thời điểm.
+- `actionable=true` ("Đến lượt bạn") cần thêm `support:resolve` như danh sách, và trả `appliedScope: "actionable"`.
+
+```json
+{ "data": { "total": 128, "open": 12, "inReview": 7, "resolved": 100, "rejected": 9, "closed": 109 } }
+```
+
+- Thẻ **Tổng** = `total`, **Đang mở** = `open`, **Đang rà soát** = `inReview`, **Đã đóng** = `closed` (= `resolved` + `rejected`).
+- Bấm thẻ "Đã đóng": danh sách chưa có bộ lọc gộp; dùng `status=resolved` hoặc `status=rejected`.
+- Số 0 ở đây là số thật. Khi gọi lỗi, web hiện "Chưa tải được".
