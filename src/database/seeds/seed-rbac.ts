@@ -95,6 +95,9 @@ const PERMISSIONS: [string, string, string, string][] = [
   ['support:admin_respond', 'support', 'admin_respond', 'Answer an escalated support case'],
   // Wallet refunds (PO 24/12/2026): a manager proposes on their own account setting, an admin approves
   ['refund:approve', 'refund', 'approve', 'Approve or reject a wallet refund proposal'],
+  // PO 24/12/2026: granted by migrations 1799200000005/6 too; a fresh database is seeded after them, with no role to grant to then
+  ['customer_risk:read', 'customer_risk', 'read', 'Read why a customer carries the high-risk label and its overrides'],
+  ['quote_report:read', 'quote_report', 'read', "Read the technicians' quote refusal report"],
   // Technician cooperation (V3 C)
   ['technician_cooperation:read', 'technician_cooperation', 'read', 'Read technician exits and return requests'],
   ['technician_cooperation:decide', 'technician_cooperation', 'decide', 'Decide technician return requests'],
@@ -171,6 +174,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'support:read_all', 'support:resolve',
     'technician_cooperation:read', 'technician_cooperation:decide',
     'dashboard:read_operational',
+    'customer_risk:read', 'quote_report:read',
   ],
   admin: [
     'profile:read_own', 'profile:update_own',
@@ -199,6 +203,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'refund:approve',
     'technician_cooperation:read',
     'dashboard:read_operational', 'dashboard:read_system',
+    'customer_risk:read', 'quote_report:read',
   ],
 };
 
