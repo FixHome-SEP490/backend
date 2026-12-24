@@ -2,7 +2,8 @@ import { OmitType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
-export const MATCHING_BUCKETS = ['waiting', 'active_matching', 'exhausted', 'closed_other', 'overdue', 'all'] as const;
+/** `high_risk`: units of a customer labelled high risk whose invitations were refused or expired often enough (CUSTOMER_RISK_RULES). */
+export const MATCHING_BUCKETS = ['waiting', 'active_matching', 'exhausted', 'closed_other', 'overdue', 'high_risk', 'all'] as const;
 export type MatchingBucket = (typeof MATCHING_BUCKETS)[number];
 export const MATCHING_SORTS = ['attention', 'appointment_asc', 'created_desc'] as const;
 
