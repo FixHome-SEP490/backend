@@ -135,7 +135,7 @@ export class WithdrawalResponseDto {
 
 /** Staff list of customer withdrawals (PO 16/10/2026): the technician filters plus a search. */
 export class QueryCustomerWithdrawalsDto extends QueryWithdrawalsDto {
-  @ApiPropertyOptional({ description: "Customer's name (accents ignored), email or phone" })
+  @ApiPropertyOptional({ description: "Customer's name (accents ignored), email or phone; for a manager the email or phone must be complete" })
   @IsOptional()
   @IsString()
   @MaxLength(100)

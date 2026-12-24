@@ -2340,6 +2340,24 @@ export function registerDev1Cases(context: () => Context) {
         }
         const searched = unwrap((await get(`/service-manager/customer-withdrawals?status=FAILED&search=${encodeURIComponent('nguyen van khach')}`, manager).expect(200)).body);
         expect(searched.map((w: any) => w.id)).toEqual([failed.id]);
+        // C01 (PO 24/12/2026): a manager reads the customer's contact masked and finds it only by the whole value; an admin in full.
+        const [contact] = await db.query('SELECT email, phone_number AS phone FROM users WHERE id = $1', [customer.user.id]);
+        const phone = contact.phone ?? `08${String(Date.now()).slice(-8)}`;
+        if (!contact.phone) await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', [phone, customer.user.id]);
+        const foundPayouts = async (search: string, staff: Session) =>
+          unwrap((await get(`/service-manager/customer-withdrawals?page=1&limit=100&search=${encodeURIComponent(search)}`, staff).expect(200)).body)
+            .filter((w: any) => w.customer?.id === customer.user.id);
+        for (const whole of [phone, contact.email]) {
+          const [forManager] = await foundPayouts(whole, manager), [forAdmin] = await foundPayouts(whole, admin);
+          expect(forManager.customer.email).toContain('***@');
+          expect(JSON.stringify(forManager)).not.toContain(phone);
+          expect(JSON.stringify(forManager)).not.toContain(contact.email);
+          expect(forAdmin.customer).toMatchObject({ phoneNumber: phone, email: contact.email });
+        }
+        for (const piece of [phone.slice(0, -1), phone.slice(3), contact.email.slice(0, -1)]) {
+          expect(await foundPayouts(piece, manager)).toEqual([]);
+          expect((await foundPayouts(piece, admin)).length).toBeGreaterThan(0);
+        }
         const totals = unwrap((await get('/service-manager/customer-withdrawals/payout-overview', manager).expect(200)).body);
         expect(totals).toMatchObject({ sourceBalance: 100_000_000 });
         expect(totals.paidOut.amount).toBeGreaterThanOrEqual(150000);

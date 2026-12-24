@@ -156,8 +156,8 @@ export class ServiceManagerWalletController {
 
   @Get('customer-withdrawals')
   @ApiOperation({ summary: 'SM/Admin: Lệnh rút tiền của khách hàng (tách riêng với kỹ thuật viên)' })
-  listCustomerWithdrawals(@Query() query: QueryCustomerWithdrawalsDto) {
-    return this.customerPayouts.listForStaff(query);
+  listCustomerWithdrawals(@Query() query: QueryCustomerWithdrawalsDto, @CurrentUser('role') callerRole: Role) {
+    return this.customerPayouts.listForStaff(query, callerRole);
   }
 
   @Get('customer-withdrawals/payout-overview')
@@ -169,10 +169,10 @@ export class ServiceManagerWalletController {
   @Post('customer-withdrawals/:id/reconcile')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'SM/Admin: Hỏi lại payOS kết quả của một lệnh rút của khách đang chuyển' })
-  async reconcileCustomerWithdrawal(@Param('id', ParseUUIDPipe) id: string) {
+  async reconcileCustomerWithdrawal(@Param('id', ParseUUIDPipe) id: string, @CurrentUser('role') callerRole: Role) {
     const result = await this.customerPayouts.reconcile(id);
     return {
-      ...(await this.customerPayouts.staffView(result)),
+      ...(await this.customerPayouts.staffView(result, callerRole)),
       message: payoutMessage(result.status, 'manager'),
     };
   }
