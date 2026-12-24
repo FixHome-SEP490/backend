@@ -255,7 +255,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'SupportCaseIntakeReceipts1797800000000', 'SupportCaseRebookProposals1797900000000', 'SupportCaseContactAttempts1798200000000', 'SupportCaseParent1798300000000', 'SupportCaseSafetyPauses1798400000000', 'SupportCaseAdminResponses1798500000000', 'SupportCaseChangeNotify1798600000000', 'WarrantyPartReplacement1798600000000', 'WarrantyFaultyParts1798700000000',
       'TechnicianCooperation1798800000000', 'TechnicianCooperationConfig1798800000001', 'TechnicianCooperationPermissions1798800000002', 'PartsInInvoice1798800000003', 'DeclineBanAndPartWarrantyDays1798800000004', 'SupportChatReadMessageId1798900000000',
       'TechnicianSecurityHolds1799000000000', 'WarrantyLineFindings1799000000001', 'WarrantyLineCompletions1799000000002', 'ReputationPenaltySteps1799100000000',
-      'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'AdminFinanceInsights1799300000000',
+      'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'CustomerRiskOverrides1799200000005', 'AdminFinanceInsights1799300000000',
       // Its CHECK reads invoices.shipping_shipments, added by the excluded W3InvoicePaymentEnable;
       // covered on a full schema by src/modules/finance/inspection-fee.postgres.spec.ts.
       'InspectionFee1799400000000',

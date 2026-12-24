@@ -22,7 +22,14 @@ export const CUSTOMER_RISK_RULES = {
   /** 4. Cancellations by the customer of their own bookings (before or after a technician), within the window. */
   selfCancelCount: 3,
   selfCancelDays: 7,
+  /** Matching queue: a labelled customer's unit goes to the high_risk bucket once this many invitations were refused or expired. */
+  queueRefusedOrExpiredAtLeast: 2,
+  /** BOOKING_HIGH_RISK_UNMATCHED goes out once when such a unit is this close to the end of its window with no technician. */
+  unmatchedNoticeMinutesBeforeEnd: 60,
 } as const;
+
+/** Lifting the label: the only lengths a service manager may choose. */
+export const CUSTOMER_RISK_OVERRIDE_DAYS = [7, 14, 30] as const;
 
 /**
  * Cancellations that are not the customer's doing and never count. Stable values shared with the code that
@@ -44,4 +51,4 @@ export const CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS: readonly string[] = [
 /** BOOKING_CANCEL / VISIT_GROUP_CANCEL audit rows whose booking(s) were already closed (no technician found). */
 export const CUSTOMER_RISK_EXCLUDED_FROM_STATUSES: readonly string[] = [BookingStatus.CLOSED];
 
-export type CustomerRiskReason = 'UNPAID_INSPECTION_FEE' | 'CANCELS_AFTER_ACCEPT' | 'LOW_REPUTATION' | 'SELF_CANCELS';
+export type CustomerRiskReason = 'INSPECTION_FEE_OVERDUE' | 'CANCEL_AFTER_ASSIGN' | 'LOW_REPUTATION' | 'SELF_CANCEL_STREAK';

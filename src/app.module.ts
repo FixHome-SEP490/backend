@@ -35,6 +35,7 @@ import { TechnicianCooperationModule } from './modules/technician-cooperation/te
 import { CustomerVerificationsModule } from './modules/customer-verifications/customer-verifications.module';
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
+import { CustomerRiskModule } from './modules/customer-risk/customer-risk.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { MailModule } from './modules/mail/mail.module';
 import { SmsModule } from './modules/sms/sms.module';
@@ -96,6 +97,7 @@ import { FinanceTraceModule } from './modules/service-order-finance-trace/financ
     CustomerVerificationsModule,
     TechnicianSkillVerificationsModule,
     SupportCasesModule,
+    CustomerRiskModule,
     FinanceModule,
     WalletModule,
     VouchersModule,

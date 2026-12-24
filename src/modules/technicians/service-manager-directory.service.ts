@@ -15,6 +15,7 @@ import { currentAttemptVisits } from '../technician-office-visits/review-attempt
 import { deriveReviewStage } from '../technician-office-visits/office-visit-rules';
 import { OfficeVisitStatus } from '../technician-office-visits/entities/office-visit.entity';
 import { displayRating } from './technician-earnings';
+import { customerHighRiskAfterOverride } from '../customer-risk/customer-risk';
 import {
   CustomerDirectorySort,
   CustomerDirectoryQueryDto,
@@ -33,6 +34,7 @@ const FRESH_PERMISSION_CODES = [
   'support:read_all',
   'strike:read_all',
   'technician:verify',
+  'customer_risk:read',
 ] as const;
 const ACTIVE_ORDER_STATUSES = [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR];
 const ACTIVE_BOOKING_STATUSES = [BookingStatus.SUBMITTED, BookingStatus.MATCHING];
@@ -48,7 +50,8 @@ type DirectorySections = {
   reputation: boolean;
   kyc: boolean;
 };
-type DirectoryAccess = DirectorySections & { role: string };
+// Phần A: `risk` gates the customer list's highRisk column (customer_risk:read); absent in older test doubles.
+type DirectoryAccess = DirectorySections & { role: string; risk?: boolean };
 type TechListRow = DbRow & {
   id: string;
   profileId: string | null;
@@ -350,6 +353,7 @@ export class ServiceManagerDirectoryService {
       warranty: support,
       reputation: permissions.has('strike:read_all'),
       kyc: permissions.has('technician:verify'),
+      risk: permissions.has('customer_risk:read'),
     };
   }
 
@@ -571,7 +575,12 @@ export class ServiceManagerDirectoryService {
       .limit(pageSize)
       .offset((page - 1) * pageSize);
     const rows = (await qb.getRawMany()) as CustomerListRow[];
-    const data = await this.mapCustomerRows(rows, access);
+    const mapped = await this.mapCustomerRows(rows, access);
+    // Phần A: the label after any active override, batched for the page; null when the account may not read it.
+    const risk = access.risk && rows.length
+      ? await customerHighRiskAfterOverride(this.dataSource.manager, rows.map((row) => row.id))
+      : null;
+    const data = mapped.map((row) => ({ ...row, highRisk: risk ? risk.get(row.id) === true : null }));
     return { data, total: numberOr(count?.total) };
   }
 
