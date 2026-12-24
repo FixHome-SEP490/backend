@@ -149,6 +149,32 @@ describe('L08 wallet ledger: list filters and order', () => {
     expect(refused.captured).toHaveLength(0);
   });
 
+  it('review L08: bounds are one UTC instant on both sides; unreadable ISO forms are 400; ids match whatever their case', async () => {
+    const { service, captured } = harness();
+    await service.listTransactions(WALLET, { dateFrom: '2026-12-01T00:00:00+07:00', dateTo: '2026-12-02T00:00:00+07:00' });
+    expect(captured[0].params).toEqual([WALLET, '2026-11-30T17:00:00.000Z', '2026-12-01T17:00:00.000Z']);
+    const summary = harness();
+    const result = await summary.service.getLedgerSummary(WALLET, TECH, { dateFrom: '2026-12-01T00:00:00+07:00' }, NO_LINK);
+    expect(summary.rawCalls[0].params).toEqual([WALLET, '2026-11-30T17:00:00.000Z', null]);
+    expect(result.period.dateFrom).toBe('2026-11-30T17:00:00.000Z');
+
+    const refused = harness();
+    for (const bad of ['2026-W49-1', '2026-335']) {
+      await expect(refused.service.listTransactions(WALLET, { dateFrom: bad })).rejects.toMatchObject({ status: 400 });
+      await expect(refused.service.getLedgerSummary(WALLET, TECH, { dateTo: bad }, NO_LINK)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(refused.captured).toHaveLength(0);
+    expect(refused.rawCalls).toHaveLength(0);
+
+    const upper = harness();
+    await upper.service.listTransactions(WALLET, { serviceOrderId: ORDER.toUpperCase() }, LINK);
+    await upper.service.listTransactions(WALLET, { referenceType: 'WITHDRAWAL_REQUEST', referenceId: ORDER.toUpperCase() });
+    await upper.service.listTransactions(WALLET, { referenceType: 'UAT_FIXTURE', referenceId: 'Fixture-A' });
+    expect(upper.captured[0].params).toContain(ORDER);
+    expect(upper.captured[1].params).toContain(ORDER);
+    expect(upper.captured[2].params).toContain('Fixture-A');
+  });
+
   it('F6: the order filter follows the real links by reference type, compared as text, never the description', async () => {
     const { service, captured } = harness();
     await service.listTransactions(WALLET, { serviceOrderId: ORDER }, LINK);

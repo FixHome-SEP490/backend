@@ -303,8 +303,8 @@ Theo DECISIONS_R4 F6–F9.
 **Danh sách** `GET /service-manager/wallets/:technicianId/transactions` và `GET /technician/wallet/transactions`
 (envelope cũ, thêm tham số và trường, đều không bắt buộc):
 
-- `dateFrom` / `dateTo`: ISO instant, `[dateFrom, dateTo)` như `QueueDateField`. Web gửi 00:00 giờ VN. `dateFrom >= dateTo` → 400.
-- `serviceOrderId` (UUID) hoặc `orderCode` (mã chính xác, đã trim, ≤ 40 ký tự). Không gửi cả hai (400).
+- `dateFrom` / `dateTo`: ISO instant, `[dateFrom, dateTo)` như `QueueDateField`. Web gửi 00:00 giờ VN **kèm múi giờ** (`…T00:00:00+07:00` hoặc `Z`). Backend đọc mốc một lần thành một thời điểm UTC, dùng chung cho SQL, phép so sánh và giá trị trả về `period.dateFrom/dateTo`. Dạng ISO không đọc được (tuần `2026-W49-1`, ngày thứ mấy trong năm `2026-335`) → 400. `dateFrom >= dateTo` → 400.
+- `serviceOrderId` (UUID, chữ hoa hay chữ thường đều được) hoặc `orderCode` (mã chính xác, đã trim, ≤ 40 ký tự). Không gửi cả hai (400).
   Lọc theo liên kết thật, không bao giờ theo mô tả:
   - `SERVICE_ORDER`: chính `referenceId`;
   - `WARRANTY_CLAIM`: đơn của yêu cầu bảo hành;

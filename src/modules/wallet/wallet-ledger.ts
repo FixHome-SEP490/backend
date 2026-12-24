@@ -37,16 +37,37 @@ const DEBIT_TYPES = [WalletTransactionType.WITHDRAW, WalletTransactionType.PLATF
 
 const trimmed = (value: string | undefined) => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
 
-/** The filters as the queries use them: blank text is "not sent", codes are matched whole after trimming. */
+/**
+ * One instant for both sides: the bound is parsed once and sent to SQL, compared and echoed as the same UTC ISO string,
+ * so PostgreSQL never reads it in another time zone than Node did. ISO forms neither can read (week or ordinal dates)
+ * are a 400, never a 500 or 503 from the database. (Review L08: a bound without an offset is read in the server zone.)
+ */
+function ledgerInstant(value: string | undefined, field: 'dateFrom' | 'dateTo'): string | undefined {
+  const text = trimmed(value);
+  if (!text) return undefined;
+  const instant = new Date(text);
+  if (Number.isNaN(instant.getTime())) throw new BadRequestException(`${field}: thời điểm không hợp lệ (cần ngày giờ ISO 8601, ví dụ 2026-12-01T00:00:00+07:00).`);
+  return instant.toISOString();
+}
+
+const UUID_KEYED_REFERENCES: ReadonlyArray<string> = ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'WITHDRAWAL_REQUEST'];
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The filters as the queries use them: blank text is "not sent", codes are matched whole after trimming, ids are
+ * compared as PostgreSQL writes them (lower-case), and the bounds are one UTC instant.
+ */
 export function normaliseLedgerFilters(input: LedgerFilters): LedgerFilters {
+  const referenceId = trimmed(input.referenceId);
   return {
     type: input.type,
-    dateFrom: trimmed(input.dateFrom),
-    dateTo: trimmed(input.dateTo),
-    serviceOrderId: trimmed(input.serviceOrderId),
+    dateFrom: ledgerInstant(input.dateFrom, 'dateFrom'),
+    dateTo: ledgerInstant(input.dateTo, 'dateTo'),
+    serviceOrderId: trimmed(input.serviceOrderId)?.toLowerCase(),
     orderCode: trimmed(input.orderCode),
     referenceType: input.referenceType,
-    referenceId: trimmed(input.referenceId),
+    referenceId: referenceId && UUID_KEYED_REFERENCES.includes(String(input.referenceType)) && UUID_TEXT.test(referenceId)
+      ? referenceId.toLowerCase() : referenceId,
   };
 }
 
