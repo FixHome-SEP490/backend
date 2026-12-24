@@ -264,6 +264,19 @@ export class SupportCasesController {
     };
   }
 
+  @Get('counts')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Hồ sơ tab cards: total / open / in review / closed (resolved + rejected) for the same filters as the list',
+    description: 'Same query parameters and permission as GET /support/cases; status, page, limit and sort are ignored. '
+      + 'actionable=true needs support:read_all and support:resolve, like the list, and echoes appliedScope.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid support case filters' })
+  @ApiForbiddenResponse({ description: 'Support case read permission required' })
+  async counts(@Query() query: QuerySupportCasesDto, @CurrentUser() actor: SupportCaseActor) {
+    return { data: await this.supportCasesService.countByStatus(query, actor) };
+  }
+
   @Get('inbox')
   @Roles(Role.SERVICE_MANAGER)
   @RequirePermission('support:read_all')

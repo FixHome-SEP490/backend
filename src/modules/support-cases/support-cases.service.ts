@@ -37,7 +37,7 @@ import { readCaseEvidencePhoto } from './case-evidence';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Equal, In, IsNull, Or, Repository } from 'typeorm';
+import { EntityManager, Equal, In, IsNull, Or, Repository, type SelectQueryBuilder } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
@@ -691,14 +691,13 @@ export class SupportCasesService {
     };
   }
 
-  async findAll(
-    query: QuerySupportCasesDto,
-    actor?: SupportCaseActor,
-  ): Promise<{ data: SupportCaseSummaryDto[]; total: number; appliedScope?: 'actionable' }> {
-    const page = query?.page ?? 1;
-    const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
-    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
-
+  /**
+   * The list filters of findAll except status and paging, shared with countByStatus so both read the same cases.
+   * Returns whether the "Đến lượt bạn" scope was applied.
+   */
+  private async applyCaseListFilters(
+    qb: SelectQueryBuilder<SupportCase>, query: QuerySupportCasesDto | undefined, actor?: SupportCaseActor,
+  ): Promise<boolean> {
     // V4b B1: the same predicate as the work-summary counter, applied before paging; the actor is the session's.
     const actionable = query?.actionable === true;
     if (actionable) {
@@ -730,9 +729,6 @@ export class SupportCasesService {
       qb.andWhere('supportCase.caseType = :caseType', {
         caseType: query.caseType,
       });
-    }
-    if (query?.status !== undefined) {
-      qb.andWhere('supportCase.status = :status', { status: query.status });
     }
     if (query?.bookingId) {
       qb.andWhere('supportCase.bookingId = :bookingId', {
@@ -767,6 +763,41 @@ export class SupportCasesService {
         '(supportCase.reason ILIKE :search OR supportCase.description ILIKE :search OR supportCase.resolutionCode ILIKE :search)',
         { search },
       );
+    }
+    return actionable;
+  }
+
+  /**
+   * Hồ sơ tab cards (web wireframe 24/12): total, open, in review and closed (resolved + rejected) for the same filters as
+   * the list, in one statement so the numbers come from one snapshot. `status`, paging and sort are ignored.
+   */
+  async countByStatus(query: QuerySupportCasesDto, actor?: SupportCaseActor) {
+    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+    const actionable = await this.applyCaseListFilters(qb, query, actor);
+    const rows: Array<{ status: string; n: string | number }> = await qb
+      .select('supportCase.status', 'status').addSelect('COUNT(*)', 'n').groupBy('supportCase.status').getRawMany();
+    const by = (status: SupportCaseStatus) => Number(rows.find((row) => row.status === status)?.n ?? 0);
+    const open = by(SupportCaseStatus.OPEN);
+    const inReview = by(SupportCaseStatus.IN_REVIEW);
+    const resolved = by(SupportCaseStatus.RESOLVED);
+    const rejected = by(SupportCaseStatus.REJECTED);
+    return {
+      total: open + inReview + resolved + rejected, open, inReview, resolved, rejected, closed: resolved + rejected,
+      ...(actionable ? { appliedScope: 'actionable' as const } : {}),
+    };
+  }
+
+  async findAll(
+    query: QuerySupportCasesDto,
+    actor?: SupportCaseActor,
+  ): Promise<{ data: SupportCaseSummaryDto[]; total: number; appliedScope?: 'actionable' }> {
+    const page = query?.page ?? 1;
+    const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+
+    const actionable = await this.applyCaseListFilters(qb, query, actor);
+    if (query?.status !== undefined) {
+      qb.andWhere('supportCase.status = :status', { status: query.status });
     }
 
     if (query?.sort === 'priority') {
