@@ -10,9 +10,9 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { applyCustomerWalletEntry } from '../customer-wallet/customer-wallet.service';
 import { QUOTE_REJECTED_REASON } from '../finance/inspection-fee-terms';
 import { Notification } from '../notifications/entities/notification.entity';
-import {
-  DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX, SUPPORT_REBOOK_CONSENT_REASON,
-} from '../service-orders/cancel-reasons';
+import { ON_BEHALF_OF_CUSTOMER_PREFIX, SYSTEM_CANCEL_REASONS } from '../service-orders/cancel-reasons';
+import { ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION } from '../service-orders/onsite-interruption';
+import { TechnicianReportReasonCode } from '../support-cases/dto/technician-report.dto';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { User } from '../users/entities/user.entity';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
@@ -323,6 +323,9 @@ export interface GuaranteeDevice {
   quotationTechnicianId: string | null;
   disputeStatus: QuoteDisputeStatus | null;
   disputeCaseId: string | null;
+  /** The technician stopped this order at the customer's home; it stays open for reconciliation but no work follows. */
+  stopReason: string | null;
+  stopTechnicianId: string | null;
 }
 
 export type GuaranteeEnding =
@@ -333,13 +336,15 @@ export type GuaranteeEnding =
 
 type DeviceEnd = 'open' | 'repaired' | 'review_quote' | 'review_cancel' | 'retain' | 'unreasonable' | 'free';
 
-const FREE_CANCEL_REASONS = [DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, SUPPORT_REBOOK_CONSENT_REASON];
+/** Onsite stops the customer may answer for: a manager decides. Any other stop is ours or the device's, so the money goes back. */
+const ABSENT_STOP_REASONS: string[] = [TechnicianReportReasonCode.CUSTOMER_ABSENT, TechnicianReportReasonCode.CUSTOMER_UNREACHABLE];
+const REVIEW_STOP_REASONS: string[] = [...ABSENT_STOP_REASONS, TechnicianReportReasonCode.AMBIGUOUS];
 
 /** Whether cancelling now, as this actor, is a customer cancel after the technician set out. */
 export function customerCancelledAfterDeparture(input: { actor: string | null; reason: string | null; state: string | null; technicianId: string | null }): boolean {
   const forCustomer = input.actor === CancelActor.CUSTOMER
     || ([CancelActor.SERVICE_MANAGER, CancelActor.ADMIN] as string[]).includes(String(input.actor)) && String(input.reason ?? '').startsWith(ON_BEHALF_OF_CUSTOMER_PREFIX);
-  return forCustomer && !!input.technicianId && !FREE_CANCEL_REASONS.includes(String(input.reason))
+  return forCustomer && !!input.technicianId && !SYSTEM_CANCEL_REASONS.includes(String(input.reason))
     && ([ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR] as string[]).includes(String(input.state));
 }
 
@@ -350,19 +355,23 @@ function deviceEnd(d: GuaranteeDevice): DeviceEnd {
     return d.bookingStatus === BookingStatus.CLOSED && d.windowOver ? 'free' : 'open';
   }
   if (d.orderStatus === ServiceOrderStatus.COMPLETED || d.paid) return 'repaired';
+  // A quotation of an earlier technician says nothing about the one who held the order when it ended.
+  const endedBy = d.cancelTechnicianId ?? d.stopTechnicianId;
+  const sameTechnician = !endedBy || !d.quotationTechnicianId || d.quotationTechnicianId === endedBy;
+  // The customer had already disputed the quote: the same case decides, not a second one.
+  const review = d.disputeStatus === 'OPEN' && d.quotationTechnicianId && sameTechnician ? 'review_quote' : 'review_cancel';
+  // Closed by the manager's conclusion, whoever pressed what before.
+  const unreasonable = d.disputeStatus === 'UNREASONABLE' && sameTechnician;
   if (d.orderStatus !== ServiceOrderStatus.CANCELLED) {
+    if (d.stopReason) return unreasonable ? 'unreasonable' : REVIEW_STOP_REASONS.includes(d.stopReason) ? review : 'free';
     // The technician gave the order back and nobody took it before the window ended.
     return d.bookingStatus === BookingStatus.CLOSED && !d.activeTechnicianId && d.windowOver ? 'free' : 'open';
   }
-  // Closed by the manager's conclusion, whoever pressed what before.
-  if (d.disputeStatus === 'UNREASONABLE') return 'unreasonable';
+  if (unreasonable) return 'unreasonable';
   if (d.cancelActor === CancelActor.CUSTOMER && d.cancelReason === QUOTE_REJECTED_REASON && d.quotationId && d.quotationTechnicianId) {
     return d.disputeStatus === 'REASONABLE' ? 'retain' : 'review_quote';
   }
-  if (customerCancelledAfterDeparture({ actor: d.cancelActor, reason: d.cancelReason, state: d.stateAtCancel, technicianId: d.cancelTechnicianId })) {
-    // The customer had already disputed the quote: the same case decides, not a second one.
-    return d.disputeStatus === 'OPEN' && d.quotationTechnicianId ? 'review_quote' : 'review_cancel';
-  }
+  if (customerCancelledAfterDeparture({ actor: d.cancelActor, reason: d.cancelReason, state: d.stateAtCancel, technicianId: d.cancelTechnicianId })) return review;
   return 'free';
 }
 
@@ -379,7 +388,8 @@ export function decideGuaranteeEnding(devices: GuaranteeDevice[]): GuaranteeEndi
   const quote = ends.find(e => e.end === 'review_quote');
   if (quote) return { kind: 'REVIEW', by: 'quote', device: quote.device, technicianId: quote.device.quotationTechnicianId! };
   const cancelled = ends.find(e => e.end === 'review_cancel');
-  if (cancelled) return { kind: 'REVIEW', by: 'cancellation', device: cancelled.device, technicianId: cancelled.device.cancelTechnicianId! };
+  if (cancelled) return { kind: 'REVIEW', by: 'cancellation', device: cancelled.device,
+    technicianId: (cancelled.device.cancelTechnicianId ?? cancelled.device.stopTechnicianId)! };
   const kept = ends.find(e => e.end === 'retain');
   if (kept) return { kind: 'RETAIN', device: kept.device, technicianId: kept.device.quotationTechnicianId! };
   return { kind: 'RELEASE', reasonText: 'Yêu cầu sửa chữa đã kết thúc mà không phát sinh khoản cần giữ.' };
@@ -394,7 +404,7 @@ async function loadDevices(manager: EntityManager, scope: ScopeBooking): Promise
             (SELECT ta.technician_id FROM technician_assignments ta WHERE ta.service_order_id = so.id AND ta.is_active = true LIMIT 1) AS "activeTechnicianId",
             c.actor::text AS "cancelActor", c.reason AS "cancelReason", c.state_at_cancel AS "stateAtCancel", held.technician_id AS "cancelTechnicianId",
             q.id AS "quotationId", q.status::text AS "quotationStatus", q.technician_id AS "quotationTechnicianId",
-            d.status AS "disputeStatus", d.support_case_id AS "disputeCaseId"
+            d.status AS "disputeStatus", d.support_case_id AS "disputeCaseId", stop.reason AS "stopReason", stop.technician_id AS "stopTechnicianId"
        FROM bookings b
        LEFT JOIN visit_group_items vi ON vi.booking_id = b.id
        LEFT JOIN service_orders so ON so.booking_id = b.id
@@ -403,10 +413,34 @@ async function loadDevices(manager: EntityManager, scope: ScopeBooking): Promise
        LEFT JOIN LATERAL (SELECT x.* FROM quotations x WHERE x.service_order_id = so.id AND x.status::text = ANY($2::text[])
                            ORDER BY x.version DESC, x.created_at DESC LIMIT 1) q ON true
        LEFT JOIN quote_disputes d ON d.quotation_id = q.id
+       LEFT JOIN LATERAL (SELECT s.actor_user_id AS technician_id, COALESCE((SELECT r."after"->'request'->>'reasonCode' FROM audit_logs r
+                             WHERE r.resource_type = 'service_order' AND r.resource_id = so.id::text AND r.action = $5 ORDER BY r.created_at DESC LIMIT 1), 'unknown') AS reason
+                            FROM audit_logs s WHERE s.resource_type = 'service_order' AND s.resource_id = so.id::text AND s.action = $4 ORDER BY s.created_at DESC LIMIT 1) stop ON true
       WHERE CASE WHEN $3::boolean THEN b.visit_group_id = $1::uuid ELSE b.id = $1::uuid END
       ORDER BY vi.sequence NULLS LAST, b.id`,
-    [scope.visitGroupId ?? scope.id, [QuotationStatus.SENT, QuotationStatus.REJECTED, QuotationStatus.SUPERSEDED], !!scope.visitGroupId],
+    [scope.visitGroupId ?? scope.id, [QuotationStatus.SENT, QuotationStatus.REJECTED, QuotationStatus.SUPERSEDED], !!scope.visitGroupId,
+      ONSITE_STOP_ACTION, ONSITE_INTERRUPTION_ACTION],
   );
+}
+
+/**
+ * What the other quotations of the same request say while the guarantee waits for a manager: one found unreasonable
+ * gives the money back whichever case was concluded first; one still disputed must be concluded before anything is kept.
+ */
+export async function otherQuoteFinding(manager: EntityManager, booking: ScopeBooking, supportCaseId: string): Promise<
+  { kind: 'UNREASONABLE' } | { kind: 'DISPUTED'; supportCaseId: string; technicianId: string } | null> {
+  const ends = (await loadDevices(manager, booking)).map(device => ({ device, end: deviceEnd(device) }));
+  if (ends.some(e => e.end === 'unreasonable')) return { kind: 'UNREASONABLE' };
+  const next = ends.find(e => e.end === 'review_quote' && e.device.disputeStatus === 'OPEN' && e.device.disputeCaseId !== supportCaseId);
+  return next ? { kind: 'DISPUTED', supportCaseId: next.device.disputeCaseId!, technicianId: next.device.quotationTechnicianId! } : null;
+}
+
+/** A guarantee under review waits for another case of the same visit. */
+export async function moveGuaranteeReview(manager: EntityManager, guarantee: BookingGuarantee, to: { supportCaseId: string; technicianId: string }, actor: Actor): Promise<void> {
+  const moved = await manager.update(BookingGuarantee, { id: guarantee.id, status: 'REVIEW_PENDING' }, { supportCaseId: to.supportCaseId, technicianId: to.technicianId });
+  if (moved.affected !== 1) throw new BusinessException(ErrorCodes.CONFLICT, 'Khoản đảm bảo vừa được xử lý. Vui lòng tải lại.');
+  await audit(manager, actor, 'BOOKING_GUARANTEE_REVIEW', guarantee.id, { amountVnd: guarantee.amountVnd, by: 'quote', supportCaseId: to.supportCaseId, fromSupportCaseId: guarantee.supportCaseId });
+  Object.assign(guarantee, to);
 }
 
 export interface CancelGuaranteeView {
@@ -423,7 +457,7 @@ export async function previewGuaranteeOnCancel(manager: EntityManager, booking: 
   const devices = await loadDevices(manager, booking);
   const outcome = (cancelReason: string): 'RELEASE' | 'REVIEW' => decideGuaranteeEnding(devices.map(d => {
     if (!d.orderId) return { ...d, bookingStatus: BookingStatus.CANCELLED };
-    if (d.orderStatus === ServiceOrderStatus.CANCELLED || d.orderStatus === ServiceOrderStatus.COMPLETED) return d;
+    if (d.orderStatus === ServiceOrderStatus.CANCELLED || d.orderStatus === ServiceOrderStatus.COMPLETED || d.stopReason) return d;
     return { ...d, orderStatus: ServiceOrderStatus.CANCELLED, cancelActor: role, cancelReason, stateAtCancel: d.orderStatus, cancelTechnicianId: d.activeTechnicianId };
   })).kind === 'RELEASE' ? 'RELEASE' : 'REVIEW';
   return { amountVnd: guarantee.amountVnd, outcome: outcome(''), ...(role === Role.CUSTOMER ? {} : { outcomeIfOnBehalf: outcome(ON_BEHALF_OF_CUSTOMER_PREFIX) }) };
@@ -455,7 +489,9 @@ export async function settleEndedGuarantee(manager: EntityManager, booking: Scop
       orderCode: device.orderCode ?? '', customerId: guarantee.customerId, technicianId: ending.technicianId, createdByUserId: guarantee.customerId, declined: true })).supportCaseId
     : (await openReviewCase(manager, { caseType: SupportCaseType.CANCELLATION_REVIEW, bookingId: device.bookingId, serviceOrderId: device.orderId!,
       customerId: guarantee.customerId, technicianId: ending.technicianId, createdByUserId: null, orderCode: device.orderCode ?? '',
-      reason: `Khách hủy đơn #${device.orderCode ?? ''} sau khi kỹ thuật viên đã xuất phát, cần xem xét khoản đảm bảo`,
+      reason: !device.stopReason ? `Khách hủy đơn #${device.orderCode ?? ''} sau khi kỹ thuật viên đã xuất phát, cần xem xét khoản đảm bảo`
+        : ABSENT_STOP_REASONS.includes(device.stopReason) ? `Khách vắng mặt hoặc không liên lạc được khi kỹ thuật viên đến, đơn #${device.orderCode ?? ''}, cần xem xét khoản đảm bảo`
+          : `Kỹ thuật viên dừng đơn #${device.orderCode ?? ''} tại nhà khách, cần xem xét khoản đảm bảo`,
       description: device.cancelReason })).id;
   await manager.update(BookingGuarantee, { id: guarantee.id, status: 'HELD' }, { status: 'REVIEW_PENDING', supportCaseId, technicianId: ending.technicianId,
     reasonText: 'Quản lý dịch vụ đang xem xét. Tiền chưa bị thu.' });
@@ -512,8 +548,9 @@ export async function sweepGuarantees(dataSource: { query: EntityManager['query'
          WHERE (b.id = g.booking_id OR b.visit_group_id = g.visit_group_id)
            AND (b.status::text IN ('submitted', 'matching')
              OR (b.status::text = 'closed' AND COALESCE(b.preferred_end_at, b.created_at + interval '1 day') >= now() AND COALESCE(so.status::text, '') <> 'cancelled')
-             OR (b.status::text NOT IN ('closed', 'cancelled') AND COALESCE(so.status::text, '') NOT IN ('completed', 'cancelled'))))
-      ORDER BY g.held_at LIMIT $1`, [limit]) as Array<{ id: string; bookingId: string | null; visitGroupId: string | null; customerId: string }>;
+             OR (b.status::text NOT IN ('closed', 'cancelled') AND COALESCE(so.status::text, '') NOT IN ('completed', 'cancelled')
+               AND NOT EXISTS (SELECT 1 FROM audit_logs a WHERE a.resource_type = 'service_order' AND a.resource_id = so.id::text AND a.action = $2))))
+      ORDER BY g.held_at LIMIT $1`, [limit, ONSITE_STOP_ACTION]) as Array<{ id: string; bookingId: string | null; visitGroupId: string | null; customerId: string }>;
   for (const row of rows) {
     try {
       await dataSource.transaction(async manager => {

@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { DataSource, EntityManager, In, IsNull } from 'typeorm';
 import { AccountStatus, BookingStatus, CheckInResult, EvidenceType, Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { lockGuaranteeCustomer, settleEndedGuarantee } from '../booking-guarantee/booking-guarantee';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { ReputationService } from '../reputation/reputation.service';
@@ -40,7 +41,10 @@ export class TechnicianReportService {
   /** Atomic operational stop; old financial and physical obligations remain historical truth. */
   async cannotContinue(orderId: string, input: CannotContinueDto, actor: SupportCaseActor) {
     if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Technician role required');
-    return this.dataSource.transaction(manager => this.stopWithinTransaction(manager, orderId, input, actor));
+    return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
+      return this.stopWithinTransaction(manager, orderId, input, actor);
+    });
   }
 
   async contactReadiness(orderId: string, actor: SupportCaseActor) {
@@ -222,6 +226,8 @@ export class TechnicianReportService {
         assignmentId: proof.assignment.id, checkInId: proof.checkin.id,
         commandId: proof.request.commandId, fingerprint: proof.fingerprint, stoppedAt: stoppedAt.toISOString() },
     });
+    // The order stays open for reconciliation, but nobody works on it again: this is where its guarantee ends.
+    await settleEndedGuarantee(manager, booking, actor);
   }
 
   async customerContinuation(orderId: string, actor: SupportCaseActor) {

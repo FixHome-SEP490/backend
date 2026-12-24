@@ -9,7 +9,8 @@ import { CancelActor, QuotationStatus, Role, ServiceOrderStatus, SupportCaseStat
 import type { AuditLogService } from '../audit-log/audit-log.service';
 import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
 import {
-  type GuaranteeView, guaranteeOf, guaranteeView, lockBookingChain, lockCustomer, releaseGuarantee, retainGuarantee, settleEndedGuarantee, tell,
+  type GuaranteeView, guaranteeOf, guaranteeView, lockBookingChain, lockCustomer, moveGuaranteeReview, otherQuoteFinding, releaseGuarantee, retainGuarantee,
+  settleEndedGuarantee, tell,
 } from '../booking-guarantee/booking-guarantee';
 import { BookingGuarantee, type GuaranteeStatus } from '../booking-guarantee/entities/booking-guarantee.entity';
 import { QuoteDispute, type QuoteDisputeStatus } from '../booking-guarantee/entities/quote-dispute.entity';
@@ -22,6 +23,7 @@ import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permiss
 import { QUOTE_UNREASONABLE_REASON } from '../service-orders/cancel-reasons';
 import { closeOrderNoAgreement } from '../service-orders/close-no-agreement';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
+import { hasOnsiteInterruption } from '../service-orders/onsite-interruption';
 import { SupportCase } from './entities/support-case.entity';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
 import { assertGenericRefundClosureAllowed } from './refund-closure';
@@ -74,11 +76,13 @@ interface Subject {
   order: ServiceOrder | null;
   booking: Booking | null;
   guarantee: BookingGuarantee | null;
+  /** The technician stopped the order at the customer's home: it stays as it is for reconciliation and rebooking. */
+  stopped: boolean;
 }
 
 const isOpenCase = (item: Pick<SupportCase, 'status'>) => [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(item.status);
 /** The quotation is still the one the customer has to answer. */
-const quotePending = (s: Subject) => s.quote?.status === QuotationStatus.SENT && s.order?.status === ServiceOrderStatus.EN_ROUTE;
+const quotePending = (s: Subject) => s.quote?.status === QuotationStatus.SENT && s.order?.status === ServiceOrderStatus.EN_ROUTE && !s.stopped;
 const underReviewHere = (s: Subject, caseId: string) => s.guarantee?.status === 'REVIEW_PENDING' && s.guarantee.supportCaseId === caseId;
 
 export async function loadSubject(manager: EntityManager, item: SupportCase, lockGuarantee = false): Promise<Subject> {
@@ -89,7 +93,8 @@ export async function loadSubject(manager: EntityManager, item: SupportCase, loc
   const order = orderId ? await manager.findOne(ServiceOrder, { where: { id: orderId } }) : null;
   const bookingId = order?.bookingId ?? item.bookingId;
   const booking = bookingId ? await manager.findOne(Booking, { where: { id: bookingId } }) : null;
-  return { dispute, quote, order, booking, guarantee: await guaranteeOf(manager, booking, lockGuarantee) };
+  return { dispute, quote, order, booking, guarantee: await guaranteeOf(manager, booking, lockGuarantee),
+    stopped: !!dispute && !!order && await hasOnsiteInterruption(manager, order.id) };
 }
 
 export function allowedDecisions(item: Pick<SupportCase, 'id' | 'status'>, s: Subject): QuoteDisputeDecision[] {
@@ -197,10 +202,17 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
     await audit.logWithManagerStrict(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_TRANSITION', resourceType: 'service_order', resourceId: order!.id,
       before: { status: order!.status }, after: { status: ServiceOrderStatus.CANCELLED, reason: QUOTE_UNREASONABLE_REASON, supportCaseId: caseId } });
   }
-  if (here && guarantee) {
-    if (dto.decision === 'REASONABLE' || dto.decision === 'RETAIN') {
+  if (guarantee?.status === 'REVIEW_PENDING') {
+    const keep = dto.decision === 'REASONABLE' || dto.decision === 'RETAIN';
+    const other = await otherQuoteFinding(manager, booking!, caseId);
+    if (other?.kind === 'UNREASONABLE') {
+      // This conclusion or an earlier one, on this device or another of the visit.
+      await releaseGuarantee(manager, guarantee, { reasonText: keep ? 'Quản lý dịch vụ kết luận báo giá không hợp lý.' : dto.reason, actor, decision });
+    } else if (here && keep && other) {
+      await moveGuaranteeReview(manager, guarantee, other, actor);
+    } else if (here && keep) {
       await retainGuarantee(manager, guarantee, { reasonText: dto.reason, technicianId: guarantee.technicianId!, supportCaseId: caseId, actor, decision });
-    } else {
+    } else if (here) {
       await releaseGuarantee(manager, guarantee, { reasonText: dto.reason, actor, decision });
     }
   } else {
@@ -215,13 +227,13 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
     before: { status: item.status }, after: { status: SupportCaseStatus.RESOLVED, finalStatus: SupportCaseStatus.RESOLVED, resolutionCode, reason: dto.reason, workflowVersion,
       resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', guaranteeRequestId: requestId, decision: dto.decision, quotationId: dispute?.quotationId ?? null,
       guaranteeId: guarantee?.id ?? null, guaranteeStatus: guarantee?.status ?? null, orderClosed: closesOrder } });
-  if (dispute) await tellConclusion(manager, order!, booking!.customerId, quote?.technicianId ?? null, dto, closesOrder);
+  if (dispute) await tellConclusion(manager, order!, booking!.customerId, quote?.technicianId ?? null, dto, closesOrder, subject.stopped);
 }
 
-async function tellConclusion(manager: EntityManager, order: ServiceOrder, customerId: string, technicianId: string | null, dto: QuoteDisputeDecisionDto, closesOrder: boolean): Promise<void> {
+async function tellConclusion(manager: EntityManager, order: ServiceOrder, customerId: string, technicianId: string | null, dto: QuoteDisputeDecisionDto, closesOrder: boolean, stopped: boolean): Promise<void> {
   const title = 'Quản lý đã kết luận về báo giá';
   const code = `#${order.code}`;
-  const open = order.status === ServiceOrderStatus.EN_ROUTE && !closesOrder;
+  const open = order.status === ServiceOrderStatus.EN_ROUTE && !closesOrder && !stopped;
   const [forCustomer, forTechnician] = dto.decision === 'REQUEST_REVISION'
     ? [`Quản lý dịch vụ đã yêu cầu kỹ thuật viên gửi lại báo giá cho đơn ${code}. Bạn chưa cần làm gì.`, `Quản lý dịch vụ yêu cầu bạn gửi lại báo giá cho đơn ${code}. Lý do: ${dto.reason}`]
     : dto.decision === 'REASONABLE'

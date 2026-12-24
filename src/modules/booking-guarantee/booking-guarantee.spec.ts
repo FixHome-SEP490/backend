@@ -9,7 +9,7 @@ import {
 } from '../service-orders/cancel-reasons';
 import {
   allocateGuarantee, collectible, customerCancelledAfterDeparture, decideGuaranteeEnding, type GuaranteeDevice, guaranteeView, holdGuarantee,
-  previewGuaranteeOnCancel, releaseGuarantee, splitRetained, technicianGuarantees, visitScope,
+  otherQuoteFinding, previewGuaranteeOnCancel, releaseGuarantee, splitRetained, technicianGuarantees, visitScope,
 } from './booking-guarantee';
 import { BookingGuarantee } from './entities/booking-guarantee.entity';
 import { BookingGuaranteeController } from './booking-guarantee.controller';
@@ -27,7 +27,7 @@ const guarantee = (values: Partial<BookingGuarantee> = {}) => Object.assign(new 
 /** An order the technician has set out for, nothing ended. */
 const device = (values: Partial<GuaranteeDevice> = {}): GuaranteeDevice => ({ bookingId: 'b1', bookingStatus: 'matched', windowOver: false, orderId: 'o1', orderCode: 'FH-1',
   orderStatus: 'en_route', paid: false, activeTechnicianId: 't1', cancelActor: null, cancelReason: null, stateAtCancel: null, cancelTechnicianId: null,
-  quotationId: null, quotationStatus: null, quotationTechnicianId: null, disputeStatus: null, disputeCaseId: null, ...values });
+  quotationId: null, quotationStatus: null, quotationTechnicianId: null, disputeStatus: null, disputeCaseId: null, stopReason: null, stopTechnicianId: null, ...values });
 const cancelled = (cancelActor: string, cancelReason: string, stateAtCancel: string, values: Partial<GuaranteeDevice> = {}) =>
   device({ orderStatus: 'cancelled', cancelActor, cancelReason, stateAtCancel, cancelTechnicianId: 't1', activeTechnicianId: null, ...values });
 const quoteRefused = (values: Partial<GuaranteeDevice> = {}) => cancelled('customer', QUOTE_REJECTED_REASON, 'en_route',
@@ -135,8 +135,44 @@ describe('what an ended request does to the guarantee', () => {
   });
 
   it('a customer cancel with their own report still open is decided in that same case', () => {
-    const ending = decideGuaranteeEnding([cancelled('customer', 'Đổi ý', 'en_route', { quotationId: 'q1', quotationStatus: 'superseded', quotationTechnicianId: 't9', disputeStatus: 'OPEN', disputeCaseId: 's1' })]);
-    expect(ending).toMatchObject({ kind: 'REVIEW', by: 'quote', technicianId: 't9', device: { disputeCaseId: 's1' } });
+    const ending = decideGuaranteeEnding([cancelled('customer', 'Đổi ý', 'en_route', { quotationId: 'q1', quotationStatus: 'superseded', quotationTechnicianId: 't1', disputeStatus: 'OPEN', disputeCaseId: 's1' })]);
+    expect(ending).toMatchObject({ kind: 'REVIEW', by: 'quote', technicianId: 't1', device: { disputeCaseId: 's1' } });
+  });
+
+  it('a dispute about an earlier technician\'s quotation does not decide for the one who held the order at the cancel', () => {
+    const later = (values: Partial<GuaranteeDevice>) => decideGuaranteeEnding([cancelled('customer', 'Đổi ý', 'en_route',
+      { quotationId: 'q1', quotationStatus: 'superseded', quotationTechnicianId: 't1', cancelTechnicianId: 't2', disputeCaseId: 's1', ...values })]);
+    expect(later({ disputeStatus: 'OPEN' })).toMatchObject({ kind: 'REVIEW', by: 'cancellation', technicianId: 't2' });
+    expect(later({ disputeStatus: 'UNREASONABLE' })).toMatchObject({ kind: 'REVIEW', by: 'cancellation', technicianId: 't2' });
+    expect(later({ disputeStatus: 'UNREASONABLE', cancelTechnicianId: 't1' })).toMatchObject({ kind: 'RELEASE' });
+  });
+
+  it('an order stopped at the customer\'s home has ended: an absent customer waits for a manager, any other stop gives the money back', () => {
+    const stopped = (stopReason: string, values: Partial<GuaranteeDevice> = {}) => device({ activeTechnicianId: null, stopReason, stopTechnicianId: 't1', ...values });
+    for (const reason of ['customer_absent', 'customer_unreachable', 'dispute_or_other']) {
+      expect(decideGuaranteeEnding([stopped(reason)])).toMatchObject({ kind: 'REVIEW', by: 'cancellation', technicianId: 't1' });
+    }
+    for (const reason of ['skill_gap', 'device_too_old', 'severe_damage', 'no_compatible_part', 'manufacturer_warranty_or_workshop', 'unknown']) {
+      expect(kind(stopped(reason))).toBe('RELEASE');
+    }
+    const disputed = { quotationId: 'q1', quotationStatus: 'sent', quotationTechnicianId: 't1', disputeCaseId: 's1' };
+    expect(decideGuaranteeEnding([stopped('dispute_or_other', { ...disputed, disputeStatus: 'OPEN' })])).toMatchObject({ by: 'quote', device: { disputeCaseId: 's1' } });
+    expect(kind(stopped('customer_absent', { ...disputed, disputeStatus: 'UNREASONABLE' }))).toBe('RELEASE');
+    // The other devices of the visit keep it held; once all have ended the refused one still waits for a manager.
+    expect(kind(stopped('skill_gap'), device({ bookingId: 'b2', orderId: 'o2' }))).toBe('OPEN');
+    expect(kind(stopped('skill_gap'), quoteRefused({ bookingId: 'b2', orderId: 'o2' }))).toBe('REVIEW');
+  });
+
+  it('while one case is concluded, the other quotations of the visit are heard first', async () => {
+    const found = (...devices: GuaranteeDevice[]) => otherQuoteFinding({ query: async () => devices } as unknown as EntityManager, { id: 'v1', visitGroupId: 'v1' }, 's1');
+    const first = quoteRefused({ disputeStatus: 'REASONABLE', disputeCaseId: 's1' });
+    const second = (values: Partial<GuaranteeDevice>) => quoteRefused({ bookingId: 'b2', orderId: 'o2', quotationId: 'q2', quotationTechnicianId: 't2', cancelTechnicianId: 't2', ...values });
+    expect(await found(first, second({ disputeStatus: 'UNREASONABLE', disputeCaseId: 's2' }))).toEqual({ kind: 'UNREASONABLE' });
+    expect(await found(first, second({ disputeStatus: 'OPEN', disputeCaseId: 's2' }))).toEqual({ kind: 'DISPUTED', supportCaseId: 's2', technicianId: 't2' });
+    // Refused with nobody disputing it, or already found reasonable: this conclusion is the one that counts.
+    expect(await found(first, second({}))).toBeNull();
+    expect(await found(first, second({ disputeStatus: 'REASONABLE', disputeCaseId: 's2' }))).toBeNull();
+    expect(await found(quoteRefused({ disputeStatus: 'OPEN', disputeCaseId: 's1' }))).toBeNull();
   });
 
   it('only a customer cancel with a technician on the way counts as one after departure', () => {

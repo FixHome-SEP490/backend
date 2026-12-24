@@ -8,15 +8,19 @@ import { allowedDecisions, assertNoGuaranteeDecisionPending, QuoteDisputeDecisio
 
 /** Contract 09B section 4: what a manager may conclude, from the state of the dispute, the quotation, the order and the guarantee. */
 describe('quote dispute decisions', () => {
-  const allowed = (values: { caseStatus?: SupportCaseStatus; dispute?: string | null; quote?: string; order?: string; guarantee?: { status: string; supportCaseId: string | null } | null }) =>
+  const allowed = (values: { caseStatus?: SupportCaseStatus; dispute?: string | null; quote?: string; order?: string; guarantee?: { status: string; supportCaseId: string | null } | null; stopped?: boolean }) =>
     allowedDecisions({ id: 's1', status: values.caseStatus ?? SupportCaseStatus.IN_REVIEW }, {
       dispute: values.dispute === null ? null : { status: values.dispute ?? 'OPEN' }, quote: values.dispute === null ? null : { status: values.quote ?? 'sent' },
-      order: { status: values.order ?? 'en_route' }, booking: {}, guarantee: values.guarantee ?? null } as never);
+      order: { status: values.order ?? 'en_route' }, booking: {}, guarantee: values.guarantee ?? null, stopped: values.stopped ?? false } as never);
 
   it('before the customer decides, another quotation may be asked for; after that, not', () => {
     expect(allowed({})).toEqual(['REASONABLE', 'UNREASONABLE', 'REQUEST_REVISION']);
     expect(allowed({ quote: 'rejected', order: 'cancelled' })).toEqual(['REASONABLE', 'UNREASONABLE']);
     expect(allowed({ quote: 'superseded', order: 'cancelled' })).toEqual(['REASONABLE', 'UNREASONABLE']);
+  });
+
+  it('an order stopped at the customer\'s home gets no new quotation', () => {
+    expect(allowed({ stopped: true })).toEqual(['REASONABLE', 'UNREASONABLE']);
   });
 
   it('a cancel after departure is released or kept, only in the case that reviews it', () => {

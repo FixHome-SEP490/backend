@@ -4,6 +4,7 @@ import { DataSource, EntityManager, In } from 'typeorm';
 import { AccountStatus, BookingStatus, CheckInResult, PaymentStatus, Role, ServiceOrderStatus } from '../../shared/enums';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { ArrivalCheckIn } from '../service-orders/entities/arrival-check-in.entity';
@@ -129,6 +130,7 @@ export class GroupStopService {
     const request = onsiteInterruptionRequest(input);
     const fingerprint = createHash('sha256').update(JSON.stringify({ groupId, actorId: actor.id, selectedOrderId: input.selectedOrderId, request })).digest('hex');
     return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       const scope = await this.scope(manager, groupId);
       // Historical assignment authorizes exact readback after operational release.
       const belongs = scope.children.some(c => c.order.id === input.selectedOrderId);
