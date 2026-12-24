@@ -1,6 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { isCustomerHighRisk } from '../customer-risk/customer-risk';
+import { customerHighRiskMap, isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
 import { BadRequestException, Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
@@ -844,7 +844,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const heldOrders = data.filter(o => holding.has(o.id));
     const previews = await this.technicianNetPreviews(heldOrders);
     // A held order reads exactly as its detail does, net preview included.
-    const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, { ...o, technicianNetPreview: previews.get(o.id) } as ServiceOrder]));
+    // PO 24/12/2026: the same customerHighRisk label as the detail, one batch for the whole page.
+    const owners = heldOrders.length
+      ? await this.dataSource.manager.find(Booking, { where: { id: In(heldOrders.map(o => o.bookingId)) }, select: { id: true, customerId: true } }).catch(() => [] as Booking[])
+      : [];
+    const customerOf = new Map(owners.map(b => [b.id, b.customerId]));
+    const risk = await customerHighRiskMap(this.dataSource.manager, owners.map(b => b.customerId));
+    const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, {
+      ...o, technicianNetPreview: previews.get(o.id), customerHighRisk: risk.get(customerOf.get(o.bookingId) ?? '') === true,
+    } as ServiceOrder]));
     return {
       data: await Promise.all(data.map(order => full.get(order.id)
         ?? this.presentHistoricalOrder(order, mine.find(a => a.serviceOrderId === order.id) ?? null))),
