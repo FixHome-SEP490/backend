@@ -8,6 +8,8 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
+  SERVICE_MANAGER_ACCOUNT_ONLY_CODES,
+  SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS,
   SERVICE_MANAGER_ROLE,
   SERVICE_MANAGER_TOGGLEABLE_CODES,
   SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS,
@@ -132,6 +134,11 @@ export class AdminRbacService {
       const overridden = typeof own === 'boolean';
       return { ...row, roleGranted: row.granted, granted: overridden ? own : row.granted, overridden };
     });
+    // A2: account-only codes are listed for each account, off unless this account's own setting is true.
+    for (const row of SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS) {
+      const own = account.overrides[row.code];
+      permissions.push({ ...row, roleGranted: false, granted: own === true, overridden: typeof own === 'boolean' });
+    }
     return { user: account.user, permissions };
   }
 
@@ -143,6 +150,28 @@ export class AdminRbacService {
   ): Promise<AccountPermissions> {
     this.assertToggleable(code);
     const account = await this.findServiceManagerAccount(userId);
+    if (SERVICE_MANAGER_ACCOUNT_ONLY_CODES.has(code)) {
+      // A5: a grant of an account-only code and its audit row commit together, or not at all.
+      await this.scopeRepo.manager.transaction(async (tx) => {
+        await tx.query(
+          `INSERT INTO "user_scopes" ("user_id", "permission_overrides") VALUES ($1, jsonb_build_object($2::text, $3::boolean))
+           ON CONFLICT ("user_id") DO UPDATE
+           SET "permission_overrides" = COALESCE("user_scopes"."permission_overrides", '{}'::jsonb) || EXCLUDED."permission_overrides"`,
+          [userId, code, granted],
+        );
+        await this.auditLogService.logWithManagerStrict(tx, {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          action: granted ? 'RBAC_ACCOUNT_PERMISSION_GRANTED' : 'RBAC_ACCOUNT_PERMISSION_REVOKED',
+          resourceType: 'USER_PERMISSION',
+          resourceId: userId,
+          before: { permission: code, granted: account.overrides[code] ?? null },
+          after: { permission: code, granted },
+        });
+      });
+      this.rbacService.invalidateCache();
+      return this.getAccountPermissions(userId);
+    }
     // One statement: create the scope row if missing (GLOBAL, as the seed does) and merge the code.
     await this.scopeRepo.query(
       `INSERT INTO "user_scopes" ("user_id", "permission_overrides") VALUES ($1, jsonb_build_object($2::text, $3::boolean))
@@ -181,7 +210,7 @@ export class AdminRbacService {
   }
 
   private assertToggleable(code: string): void {
-    if (!SERVICE_MANAGER_TOGGLEABLE_CODES.has(code)) {
+    if (!SERVICE_MANAGER_TOGGLEABLE_CODES.has(code) && !SERVICE_MANAGER_ACCOUNT_ONLY_CODES.has(code)) {
       throw new BusinessException(
         ErrorCodes.VALIDATION_FAILED,
         'Quyền này không cấu hình được cho quản lý dịch vụ.',

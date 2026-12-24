@@ -28,3 +28,21 @@ export const SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS: ReadonlyArray<{
 export const SERVICE_MANAGER_TOGGLEABLE_CODES = new Set(
   SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS.map((p) => p.code),
 );
+
+/**
+ * SM UAT closure 23/12/2026 (DECISIONS_R4 A2): codes an admin grants to one service manager account at a time, never to
+ * the role. They count only while that account's own setting is true; a role grant never gives them. They are not on
+ * the role-wide screen, and the role-wide toggle refuses them.
+ */
+export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
+  code: string;
+  group: string;
+  label: string;
+}> = [
+  { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
+  { code: 'refund:approve', group: 'Hoàn tiền', label: 'Duyệt và thực hiện đề xuất hoàn tiền của người khác' },
+];
+
+export const SERVICE_MANAGER_ACCOUNT_ONLY_CODES = new Set(
+  SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS.map((p) => p.code),
+);

@@ -4,13 +4,14 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Not, Repository } from 'typeorm';
 import { RolePermission } from './entities/role-permission.entity';
 import { UserScope } from './entities/user-scope.entity';
-import { SERVICE_MANAGER_ROLE, SERVICE_MANAGER_TOGGLEABLE_CODES } from './service-manager-permissions';
+import { SERVICE_MANAGER_ACCOUNT_ONLY_CODES, SERVICE_MANAGER_ROLE, SERVICE_MANAGER_TOGGLEABLE_CODES } from './service-manager-permissions';
 
 /**
  * BUG DETECTOR 261: the permissions one account really has. A service manager account
  * with its own setting follows that setting for the toggleable codes and the role for
  * everything else; any other role, or an account without a setting, follows the role.
- * An override can never grant a code outside the service manager toggleable list.
+ * An override can never grant a code outside the service manager toggleable list, except the account-only codes,
+ * which only an account's own setting can grant (SM UAT closure A2).
  */
 export function effectivePermissions(
   roleCode: string,
@@ -18,8 +19,14 @@ export function effectivePermissions(
   overrides: Readonly<Record<string, boolean>> | null | undefined,
 ): Set<string> {
   const result = new Set(rolePerms ?? []);
+  // A2: account-only codes never come from a role, whatever the role table says.
+  for (const code of SERVICE_MANAGER_ACCOUNT_ONLY_CODES) result.delete(code);
   if (roleCode !== SERVICE_MANAGER_ROLE || !overrides) return result;
   for (const [code, granted] of Object.entries(overrides)) {
+    if (SERVICE_MANAGER_ACCOUNT_ONLY_CODES.has(code)) {
+      if (granted === true) result.add(code);
+      continue;
+    }
     if (!SERVICE_MANAGER_TOGGLEABLE_CODES.has(code)) continue;
     if (granted === true) result.add(code);
     else if (granted === false) result.delete(code);
