@@ -25,10 +25,12 @@ async function main(): Promise<void> {
       (SELECT count(*)::int FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('booking_guarantees','quote_disputes')) AS tables,
       (SELECT count(*)::int FROM information_schema.columns WHERE table_schema='public' AND table_name='quotations'
          AND column_name IN ('decline_reason','decline_acknowledged_at')) AS cols,
+      (SELECT count(*)::int FROM information_schema.columns WHERE table_schema='public' AND table_name='voucher_payment_links'
+         AND column_name IN ('guarantee_vnd','guarantee_allocations')) AS links,
       (SELECT count(*)::int FROM pg_enum WHERE enumlabel IN ('quote_dispute','guarantee_compensation')) AS labels,
       (SELECT count(*)::int FROM public.system_configs WHERE key IN ('booking_guarantee.enabled','booking_guarantee.amount_vnd',
          'booking_guarantee.cohort','booking_guarantee.technician_share_bps','invitation_contact.enabled')) AS configs`);
-    if (verified?.tables !== 2 || verified?.cols !== 2 || verified?.labels < 2 || verified?.configs !== 5)
+    if (verified?.tables !== 2 || verified?.cols !== 2 || verified?.links !== 2 || verified?.labels < 2 || verified?.configs !== 5)
       throw new Error('Booking guarantee schema verification failed');
     await runner.commitTransaction();
     console.info('Booking guarantee DEV migration applied/verified');

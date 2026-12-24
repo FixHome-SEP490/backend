@@ -312,7 +312,9 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       subsidy_vnd bigint,
       customer_due_vnd bigint,
       allocation_snapshot jsonb,
-      allocation_sha256 char(64)
+      allocation_sha256 char(64),
+      guarantee_vnd bigint NOT NULL DEFAULT 0,
+      guarantee_allocations jsonb NOT NULL DEFAULT '[]'::jsonb
     )`);
     const { seedRbac } = runtimeRequire('./dist/database/seeds/seed-rbac.js');
     await seedRbac(db);

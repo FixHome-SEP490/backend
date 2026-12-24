@@ -21,6 +21,8 @@ const LINK_PAYMENT_CHECK = (due: string) => `CHECK (
  * - quotations: why the customer declined and when the technician acknowledged it.
  * - voucher_payment_links: how much of the amount after the voucher the guarantee paid, frozen with the link. With 0
  *   (every existing link) the payment rule is exactly the old one.
+ *   The table belongs to the voucher funding migration, which the private-schema e2e suites leave out: there is then
+ *   nothing to extend. booking-guarantee-dev-release.ts and the PostgreSQL gate check the columns are really there.
  * - Every flag is seeded OFF, including invitation_contact.enabled (section 6, built separately).
  *
  * The new enum values are only added here, never used: PostgreSQL refuses to use one in the transaction that added it.
@@ -126,13 +128,15 @@ export class BookingGuarantee1799200000009 implements MigrationInterface {
       CREATE INDEX IF NOT EXISTS ix_quote_disputes_case ON quote_disputes (support_case_id);
       CREATE INDEX IF NOT EXISTS ix_quote_disputes_order ON quote_disputes (service_order_id);
 
-      ALTER TABLE voucher_payment_links ADD COLUMN IF NOT EXISTS guarantee_vnd bigint NOT NULL DEFAULT 0;
-      ALTER TABLE voucher_payment_links ADD COLUMN IF NOT EXISTS guarantee_allocations jsonb NOT NULL DEFAULT '[]'::jsonb;
-      ALTER TABLE voucher_payment_links DROP CONSTRAINT IF EXISTS ck_voucher_link_guarantee;
-      ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_guarantee
-        CHECK (guarantee_vnd >= 0 AND guarantee_vnd <= customer_due_vnd AND jsonb_typeof(guarantee_allocations) = 'array');
-      ALTER TABLE voucher_payment_links DROP CONSTRAINT IF EXISTS ck_voucher_link_payment;
-      ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_payment ${LINK_PAYMENT_CHECK('customer_due_vnd - guarantee_vnd')};
+      DO $$ BEGIN IF to_regclass('voucher_payment_links') IS NOT NULL THEN
+        ALTER TABLE voucher_payment_links ADD COLUMN IF NOT EXISTS guarantee_vnd bigint NOT NULL DEFAULT 0;
+        ALTER TABLE voucher_payment_links ADD COLUMN IF NOT EXISTS guarantee_allocations jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE voucher_payment_links DROP CONSTRAINT IF EXISTS ck_voucher_link_guarantee;
+        ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_guarantee
+          CHECK (guarantee_vnd >= 0 AND guarantee_vnd <= customer_due_vnd AND jsonb_typeof(guarantee_allocations) = 'array');
+        ALTER TABLE voucher_payment_links DROP CONSTRAINT IF EXISTS ck_voucher_link_payment;
+        ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_payment ${LINK_PAYMENT_CHECK('customer_due_vnd - guarantee_vnd')};
+      END IF; END $$;
 
       ALTER TABLE booking_guarantees ENABLE ROW LEVEL SECURITY;
       ALTER TABLE quote_disputes ENABLE ROW LEVEL SECURITY;
@@ -162,11 +166,13 @@ export class BookingGuarantee1799200000009 implements MigrationInterface {
       DROP TABLE quote_disputes;
       DROP TABLE booking_guarantees;
       DROP FUNCTION booking_guarantee_guard();
-      ALTER TABLE voucher_payment_links DROP CONSTRAINT ck_voucher_link_payment;
-      ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_payment ${LINK_PAYMENT_CHECK('customer_due_vnd')};
-      ALTER TABLE voucher_payment_links DROP CONSTRAINT ck_voucher_link_guarantee;
-      ALTER TABLE voucher_payment_links DROP COLUMN guarantee_allocations;
-      ALTER TABLE voucher_payment_links DROP COLUMN guarantee_vnd;
+      DO $$ BEGIN IF to_regclass('voucher_payment_links') IS NOT NULL THEN
+        ALTER TABLE voucher_payment_links DROP CONSTRAINT ck_voucher_link_payment;
+        ALTER TABLE voucher_payment_links ADD CONSTRAINT ck_voucher_link_payment ${LINK_PAYMENT_CHECK('customer_due_vnd')};
+        ALTER TABLE voucher_payment_links DROP CONSTRAINT ck_voucher_link_guarantee;
+        ALTER TABLE voucher_payment_links DROP COLUMN guarantee_allocations;
+        ALTER TABLE voucher_payment_links DROP COLUMN guarantee_vnd;
+      END IF; END $$;
       ALTER TABLE quotations DROP COLUMN decline_acknowledged_at;
       ALTER TABLE quotations DROP COLUMN decline_reason;
       ALTER TABLE customer_wallet_transactions DROP CONSTRAINT customer_wallet_transactions_type_check;

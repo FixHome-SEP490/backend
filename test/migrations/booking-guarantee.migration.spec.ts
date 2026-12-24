@@ -40,6 +40,23 @@ describe('BookingGuarantee1799200000009', () => {
     expect(sql).toContain('technician_share_vnd + platform_share_vnd = retained_vnd');
   });
 
+  it('extends the voucher links only where that table exists: the private-schema e2e suites have none, or build it themselves', async () => {
+    const runner = { query: vi.fn(async (_sql: string) => []) };
+    await new BookingGuarantee1799200000009().down(runner as unknown as QueryRunner);
+    for (const sql of [await upSql(), runner.query.mock.calls.map((call) => String(call[0])).join('\n')]) {
+      const guarded = sql.match(/DO \$\$ BEGIN IF to_regclass\('voucher_payment_links'\) IS NOT NULL THEN[\s\S]*?END IF; END \$\$;/g) ?? [];
+      expect(guarded).toHaveLength(1);
+      expect(guarded[0]).toMatch(/ALTER TABLE voucher_payment_links/);
+      expect(sql.replace(guarded[0], '')).not.toMatch(/ALTER TABLE voucher_payment_links/);
+    }
+    // The hand-built table has every column the entity reads.
+    const suite = read('test/app.e2e-spec.ts');
+    const table = suite.slice(suite.indexOf('voucher_payment_links ('), suite.indexOf(')', suite.indexOf("guarantee_allocations")));
+    expect(table).toContain('guarantee_vnd bigint NOT NULL DEFAULT 0');
+    expect(table).toContain('guarantee_allocations jsonb NOT NULL');
+    expect(read('src/database/booking-guarantee-dev-release.ts')).toContain('guarantee_allocations');
+  });
+
   it('is released on DEV by its own step before the KYC preflight, left out of the e2e replay, and its PG gate runs in CI', () => {
     const ci = read('.github/workflows/ci.yml');
     const release = ci.indexOf('booking-guarantee-dev-release.js');
