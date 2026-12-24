@@ -83,4 +83,7 @@ export class FinancialDecisionDto {
   @IsIn(['APPROVE', 'REJECT']) action: 'APPROVE' | 'REJECT';
   @ApiPropertyOptional({ description: 'Chỉ dùng khi từ chối báo giá của đơn đã đồng ý phí kiểm tra: khách xác nhận đã biết phí kiểm tra. Bỏ qua với chi phí phát sinh.' })
   @IsOptional() @IsBoolean() inspectionFeeAcknowledged?: boolean;
+  @ApiPropertyOptional({ maxLength: 300, description: 'Lý do từ chối báo giá, không bắt buộc. Bỏ qua khi duyệt.' })
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsOptional() @IsString() @MaxLength(300) reason?: string;
 }

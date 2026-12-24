@@ -1,7 +1,7 @@
 import { laborWarrantyDefault, maxLaborWarrantyDays } from '../service-orders/labor-warranty';
 import { ModuleRef } from '@nestjs/core';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
-import { closeBookingForCancelledOrder } from '../service-orders/close-cancelled-booking';
+import { closeOrderNoAgreement } from '../service-orders/close-no-agreement';
 import { expireAdditionalCosts } from '../service-orders/expire-additional-costs';
 import { Injectable, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -15,13 +15,10 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { ArrivalCheckIn } from '../service-orders/entities/arrival-check-in.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
-import { OrderStatusHistory } from '../service-orders/entities/order-status-history.entity';
-import { Cancellation } from '../service-orders/entities/cancellation.entity';
-import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { authorizeOrder } from '../service-orders/order-access';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { QuotationStatus, AdditionalCostStatus, CostItemType, ServiceOrderStatus, ServicePricingMode, CheckInResult, CancelActor, CompensationStatus, PaymentStatus } from '../../shared/enums';
+import { QuotationStatus, AdditionalCostStatus, CostItemType, ServiceOrderStatus, ServicePricingMode, CheckInResult, CancelActor, PaymentStatus } from '../../shared/enums';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
@@ -36,9 +33,13 @@ import { Service } from '../services/entities/service.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { extraLaborOptions } from './extra-labor-options';
+import { lockCustomer, settleEndedGuarantee } from '../booking-guarantee/booking-guarantee';
+import { acknowledgeDecline, assertQuotationNotUnderReview, caseCode, reportQuotation, withDisputes, type QuoteDisputeView, type ReportQuotationDto } from '../booking-guarantee/quote-dispute';
 import { approvePartDeclarations, declaredPartsTotal, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
 export { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
 type Actor = { id: string; role: string };
+/** Every quotation the apps read says whether a manager is looking at it. */
+type QuotationView = Quotation & { dispute: QuoteDisputeView | null };
 const EVIDENCE_REF = 'cloudinary://evidence/';
 
 interface LaborWarrantyRule { days: number; max: number }
@@ -107,13 +108,20 @@ export class QuotationsService {
     return rows.map(r => Object.assign(r, { partDeclarations: byId.get(r.id) ?? [] }));
   }
 
-  async createQuotation(orderId: string, dto: CreateQuotationDto, actor: Actor): Promise<Quotation> {
+  /** Quotations as the apps read them: with their declared parts and their dispute. */
+  private async quotationViews(manager: EntityManager, quotes: Quotation[]): Promise<QuotationView[]> {
+    return withDisputes(manager, await this.withParts(manager, 'quotationId', quotes));
+  }
+
+  async createQuotation(orderId: string, dto: CreateQuotationDto, actor: Actor): Promise<QuotationView> {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
       if (booking.pricingModeSnapshot !== ServicePricingMode.INSPECTION_REQUIRED || order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Official quotation requires inspection service in EN_ROUTE');
       if (!await manager.findOneBy(ArrivalCheckIn, { serviceOrderId: orderId, technicianId: actor.id, result: CheckInResult.VALID })) throw new BusinessException(ErrorCodes.CHECKIN_OUT_OF_GEOFENCE, 'Verified arrival required before quotation');
       if (await manager.findOneBy(Quotation, { serviceOrderId: orderId, status: QuotationStatus.APPROVED })) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_IMMUTABLE, 'Approved base quotation is immutable; use additional costs');
+      const pending = await manager.findOneBy(Quotation, { serviceOrderId: orderId, status: QuotationStatus.SENT });
+      if (pending) await assertQuotationNotUnderReview(manager, pending.id);
       if (dto.items?.some(i => i.serviceId)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Báo giá không chọn dịch vụ từ danh mục phát sinh');
       const items = await this.validateItems(manager, dto.items, await this.laborWarranty(manager, order, actor.id));
       const laborTotal = items.filter(i => i.type === CostItemType.LABOR).reduce((v,i) => v+i.quantity*i.unitPrice,0);
@@ -139,28 +147,44 @@ export class QuotationsService {
           referenceType: 'SERVICE_ORDER',
         });
       }
-      return Object.assign(quote, { partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
+      return Object.assign(quote, { partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)), dispute: null });
     });
   }
 
-  async findByOrderId(orderId: string, actor: Actor): Promise<Quotation[]> {
+  async findByOrderId(orderId: string, actor: Actor): Promise<QuotationView[]> {
     await authorizeOrder(this.dataSource.manager, orderId, actor);
-    return this.withParts(this.dataSource.manager, 'quotationId', await this.quotationRepo.find({ where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
+    return this.quotationViews(this.dataSource.manager, await this.quotationRepo.find({ where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
   }
-  async findById(id: string, actor: Actor): Promise<Quotation> {
+  async findById(id: string, actor: Actor): Promise<QuotationView> {
     const quote = await this.quotationRepo.findOne({ where: { id }, relations: ['items'] });
     if (!quote) throw new ForbiddenException('Quotation not found');
     await authorizeOrder(this.dataSource.manager, quote.serviceOrderId, actor);
-    return (await this.withParts(this.dataSource.manager, 'quotationId', [quote]))[0];
+    return (await this.quotationViews(this.dataSource.manager, [quote]))[0];
   }
 
-  async decideQuotation(id: string, action: 'APPROVE' | 'REJECT', actor: Actor, inspectionFeeAcknowledged = false): Promise<Quotation> {
+  /** "Báo cáo báo giá": the customer's or the technician's side of a quote dispute. One case per quotation. */
+  async reportQuotation(id: string, dto: ReportQuotationDto, actor: Actor): Promise<{ supportCaseId: string; caseCode: string; quotation: QuotationView }> {
+    return this.dataSource.transaction(async manager => {
+      const dispute = await reportQuotation(manager, id, dto, actor);
+      // Read directly: a technician whose order closed no longer has access to it, only to their own quotation.
+      const quote = await manager.findOneOrFail(Quotation, { where: { id }, relations: ['items'] });
+      return { supportCaseId: dispute.supportCaseId, caseCode: caseCode(dispute.supportCaseId), quotation: (await this.quotationViews(manager, [quote]))[0] };
+    });
+  }
+
+  /** The technician has seen that the customer refused. Nothing is cancelled again and no money moves. */
+  async acknowledgeDecline(id: string, actor: Actor): Promise<QuotationView> {
+    return this.dataSource.transaction(async manager => (await this.quotationViews(manager, [await acknowledgeDecline(manager, id, actor)]))[0]);
+  }
+
+  async decideQuotation(id: string, action: 'APPROVE' | 'REJECT', actor: Actor, inspectionFeeAcknowledged = false, reason?: string): Promise<QuotationView> {
     const ref = await this.quotationRepo.findOneBy({ id });
     if (!ref) throw new ForbiddenException('Quotation not found');
     const decided = await this.dataSource.transaction(async manager => {
       if (action === 'REJECT') {
         // Rejection closes the Booking below. Take its locks BEFORE the Order,
         // matching cannot-continue/rebook and avoiding Order -> Booking inversion.
+        await lockCustomer(manager, actor.id);
         const reference = await authorizeOrder(manager, ref.serviceOrderId, actor, 'customer');
         const booking = await manager.findOne(Booking, { where: { id: reference.bookingId } });
         if (!booking) throw new ForbiddenException('Booking not found');
@@ -178,8 +202,9 @@ export class QuotationsService {
       const quote = await manager.findOneOrFail(Quotation, { where: { id }, relations: ['items'] });
       const target = action === 'APPROVE' ? QuotationStatus.APPROVED : QuotationStatus.REJECTED;
       if (!['APPROVE','REJECT'].includes(action)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid decision');
-      if (quote.status === target) return quote;
+      if (quote.status === target) return (await withDisputes(manager, [quote]))[0];
       if (quote.status !== QuotationStatus.SENT || order.status !== ServiceOrderStatus.EN_ROUTE) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_ALREADY_DECIDED, 'Quotation is no longer pending');
+      await assertQuotationNotUnderReview(manager, quote.id);
       if (action === 'APPROVE') {
         await manager.save(QuotationItem, quote.items);
         await manager.update(ServiceOrder, order.id, { laborTotal: quote.laborTotal, partsTotal: quote.partsTotal, grandTotal: Number(quote.laborTotal)+Number(quote.partsTotal)+quote.items.reduce((v,i)=>v+Number(i.warrantyFee ?? 0),0) });
@@ -193,33 +218,37 @@ export class QuotationsService {
         throw new BusinessException(ErrorCodes.INSPECTION_FEE_ACK_REQUIRED, 'Vui lòng xác nhận phí kiểm tra trước khi từ chối báo giá', { amountVnd: feeTerms.amountVnd, policyVersion: feeTerms.policyVersion });
       }
       if (action === 'REJECT') {
-        await this.closeNoAgreement(manager, order, actor, QUOTE_REJECTED_REASON);
+        await closeOrderNoAgreement(manager, order, actor, CancelActor.CUSTOMER, QUOTE_REJECTED_REASON);
+        await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_TRANSITION', resourceType: 'service_order', resourceId: order.id, before: { status: order.status }, after: { status: ServiceOrderStatus.CANCELLED, reason: QUOTE_REJECTED_REASON } });
         // Refused on site: this device of a visit is not repaired; an agreed inspection fee is decided below and by the visit charge.
         await recordVisitOutcome(manager, await manager.findOneByOrFail(Booking, { id: order.bookingId }), 'quote_declined', 'Khách từ chối báo giá');
       }
       quote.status = target;
       quote.decidedAt = new Date();
+      if (action === 'REJECT') quote.declineReason = reason?.trim().slice(0, 300) || null;
       await manager.save(Quotation, quote);
-      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'QUOTATION_DECISION', resourceType: 'quotation', resourceId: id, after: { action } });
+      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'QUOTATION_DECISION', resourceType: 'quotation', resourceId: id, after: { action, ...(quote.declineReason ? { reason: quote.declineReason } : {}) } });
       if (feeTerms) {
         // The strict receipt the fee basis reads; failing to write it fails the refusal.
         await this.auditLogService.logWithManagerStrict(manager, { actorUserId: actor.id, actorRole: actor.role, action: INSPECTION_FEE_ACK_ACTION, resourceType: 'quotation', resourceId: quote.id,
           after: { version: 1, serviceOrderId: order.id, amountVnd: feeTerms.amountVnd, policyVersion: feeTerms.policyVersion } });
         await this.issueSoloInspectionInvoice(manager, order.id, actor);
       }
+      // A held guarantee is never charged by the refusal: it waits for a manager, unless one already found this quotation reasonable.
+      if (action === 'REJECT') await settleEndedGuarantee(manager, await manager.findOneBy(Booking, { id: order.bookingId }), actor);
       if (this.notificationsService && quote.technicianId) {
         void this.notificationsService.createNotification({
           userId: quote.technicianId,
           title: target === QuotationStatus.APPROVED ? 'Báo giá đã được phê duyệt' : 'Khách hàng từ chối báo giá',
           message: target === QuotationStatus.APPROVED
             ? `Khách hàng đã duyệt bảng báo giá cho đơn #${order.code}. Bạn có thể tiến hành sửa chữa ngay.`
-            : `Khách hàng đã từ chối bảng báo giá cho đơn #${order.code}.`,
+            : `Khách hàng đã từ chối bảng báo giá cho đơn #${order.code}.${quote.declineReason ? ` Lý do: ${quote.declineReason}` : ''}`,
           type: target === QuotationStatus.APPROVED ? 'QUOTATION_APPROVED' : 'QUOTATION_REJECTED',
           referenceId: order.id,
           referenceType: 'SERVICE_ORDER',
         });
       }
-      return quote;
+      return (await withDisputes(manager, [quote]))[0];
     });
     // PO 08/10/2026: no separate "start repair" step; an approved quotation on a
     // checked-in order with its product photo moves it to repair by itself.
@@ -419,19 +448,5 @@ export class QuotationsService {
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INSPECTION_INVOICE_NOT_ISSUED', resourceType: 'service_order', resourceId: orderId,
         after: { reason: String((error as Error)?.message ?? 'unknown').slice(0, 200) } });
     }
-  }
-
-  private async closeNoAgreement(manager: EntityManager, order: ServiceOrder, actor: Actor, reason: string): Promise<void> {
-    if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.CANCELLED)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Cannot close order');
-    await manager.update(ServiceOrder, order.id, { status: ServiceOrderStatus.CANCELLED, cancelledAt: new Date() });
-    await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: order.status, toStatus: ServiceOrderStatus.CANCELLED, actorUserId: actor.id, actorRole: actor.role, reason });
-    // L02 review: the assignment ended here is read before it is deactivated and recorded with the cancellation.
-    const held = await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true });
-    await manager.insert(Cancellation, { serviceOrderId: order.id, actor: CancelActor.CUSTOMER, actorUserId: actor.id, reason,
-      technicianAssignmentId: held?.id ?? null, assignmentRecorded: true,
-      stateAtCancel: order.status, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE });
-    await manager.update(TechnicianAssignment, { serviceOrderId: order.id, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: reason });
-    await closeBookingForCancelledOrder(manager, order.bookingId);
-    await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'ORDER_TRANSITION', resourceType: 'service_order', resourceId: order.id, before: { status: order.status }, after: { status: ServiceOrderStatus.CANCELLED, reason } });
   }
 }

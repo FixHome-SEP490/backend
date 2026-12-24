@@ -66,6 +66,7 @@ const makeService = (
     manager: {
       // Legacy audit stub does not persist receipts; readback must stay unverified.
       find: vi.fn().mockResolvedValue([]),
+      findOne: vi.fn().mockResolvedValue(null),
       transaction: vi.fn(async (callback) => callback(transactionManager)),
     },
   };

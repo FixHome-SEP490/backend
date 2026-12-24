@@ -7,6 +7,8 @@ import {
   SupportCaseStatus,
   SupportCaseType,
 } from '../../../shared/enums';
+import type { GuaranteeView } from '../../booking-guarantee/booking-guarantee';
+import type { QuoteDisputeDetail } from '../quote-dispute-decision';
 
 export class SupportCaseBookingContextDto {
   @ApiProperty({ format: 'uuid' })
@@ -271,6 +273,15 @@ export class SupportCaseDetailDto extends SupportCaseSummaryDto {
 
   @ApiPropertyOptional({ type: [String], description: 'C06: follow-up cases opened on this case, oldest first.' })
   followUpCaseIds?: string[];
+
+  @ApiPropertyOptional({ nullable: true, description: 'Khoản đảm bảo của đơn hoặc lượt sửa; null khi không có.' })
+  guarantee?: GuaranteeView | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Hồ sơ quote_dispute: báo giá, dòng bị báo cáo, lý do hai bên và các kết luận được phép.' })
+  quoteDispute?: QuoteDisputeDetail | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Hủy sau khi kỹ thuật viên xuất phát: khoản đảm bảo chờ kết luận.' })
+  guaranteeReview?: { guarantee: GuaranteeView | null; allowedDecisions: string[] } | null;
 }
 
 export { SupportCaseDetailDto as SupportCaseResponseDto };

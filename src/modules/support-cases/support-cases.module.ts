@@ -32,6 +32,7 @@ import { SupportInboxService } from './support-inbox.service';
 import { ScopedSupportCasesService } from './scoped-support-cases.service';
 import { RefundProposalService } from './refund-proposal.service';
 import { RefundProposalController } from './refund-proposal.controller';
+import { QuoteDisputeDecisionController } from './quote-dispute-decision.controller';
 
 @Module({
   imports: [
@@ -53,7 +54,8 @@ import { RefundProposalController } from './refund-proposal.controller';
     ]),
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
-    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController, RefundProposalController],
+    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController, RefundProposalController,
+    QuoteDisputeDecisionController],
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
     ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService, ScopedSupportCasesService, RefundProposalService],
   exports: [SupportCasesService],

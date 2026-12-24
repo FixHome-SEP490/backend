@@ -39,7 +39,7 @@ function setup() {
   };
   const manager: any = {
     findOne: vi.fn(one), findOneBy: vi.fn((entity, where) => one(entity, { where })),
-    findOneOrFail: vi.fn(one), findOneByOrFail: vi.fn((entity, where) => one(entity, { where })),
+    find: vi.fn(async () => []), findOneOrFail: vi.fn(one), findOneByOrFail: vi.fn((entity, where) => one(entity, { where })),
     count: vi.fn(async (entity, { where }) => (entity === Quotation ? quotes : costs).filter(row => matching(row, where)).length),
     create: (_entity: any, value: any) => ({ ...value }),
     save: vi.fn(async (entity, value) => {

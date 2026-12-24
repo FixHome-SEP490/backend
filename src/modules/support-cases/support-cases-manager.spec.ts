@@ -65,6 +65,7 @@ const makeService = (supportCase = makeCase(), withNotifications = true) => {
     createQueryBuilder: vi.fn(() => queryBuilder),
     manager: {
       find: vi.fn().mockResolvedValue([{ id: 'sm-1' }, { id: 'sm-2' }]),
+      findOne: vi.fn().mockResolvedValue(null),
       // D01: closing reads the case's safety pause (none here).
       transaction: vi.fn(async (cb: any) => cb({ getRepository: () => txRepo, count: async () => 0 })),
     },

@@ -24,7 +24,7 @@ export const HISTORICAL_APPEAL_MAX_PHOTOS = 3;
  * A photo returned by `POST /media/upload` (public Cloudinary storage, folder fixhome/media). That upload keeps no owner, so
  * the shape of the link is all that can be checked; a link to any other site is refused, since a manager opens it.
  */
-const UPLOADED_PHOTO = /^https:\/\/res\.cloudinary\.com\/[\w-]+\/image\/upload\/(?:v\d+\/)?fixhome\/media\/[\w.-]+$/;
+export const UPLOADED_PHOTO = /^https:\/\/res\.cloudinary\.com\/[\w-]+\/image\/upload\/(?:v\d+\/)?fixhome\/media\/[\w.-]+$/;
 
 /** L03: a technician who no longer holds a cancelled order asks the service manager to review its cancellation. */
 export class CreateHistoricalAppealDto {

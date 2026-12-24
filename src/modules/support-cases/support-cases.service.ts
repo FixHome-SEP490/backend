@@ -16,6 +16,8 @@ import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
 import { assertGenericRefundClosureAllowed, assertNotGenericRefund } from './refund-closure';
+import { assertNoGuaranteeDecisionPending, caseGuaranteeViews, GUARANTEE_DECISION_CODES } from './quote-dispute-decision';
+import { applyGuarantee, collectible, lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
 import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
 import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
@@ -907,7 +909,8 @@ export class SupportCasesService {
     const followUps = [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(supportCase.status)
       ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
         order: { createdAt: 'ASC' } }) : [];
-    return { ...detail, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
+    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase);
+    return { ...detail, ...guarantee, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(
@@ -950,6 +953,8 @@ export class SupportCasesService {
 
     const resolvedCase = await this.supportCaseRepository.manager.transaction(
       async (manager: EntityManager) => {
+        // A cash dispute settles the invoice, and with it a guarantee: the customer's row comes first there.
+        await lockGuaranteeCustomer(manager, { supportCaseId: id });
         const repository = manager.getRepository(SupportCase);
         const supportCase = await repository.findOne({
           where: { id },
@@ -976,6 +981,7 @@ export class SupportCasesService {
         // D3 (C1, C4): a live refund proposal blocks the generic close. Under the case lock, so a concurrent propose or
         // approve waits.
         await assertGenericRefundClosureAllowed(manager, id);
+        await assertNoGuaranteeDecisionPending(manager, id);
         // D2: a decided case ends its pending booking drafts under this case lock, so none can be accepted afterwards.
         await invalidateAssistedDraftsForCase(manager, id);
         if (supportCase.reasonClass || supportCase.interruptionCommandId) {
@@ -1610,6 +1616,10 @@ export class SupportCasesService {
     if (code === ADMIN_RESPONDED_CODE && open && !supportCase.resolvedAt) {
       return { resolutionExecutionKind: 'NOT_RECORDED', needsManualAction: true, nextActor: Role.SERVICE_MANAGER };
     }
+    // Only the quote dispute command writes these, together with what they did.
+    if (supportCase.status === SupportCaseStatus.RESOLVED && Object.values(GUARANTEE_DECISION_CODES).includes(code)) {
+      return { resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false, nextActor: null };
+    }
     const specialized = supportCase.status === SupportCaseStatus.RESOLVED &&
       (code === 'refund_to_wallet' || (code === CASH_SETTLEMENT_MANAGER_CONFIRMATION_CODE
         && [SupportCaseType.CASH_MISMATCH, SupportCaseType.CASH_NON_RESPONSE].includes(supportCase.caseType)));
@@ -1753,7 +1763,10 @@ export class SupportCasesService {
     const now = new Date();
     settlement.status = CashSettlementStatus.CONFIRMED;
     settlement.confirmedByCustomerId = null;
-    settlement.confirmedAmount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+    // With a guarantee held the technician collected only the rest of the invoice.
+    const due = await collectible(manager, { id: order.bookingId }, [{ invoiceId: invoice.id, serviceOrderId: order.id,
+      amount: this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') }], true);
+    settlement.confirmedAmount = due.dueVnd;
     settlement.confirmedAt = now;
     settlement.resolvedByManagerId = actor.id;
     settlement.managerResolutionReason = reason;
@@ -1762,7 +1775,8 @@ export class SupportCasesService {
     // Same consequences as a customer confirmation (#9): the invoice formula,
     // dues and wallet settlement live in one place.
     const finance = this.moduleRef.get(FinanceService, { strict: false });
-    await finance.applyConfirmedCash(manager, { order, invoice, settlement: saved, actor, now });
+    await applyGuarantee(manager, due.held, { cashTechnicians: new Map([[invoice.id, saved.declaredByTechnicianId]]), actor });
+    await finance.applyConfirmedCash(manager, { order, invoice, settlement: saved, actor, now, ...(due.held ? { collectedAmount: due.dueVnd } : {}) });
     return true;
   }
 
