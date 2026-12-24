@@ -53,8 +53,8 @@ describe('L05 warranty needs-action rules', () => {
     ['no technician, since submission', claim({ status: WarrantyClaimStatus.SUBMITTED, technicianId: null, technician: null }), 'no_technician', SUBMITTED_AT],
     ['locked technician, since submission', claim({ status: WarrantyClaimStatus.IN_PROGRESS, technician: { status: AccountStatus.LOCKED, isActive: true } }), 'technician_locked', SUBMITTED_AT],
     ['inactive technician, since submission', claim({ status: WarrantyClaimStatus.SUBMITTED, technician: { status: AccountStatus.ACTIVE, isActive: false } }), 'technician_locked', SUBMITTED_AT],
-    ['legacy: customer agreed, no prompt left', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, customerResponse: 'agreed', customerRespondedAt: RESPONDED_AT }), 'legacy_agreed', RESPONDED_AT],
-    ['legacy without an answer time', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, customerResponse: 'agreed' }), 'legacy_agreed', UPDATED_AT],
+    ['legacy: customer agreed, no prompt left', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, customerResponse: 'agreed', customerRespondedAt: RESPONDED_AT }), 'customer_agreed', RESPONDED_AT],
+    ['legacy without an answer time', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, customerResponse: 'agreed' }), 'customer_agreed', UPDATED_AT],
     ['agreed but a prompt is still set (a sweep or the customer moves it)', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, customerResponse: 'agreed', awaitingPrompt: WarrantyCustomerPrompt.CONCLUSION }), null, null],
     ['awaiting the customer, no answer yet', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, awaitingPrompt: WarrantyCustomerPrompt.CONCLUSION }), null, null],
     ['awaiting the customer, no answer and no prompt', claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER }), null, null],
@@ -88,7 +88,7 @@ describe('L05 warranty needs-action rules', () => {
     expect(warrantyNeedsAction(pendingDecline('no_response', { status: WarrantyClaimStatus.SUBMITTED, technicianId: null, technician: null })).reason).toBe('no_response');
     expect(warrantyNeedsAction(claim({ status: WarrantyClaimStatus.IN_PROGRESS, unfixableReportedAt: UNFIXABLE_AT, technician: { status: AccountStatus.LOCKED, isActive: true } })).reason).toBe('unfixable');
     expect(WARRANTY_NEEDS_ACTION_RULES.map((r) => r.reason)).toEqual([...WARRANTY_NEEDS_ACTION_REASONS]);
-    expect(WARRANTY_NEEDS_ACTION_REASONS).toEqual(['disputed', 'inspected', 'no_show', 'no_response', 'declined', 'unfixable', 'no_technician', 'technician_locked', 'legacy_agreed']);
+    expect(WARRANTY_NEEDS_ACTION_REASONS).toEqual(['disputed', 'inspected', 'no_show', 'no_response', 'declined', 'unfixable', 'no_technician', 'technician_locked', 'customer_agreed']);
   });
 
   it('builds the predicate, the reason CASE and the since CASE from the same rules in the same order', () => {
