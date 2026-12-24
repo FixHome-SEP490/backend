@@ -116,6 +116,11 @@ export interface TechnicianBookingPreviewDto {
    * address, or recent GPS for come-now jobs); null when unknown.
    */
   distanceBand: DistanceBand | null;
+  /**
+   * PO 24/12/2026: one label for the invited technician ("Khách có rủi ro cao"), never the reason
+   * or any count. Only on the technician's own reads; absent for every other actor.
+   */
+  customerHighRisk?: boolean;
 }
 
 /** Phone numbers and e-mail addresses typed into free text, hidden from the pre-accept preview. */
@@ -158,6 +163,8 @@ export interface TechnicianInvitationPreviewDto {
    * with the same pre-accept masking as the booking above.
    */
   visitDevices?: TechnicianVisitDevicePreviewDto[];
+  /** PO 24/12/2026: see TechnicianBookingPreviewDto.customerHighRisk. */
+  customerHighRisk?: boolean;
 }
 
 export interface TechnicianVisitDevicePreviewDto {
@@ -168,7 +175,7 @@ export interface TechnicianVisitDevicePreviewDto {
 
 export function toTechnicianBookingPreview(
   booking: Booking,
-  extras: { distanceKm?: number | null } = {},
+  extras: { distanceKm?: number | null; customerHighRisk?: boolean } = {},
 ): TechnicianBookingPreviewDto {
   const fixedPrice = booking.fixedUnitPriceSnapshot;
   const description = maskContactDetails(booking.description);
@@ -189,14 +196,15 @@ export function toTechnicianBookingPreview(
     pricingMode: booking.pricingModeSnapshot ?? null,
     fixedUnitPrice: fixedPrice == null || !Number.isFinite(Number(fixedPrice)) ? null : Number(fixedPrice),
     distanceBand: toDistanceBand(extras.distanceKm),
+    ...(typeof extras.customerHighRisk === 'boolean' ? { customerHighRisk: extras.customerHighRisk } : {}),
   };
 }
 
 export function toTechnicianInvitationPreview(
   invitation: BookingInvitation,
-  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }> } = {},
+  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }>; customerHighRisk?: boolean } = {},
 ): TechnicianInvitationPreviewDto {
-  const { visitDevices, ...bookingExtras } = extras;
+  const { visitDevices, customerHighRisk, ...bookingExtras } = extras;
   return {
     id: invitation.id,
     bookingId: invitation.bookingId,
@@ -212,5 +220,6 @@ export function toTechnicianInvitationPreview(
         booking: toTechnicianBookingPreview(device.booking, bookingExtras),
       })),
     } : {}),
+    ...(typeof customerHighRisk === 'boolean' ? { customerHighRisk } : {}),
   };
 }

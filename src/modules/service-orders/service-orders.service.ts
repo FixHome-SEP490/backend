@@ -1,5 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
+import { isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
 import { BadRequestException, Injectable, Logger, ForbiddenException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
@@ -889,7 +890,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const active = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id, isActive: true,
       });
-      if (active) return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order) } as ServiceOrder;
+      if (active) {
+        // PO 24/12/2026: the label "Khách có rủi ro cao" for the technician holding the order, never the reason.
+        const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true } }).catch(() => null);
+        const customerHighRisk = owner ? await isCustomerHighRisk(this.dataSource.manager, owner.customerId) : false;
+        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk } as ServiceOrder;
+      }
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
       });
