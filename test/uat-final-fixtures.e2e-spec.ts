@@ -128,7 +128,18 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       [Object.values(catalog.accounts).map((a: Any) => a.id), WithdrawalStatus.REJECTED, WithdrawalStatus.FAILED])).toBe(0);
 
       const ids = Object.values(catalog.accounts).map((a: Any) => a.id);
+      // A guarantee kept after a review and one still waiting for it, each on a fixture case: the reset may not unlink either.
+      await db.query(`INSERT INTO booking_guarantees (customer_id, booking_id, policy_version, amount_vnd, technician_share_bps, status, retained_vnd,
+          technician_share_vnd, platform_share_vnd, technician_id, support_case_id, settled_at)
+        SELECT c.customer_id, c.booking_id, 'BG1-50000-9000', 50000, 9000, 'RETAINED', 50000, 45000, 5000, c.technician_id, c.id, now() FROM support_cases c WHERE c.id = $1`,
+      [catalog.fixtures['CASE-CHAT'].id]);
+      await db.query(`INSERT INTO booking_guarantees (customer_id, booking_id, policy_version, amount_vnd, technician_share_bps, status, technician_id, support_case_id)
+        SELECT c.customer_id, c.booking_id, 'BG1-50000-9000', 50000, 9000, 'REVIEW_PENDING', c.technician_id, c.id FROM support_cases c WHERE c.id = $1`,
+      [catalog.fixtures['CASE-CASH'].id]);
+
       const counts = await F.resetUatFixtures(db, env);
+      expect(counts.booking_guarantees).toBe(2);
+      expect(await count('SELECT count(*)::int AS n FROM booking_guarantees WHERE customer_id = ANY($1)', [ids])).toBe(0);
       expect(await count('SELECT count(*)::int AS n FROM users WHERE id = ANY($1)', [ids])).toBe(ids.length);
       // Invoices are immutable history: the CASE-CASH booking of each round is kept and retired, everything else goes.
       expect(counts.retained_bookings).toBe(round + 1);

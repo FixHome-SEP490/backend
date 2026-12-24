@@ -262,6 +262,8 @@ export async function resetUatFixtures(db: DataSource, env: Env = process.env): 
       WHERE g.customer_id = ANY($1) AND NOT (b.customer_id = ANY($1)) LIMIT 1`, [users]);
     if (foreign.length) throw new Error('UAT reset found a request of a non-fixture customer in a fixture visit; aborted');
     const counts = await deleteTree(m, [
+      // Never unlinked from a deleted case or booking: a settled guarantee refuses every change, and one under review needs its case.
+      { table: 'booking_guarantees', ids: await ids('SELECT id::text AS id FROM booking_guarantees WHERE customer_id = ANY($1) OR technician_id = ANY($1)') },
       // An EXITED cooperation must keep its current episode (ck_technician_cooperations_episode): deleted, never unlinked.
       { table: 'technician_cooperations', ids: await ids('SELECT technician_id::text AS id FROM technician_cooperations WHERE technician_id = ANY($1)') },
       { table: 'technician_exit_previews', ids: await ids('SELECT id::text AS id FROM technician_exit_previews WHERE technician_id = ANY($1)') },
