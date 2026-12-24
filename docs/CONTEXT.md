@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 09:26 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 09:27 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -641,7 +641,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
-- 2026-12-24 09:25 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 2: `POST /support/cases/general`, `POST /support/cases/historical-appeals`, `GET mine/threads`; scope/category trên các đường đọc và `subject` ở inbox; chặn follow-up, dedupe và resolve tiền cho case có scope; mã lỗi `SUPPORT_OPEN_CASE_LIMIT`; e2e HTTP trong dev1-cases. Gate tĩnh/unit; PG/e2e NOT RUN.
+- 2026-12-24 09:27 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 2: `POST /support/cases/general`, `POST /support/cases/historical-appeals`, `GET mine/threads`; scope/category trên các đường đọc và `subject` ở inbox; chặn follow-up, dedupe và resolve tiền cho case có scope; mã lỗi `SUPPORT_OPEN_CASE_LIMIT`; e2e HTTP trong dev1-cases. Merge origin/dev c0febd0 (D4) và hoang_sm_r4_migfix 7bea024 (CHECK không nhắc reason_class). Gate tĩnh/unit; PG/e2e NOT RUN.
 - 2026-12-24 09:24 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4_rep | D4: `GET /reputation` che SĐT/email cho quản lý dịch vụ, `search` của SM chỉ khớp họ tên; Admin không đổi. Duyệt hồ sơ/kỹ năng/xác minh khách giữ dữ liệu đầy đủ (ghi lý do ở §7). Web `/console/reputation` cần đổi placeholder "Tìm tên, email, số điện thoại". Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:22 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4 | D4 B1: `GET /users` và `GET /users/:id` che SĐT/email cho quản lý dịch vụ (dùng lại hàm che của danh bạ), SM tìm theo họ tên; Admin không đổi. Web và mobile không gọi hai endpoint này nên không màn nào bị ảnh hưởng. Ghi vào §7 các endpoint SM khác còn trả dữ liệu gốc (duyệt hồ sơ, uy tín). Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:18 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L08 lượt 2: lọc theo đơn và link tính cả VOUCHER_REFUND qua dòng SUBSIDY_REVERSAL (F6 mở rộng); join link theo khóa chính (ép uuid sau khi kiểm dạng); lọc đơn đi từ phía đơn; mốc ngày phải có múi giờ; asOf làm tròn lên ms; danh sách lỗi đọc → 503. Gate tĩnh/unit; PG NOT RUN.
