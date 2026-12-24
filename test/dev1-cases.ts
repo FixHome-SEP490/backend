@@ -444,9 +444,9 @@ export function registerDev1Cases(context: () => Context) {
       const wallet = await general('wallet_payment');
       const app = await general('app_issue');
       await general('wallet_payment');
-      // Only the stored status matters to these reads.
-      await db.query("UPDATE support_cases SET status = 'resolved' WHERE id = $1", [wallet.id]);
-      await db.query("UPDATE support_cases SET status = 'rejected' WHERE id = ANY($1::uuid[])", [[app.id, appeal.id]]);
+      // Only the stored status matters to these reads; the table requires a closing time on a closed case.
+      await db.query("UPDATE support_cases SET status = 'resolved', resolved_at = now() WHERE id = $1", [wallet.id]);
+      await db.query("UPDATE support_cases SET status = 'rejected', resolved_at = now() WHERE id = ANY($1::uuid[])", [[app.id, appeal.id]]);
       const list = async (query: string) => (await get(`/support/cases?${query}`, manager).expect(200)).body;
       const counts = async (query: string) => unwrap((await get(`/support/cases/counts?${query}`, manager).expect(200)).body);
       for (const query of ['', 'scope=ORDER', 'scope=GENERAL', 'scope=HISTORICAL_APPEAL', 'category=wallet_payment', 'scope=GENERAL&category=app_issue']) {
