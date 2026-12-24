@@ -11,6 +11,7 @@ import { ServiceManagerWalletController } from './service-manager-wallet.control
 import { TechnicianWalletController } from './technician-wallet.controller';
 import {
   assertLedgerFilters,
+  LEDGER_LINK_SQL,
   LEDGER_PERIOD_SQL,
   ledgerLink,
   ledgerMovement,
@@ -68,6 +69,7 @@ function harness(options: {
   total?: number;
   links?: Record<string, unknown>[];
   linkFails?: boolean;
+  listFails?: boolean;
   period?: Partial<LedgerPeriodRow>;
   subset?: Record<string, unknown>;
   transactionFails?: boolean;
@@ -79,6 +81,7 @@ function harness(options: {
   const builder = () => new FakeQueryBuilder((qb) => {
     const [sql, params] = qb.getQueryAndParameters();
     captured.push({ sql, params, take: qb.takeValue, skip: qb.skipValue });
+    if (options.listFails) throw new Error('db down');
     return [options.rows ?? [], options.total ?? (options.rows ?? []).length];
   }, (qb) => {
     const [sql, params] = qb.getQueryAndParameters();
@@ -159,7 +162,8 @@ describe('L08 wallet ledger: list filters and order', () => {
     expect(result.period.dateFrom).toBe('2026-11-30T17:00:00.000Z');
 
     const refused = harness();
-    for (const bad of ['2026-W49-1', '2026-335']) {
+    // Review L08 (L1): a date alone (read as UTC) or a time without an offset (read in the server zone) is refused too.
+    for (const bad of ['2026-W49-1', '2026-335', '2026-12-01', '2026-12-01T00:00:00', '2026-12-01 00:00:00+07:00']) {
       await expect(refused.service.listTransactions(WALLET, { dateFrom: bad })).rejects.toMatchObject({ status: 400 });
       await expect(refused.service.getLedgerSummary(WALLET, TECH, { dateTo: bad }, NO_LINK)).rejects.toMatchObject({ status: 400 });
     }
@@ -179,15 +183,20 @@ describe('L08 wallet ledger: list filters and order', () => {
     const { service, captured } = harness();
     await service.listTransactions(WALLET, { serviceOrderId: ORDER }, LINK);
     const { sql, params } = captured[0];
-    expect(sql).toContain("WHEN 'SERVICE_ORDER' THEN tx.reference_id");
-    expect(sql).toContain('lwc.id::text = tx.reference_id');
+    expect(sql).toContain("tx.reference_type = 'SERVICE_ORDER' AND tx.reference_id = $2");
+    // Review L08 (M3): the claims of the order are read once, never one subquery per ledger row.
+    expect(sql).toContain('tx.reference_id IN (\n      SELECT lwc.id::text FROM warranty_claims lwc WHERE lwc.service_order_id = CAST($2 AS uuid))');
     expect(sql).toContain('lve.wallet_transaction_id = tx.id');
+    // Review L08 (M1): the subsidy reversal of a voucher refund belongs to the order too, so its net is not overstated.
+    expect(sql).toContain("tx.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND')");
+    expect(sql).toContain("tx.reference_type = 'VOUCHER_REFUND' AND lve.kind = 'SUBSIDY_REVERSAL'");
     expect(sql).not.toMatch(/LIKE|description/i);
     expect(params).toContain(ORDER);
 
     const byCode = harness();
     await byCode.service.listTransactions(WALLET, { orderCode: '  FH-20261220-AB ' }, LINK);
     expect(byCode.captured[0].sql).toContain('IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code = $2)');
+    expect(byCode.captured[0].sql).toContain('lwc.service_order_id IN (SELECT lso.id FROM service_orders lso WHERE lso.code = $2)');
     expect(byCode.captured[0].params).toContain('FH-20261220-AB');
   });
 
@@ -225,20 +234,39 @@ describe('L08 wallet ledger: list filters and order', () => {
     const { service } = harness({ rows: [row()], linkFails: true });
     await expect(service.listTransactions(WALLET, {}, LINK)).rejects.toMatchObject({ status: 503 });
   });
+
+  it('review L08: a page the database could not read is 503 too, never a 500', async () => {
+    const { service } = harness({ listFails: true });
+    await expect(service.listTransactions(WALLET, {}, LINK)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('review L08 (M2): the links join by primary key: a reference id is cast only after it reads as a UUID', () => {
+    expect(LEDGER_LINK_SQL).not.toMatch(/\.id::text = /);
+    expect(LEDGER_LINK_SQL).toContain("wc.id = (CASE WHEN tx.reference_id ~* '^[0-9a-f]{8}-");
+    expect(LEDGER_LINK_SQL).toContain('wr.id = (CASE WHEN tx.reference_id ~*');
+    expect(LEDGER_LINK_SQL).toContain("WHEN 'VOUCHER_REFUND' THEN i.service_order_id");
+    expect(LEDGER_LINK_SQL).toContain("tx.reference_type = 'VOUCHER_REFUND' AND e.kind = 'SUBSIDY_REVERSAL'");
+  });
+
+  it('review L08 (L2): asOf is rounded up to the millisecond, so dateTo = asOf keeps every row read', () => {
+    expect(LEDGER_PERIOD_SQL).toContain("date_trunc('milliseconds', now()) + CASE WHEN now() = date_trunc('milliseconds', now()) THEN interval '0' ELSE interval '1 millisecond' END AS \"asOf\"");
+  });
 });
 
 describe('L08 wallet ledger: links (F6, F7)', () => {
   const linkRow = { id: 'r', serviceOrderId: ORDER, serviceOrderCode: 'FH-9', warrantyClaimId: 'c', withdrawalRequestId: 'w', withdrawalStatus: 'PROCESSING', voucherEntryKind: 'CASH_TECH_CREDIT' };
 
-  it('links the order only for SERVICE_ORDER, WARRANTY_CLAIM and VOUCHER_FUNDING, and only with both codes', () => {
-    for (const source of ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'VOUCHER_FUNDING']) {
+  it('links the order only for SERVICE_ORDER, WARRANTY_CLAIM, VOUCHER_FUNDING and VOUCHER_REFUND, and only with both codes', () => {
+    for (const source of ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'VOUCHER_FUNDING', 'VOUCHER_REFUND']) {
       expect(ledgerLink(source, linkRow, LINK)).toMatchObject({ source, serviceOrderId: ORDER, serviceOrderCode: 'FH-9' });
       expect(ledgerLink(source, linkRow, NO_LINK)).toMatchObject({ source, serviceOrderId: null, serviceOrderCode: null, warrantyClaimId: null });
     }
-    for (const source of ['TOP_UP', 'ADMIN_ADJUSTMENT', 'UAT_FIXTURE', 'VOUCHER_REFUND', 'WITHDRAWAL_REQUEST']) {
+    for (const source of ['TOP_UP', 'ADMIN_ADJUSTMENT', 'UAT_FIXTURE', 'WITHDRAWAL_REQUEST']) {
       expect(ledgerLink(source, linkRow, LINK)).toMatchObject({ serviceOrderId: null, serviceOrderCode: null, warrantyClaimId: null });
     }
     expect(ledgerLink('VOUCHER_FUNDING', linkRow, LINK).voucherEntryKind).toBe('CASH_TECH_CREDIT');
+    expect(ledgerLink('VOUCHER_REFUND', { ...linkRow, voucherEntryKind: 'SUBSIDY_REVERSAL' }, LINK).voucherEntryKind).toBe('SUBSIDY_REVERSAL');
+    expect(ledgerLink('TOP_UP', linkRow, LINK).voucherEntryKind).toBeNull();
     expect(ledgerLink(null, linkRow, LINK).source).toBe('UNKNOWN');
     expect(ledgerLink('SOMETHING_NEW', linkRow, LINK).source).toBe('UNKNOWN');
   });

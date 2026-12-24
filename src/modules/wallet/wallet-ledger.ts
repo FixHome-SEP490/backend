@@ -40,12 +40,15 @@ const trimmed = (value: string | undefined) => (typeof value === 'string' && val
 /**
  * One instant for both sides: the bound is parsed once and sent to SQL, compared and echoed as the same UTC ISO string,
  * so PostgreSQL never reads it in another time zone than Node did. ISO forms neither can read (week or ordinal dates)
- * are a 400, never a 500 or 503 from the database. (Review L08: a bound without an offset is read in the server zone.)
+ * are a 400, never a 500 or 503 from the database. The bound must carry a time and an offset (Z or ±hh:mm).
  */
+const OFFSET_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
 function ledgerInstant(value: string | undefined, field: 'dateFrom' | 'dateTo'): string | undefined {
   const text = trimmed(value);
   if (!text) return undefined;
-  const instant = new Date(text);
+  // Review L08 (L1): a date alone is read as UTC and a time without an offset in the server zone; both are refused.
+  const instant = OFFSET_INSTANT.test(text) ? new Date(text) : new Date(Number.NaN);
   if (Number.isNaN(instant.getTime())) throw new BadRequestException(`${field}: thời điểm không hợp lệ (cần ngày giờ ISO 8601, ví dụ 2026-12-01T00:00:00+07:00).`);
   return instant.toISOString();
 }
@@ -88,17 +91,27 @@ export const hasOrderFilter = (f: LedgerFilters) => Boolean(f.serviceOrderId || 
 /** Filters that pick a subset of the period (the period figures never depend on them). */
 export const hasSubsetFilter = (f: LedgerFilters) => Boolean(f.type || hasOrderFilter(f) || f.referenceType || f.referenceId);
 
+/** Text of a UUID, checked before a reference_id is cast, so the joins compare uuid to uuid and use the primary keys. */
+const UUID_PATTERN_SQL = `'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`;
+const referenceUuid = (alias: string) => `(CASE WHEN ${alias}.reference_id ~* ${UUID_PATTERN_SQL} THEN ${alias}.reference_id::uuid END)`;
+
+/** F6 (review L08 M1): the voucher entry of a row: any entry for VOUCHER_FUNDING, the subsidy reversal for VOUCHER_REFUND. */
+const VOUCHER_ENTRY_OF_ROW_SQL = (entry: string, tx: string) => `${entry}.wallet_transaction_id = ${tx}.id
+    AND (${tx}.reference_type = 'VOUCHER_FUNDING' OR (${tx}.reference_type = 'VOUCHER_REFUND' AND ${entry}.kind = 'SUBSIDY_REVERSAL'))`;
+
 /**
- * F6: the order a ledger row belongs to, by its reference_type, compared as text (reference_id is varchar, so nothing is
- * cast and a malformed id simply matches nothing): SERVICE_ORDER directly, WARRANTY_CLAIM through the claim's order,
- * VOUCHER_FUNDING through its funding entry's invoice. Every other type belongs to no order.
+ * F6: the rows of one order, by reference_type: SERVICE_ORDER directly, WARRANTY_CLAIM through the claim's order,
+ * VOUCHER_FUNDING and VOUCHER_REFUND through their funding entry's invoice. Every other type belongs to no order.
+ * `orderUuid` is a uuid condition (`= …` or `IN (…)`), `orderText` the same set as text for reference_id. Each branch
+ * starts from the order side (review L08 M3), so no claim or entry is read for rows of other types.
  */
-export const RESOLVED_ORDER_ID_SQL = (alias: string) => `CASE ${alias}.reference_type
-  WHEN 'SERVICE_ORDER' THEN ${alias}.reference_id
-  WHEN 'WARRANTY_CLAIM' THEN (SELECT lwc.service_order_id::text FROM warranty_claims lwc WHERE lwc.id::text = ${alias}.reference_id)
-  WHEN 'VOUCHER_FUNDING' THEN (SELECT lvi.service_order_id::text FROM voucher_funding_entries lve JOIN invoices lvi ON lvi.id = lve.invoice_id
-    WHERE lve.wallet_transaction_id = ${alias}.id LIMIT 1)
-  ELSE NULL END`;
+export const ORDER_ROWS_SQL = (alias: string, orderUuid: string, orderText: string) => `(
+    (${alias}.reference_type = 'SERVICE_ORDER' AND ${alias}.reference_id ${orderText})
+    OR (${alias}.reference_type = 'WARRANTY_CLAIM' AND ${alias}.reference_id IN (
+      SELECT lwc.id::text FROM warranty_claims lwc WHERE lwc.service_order_id ${orderUuid}))
+    OR (${alias}.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND') AND EXISTS (
+      SELECT 1 FROM voucher_funding_entries lve JOIN invoices lvi ON lvi.id = lve.invoice_id
+      WHERE ${VOUCHER_ENTRY_OF_ROW_SQL('lve', alias)} AND lvi.service_order_id ${orderUuid})))`;
 
 /** One filter for the list, its count and the summary subset, so the three always agree. Alias must be `tx`. */
 export function applyLedgerFilters<T extends object>(qb: SelectQueryBuilder<T>, walletId: string, f: LedgerFilters): SelectQueryBuilder<T> {
@@ -109,9 +122,12 @@ export function applyLedgerFilters<T extends object>(qb: SelectQueryBuilder<T>, 
   if (f.referenceType === 'NONE') qb.andWhere('tx.reference_type IS NULL');
   else if (f.referenceType) qb.andWhere('tx.reference_type = :ledgerRefType', { ledgerRefType: f.referenceType });
   if (f.referenceId) qb.andWhere('tx.reference_id = :ledgerRefId', { ledgerRefId: f.referenceId });
-  if (f.serviceOrderId) qb.andWhere(`(${RESOLVED_ORDER_ID_SQL('tx')}) = :ledgerOrderId`, { ledgerOrderId: f.serviceOrderId });
+  if (f.serviceOrderId) {
+    qb.andWhere(ORDER_ROWS_SQL('tx', '= CAST(:ledgerOrderId AS uuid)', '= :ledgerOrderId'), { ledgerOrderId: f.serviceOrderId });
+  }
   if (f.orderCode) {
-    qb.andWhere(`(${RESOLVED_ORDER_ID_SQL('tx')}) IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code = :ledgerOrderCode)`, { ledgerOrderCode: f.orderCode });
+    qb.andWhere(ORDER_ROWS_SQL('tx', 'IN (SELECT lso.id FROM service_orders lso WHERE lso.code = :ledgerOrderCode)',
+      'IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code = :ledgerOrderCode)'), { ledgerOrderCode: f.orderCode });
   }
   return qb;
 }
@@ -121,14 +137,15 @@ export const LEDGER_LINK_SQL = `SELECT tx.id::text AS id, so.id::text AS "servic
     wc.id::text AS "warrantyClaimId", wr.id::text AS "withdrawalRequestId", wr.status::text AS "withdrawalStatus",
     e.kind AS "voucherEntryKind"
   FROM wallet_transactions tx
-  LEFT JOIN warranty_claims wc ON tx.reference_type = 'WARRANTY_CLAIM' AND wc.id::text = tx.reference_id
-  LEFT JOIN voucher_funding_entries e ON tx.reference_type = 'VOUCHER_FUNDING' AND e.wallet_transaction_id = tx.id
+  LEFT JOIN warranty_claims wc ON tx.reference_type = 'WARRANTY_CLAIM' AND wc.id = ${referenceUuid('tx')}
+  LEFT JOIN voucher_funding_entries e ON tx.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND') AND ${VOUCHER_ENTRY_OF_ROW_SQL('e', 'tx')}
   LEFT JOIN invoices i ON i.id = e.invoice_id
-  LEFT JOIN withdrawal_requests wr ON tx.reference_type = 'WITHDRAWAL_REQUEST' AND wr.id::text = tx.reference_id AND wr.wallet_id = tx.wallet_id
-  LEFT JOIN service_orders so ON so.id::text = CASE tx.reference_type
-    WHEN 'SERVICE_ORDER' THEN tx.reference_id
-    WHEN 'WARRANTY_CLAIM' THEN wc.service_order_id::text
-    WHEN 'VOUCHER_FUNDING' THEN i.service_order_id::text END
+  LEFT JOIN withdrawal_requests wr ON tx.reference_type = 'WITHDRAWAL_REQUEST' AND wr.id = ${referenceUuid('tx')} AND wr.wallet_id = tx.wallet_id
+  LEFT JOIN service_orders so ON so.id = CASE tx.reference_type
+    WHEN 'SERVICE_ORDER' THEN ${referenceUuid('tx')}
+    WHEN 'WARRANTY_CLAIM' THEN wc.service_order_id
+    WHEN 'VOUCHER_FUNDING' THEN i.service_order_id
+    WHEN 'VOUCHER_REFUND' THEN i.service_order_id END
   WHERE tx.wallet_id = $1 AND tx.id = ANY($2::uuid[])`;
 
 export type LedgerLinkRow = {
@@ -154,7 +171,8 @@ const WITHDRAWAL_STATUSES = Object.values(WithdrawalStatus) as string[];
  */
 export function ledgerLink(referenceType: string | null | undefined, row: LedgerLinkRow | undefined, viewer: LedgerViewer): LedgerLink {
   const source = (LEDGER_REFERENCE_TYPES as readonly string[]).includes(String(referenceType)) ? referenceType as LedgerReferenceType : 'UNKNOWN';
-  const orderSide = viewer.canLink && (source === 'SERVICE_ORDER' || source === 'WARRANTY_CLAIM' || source === 'VOUCHER_FUNDING');
+  const voucher = source === 'VOUCHER_FUNDING' || source === 'VOUCHER_REFUND';
+  const orderSide = viewer.canLink && (source === 'SERVICE_ORDER' || source === 'WARRANTY_CLAIM' || voucher);
   return {
     source,
     serviceOrderId: orderSide ? row?.serviceOrderId ?? null : null,
@@ -163,7 +181,7 @@ export function ledgerLink(referenceType: string | null | undefined, row: Ledger
     withdrawalRequestId: source === 'WITHDRAWAL_REQUEST' ? row?.withdrawalRequestId ?? null : null,
     withdrawalStatus: source === 'WITHDRAWAL_REQUEST' && WITHDRAWAL_STATUSES.includes(String(row?.withdrawalStatus))
       ? row!.withdrawalStatus as WithdrawalStatus : null,
-    voucherEntryKind: source === 'VOUCHER_FUNDING' ? row?.voucherEntryKind ?? null : null,
+    voucherEntryKind: voucher ? row?.voucherEntryKind ?? null : null,
   };
 }
 
@@ -202,7 +220,8 @@ export const LEDGER_PERIOD_SQL = `WITH t AS (
       ($2::timestamptz IS NULL OR tx.created_at >= $2::timestamptz) AND ($3::timestamptz IS NULL OR tx.created_at < $3::timestamptz) AS in_period
     FROM wallet_transactions tx WHERE tx.wallet_id = $1
   )
-  SELECT (SELECT w.balance::text FROM wallets w WHERE w.id = $1) AS balance, now() AS "asOf",
+  SELECT (SELECT w.balance::text FROM wallets w WHERE w.id = $1) AS balance,
+    date_trunc('milliseconds', now()) + CASE WHEN now() = date_trunc('milliseconds', now()) THEN interval '0' ELSE interval '1 millisecond' END AS "asOf",
     COALESCE(SUM(t.d), 0)::text AS "sumAll",
     COALESCE(SUM(t.d) FILTER (WHERE $2::timestamptz IS NOT NULL AND t.created_at >= $2::timestamptz), 0)::text AS "sumSinceFrom",
     COALESCE(SUM(t.d) FILTER (WHERE $3::timestamptz IS NOT NULL AND t.created_at >= $3::timestamptz), 0)::text AS "sumSinceTo",

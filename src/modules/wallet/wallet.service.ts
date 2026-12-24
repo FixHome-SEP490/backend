@@ -504,7 +504,14 @@ export class WalletService {
       .skip((page - 1) * limit)
       .take(limit);
 
-    const [rows, total] = await qb.getManyAndCount();
+    let rows: WalletTransaction[];
+    let total: number;
+    try {
+      [rows, total] = await qb.getManyAndCount();
+    } catch {
+      // Same as the summary: a ledger the database could not read is a retry, never an empty page or a 500.
+      throw new ServiceUnavailableException('Không đọc được sổ giao dịch ví, vui lòng thử lại.');
+    }
     const links = rows.length
       ? await this.ledgerLinks(walletId, rows.map((row) => row.id))
       : new Map<string, LedgerLinkRow>();
