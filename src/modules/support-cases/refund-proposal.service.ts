@@ -8,7 +8,7 @@ import { ErrorCodes } from '../../shared/constants';
 import { PaymentStatus, Role, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
-import { effectivePermissions } from '../rbac/rbac.service';
+import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { SupportCase, SupportCaseRefundProposal } from './entities';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
@@ -68,18 +68,7 @@ export class RefundProposalService {
   /** A3: the account's own permissions, read fresh inside the transaction; the shared row locks hold off a revoke. */
   private async freshPermissions(tx: EntityManager, actor: SupportCaseActor, codes: string[]): Promise<void> {
     const deny = () => new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản chưa có quyền cho thao tác hoàn tiền này.');
-    if (actor.role !== Role.SERVICE_MANAGER) throw deny();
-    const users: { role: string }[] = await tx.query(
-      `SELECT role::text AS role FROM users WHERE id = $1 AND is_active = true AND status::text = 'active' FOR SHARE`, [actor.id]);
-    if (users.length !== 1 || users[0].role !== Role.SERVICE_MANAGER) throw deny();
-    const scopes: { overrides: Record<string, boolean> | null }[] = await tx.query(
-      `SELECT permission_overrides AS overrides FROM user_scopes WHERE user_id = $1 FOR SHARE`, [actor.id]);
-    if (scopes.length !== 1) throw deny();
-    const role: { code: string }[] = await tx.query(
-      `SELECT p.code FROM roles r JOIN role_permissions rp ON rp.role_id = r.id JOIN permissions p ON p.id = rp.permission_id
-        WHERE r.code = $1`, [Role.SERVICE_MANAGER]);
-    const granted = effectivePermissions(Role.SERVICE_MANAGER, new Set(role.map((row) => row.code)), scopes[0].overrides);
-    if (!codes.every((code) => granted.has(code))) throw deny();
+    if (actor.role !== Role.SERVICE_MANAGER || !await hasFreshServiceManagerPermissions(tx, actor.id, codes)) throw deny();
   }
 
   private async lockCase(tx: EntityManager, caseId: string): Promise<SupportCase> {

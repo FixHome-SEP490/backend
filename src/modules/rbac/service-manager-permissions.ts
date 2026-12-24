@@ -41,6 +41,7 @@ export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
 }> = [
   { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
   { code: 'refund:approve', group: 'Hoàn tiền', label: 'Duyệt và thực hiện đề xuất hoàn tiền của người khác' },
+  { code: 'booking:draft_assist', group: 'Đặt lịch', label: 'Soạn bản nháp đặt lịch gửi khách xác nhận' },
 ];
 
 export const SERVICE_MANAGER_ACCOUNT_ONLY_CODES = new Set(
