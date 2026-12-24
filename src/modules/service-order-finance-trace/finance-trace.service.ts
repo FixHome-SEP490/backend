@@ -116,7 +116,7 @@ export class FinanceTraceService {
     const [commissionRows, platformRows, walletRows, customerRefundRows] = await Promise.all([
       this.commissionDues.find({ where: { serviceOrderId: order.id }, take: MAX_ROWS, order: { id: 'ASC' }, select: ['id', 'laborTotalSnapshot', 'commissionRateSnapshot', 'dueAmount', 'status', 'paidAt', 'dueDate'] }),
       invoice ? this.platformDues.find({ where: { serviceOrderId: order.id, invoiceId: invoice.id }, take: MAX_ROWS, order: { id: 'ASC' }, select: ['id', 'invoiceId', 'laborTotalSnapshot', 'fixHomePartsTotalSnapshot', 'commissionRateSnapshot', 'commissionAmountSnapshot', 'dueAmount', 'status', 'settledAt'] }) : Promise.resolve([]),
-      this.walletTransactions.find({ where: { referenceType: 'SERVICE_ORDER', referenceId: order.id }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceType', 'referenceId', 'createdAt'] }),
+      this.walletTransactions.find({ where: { referenceType: 'SERVICE_ORDER', referenceId: order.id }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'walletId', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceType', 'referenceId', 'createdAt'] }),
       this.customerTransactions.find({ where: { type: 'refund', referenceType: 'SERVICE_ORDER', referenceId: order.id }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'amount', 'idempotencyKey', 'createdAt'] }),
     ]);
     const allowSupport = initial.permissions.has('support:read_all');
@@ -126,7 +126,7 @@ export class FinanceTraceService {
     }) : [];
     const voucherRead = await this.readVoucher(scope, order.id, visitGroupId, invoice?.id ?? null);
     const voucherWalletRows = voucherRead.walletTransactionIds.length
-      ? await this.walletTransactions.find({ where: { id: In(voucherRead.walletTransactionIds) }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceType', 'referenceId', 'createdAt'] })
+      ? await this.walletTransactions.find({ where: { id: In(voucherRead.walletTransactionIds) }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'walletId', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceType', 'referenceId', 'createdAt'] })
       : [];
     const [warranty, parts] = await Promise.all([this.readWarranty(order.id), this.readParts(order.id)]);
 
@@ -156,7 +156,7 @@ export class FinanceTraceService {
         commissionDues: commissionRows.map(row => ({ id: row.id, laborTotalSnapshot: safeVnd(row.laborTotalSnapshot), commissionRateSnapshot: this.safeRate(row.commissionRateSnapshot), dueAmount: safeVnd(row.dueAmount), status: allowed(row.status, DUE_STATUSES), paidAt: dateValue(row.paidAt), dueDate: dateValue(row.dueDate) })),
         platformDues: platformRows.map(row => ({ id: row.id, invoiceId: row.invoiceId === invoice?.id ? row.invoiceId : null, laborTotalSnapshot: safeVnd(row.laborTotalSnapshot), fixHomePartsTotalSnapshot: safeVnd(row.fixHomePartsTotalSnapshot), commissionRateSnapshot: this.safeRate(row.commissionRateSnapshot), commissionAmountSnapshot: safeVnd(row.commissionAmountSnapshot), dueAmount: safeVnd(row.dueAmount), status: allowed(row.status, DUE_STATUSES), settledAt: dateValue(row.settledAt) })),
       },
-      technicianWalletTransactions: [...new Map([...walletRows.filter(row => row.referenceType === 'SERVICE_ORDER' && row.referenceId === order.id), ...voucherWalletRows.filter(row => row.referenceType === 'VOUCHER_FUNDING')].filter(row => (Object.values(WalletTransactionType) as string[]).includes(String(row.type)) && ['ONLINE_EARNING', 'PLATFORM_FEE', 'ADJUSTMENT'].includes(String(row.type))).map(row => [row.id, row])).values()].map(row => ({ id: row.id, type: allowed(row.type, ['ONLINE_EARNING', 'PLATFORM_FEE', 'ADJUSTMENT']), amount: safeVnd(row.amount), direction: this.direction(row), source: row.referenceType === 'VOUCHER_FUNDING' ? 'voucher_funding' as const : 'service_order' as const, ...(row.referenceType === 'SERVICE_ORDER' ? { referenceType: 'SERVICE_ORDER' as const, referenceId: order.id } : { referenceType: 'VOUCHER_FUNDING' as const }), createdAt: dateValue(row.createdAt) })),
+      technicianWalletTransactions: [...new Map([...walletRows.filter(row => row.referenceType === 'SERVICE_ORDER' && row.referenceId === order.id), ...voucherWalletRows.filter(row => row.referenceType === 'VOUCHER_FUNDING')].filter(row => (Object.values(WalletTransactionType) as string[]).includes(String(row.type)) && ['ONLINE_EARNING', 'PLATFORM_FEE', 'ADJUSTMENT'].includes(String(row.type))).map(row => [row.id, row])).values()].map(row => ({ id: row.id, walletId: row.walletId ?? null, type: allowed(row.type, ['ONLINE_EARNING', 'PLATFORM_FEE', 'ADJUSTMENT']), amount: safeVnd(row.amount), direction: this.direction(row), source: row.referenceType === 'VOUCHER_FUNDING' ? 'voucher_funding' as const : 'service_order' as const, ...(row.referenceType === 'SERVICE_ORDER' ? { referenceType: 'SERVICE_ORDER' as const, referenceId: order.id } : { referenceType: 'VOUCHER_FUNDING' as const }), createdAt: dateValue(row.createdAt) })),
       refunds: { totalRefundedVnd: null, customerWalletTransactions: customerRefundRows.map(row => ({ id: row.id, amount: safeVnd(row.amount), warrantyClaimId: this.warrantyClaimOf(row.idempotencyKey), createdAt: dateValue(row.createdAt) })), supportCasesAvailable: allowSupport, supportCases: supportRows.filter(row => ['refund_to_wallet', 'refund_recorded'].includes(String(row.resolutionCode))).map(row => ({ id: row.id, caseType: allowed(row.caseType, SUPPORT_TYPES), status: allowed(row.status, SUPPORT_STATUSES), resolutionCode: allowed(row.resolutionCode, ['refund_to_wallet', 'refund_recorded']), amount: safeVnd(row.amount), voucherGrossRefundVnd: safeVnd(row.voucherGrossRefundVnd), liableParty: allowed(row.liableParty, ['customer', 'technician', 'platform', 'shared']), resolvedAt: dateValue(row.resolvedAt) })) },
       warranty, parts,
       voucherFunding: voucherRead.funding,
@@ -190,16 +190,16 @@ export class FinanceTraceService {
         [ids, MAX_ROWS],
       ) as Promise<Array<{ claimId: string; sequence: number; advanceAmount: string; charged: boolean; refundedAt: Date | null; platformCoveredAmount: string }>>,
       this.walletTransactions.manager.query(
-        `SELECT id, reference_id AS "claimId", amount, balance_before AS "balanceBefore", balance_after AS "balanceAfter", idempotency_key AS key, created_at AS "createdAt" FROM wallet_transactions WHERE reference_type = 'WARRANTY_CLAIM' AND reference_id = ANY($1::text[]) ORDER BY created_at, id LIMIT $2`,
+        `SELECT id, wallet_id AS "walletId", reference_id AS "claimId", amount, balance_before AS "balanceBefore", balance_after AS "balanceAfter", idempotency_key AS key, created_at AS "createdAt" FROM wallet_transactions WHERE reference_type = 'WARRANTY_CLAIM' AND reference_id = ANY($1::text[]) ORDER BY created_at, id LIMIT $2`,
         [ids, MAX_ROWS],
-      ) as Promise<Array<{ id: string; claimId: string; amount: string; balanceBefore: string; balanceAfter: string; key: string; createdAt: Date }>>,
+      ) as Promise<Array<{ id: string; walletId: string | null; claimId: string; amount: string; balanceBefore: string; balanceAfter: string; key: string; createdAt: Date }>>,
     ]);
     return {
       claims: claims.map(claim => ({
         id: claim.id, status: typeof claim.status === 'string' ? claim.status : null, handoverCount: this.safeCount(claim.handoverCount),
         refundAmount: safeVnd(claim.refundAmount),
         handovers: handovers.filter(row => row.claimId === claim.id).map(row => ({ sequence: this.safeCount(row.sequence), advanceAmount: safeVnd(row.advanceAmount), charged: row.charged === true, refundedAt: dateValue(row.refundedAt), platformCoveredAmount: safeVnd(row.platformCoveredAmount) })),
-        walletTransactions: transactions.filter(row => row.claimId === claim.id).map(row => ({ id: row.id, kind: this.warrantyKind(row.key), direction: this.direction(row), amount: safeVnd(row.amount), createdAt: dateValue(row.createdAt) })),
+        walletTransactions: transactions.filter(row => row.claimId === claim.id).map(row => ({ id: row.id, walletId: row.walletId ?? null, kind: this.warrantyKind(row.key), direction: this.direction(row), amount: safeVnd(row.amount), createdAt: dateValue(row.createdAt) })),
       })),
     };
   }

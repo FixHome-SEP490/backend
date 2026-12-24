@@ -102,6 +102,16 @@ jobs:
           DATABASE_USER: postgres
           DATABASE_PASSWORD: postgres
           DATABASE_NAME: fixhome
+      - name: Isolated L08 wallet ledger PostgreSQL gate
+        # Fresh database with every migration: ledger paging with tied timestamps, period opening/closing, order links, snapshot isolation, integrity.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/wallet-ledger.e2e-spec.ts
+        env:
+          WALLET_LEDGER_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
       - name: Integration tests
         run: npm run test:e2e
         env:

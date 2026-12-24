@@ -16,7 +16,7 @@ function queryBuilder(rows: unknown[]) {
   qb.getMany = vi.fn().mockResolvedValue(rows);
   return { qb, calls };
 }
-function makeService({ group = false, invoicePresent = true, platformDueRows = [], initialPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'], finalPermissions, finalRole }: { group?: boolean; invoicePresent?: boolean; platformDueRows?: any[]; initialPermissions?: string[]; finalPermissions?: string[]; finalRole?: string } = {}) {
+function makeService({ group = false, invoicePresent = true, platformDueRows = [], initialPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'], finalPermissions, finalRole, walletTransactions }: { group?: boolean; invoicePresent?: boolean; platformDueRows?: any[]; initialPermissions?: string[]; finalPermissions?: string[]; finalRole?: string; walletTransactions?: Record<string, unknown> } = {}) {
   const access = (permissions: string[], role: string = Role.SERVICE_MANAGER) => ({ role, isActive: true, status: 'active', permissions, permissionOverrides: null });
   const groupPayment = { id: 'group-payment', visitGroupId: GROUP_ID, rail: 'vnpay', status: 'verified', amount: 160000, allocations: [
     { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, amount: 60000 },
@@ -55,7 +55,7 @@ function makeService({ group = false, invoicePresent = true, platformDueRows = [
     repo({ createQueryBuilder: vi.fn(() => groupQb.qb) }) as any,
     repo() as any,
     platformDues as any,
-    repo() as any,
+    repo(walletTransactions) as any,
     repo() as any,
     repo() as any,
     repo({ createQueryBuilder: vi.fn(() => voucherQb.qb) }) as any,
@@ -66,6 +66,24 @@ function makeService({ group = false, invoicePresent = true, platformDueRows = [
 }
 
 describe('FinanceTraceService', () => {
+  it('L08: every technician wallet row carries its wallet, so rows of two wallets (a reassignment) are never summed as one', async () => {
+    const tx = (id: string, walletId: string, type: string, before: number, after: number) => ({ id, walletId, type, amount: Math.abs(after - before), balanceBefore: before, balanceAfter: after, referenceType: 'SERVICE_ORDER', referenceId: ORDER_ID, createdAt: new Date('2026-12-12T03:00:00Z') });
+    const claimId = '66666666-6666-4666-8666-666666666666';
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM warranty_claims')) return [{ id: claimId, status: 'resolved', handoverCount: 1, refundAmount: null }];
+      if (sql.includes('FROM wallet_transactions')) return [{ id: 'w-tx', walletId: 'wallet-b', claimId, amount: '35000', balanceBefore: '500000', balanceAfter: '465000', key: 'WARRANTY_HANDOVER:x:1', createdAt: new Date('2026-12-13T03:00:00Z') }];
+      return [];
+    });
+    const { service } = makeService({ walletTransactions: {
+      find: vi.fn(async (options: any) => options.where?.referenceType === 'SERVICE_ORDER' ? [tx('a', 'wallet-a', 'PLATFORM_FEE', 300000, 280000), tx('b', 'wallet-b', 'ONLINE_EARNING', 100000, 180000)] : []),
+      manager: { query, getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) },
+    } });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+    expect(result.technicianWalletTransactions.map(row => [row.id, row.walletId, row.direction])).toEqual([['a', 'wallet-a', 'debit'], ['b', 'wallet-b', 'credit']]);
+    expect(result.warranty.claims[0].walletTransactions[0]).toMatchObject({ id: 'w-tx', walletId: 'wallet-b', direction: 'debit' });
+    expect(String(query.mock.calls.find(([sql]) => String(sql).includes('FROM wallet_transactions'))?.[0])).toContain('wallet_id AS "walletId"');
+  });
+
   it('returns only the selected order and invoice allocation for group payment and cash intent', async () => {
     const { service, groupQb, intentQb, voucherQb } = makeService({ group: true });
     const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });

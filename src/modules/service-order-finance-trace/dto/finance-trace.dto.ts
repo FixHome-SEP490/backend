@@ -125,6 +125,8 @@ export interface FinanceTracePlatformDueDto {
 }
 
 export interface FinanceTraceWalletTransactionDto {
+  /** L08: the wallet the row was written to; a trace that spans a reassignment holds rows of several wallets. */
+  walletId: string | null;
   id: string;
   type: WalletTransactionType | null;
   amount: NullableVnd;
@@ -153,7 +155,7 @@ export interface FinanceTraceWarrantyDto {
     handoverCount: number | null;
     refundAmount: NullableVnd;
     handovers: Array<{ sequence: number | null; advanceAmount: NullableVnd; charged: boolean; refundedAt: NullableIsoDate; /** What FixHome bore of the replacement technician's pay. */ platformCoveredAmount: NullableVnd }>;
-    walletTransactions: Array<{ id: string; kind: FinanceTraceWarrantyMoneyKind | null; direction: 'credit' | 'debit' | null; amount: NullableVnd; createdAt: NullableIsoDate }>;
+    walletTransactions: Array<{ id: string; walletId: string | null; kind: FinanceTraceWarrantyMoneyKind | null; direction: 'credit' | 'debit' | null; amount: NullableVnd; createdAt: NullableIsoDate }>;
   }>;
 }
 

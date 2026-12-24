@@ -294,3 +294,82 @@ Kiểm thử:
   - `test/sm-console-v4.e2e-spec.ts`: dạng lưu 0/84/+84, email khác hoa thường, đoạn số, sai vai, audit, audit lỗi qua trigger, thu quyền giữa chừng, `context` order/booking/general/restricted;
   - `test/sm-proactive-dispatch.e2e-spec.ts`: một lượt 2 thiết bị là 1 đơn vị, counts khớp từng bucket;
   - `test/app.e2e-spec.ts`: HTTP 200/400/403, `no-store`, chỉ POST.
+
+## L08 · Sổ ví thợ: lọc, liên kết và tổng hợp kỳ (SM UAT closure 23/12, 24/12/2026)
+
+Không migration, không mã quyền mới: đọc ví vẫn theo vai trò như trước (SM/Admin xem ví thợ; thợ chỉ xem ví mình).
+Theo DECISIONS_R4 F6–F9.
+
+**Danh sách** `GET /service-manager/wallets/:technicianId/transactions` và `GET /technician/wallet/transactions`
+(envelope cũ, thêm tham số và trường, đều không bắt buộc):
+
+- `dateFrom` / `dateTo`: ISO instant, `[dateFrom, dateTo)` như `QueueDateField`. Web gửi 00:00 giờ VN. `dateFrom >= dateTo` → 400.
+- `serviceOrderId` (UUID) hoặc `orderCode` (mã chính xác, đã trim, ≤ 40 ký tự). Không gửi cả hai (400).
+  Lọc theo liên kết thật, không bao giờ theo mô tả:
+  - `SERVICE_ORDER`: chính `referenceId`;
+  - `WARRANTY_CLAIM`: đơn của yêu cầu bảo hành;
+  - `VOUCHER_FUNDING`: đơn của hoá đơn trong dòng tài trợ voucher;
+  - các loại khác không thuộc đơn nào.
+  Cần cả `order:read_related` và `invoice:read_related` (đọc mới từ DB mỗi request). Thiếu một trong hai → **403** `RBAC_FORBIDDEN`.
+- `referenceType`: `SERVICE_ORDER | WARRANTY_CLAIM | WITHDRAWAL_REQUEST | TOP_UP | ADMIN_ADJUSTMENT | VOUCHER_FUNDING | VOUCHER_REFUND | UAT_FIXTURE | NONE`
+  (`NONE` = không có tham chiếu). `referenceId` (khớp nguyên, ≤ 128) bắt buộc phải có `referenceType` khác `NONE`, nếu không → 400.
+- Thứ tự: `createdAt DESC, id DESC`. `meta.total` là tổng thật theo bộ lọc. `meta.linksAvailable`: người xem có đủ hai quyền hay không.
+- Trường mới trên mỗi dòng:
+
+```json
+{ "direction": "debit", "signedAmount": -35000,
+  "link": { "source": "WARRANTY_CLAIM", "serviceOrderId": "…", "serviceOrderCode": "FH-…", "warrantyClaimId": "…",
+            "withdrawalRequestId": null, "withdrawalStatus": null, "voucherEntryKind": null } }
+```
+
+  - `signedAmount = balanceAfter − balanceBefore`. Dấu lấy từ số dư, không suy từ `type` (ADJUSTMENT có thể cộng hoặc trừ).
+  - `link.source`: một trong các loại trên, hoặc `UNKNOWN`.
+  - Đơn, mã đơn và yêu cầu bảo hành chỉ có khi người xem đủ hai quyền và tham chiếu trỏ tới bản ghi có thật. Không thì `null`: web hiện `referenceId` dạng chữ, không có link.
+  - `withdrawalRequestId`/`withdrawalStatus` (`PENDING|PROCESSING|SUCCESS|REJECTED|FAILED`) là trạng thái hiện tại của lệnh rút. Lệnh rút và tiền hoàn của nó trỏ cùng một lệnh.
+  - Chỉ gắn nhãn "Admin" khi `link.source = ADMIN_ADJUSTMENT`.
+  - Không tính số dư chạy từ các dòng kề nhau. Các dòng cùng transaction có cùng `createdAt`; dùng `balanceBefore`/`balanceAfter` của chính dòng đó.
+
+**Tổng hợp** `GET /service-manager/wallets/:technicianId/transactions/summary` và `GET /technician/wallet/transactions/summary`:
+
+- Cùng tham số trừ `page`/`limit` (gửi → 400). `no-store`.
+- SM/Admin: id không phải thợ → 404 trước khi đọc gì.
+
+```json
+{ "success": true, "data": {
+  "walletId": "…", "technicianId": "…", "asOf": "2026-12-23T08:00:00.000Z", "currentBalance": 465000, "balanceBeforeLedger": 200000,
+  "period": { "dateFrom": "2026-11-30T17:00:00.000Z", "dateTo": "2026-12-31T17:00:00.000Z", "count": 57,
+              "openingBalance": 500000, "credits": 315000, "debits": 350000, "net": -35000, "closingBalance": 465000 },
+  "filtered": { "filters": { "type": "PLATFORM_FEE", "serviceOrderId": null, "orderCode": null, "referenceType": null, "referenceId": null },
+                "count": 12, "credits": 0, "debits": 420000, "net": -420000 },
+  "integrity": "OK", "inconsistentRows": 0 } }
+```
+
+- `period`:
+  - Chỉ theo ví và `[dateFrom, dateTo)`. Không đổi theo bộ lọc loại, đơn hay tham chiếu.
+  - Tính từ số dư ví trong một snapshot (REPEATABLE READ), không phụ thuộc thứ tự dòng: `openingBalance = W − Σ(after−before) của các dòng từ dateFrom` (không có dateFrom: trước dòng đầu tiên) và `closingBalance = W − Σ của các dòng từ dateTo` (không có dateTo: `W`).
+  - Luôn đúng `openingBalance + credits − debits = closingBalance`.
+- `filtered`: tập con theo bộ lọc, cùng điều kiện với danh sách. `null` khi không lọc loại, đơn hay tham chiếu. Web ghi rõ là tập con, không phải kết quả của kỳ.
+- `balanceBeforeLedger = W − Σ` của mọi dòng (ví cũ có thể bắt đầu ở 200.000 mà không có dòng nào). Đây không phải lỗi.
+- `integrity` (F8):
+  - Kiểm từng dòng: `amount > 0`, `|after − before| = amount`, chiều khớp loại (`TOP_UP`, `ONLINE_EARNING`, `WITHDRAW_REFUND` phải cộng; `WITHDRAW`, `PLATFORM_FEE` phải trừ).
+  - Có dòng sai → `LEDGER_INCONSISTENT`; `openingBalance`, `closingBalance`, `balanceBeforeLedger` là `null`; `credits`/`debits` vẫn trả.
+  - Số không chắc chắn là `null`, không bao giờ là 0.
+- `asOf` là thời điểm của snapshot. Khi phân trang, web cố định `dateTo = asOf` để dòng mới không làm xô trang. Một giao dịch bắt đầu trước `dateTo` nhưng commit sau vẫn có thể thêm dòng vào kỳ, nên số gần `asOf` là tạm.
+- Đọc lỗi → **503**, không trả số 0.
+
+**Finance trace** (`GET /service-orders/:id/finance-trace`): `technicianWalletTransactions[]` và
+`warranty.claims[].walletTransactions[]` có thêm `walletId`. Trace qua đổi thợ có dòng của nhiều ví, nên web cộng theo `walletId`.
+Không thêm giá trị `source` mới.
+
+Phải deploy backend trước web: backend cũ trả 400 cho tham số mới.
+
+Kiểm thử:
+- Unit: `src/modules/wallet/wallet-ledger.spec.ts`, `src/modules/service-order-finance-trace/finance-trace.service.spec.ts`.
+- PG (CI, `WALLET_LEDGER_ISOLATED_PG=1`): `test/wallet-ledger.e2e-spec.ts`. Bao gồm:
+  - phân trang có dòng cùng `created_at`; tổng đúng;
+  - kỳ cắt theo thời điểm thật; ví cũ bắt đầu ở 200.000;
+  - lọc theo đơn qua yêu cầu bảo hành thật; tham chiếu không tồn tại → `null`; thiếu quyền → 403;
+  - lệnh rút và tiền hoàn;
+  - snapshot không thấy dòng chưa commit;
+  - dòng sai → `LEDGER_INCONSISTENT`.
+- Liên kết voucher chỉ có unit test.

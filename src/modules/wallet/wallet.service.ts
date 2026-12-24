@@ -1,10 +1,12 @@
 import { heldReserveTotal } from '../technician-cooperation/cooperation-reads';
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { maskAccountNumbersInText } from '../../shared/utils/bank-account-mask';
 import { vnDayRange } from '../../shared/utils/vn-time';
@@ -13,6 +15,7 @@ import { DataSource, EntityManager, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
+  AccountStatus,
   Role,
   WalletTransactionType,
   WithdrawalStatus,
@@ -25,6 +28,7 @@ import {
   AdminWalletAdjustmentDto,
   AdjustmentType,
   QueryWalletsDto,
+  QueryWalletLedgerSummaryDto,
   QueryWalletTransactionsDto,
   QueryWithdrawalsDto,
   MIN_WITHDRAWAL_AMOUNT,
@@ -36,6 +40,30 @@ import {
   WithdrawalRequest,
 } from './entities';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { effectivePermissions } from '../rbac/rbac.service';
+import {
+  applyLedgerFilters,
+  assertLedgerFilters,
+  hasOrderFilter,
+  hasSubsetFilter,
+  LEDGER_LINK_PERMISSIONS,
+  LEDGER_LINK_SQL,
+  LEDGER_PERIOD_SQL,
+  LEDGER_SUBSET_SELECT,
+  LEDGER_VIEWER_SQL,
+  ledgerLink,
+  ledgerMovement,
+  ledgerPeriod,
+  ledgerSubset,
+  NO_LINK_VIEWER,
+  normaliseLedgerFilters,
+  type LedgerFilters,
+  type LedgerLink,
+  type LedgerLinkRow,
+  type LedgerPeriodRow,
+  type LedgerSummary,
+  type LedgerViewer,
+} from './wallet-ledger';
 
 @Injectable()
 export class WalletService {
@@ -424,32 +452,109 @@ export class WalletService {
   }
 
   /**
-   * List paginated transactions for a wallet.
+   * L08 (F7): whether this account may see order links, order codes and filter by order: both codes, read fresh from the
+   * database (role permissions plus a service manager's own overrides), never from the token or a cache.
+   */
+  async ledgerViewer(userId: string): Promise<LedgerViewer> {
+    let rows: Array<{ role: string; permissions: unknown; permissionOverrides: unknown }>;
+    try {
+      rows = await this.dataSource.query(LEDGER_VIEWER_SQL, [userId, [...LEDGER_LINK_PERMISSIONS], AccountStatus.ACTIVE]);
+    } catch {
+      throw new ServiceUnavailableException('Không kiểm tra được quyền xem liên kết giao dịch, vui lòng thử lại.');
+    }
+    const row = rows[0];
+    if (!row) return NO_LINK_VIEWER;
+    let overrides = row.permissionOverrides as Record<string, boolean> | string | null;
+    if (typeof overrides === 'string') {
+      try { overrides = JSON.parse(overrides) as Record<string, boolean>; } catch { overrides = null; }
+    }
+    const granted = effectivePermissions(
+      String(row.role),
+      new Set(Array.isArray(row.permissions) ? row.permissions.map(String) : []),
+      overrides as Record<string, boolean> | null,
+    );
+    return { canLink: LEDGER_LINK_PERMISSIONS.every((code) => granted.has(code)) };
+  }
+
+  private ledgerFilters(query: LedgerFilters, viewer: LedgerViewer): LedgerFilters {
+    const filters = normaliseLedgerFilters(query);
+    assertLedgerFilters(filters);
+    if (hasOrderFilter(filters) && !viewer.canLink) {
+      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn cần quyền xem đơn và hoá đơn để lọc giao dịch theo đơn.');
+    }
+    return filters;
+  }
+
+  /**
+   * List paginated transactions for a wallet. L08: filters by period, order (through the real links), reference;
+   * newest first with the id as tie-break; every row carries its signed movement and its link.
    */
   async listTransactions(
     walletId: string,
     query: QueryWalletTransactionsDto,
-  ): Promise<{ data: WalletTransaction[]; total: number }> {
+    viewer: LedgerViewer = NO_LINK_VIEWER,
+  ): Promise<{ data: Array<WalletTransaction & { direction: 'credit' | 'debit' | null; signedAmount: number | null; link: LedgerLink }>; total: number; linksAvailable: boolean }> {
     const page = query.page || 1;
     const limit = query.limit || 20;
+    const filters = this.ledgerFilters(query, viewer);
 
-    const qb = this.transactionRepo
-      .createQueryBuilder('tx')
-      .where('tx.wallet_id = :walletId', { walletId });
-
-    if (query.type) {
-      qb.andWhere('tx.type = :type', { type: query.type });
-    }
-
+    const qb = applyLedgerFilters(this.transactionRepo.createQueryBuilder('tx'), walletId, filters);
     qb.orderBy('tx.createdAt', 'DESC')
+      .addOrderBy('tx.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
     const [rows, total] = await qb.getManyAndCount();
+    const links = rows.length
+      ? await this.ledgerLinks(walletId, rows.map((row) => row.id))
+      : new Map<string, LedgerLinkRow>();
     const data = rows.map((row) => Object.assign(Object.create(Object.getPrototypeOf(row) as object) as WalletTransaction, row, {
       description: maskAccountNumbersInText(row.description),
+      ...ledgerMovement(row.balanceBefore, row.balanceAfter),
+      link: ledgerLink(row.referenceType, links.get(row.id), viewer),
     }));
-    return { data, total };
+    return { data, total, linksAvailable: viewer.canLink };
+  }
+
+  private async ledgerLinks(walletId: string, ids: string[]): Promise<Map<string, LedgerLinkRow>> {
+    let rows: LedgerLinkRow[];
+    try {
+      rows = await this.dataSource.query(LEDGER_LINK_SQL, [walletId, ids]);
+    } catch {
+      throw new ServiceUnavailableException('Không đọc được liên kết của giao dịch, vui lòng thử lại.');
+    }
+    return new Map(rows.map((row) => [row.id, row]));
+  }
+
+  /**
+   * L08: the period of one wallet (opening, credits, debits, net, closing, from one REPEATABLE READ snapshot) and, when a
+   * type/order/reference filter is sent, that subset apart. A database failure is 503, never zeros.
+   */
+  async getLedgerSummary(
+    walletId: string,
+    technicianId: string,
+    query: QueryWalletLedgerSummaryDto,
+    viewer: LedgerViewer = NO_LINK_VIEWER,
+  ): Promise<LedgerSummary> {
+    const filters = this.ledgerFilters(query, viewer);
+    try {
+      return await this.dataSource.transaction('REPEATABLE READ', async (manager) => {
+        const [periodRow] = (await manager.query(LEDGER_PERIOD_SQL, [walletId, filters.dateFrom ?? null, filters.dateTo ?? null])) as LedgerPeriodRow[];
+        const period = ledgerPeriod(periodRow, filters);
+        let filtered: LedgerSummary['filtered'] = null;
+        if (hasSubsetFilter(filters)) {
+          const qb = applyLedgerFilters(manager.getRepository(WalletTransaction).createQueryBuilder('tx'), walletId, filters);
+          qb.select(LEDGER_SUBSET_SELECT[0][0], LEDGER_SUBSET_SELECT[0][1]);
+          for (const [expression, alias] of LEDGER_SUBSET_SELECT.slice(1)) qb.addSelect(expression, alias);
+          filtered = ledgerSubset(await qb.getRawOne(), filters);
+        }
+        return { walletId, technicianId, ...period, filtered };
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      this.logger.warn('Wallet ledger summary read failed');
+      throw new ServiceUnavailableException('Không đọc được tổng hợp sổ ví, vui lòng thử lại.');
+    }
   }
 
   /**
