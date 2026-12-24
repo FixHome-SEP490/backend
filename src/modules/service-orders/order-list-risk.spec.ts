@@ -29,6 +29,8 @@ function harness() {
     findOne: vi.fn(async (_e: unknown, o: { where: { id: string } }) => ({ id: o.where.id, customerId: owner[o.where.id] })),
     find: vi.fn(async (entity: { name: string }, o: { where: { id?: { _value: string[] } } }) => {
       if (entity.name === 'TechnicianAssignment') return orders.map(x => ({ serviceOrderId: x.id, technicianId: 'tech-1', isActive: active(x.id), assignedAt: new Date('2030-01-01T01:00:00Z') }));
+      if (entity.name === 'BookingGuarantee') return [{ id: 'g-1', bookingId: 'b-risky', visitGroupId: null, status: 'REVIEW_PENDING', amountVnd: 50000,
+        technicianShareBps: 9000, appliedVnd: 0, releasedVnd: 0, retainedVnd: 0, heldAt: new Date('2030-01-01T00:00:00Z') }];
       if (entity.name === 'Booking') return (o.where.id?._value ?? []).map(id => ({ id, customerId: owner[id] }));
       return [];
     }),
@@ -72,6 +74,26 @@ describe('customerHighRisk: technician order list equals detail', () => {
     for (const role of [Role.CUSTOMER]) {
       const list = await harness().findMyOrders('someone', role, {});
       for (const row of list.data) expect('customerHighRisk' in (row as object)).toBe(false);
+    }
+  });
+});
+
+describe('guarantee on every row of the order lists', () => {
+  const held = { id: 'g-1', status: 'REVIEW_PENDING', amountVnd: 50000 };
+  const byId = (list: { data: unknown[] }) => new Map((list.data as Array<{ id: string; guarantee?: object | null }>).map(row => [row.id, row.guarantee]));
+
+  it('the customer sees theirs, without the shares; null where there is none', async () => {
+    const rows = byId(await harness().findMyOrders('risky', Role.CUSTOMER, {}));
+    expect(rows.get('o-risky')).toMatchObject(held);
+    expect(rows.get('o-risky')).not.toHaveProperty('technicianShareVnd');
+    expect(rows.get('o-calm')).toBeNull();
+  });
+
+  it('staff see it on the board and on the older list, with the shares', async () => {
+    for (const read of ['findBoard', 'findAll'] as const) {
+      const rows = byId(await harness()[read]({}));
+      expect(rows.get('o-risky')).toMatchObject({ ...held, technicianShareVnd: 45000, platformShareVnd: 5000 });
+      expect(rows.get('o-calm')).toBeNull();
     }
   });
 });

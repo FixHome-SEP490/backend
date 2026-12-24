@@ -111,7 +111,7 @@ async function createRealSqlServiceHarness(rows: Array<{ id: string; bookingId: 
 
   const service = Object.assign(Object.create(ServiceOrdersService.prototype), {
     orderRepo: { createQueryBuilder, findOneBy: vi.fn(async ({ id }) => rows.find((r) => r.id === id) ?? null) },
-    dataSource: { manager: { findOneBy: vi.fn(async () => null) } },
+    dataSource: { manager: { findOneBy: vi.fn(async () => null), find: vi.fn(async () => []) } },
     cancelOverdueOrders,
     presentOrders,
     presentOrder,
@@ -274,7 +274,7 @@ describe('R5-51 OrderBoardQueryDto & GET /service-orders/board', () => {
       expect(h.cancelOverdueOrders).not.toHaveBeenCalled();
       expect(h.presentOrders).toHaveBeenCalledWith(rows, true);
       expect(result).toEqual({
-        data: rows.map((r) => ({ ...r, presentedWithFlags: true })),
+        data: rows.map((r) => ({ ...r, presentedWithFlags: true, guarantee: null })),
         total: 2,
       });
 

@@ -129,11 +129,15 @@ export async function caseGuaranteeViews(manager: EntityManager, item: SupportCa
   } };
 }
 
+/** This case holds a decision about a quotation or a guarantee that only its owning service manager can make. */
+export async function guaranteeDecisionPending(manager: EntityManager, caseId: string): Promise<boolean> {
+  return await manager.count(BookingGuarantee, { where: { supportCaseId: caseId, status: 'REVIEW_PENDING' } })
+    + await manager.count(QuoteDispute, { where: { supportCaseId: caseId, status: 'OPEN' } }) > 0;
+}
+
 /** Caller holds the case. The generic conclusion cannot end a case whose quotation or guarantee still waits for its own. */
 export async function assertNoGuaranteeDecisionPending(manager: EntityManager, caseId: string): Promise<void> {
-  const pending = await manager.count(BookingGuarantee, { where: { supportCaseId: caseId, status: 'REVIEW_PENDING' } })
-    + await manager.count(QuoteDispute, { where: { supportCaseId: caseId, status: 'OPEN' } });
-  if (pending) {
+  if (await guaranteeDecisionPending(manager, caseId)) {
     throw new BusinessException(ErrorCodes.GUARANTEE_DECISION_REQUIRED, 'Hồ sơ còn chờ kết luận về báo giá hoặc khoản đảm bảo. Vui lòng kết luận ở mục này trước khi đóng hồ sơ.');
   }
 }

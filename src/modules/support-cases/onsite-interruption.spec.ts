@@ -148,6 +148,13 @@ describe('platform-first verified onsite interruption', () => {
     const opened = review.h.rows.SupportCase.find(row => row.caseType === 'cancellation_review');
     expect(opened).toMatchObject({ technicianId: review.h.tech.id, reason: 'Kỹ thuật viên dừng đơn #FH-1 tại nhà khách, cần xem xét khoản đảm bảo' });
     expect(review.guarantee()).toMatchObject({ status: 'REVIEW_PENDING', supportCaseId: opened.id, technicianId: review.h.tech.id });
+    // Its manager is told to decide, not to hand it to an admin, who cannot; without a decision waiting the advice is as before.
+    const manager = review.h.rows.User[0];
+    Object.assign(opened, { assignedManagerId: manager.id, status: 'in_review' });
+    const read = () => readCaseWorkbench(review.h.manager, opened.id, manager, { hasPermission: async () => true });
+    expect(await read()).toMatchObject({ stopState: 'NONE', nextAction: 'REVIEW', rebook: { state: 'NOT_APPLICABLE' } });
+    review.guarantee().status = 'RELEASED';
+    expect(await read()).toMatchObject({ stopState: 'UNVERIFIED', nextAction: 'ESCALATE' });
     // The wallet credit has its own tests; reaching it from this stop is what matters, and a failure takes the stop back.
     const release = await run({});
     await expect(release.stop).rejects.toThrow('released');

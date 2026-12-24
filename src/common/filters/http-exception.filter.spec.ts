@@ -49,13 +49,23 @@ describe('HttpExceptionFilter', () => {
     );
   });
 
-  it('passes BusinessException details only for the inspection-fee allow-list', () => {
+  it('passes BusinessException details only for the inspection-fee and guarantee allow-list', () => {
     const allowed = createMockArgumentsHost('/api/v1/quotations/q-1/decide');
     filter.catch(new BusinessException(ErrorCodes.INSPECTION_FEE_ACK_REQUIRED, 'Vui lòng xác nhận phí kiểm tra',
       { amountVnd: 50000, policyVersion: 'IF1-50000' }), allowed.host);
     expect(allowed.statusMock).toHaveBeenCalledWith(422);
     expect(allowed.jsonMock.mock.calls[0][0].error).toEqual({ code: 'INSPECTION_FEE_ACK_REQUIRED',
       message: 'Vui lòng xác nhận phí kiểm tra', details: { amountVnd: 50000, policyVersion: 'IF1-50000' } });
+
+    // Contract 09B section 2: the app shows the real shortfall and the new terms from these.
+    for (const [code, details] of [
+      [ErrorCodes.GUARANTEE_INSUFFICIENT_BALANCE, { requiredVnd: 50000, availableVnd: 20000, shortfallVnd: 30000 }],
+      [ErrorCodes.GUARANTEE_POLICY_CHANGED, { policy: { offered: true, amountVnd: 60000, policyVersion: 'BG1-60000-9000' } }],
+    ] as const) {
+      const refused = createMockArgumentsHost('/api/v1/bookings');
+      filter.catch(new BusinessException(code, 'Khoản đảm bảo', details), refused.host);
+      expect(refused.jsonMock.mock.calls[0][0].error).toEqual({ code, message: 'Khoản đảm bảo', details });
+    }
 
     const other = createMockArgumentsHost('/api/v1/vouchers');
     filter.catch(new BusinessException(ErrorCodes.VOUCHER_NOT_APPLICABLE_INSPECTION_FEE, 'Không áp dụng', { secret: 'x' }), other.host);

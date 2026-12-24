@@ -691,7 +691,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    return { data: await this.presentOrders(data, true), total };
+    return { data: await this.withGuarantees(await this.presentOrders(data, true), true), total };
+  }
+
+  /** Each row of a customer's or staff list carries the guarantee as its detail does, in one read for the page. */
+  private async withGuarantees(rows: ServiceOrder[], staff: boolean): Promise<ServiceOrder[]> {
+    if (!rows.length) return rows;
+    const manager = this.dataSource.manager;
+    const bookings = await manager.find(Booking, { where: { id: In(rows.map(row => row.bookingId)) }, select: { id: true, visitGroupId: true } });
+    const held = await guaranteesOf(manager, bookings);
+    return rows.map(row => Object.assign(row, { guarantee: guaranteeView(held.get(row.bookingId) ?? null, staff) }));
   }
 
   /** The board's filters (status, service, ICT calendar days), shared by the list and the exact phone lookup. */
@@ -858,16 +867,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    if (role !== Role.TECHNICIAN) {
-      // Each row carries the guarantee as its detail does, in one read for the page.
-      const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(role as Role);
-      const rows = await this.presentOrders(data, staff);
-      const bookings = data.length
-        ? await this.dataSource.manager.find(Booking, { where: { id: In(data.map(o => o.bookingId)) }, select: { id: true, visitGroupId: true } })
-        : [];
-      const held = await guaranteesOf(this.dataSource.manager, bookings);
-      return { data: rows.map(row => Object.assign(row, { guarantee: guaranteeView(held.get(row.bookingId) ?? null, staff) })), total };
-    }
+    // Only a customer gets here: staff read the board.
+    if (role !== Role.TECHNICIAN) return { data: await this.withGuarantees(await this.presentOrders(data, false), false), total };
     // A technician sees the full order only while holding it; one they stepped off is a short summary.
     const mine = data.length
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
