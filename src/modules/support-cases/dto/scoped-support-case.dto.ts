@@ -1,0 +1,40 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
+import { IsIn, IsOptional, IsString, IsUUID, Length } from 'class-validator';
+import { PaginationDto } from '../../../shared/dto';
+import { SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
+import { SUPPORT_GENERAL_CATEGORIES, type SupportCaseScopeView, type SupportGeneralCategory } from '../support-case-scope';
+
+const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
+
+/** N01: a customer or technician asks FixHome for help with no order (account, profile, app, wallet, booking). */
+export class CreateGeneralSupportCaseDto {
+  @ApiProperty({ format: 'uuid', description: 'Idempotency key: the same request returns the same case.' })
+  @IsUUID('4') requestId: string;
+
+  @ApiProperty({ enum: SUPPORT_GENERAL_CATEGORIES })
+  @IsIn(SUPPORT_GENERAL_CATEGORIES) category: SupportGeneralCategory;
+
+  @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too.' })
+  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) message: string;
+}
+
+/** L03: a technician who no longer holds a cancelled order asks the service manager to review its cancellation. */
+export class CreateHistoricalAppealDto {
+  @ApiProperty({ format: 'uuid', description: 'Idempotency key: the same request returns the same case.' })
+  @IsUUID('4') requestId: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID() serviceOrderId: string;
+
+  @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too.' })
+  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) reason: string;
+}
+
+export const SUPPORT_SCOPE_FILTERS = ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'] as const satisfies readonly SupportCaseScopeView[];
+
+/** E6: the reader's own threads, newest activity first. */
+export class QueryMySupportThreadsDto extends PaginationDto {
+  @ApiPropertyOptional({ enum: SUPPORT_SCOPE_FILTERS })
+  @IsOptional() @IsIn(SUPPORT_SCOPE_FILTERS) scope?: SupportCaseScopeView;
+}

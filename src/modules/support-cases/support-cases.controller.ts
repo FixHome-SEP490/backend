@@ -46,6 +46,9 @@ import { TechnicianReportService } from './technician-report.service';
 import { SupportInboxService } from './support-inbox.service';
 import { SupportInboxQueryDto } from './dto/support-inbox.dto';
 import { DecideTechnicianResponsibilityDto, TechnicianReportDto } from './dto/technician-report.dto';
+import { CreateGeneralSupportCaseDto, CreateHistoricalAppealDto, QueryMySupportThreadsDto } from './dto/scoped-support-case.dto';
+import { ScopedSupportCasesService, type ScopedCaseOutcome } from './scoped-support-cases.service';
+import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
 
 @ApiTags('Support Cases')
 @Controller('support/cases')
@@ -56,7 +59,40 @@ import { DecideTechnicianResponsibilityDto, TechnicianReportDto } from './dto/te
 export class SupportCasesController {
   constructor(private readonly supportCasesService: SupportCasesService,
     private readonly technicianReports: TechnicianReportService,
-    private readonly supportInbox: SupportInboxService) {}
+    private readonly supportInbox: SupportInboxService,
+    private readonly scopedCases: ScopedSupportCasesService) {}
+
+  /** The caller's own case after a scoped create; `reused` = an open appeal of the same order already existed. */
+  private async scopedReceipt(outcome: ScopedCaseOutcome, actor: SupportCaseActor) {
+    const data = await this.supportCasesService.findMineById(outcome.caseId, actor);
+    return { data: { ...data, firstMessageId: outcome.firstMessageId, reused: outcome.reused }, meta: { replayed: outcome.replayed } };
+  }
+
+  @Post('general')
+  @HttpCode(HttpStatus.CREATED)
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN)
+  @RequirePermission('order:read_related', 'profile:read_own')
+  @RiskLimit('support-case-create')
+  @ApiOperation({ summary: 'N01 Customer/Technician: open a general support case (no order); the message is the first chat message' })
+  @ApiCreatedResponse({ description: 'The caller\'s own case (same shape as GET mine/:id) plus firstMessageId; meta.replayed for the same requestId' })
+  @ApiBadRequestResponse({ description: 'Invalid body or unknown field (booking/order fields are refused)' })
+  @ApiConflictResponse({ description: 'SUPPORT_COMMAND_REUSED (requestId used for another request) or SUPPORT_OPEN_CASE_LIMIT (3 open general cases)' })
+  async createGeneral(@Body() dto: CreateGeneralSupportCaseDto, @CurrentUser() actor: SupportCaseActor) {
+    return this.scopedReceipt(await this.scopedCases.openGeneral(dto, actor), actor);
+  }
+
+  @Post('historical-appeals')
+  @HttpCode(HttpStatus.CREATED)
+  @Roles(Role.TECHNICIAN)
+  @RequirePermission('order:read_related', 'profile:read_own')
+  @RiskLimit('support-case-create')
+  @ApiOperation({ summary: 'L03 Technician: ask for the cancellation of an order I no longer hold to be reviewed (one open appeal per order)' })
+  @ApiCreatedResponse({ description: 'The caller\'s own case plus firstMessageId; reused = the open appeal already existed; meta.replayed for the same requestId' })
+  @ApiNotFoundResponse({ description: 'OWNERSHIP_DENIED: order missing or never held by this technician' })
+  @ApiConflictResponse({ description: 'SUPPORT_ACTION_UNAVAILABLE (order not cancelled or still held) or SUPPORT_COMMAND_REUSED' })
+  async createHistoricalAppeal(@Body() dto: CreateHistoricalAppealDto, @CurrentUser() actor: SupportCaseActor) {
+    return this.scopedReceipt(await this.scopedCases.openHistoricalAppeal(dto, actor), actor);
+  }
 
   @Post('technician-report')
   @HttpCode(HttpStatus.CREATED)
@@ -124,7 +160,7 @@ export class SupportCasesController {
 
   @Get('mine')
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own')
   @ApiOperation({
     summary: 'Customer/Technician: list support cases opened about my orders',
   })
@@ -152,9 +188,19 @@ export class SupportCasesController {
     };
   }
 
+  /** E6: declared before mine/:id, or ParseUUIDPipe would refuse "threads" as an id. */
+  @Get('mine/threads')
+  @Roles(Role.CUSTOMER, Role.TECHNICIAN)
+  @RequirePermission('order:read_related', 'profile:read_own')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'N01 Customer/Technician: my support threads (order, general, appeal) with last message and unread count' })
+  async myThreads(@Query() query: QueryMySupportThreadsDto, @CurrentUser() actor: SupportCaseActor) {
+    return this.scopedCases.myThreads(actor, query);
+  }
+
   @Get('mine/:id')
   @Roles(Role.CUSTOMER, Role.TECHNICIAN)
-  @RequirePermission('order:read_related')
+  @RequirePermission('order:read_related', 'profile:read_own')
   @ApiOperation({ summary: 'Customer/Technician: get one of my support cases' })
   @ApiParam({ name: 'id', format: 'uuid', description: 'Support case UUID' })
   @ApiOkResponse({ description: 'Own support case', type: MySupportCaseDto })

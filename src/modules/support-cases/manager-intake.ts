@@ -1,5 +1,5 @@
 import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { In, type EntityManager } from 'typeorm';
+import { In, IsNull, type EntityManager } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
@@ -79,7 +79,8 @@ export async function openCaseFromOrder(
       const again = await replayOf(tx, dto, actor);
       if (again) return again;
       const replacement = dto.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT;
-      const scope = { serviceOrderId: order.id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) };
+      // E3: a historical appeal on the order is the technician's own case, never the one an intake reuses.
+      const scope = { serviceOrderId: order.id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]), caseScope: IsNull() };
       const open = await tx.findOne(SupportCase, {
         where: replacement ? [{ ...scope, caseType: dto.caseType }, { ...scope, requestIntent: 'stop_or_replace' }]
           : { ...scope, caseType: dto.caseType },

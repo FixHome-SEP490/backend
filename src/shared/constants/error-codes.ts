@@ -82,6 +82,8 @@ export const ErrorCodes = {
   SUPPORT_ACTION_UNAVAILABLE: 'SUPPORT_ACTION_UNAVAILABLE',
   /** The commandId was already used with different content. */
   SUPPORT_COMMAND_REUSED: 'SUPPORT_COMMAND_REUSED',
+  /** N01: the customer or technician already has the most open general support cases allowed. */
+  SUPPORT_OPEN_CASE_LIMIT: 'SUPPORT_OPEN_CASE_LIMIT',
 
   // Technician cooperation (V3 C)
   /** technician.cooperation_exit_enabled is off: no new exit can start. */
@@ -145,6 +147,7 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.SUPPORT_CASE_NOT_OWNER]: 409,
   [ErrorCodes.SUPPORT_ACTION_UNAVAILABLE]: 409,
   [ErrorCodes.SUPPORT_COMMAND_REUSED]: 409,
+  [ErrorCodes.SUPPORT_OPEN_CASE_LIMIT]: 409,
   [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
   [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
   [ErrorCodes.CANCEL_PREVIEW_STALE]: 409,

@@ -78,7 +78,7 @@ describe('V4 B3: POST /support/cases/:id/review with an optional expectedVersion
 
   it('the controller passes the version through and keeps 404/409 semantics', async () => {
     const supportCasesService = { startReview: vi.fn().mockResolvedValue({ id: 'case-1' }) };
-    const controller = new SupportCasesController(supportCasesService as any, {} as any, {} as any);
+    const controller = new SupportCasesController(supportCasesService as any, {} as any, {} as any, {} as any);
     await controller.startReview('case-1', { expectedVersion: 0 }, SM as any);
     await controller.startReview('case-1', undefined as any, SM as any);
     expect(supportCasesService.startReview.mock.calls).toEqual([['case-1', SM, 0], ['case-1', SM, undefined]]);
@@ -129,7 +129,7 @@ const query = (value: Record<string, unknown> = {}) => plainToInstance(SupportIn
 
 const row = (over: Record<string, unknown> = {}) => ({
   case_id: 'case-1', channel: 'customer', case_status: 'in_review', assigned_manager_id: 'sm-1', manager_name: 'SM Một',
-  service_order_id: 'order-1', booking_id: 'booking-1', order_code: 'FH-3012', order_status: 'en_route', party_name: 'Nguyễn An',
+  service_order_id: 'order-1', booking_id: 'booking-1', order_code: 'FH-3012', order_status: 'en_route', party_name: 'Nguyễn An', case_type: 'quality', case_scope: null, support_category: null,
   message_id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', message_at: new Date('2026-12-21T07:02:00Z'), sender_role: 'customer',
   unread: 2, ...over,
 });
@@ -164,6 +164,7 @@ describe('V4 B1: GET /support/cases/inbox', () => {
       assignment: { isMine: true, displayName: 'SM Một' },
       context: { serviceOrderId: 'order-1', orderCode: 'FH-3012', bookingId: 'booking-1', orderStatus: 'en_route' },
       counterpart: { displayName: 'Nguyễn An', role: 'customer' },
+      subject: { scope: 'ORDER', category: null, caseType: 'quality' },
       lastMessage: { id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', createdAt: '2026-12-21T07:02:00.000Z', senderRole: 'customer' },
       unreadCount: 2,
     });
@@ -449,7 +450,7 @@ describe('V4b B1: GET /support/cases?actionable=true', () => {
 
   it('the controller echoes meta.appliedScope only when the service applied it', async () => {
     const service = { findAll: vi.fn() };
-    const controller = new SupportCasesController(service as any, {} as any, {} as any);
+    const controller = new SupportCasesController(service as any, {} as any, {} as any, {} as any);
     service.findAll.mockResolvedValueOnce({ data: [], total: 0, appliedScope: 'actionable' });
     expect((await controller.findAll({ page: 1, limit: 20 } as any, SM)).meta).toEqual({ page: 1, limit: 20, total: 0, totalPages: 0, appliedScope: 'actionable' });
     service.findAll.mockResolvedValueOnce({ data: [], total: 0 });

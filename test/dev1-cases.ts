@@ -370,6 +370,60 @@ export function registerDev1Cases(context: () => Context) {
       expect((await post(`/cancellations/${customerCancel.id}/review`, manager, { confirmViolation: true })).status).toBe(422);
     });
 
+    it('N01: a customer or technician opens a general case with no order, sees it in mine/threads, and replays safely (SM UAT 23/12/2026)', async () => {
+      const f = await fixture();
+      const requestId = randomUUID();
+      const body = { requestId, category: 'account_login', message: 'Tôi không đăng nhập được bằng số mới' };
+      const created = await post('/support/cases/general', f.owner, body);
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const item = unwrap(created.body);
+      expect(item).toMatchObject({ scope: 'GENERAL', category: 'account_login', caseType: 'other', serviceOrderId: null, bookingId: null, canFollowUp: false });
+      expect(item.firstMessageId).toBeTruthy();
+      expect(created.body.meta).toMatchObject({ replayed: false });
+      const again = await post('/support/cases/general', f.owner, body).expect(201);
+      expect(unwrap(again.body).id).toBe(item.id);
+      expect(again.body.meta).toMatchObject({ replayed: true });
+      // E5: the same request id with other content, or from another account, is refused.
+      expect((await post('/support/cases/general', f.owner, { ...body, message: 'Một nội dung khác hẳn ban đầu' })).status).toBe(409);
+      expect((await post('/support/cases/general', f.outsider, body)).status).toBe(409);
+      // Order fields are not part of the body.
+      expect((await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID(), serviceOrderId: randomUUID() })).status).toBe(400);
+      // E6: mine/threads is its own route, not an id for mine/:id.
+      const threads = await get('/support/cases/mine/threads?scope=GENERAL', f.owner).expect(200);
+      expect(threads.body.data).toEqual([expect.objectContaining({ caseId: item.id, scope: 'GENERAL', channel: 'customer', unreadCount: 0,
+        lastMessage: expect.objectContaining({ id: item.firstMessageId, mine: true }) })]);
+      await get(`/support/cases/mine/${item.id}`, f.owner).expect(200);
+      expect((await get(`/support/cases/mine/${item.id}`, f.outsider)).status).toBe(404);
+      const tech = await post('/support/cases/general', f.tech, { ...body, requestId: randomUUID(), category: 'wallet_payment' }).expect(201);
+      expect(unwrap(tech.body)).toMatchObject({ scope: 'GENERAL', category: 'wallet_payment' });
+      // E4: at most 3 open general cases per account.
+      for (let i = 0; i < 2; i++) await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID() }).expect(201);
+      const capped = await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID() });
+      expect(capped.status).toBe(409);
+      expect(capped.body.error.code).toBe('SUPPORT_OPEN_CASE_LIMIT');
+    }, 60000);
+
+    it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
+      const f = await fixture();
+      const { order } = await accept(f);
+      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' };
+      // While the order is live it is not an appeal.
+      expect((await post('/support/cases/historical-appeals', f.tech, body)).status).toBe(409);
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      const created = await post('/support/cases/historical-appeals', f.tech, body);
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const appeal = unwrap(created.body);
+      expect(appeal).toMatchObject({ scope: 'HISTORICAL_APPEAL', caseType: 'cancellation_review', serviceOrderId: order.id, bookingId: null, reused: false });
+      const second = await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID() }).expect(201);
+      expect(unwrap(second.body)).toMatchObject({ id: appeal.id, reused: true });
+      expect((await get(`/support/cases/mine/${appeal.id}`, f.owner)).status).toBe(404);
+      // A technician who never held the order gets the same answer as for a missing one.
+      expect((await post('/support/cases/historical-appeals', f.spare, { ...body, requestId: randomUUID() })).status).toBe(404);
+      expect((await post('/support/cases/historical-appeals', f.owner, { ...body, requestId: randomUUID() })).status).toBe(403);
+      const row = await context().db.query('SELECT customer_id, booking_id, case_scope FROM support_cases WHERE id = $1', [appeal.id]);
+      expect(row[0]).toEqual({ customer_id: null, booking_id: null, case_scope: 'historical_appeal' });
+    }, 60000);
+
     it('L02: previews a cancellation exactly as it then happens and keeps every technician who held the order (SM UAT 23/12/2026)', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();

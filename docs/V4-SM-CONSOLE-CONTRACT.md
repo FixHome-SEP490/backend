@@ -375,3 +375,53 @@ Kiểm thử:
   - snapshot không thấy dòng chưa commit;
   - dòng sai → `LEDGER_INCONSISTENT`.
 - Liên kết voucher chỉ có unit test.
+
+## N01 + L03 · Hỗ trợ chung và khiếu nại sau hủy (SM UAT closure 23/12, 24/12/2026)
+
+Theo DECISIONS_R4 E1–E9. Migration `1799200000002-SupportCaseScope`. Không có enum mới: case chung dùng `caseType = other`, khiếu nại sau hủy dùng `cancellation_review`. Web và app phân biệt bằng trường mới `scope`, **không** dựa vào `caseType`.
+
+**`POST /support/cases/general`** (khách hoặc thợ; quyền `order:read_related` hoặc `profile:read_own`; giới hạn 10 lần / 10 phút):
+
+```json
+{ "requestId": "<uuid v4>", "category": "account_login", "message": "Tôi không đăng nhập được bằng số mới" }
+```
+
+- `category`: `account_login | profile_kyc | app_issue | wallet_payment | booking_help | other`.
+- `message`: 10–2000 ký tự sau trim. Nội dung này cũng là tin nhắn đầu tiên trên kênh chat của người gửi, nên SM thấy hội thoại ngay trong Hộp thư.
+- Gửi kèm trường đơn hoặc booking (`serviceOrderId`, `bookingId`…) → 400.
+- 201: `data` có cùng dạng `GET /support/cases/mine/:id`, thêm `firstMessageId` và `reused`. `meta.replayed` = true khi gửi lại cùng `requestId` với cùng nội dung.
+- 409 `SUPPORT_COMMAND_REUSED`: `requestId` đã dùng bởi tài khoản khác, cho loại khác hoặc nội dung khác.
+- 409 `SUPPORT_OPEN_CASE_LIMIT`: tài khoản đã có 3 case chung đang mở.
+- Một case chung chỉ ghi kết quả `no_action` hoặc `escalate_admin`; mã khác hoặc trường tiền → 409 `SUPPORT_ACTION_UNAVAILABLE`.
+- Case chung đã đóng không có follow-up (`canFollowUp = false`). Muốn hỏi tiếp thì gửi case chung mới.
+
+**`POST /support/cases/historical-appeals`** (chỉ thợ):
+
+```json
+{ "requestId": "<uuid v4>", "serviceOrderId": "<uuid>", "reason": "Tôi đã đến đúng giờ nhưng đơn bị hủy" }
+```
+
+- Chỉ áp dụng cho đơn **đã hủy** mà thợ từng nhận nhưng không còn phụ trách.
+- Đơn không tồn tại, hoặc thợ chưa từng nhận đơn → 404 `OWNERSHIP_DENIED` (hai trường hợp trả giống nhau).
+- Đơn chưa hủy, hoặc thợ vẫn đang phụ trách → 409 `SUPPORT_ACTION_UNAVAILABLE`.
+- Mỗi (đơn, thợ) chỉ có một khiếu nại đang mở. Gửi thêm với `requestId` mới → 201, trả khiếu nại đang mở với `reused: true`.
+- Khiếu nại không có khách và không có booking (`bookingId: null`): khách không thấy, chỉ có kênh chat giữa thợ và SM.
+- Kết quả giới hạn giống case chung; không có follow-up.
+
+**`GET /support/cases/mine/threads?scope=ORDER|GENERAL|HISTORICAL_APPEAL&page&limit≤50`** (khách hoặc thợ; `no-store`):
+
+```json
+{ "data": [{ "caseId": "…", "caseType": "other", "scope": "GENERAL", "category": "account_login", "caseStatus": "open", "channel": "customer",
+  "context": { "serviceOrderId": null, "orderCode": null, "bookingId": null },
+  "lastMessage": { "id": "…", "preview": "…", "createdAt": "…", "senderRole": "customer", "mine": true },
+  "unreadCount": 0, "activityAt": "…" }],
+  "meta": { "page": 1, "limit": 20, "total": 1, "totalPages": 1, "unreadThreads": 0 } }
+```
+
+- `unreadCount` là số tin của SM sau con trỏ đã đọc của chính người xem. Không bao giờ có case báo trễ nội bộ của thợ.
+
+**Trường thêm vào các API sẵn có:**
+- `GET /support/cases/mine`, `mine/:id` và `GET /support/cases`, `:id` có thêm `scope` (`ORDER | GENERAL | HISTORICAL_APPEAL`) và `category` (null nếu không phải case chung).
+- Mỗi dòng của `GET /support/cases/inbox` có thêm `subject: { scope, category, caseType }`. Case chung không có đơn, nên web hiện `category` thay cho nhãn "Đơn sửa chữa".
+- `mine`, `mine/:id` và `mine/:id/chat*` nhận `order:read_related` **hoặc** `profile:read_own`.
+- Thông báo lưu DB khi có case mới chỉ gửi cho SM đang hoạt động và có `support:read_all`.

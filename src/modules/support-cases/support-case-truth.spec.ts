@@ -17,12 +17,12 @@ const command = {
 };
 
 // Transactional storage double: assert persisted state/readback, including rollback.
-function fixture(caseType = SupportCaseType.QUALITY) {
+function fixture(caseType = SupportCaseType.QUALITY, extra: Record<string, unknown> = {}) {
   let row = {
     id: 'case-1', caseType, status: SupportCaseStatus.OPEN, workflowVersion: 0,
     holdCompletion: true, assignedManagerId: null, resolutionCode: null,
     resolutionReason: null, resolvedAt: null, serviceOrderId: 'order-1',
-    customerId: 'customer-1', technicianId: 'tech-1', evidenceRefs: null,
+    customerId: 'customer-1', technicianId: 'tech-1', evidenceRefs: null, ...extra,
   } as unknown as SupportCase;
   let audits: any[] = [];
   let walletBalance = 0;
@@ -104,6 +104,20 @@ describe('T12 support case truth', () => {
     expect(result).toMatchObject({ status: SupportCaseStatus.RESOLVED, workflowVersion: 2, assignedManagerId: SM.id });
     expect(f.state().audits).toHaveLength(1);
     expect(f.notifications.createManyNotifications).toHaveBeenCalledTimes(1);
+  });
+
+  it('N01/L03: a general case or an appeal records no_action only (escalate stays); no code that prices, refunds or moves the order', async () => {
+    for (const extra of [{ caseScope: 'general', serviceOrderId: null, technicianId: null }, { caseScope: 'historical_appeal', customerId: null }]) {
+      for (const code of ['worker_reassigned', 'order_cancelled_no_fee', 'price_adjusted', 'refund_recorded', 'refund_to_wallet', 'warranty_upheld']) {
+        const f = fixture(SupportCaseType.OTHER, extra);
+        await expect(f.service.resolveCase('case-1', { ...command, resolutionCode: code }, SM))
+          .rejects.toMatchObject({ response: expect.objectContaining({ code: 'SUPPORT_ACTION_UNAVAILABLE' }) });
+      }
+      const money = fixture(SupportCaseType.OTHER, extra);
+      await expect(money.service.resolveCase('case-1', { ...command, resolutionCode: 'no_action', amount: 1000 } as never, SM)).rejects.toThrow();
+      const ok = fixture(SupportCaseType.OTHER, extra);
+      await expect(ok.service.resolveCase('case-1', { ...command, resolutionCode: 'no_action' }, SM)).resolves.toMatchObject({ status: SupportCaseStatus.RESOLVED });
+    }
   });
 
   it('records pseudo outcomes without claiming price, refund, warranty or sanction execution', async () => {

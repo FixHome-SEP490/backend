@@ -27,6 +27,7 @@ function fakeManager(store: Store) {
   const writes: Array<{ entity: unknown; data: unknown }> = [];
   const match = (row: Record<string, unknown>, where: Record<string, unknown>) => Object.entries(where).every(([key, value]) => {
     const operator = value as { _type?: string; _value?: unknown[] };
+    if (operator?._type === 'isNull') return row[key] == null;
     return operator?._type === 'in' ? operator._value!.includes(row[key]) : row[key] === value;
   });
   const findOneBy = vi.fn(async (entity: unknown, where: Record<string, unknown>) => {
