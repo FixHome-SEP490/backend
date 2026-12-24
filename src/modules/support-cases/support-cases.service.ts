@@ -39,7 +39,7 @@ import { readCaseEvidencePhoto } from './case-evidence';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Equal, In, IsNull, Or, Repository, type SelectQueryBuilder } from 'typeorm';
+import { EntityManager, Equal, In, IsNull, Not, Or, Repository, type SelectQueryBuilder } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
@@ -47,6 +47,7 @@ import { assertNoFundedVoucherRefund } from '../vouchers/voucher-refund-guard';
 import { commitVerifiedVoucherSupportRefund } from '../vouchers/voucher-refund-commit';
 import { VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { WalletService } from '../wallet/wallet.service';
+import { QuoteDispute } from '../booking-guarantee/entities/quote-dispute.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { AuditLogService } from '../audit-log/audit-log.service';
@@ -523,8 +524,9 @@ export class SupportCasesService {
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
     const acceptable = await this.acceptableProposals(cases, actor, consent);
+    const technicianPhotos = await this.casesWithTechnicianPhotos(cases, actor);
     return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id),
-      acceptable)), total };
+      acceptable, technicianPhotos)), total };
   }
 
   async findMineById(
@@ -543,7 +545,19 @@ export class SupportCasesService {
     const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
     const acceptable = await this.acceptableProposals([supportCase], actor, consent);
     return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
-      followUp.has(supportCase.id), acceptable);
+      followUp.has(supportCase.id), acceptable, await this.casesWithTechnicianPhotos([supportCase], actor));
+  }
+
+  /**
+   * Quote disputes the technician joined: the case is the customer's (their refusal opened it), its photos are the
+   * technician's report to the manager. A case whose photos the customer sent is never one of them, because a
+   * technician can only join after a refusal.
+   */
+  private async casesWithTechnicianPhotos(cases: SupportCase[], actor: SupportCaseActor): Promise<Set<string>> {
+    const ids = actor.role === Role.CUSTOMER ? cases.filter(c => c.caseType === SupportCaseType.QUOTE_DISPUTE && c.evidenceRefs?.length).map(c => c.id) : [];
+    if (!ids.length) return new Set();
+    const joined = await this.supportCaseRepository.manager.find(QuoteDispute, { where: { supportCaseId: In(ids), technicianRequestId: Not(IsNull()) } });
+    return new Set(joined.map(dispute => dispute.supportCaseId));
   }
 
   /** A01: only for the customer's pending proposals; the same policy the accept command runs (read without locks). */
@@ -644,7 +658,8 @@ export class SupportCasesService {
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
-    consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set()): MySupportCaseDto {
+    consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set(),
+    technicianPhotos: ReadonlySet<string> = new Set()): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -667,7 +682,7 @@ export class SupportCasesService {
       description: writtenByOther ? null : supportCase.description,
       // An open case's resolutionReason is the manager's note to the admin, never the outcome.
       resolutionReason: publicResolutionReason(supportCase),
-      evidenceRefs: writtenByOther ? null : supportCase.evidenceRefs,
+      evidenceRefs: writtenByOther || technicianPhotos.has(supportCase.id) ? null : supportCase.evidenceRefs,
       isUrgent: supportCase.isUrgent,
       respondBy: supportCase.respondBy,
       resolvedAt: supportCase.resolvedAt,

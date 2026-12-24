@@ -71,6 +71,20 @@ const makeService = (supportCase = makeCase()) => {
 };
 
 describe('SupportCasesService own-case reads', () => {
+  it('a quote dispute the technician joined does not show their photos to the customer, in the list or the detail', async () => {
+    const photo = 'https://res.cloudinary.com/demo/image/upload/v1/fixhome/evidence/a.jpg';
+    const dispute = makeCase({ caseType: SupportCaseType.QUOTE_DISPUTE, evidenceRefs: [photo], reason: 'Khách từ chối báo giá đơn #FH-1' });
+    const read = async (joined: boolean) => {
+      const { service, supportRepository } = makeService(dispute);
+      supportRepository.manager.find.mockImplementation(async (entity: { name: string }) => (entity.name === 'QuoteDispute' && joined ? [{ supportCaseId: dispute.id }] : []));
+      const actor = { id: CUSTOMER_ID, role: Role.CUSTOMER };
+      return [(await service.findMine(actor, new QueryMySupportCasesDto())).data[0].evidenceRefs, (await service.findMineById(dispute.id, actor)).evidenceRefs];
+    };
+    expect(await read(true)).toEqual([null, null]);
+    // The customer's own report, or one no technician joined, still shows what they sent.
+    expect(await read(false)).toEqual([[photo], [photo]]);
+  });
+
   it('filters a customer by customerId and a technician by technicianId', async () => {
     const customer = makeService();
     await customer.service.findMine(
