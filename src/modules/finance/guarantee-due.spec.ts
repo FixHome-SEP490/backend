@@ -9,6 +9,7 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { WalletTransaction } from '../wallet/entities/wallet-transaction.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
+import { CashPaymentIntent } from './entities/cash-payment-intent.entity';
 import { Payment } from './entities/payment.entity';
 import { FinanceService } from './finance.service';
 
@@ -53,7 +54,7 @@ function harness(options: { held?: boolean; declared?: number } = {}) {
     vi.spyOn(inside, guard).mockResolvedValue(undefined);
   }
   vi.spyOn(inside, 'findOptionalVoucherPaymentLink').mockResolvedValue(null);
-  return { service, inside, wallet, guarantee, saved, manager, of: (entity: unknown) => saved.filter(s => s.entity === entity).map(s => s.value) };
+  return { service, inside, wallet, guarantee, saved, manager, rows, env, of: (entity: unknown) => saved.filter(s => s.entity === entity).map(s => s.value) };
 }
 
 describe('what each payment method collects while a guarantee is held', () => {
@@ -76,6 +77,31 @@ describe('what each payment method collects while a guarantee is held', () => {
     const h = harness({ declared: 120000, held: false });
     expect(await h.service.confirmCashSettlement('order-1', { agreed: true } as never, CUSTOMER)).toMatchObject({ confirmedAmount: 120000 });
     expect(h.of(WalletTransaction)).toEqual([]);
+  });
+
+  it.each(['SOLO', 'VISIT_GROUP'] as const)('cash chosen by the customer with a voucher (%s): the voucher is bound while the guarantee is still held', async scopeKind => {
+    const h = harness();
+    h.env.CASH_FIRST_ENABLED = 'true';
+    const scopeId = scopeKind === 'SOLO' ? 'order-1' : 'visit-1';
+    const allocation = { invoiceId: 'invoice-1', serviceOrderId: 'order-1' };
+    h.rows.set(CashPaymentIntent, { id: 'intent-1', scopeKind, scopeId, customerId: CUSTOMER.id, technicianId: TECHNICIAN.id, status: 'pending', grossVnd: 120000,
+      customerDueVnd: 60000, voucherReservationId: 'reservation-1', allocations: [{ ...allocation, originalGrossVnd: 120000, customerDueVnd: 60000 }] });
+    Object.assign(h.rows.get(ServiceOrder), { completionRequestedAt: new Date() });
+    h.rows.set(CashSettlement, null);
+    h.manager.find = async () => [];
+    h.manager.findOneOrFail = h.manager.findOne;
+    if (scopeKind === 'VISIT_GROUP') h.rows.get(Booking).visitGroupId = scopeId;
+    vi.spyOn(h.inside, 'visitAccess').mockResolvedValue({ id: 'visit-1', customerId: CUSTOMER.id });
+    vi.spyOn(h.inside, 'readyVisitCharge').mockResolvedValue({ ready: true, waiting: 0, paid: false, total: 120000, allocations: [{ ...allocation, amount: 120000 }] });
+    vi.spyOn(h.inside, 'assertFundedCollectionReady').mockResolvedValue(undefined);
+    vi.spyOn(h.inside, 'quoteVoucherRail').mockResolvedValue({ total: { originalGrossVnd: 120000, voucherVnd: 10000, customerDueVnd: 60000 },
+      invoices: [{ ...allocation, originalGrossVnd: 120000, customerDueVnd: 60000 }],
+      held: { guarantee: h.guarantee, appliedVnd: 50000, allocations: [{ ...allocation, amountVnd: 50000 }] } });
+    const seen: string[] = [];
+    vi.spyOn(h.inside, 'bindVoucherPaymentAfterRecord').mockImplementation(async () => { seen.push(`bound while ${h.guarantee.status}`); });
+    h.inside.applyConfirmedCash.mockImplementation(async () => { seen.push(`paid while ${h.guarantee.status}`); throw new Error('far enough'); });
+    await expect(h.service.receiveCashIntent(scopeKind, scopeId, { intentId: 'intent-1', commandId: '7de9bf22-54ed-4a7f-af84-641706aac559', receivedAmountVnd: 60000 }, TECHNICIAN)).rejects.toThrow('far enough');
+    expect(seen).toEqual(['bound while HELD', 'paid while APPLIED']);
   });
 
   it('wallet: 70.000đ is debited', async () => {

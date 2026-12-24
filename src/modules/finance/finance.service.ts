@@ -460,8 +460,9 @@ export class FinanceService implements GuaranteeSettler {
           }
         }
         const now = new Date();
-        // The technician holds only the rest in cash: the part the guarantee paid goes to their wallet.
-        await applyGuarantee(manager, held, { cashTechnicians: new Map(allocations.map(item => [item.invoiceId, actor.id])), actor });
+        // The technician holds only the rest in cash: the part the guarantee paid goes to their wallet. After the
+        // voucher is bound (binding reads what the held guarantee pays), before the first invoice is marked paid.
+        const applyHeld = () => applyGuarantee(manager, held, { cashTechnicians: new Map(allocations.map(item => [item.invoiceId, actor.id])), actor });
         if (scopeKind === 'SOLO') {
           const allocation = allocations[0];
           const order = await manager.findOneOrFail(ServiceOrder, { where: { id: scopeId } });
@@ -477,6 +478,7 @@ export class FinanceService implements GuaranteeSettler {
               rail: 'CASH', sourceId: settlement.id, customerId: intent.customerId,
               scopeId, scopeKind: 'SOLO' });
           }
+          await applyHeld();
           settlement.status = CashSettlementStatus.CONFIRMED;
           // The customer confirmed the intent before this receipt; there is no later approval.
           settlement.confirmedByCustomerId = intent.customerId;
@@ -499,6 +501,7 @@ export class FinanceService implements GuaranteeSettler {
               rail: 'CASH', sourceId: payment.id, customerId: intent.customerId,
               scopeId, scopeKind: 'VISIT_GROUP' });
           }
+          await applyHeld();
           for (const allocation of allocations) {
             const locked = groupOrders.get(allocation.serviceOrderId);
             if (!locked || locked.invoice.id !== allocation.invoiceId) {
