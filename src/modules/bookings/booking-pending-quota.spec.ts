@@ -103,6 +103,47 @@ function fixture() {
 const quotaError = { response: expect.objectContaining({ code: 'PENDING_VISIT_LIMIT_REACHED' }), status: 409 };
 beforeEach(() => { vi.mocked(technicianEligibility).mockClear(); });
 
+describe('the same request with a guarantee sent twice', () => {
+  it('is one booking with one hold; any difference, a time gone by or no guarantee makes two', async () => {
+    const h = fixture();
+    const held: any[] = [];
+    const inner = h.transaction;
+    const bookings = Object.assign(h.bookings as any, {
+      configService: { getInt: async (key: string, fallback: number) => ({ 'booking_guarantee.amount_vnd': 50000, 'booking_guarantee.technician_share_bps': 9000 } as any)[key] ?? fallback,
+        getString: async (key: string, fallback: string) => ({ 'booking_guarantee.enabled': 'true', 'booking_guarantee.cohort': 'all' } as any)[key] ?? fallback },
+      dataSource: { query: async () => [], transaction: (work: any) => inner(async manager => {
+        const query = manager.query;
+        return work(Object.assign(manager, {
+          query: async (sql: string, params: any[]) => sql.includes('SELECT balance FROM customer_wallets') ? [{ balance: '1000000' }]
+            : sql.includes('customer_wallet') ? [{ id: 'w1', balance: '950000' }] : query(sql, params),
+          findOneOrFail: async () => ({ id: 'w1', balance: 1000000 }),
+          create: (_entity: any, value: any) => value,
+          save: async (entity: any, value: any) => { if (entity.name === 'BookingGuarantee') { value.id = randomUUID(); held.push(value); } return value; },
+          find: async (entity: any, options: any) => entity.name === 'BookingGuarantee' ? held.filter(g => g.status === 'HELD' && g.heldAt > options.where.heldAt.value)
+            : entity === Booking ? h.rows.filter(row => options.where.id.value.includes(row.id)) : [],
+        }));
+      }) },
+    });
+    const customer = h.customer;
+    const guaranteed = { ...h.dto, guaranteeConsent: { policyVersion: 'BG1-50000-9000' } };
+    const [first, second] = await Promise.all([bookings.create(guaranteed, customer), bookings.create({ ...guaranteed }, customer)]);
+    expect(second.id).toBe(first.id);
+    expect(second.guarantee).toMatchObject({ status: 'HELD', amountVnd: 50000 });
+    expect([h.rows.length, held.length]).toEqual([1, 1]);
+
+    await bookings.create({ ...guaranteed, slot: 'afternoon' }, customer);
+    expect([h.rows.length, held.length]).toEqual([2, 2]);
+    h.rows.splice(1); held.splice(1);
+    held[0].heldAt = new Date(Date.now() - 121_000);
+    await bookings.create(guaranteed, customer);
+    expect([h.rows.length, held.length]).toEqual([2, 2]);
+
+    const plain = fixture();
+    await plain.create(); await plain.create();
+    expect(plain.rows).toHaveLength(2);
+  });
+});
+
 describe('pending logical visit quota (Node 20 persistence double, PostgreSQL NOT VERIFIED)', () => {
   it.each([undefined, null, '11111111-1111-4111-8111-111111111111'])(
     'binds an explicit SQL null or logical visit id (%s)', async logicalVisitId => {

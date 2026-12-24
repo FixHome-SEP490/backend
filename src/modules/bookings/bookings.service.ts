@@ -3,6 +3,7 @@ import { initialRating } from '../technicians/initial-rating';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { createHash } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { firstEligible } from './first-eligible';
 import { explainEmptyCandidates, type CandidateEmptyReason } from './candidate-empty-reason';
 import { displayRating } from '../technicians/technician-earnings';
@@ -13,7 +14,7 @@ import {
   Logger,
   NotFoundException, Optional, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager, In, Like, SelectQueryBuilder } from 'typeorm';
+import { Repository, DataSource, EntityManager, In, Like, MoreThan, SelectQueryBuilder } from 'typeorm';
 import { isUUID } from 'class-validator';
 import { Booking } from './entities/booking.entity';
 import { BookingMedia } from './entities/booking-media.entity';
@@ -89,7 +90,11 @@ import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visi
 import {
   guaranteeOf, guaranteeView, holdGuarantee, lockGuaranteeCustomer, settleEndedGuarantee, technicianGuarantees, UNKNOWN_GUARANTEE,
 } from '../booking-guarantee/booking-guarantee';
+import { BookingGuarantee } from '../booking-guarantee/entities/booking-guarantee.entity';
 import { readGuaranteePolicy } from '../booking-guarantee/guarantee-policy';
+
+/** How long an identical request with a guarantee counts as the same one sent again. */
+const REPEATED_BOOKING_MS = 2 * 60_000;
 
 export interface TechnicianCandidate {
   technicianId: string;
@@ -308,6 +313,7 @@ export class BookingsService {
 
     const aiSummary = dto.aiSessionId ? await this.aiSummaryFor(dto.aiSessionId, customer.id) : null;
 
+    let repeated = false;
     const inTransaction = <T>(work: (manager: EntityManager) => Promise<T>): Promise<T> =>
       group ? work(group.manager) : this.dataSource.transaction(work);
     const saved = await inTransaction(async (manager) => {
@@ -317,6 +323,11 @@ export class BookingsService {
       // Solo recovery also supplies a manager, but must still take/check quota.
       if (!group?.visitGroupId) {
         await lockPendingVisitCustomer(manager, customer.id);
+        const first = guaranteePolicy && !group ? await this.repeatedGuaranteedBooking(manager, customer.id, dto, window, deviceAttributesSnapshot) : null;
+        if (first) {
+          repeated = true;
+          return first;
+        }
         await checkPendingVisitQuota(manager, customer.id);
       }
       // V2 resolves and locks both rows below; legacy services need the same
@@ -411,6 +422,7 @@ export class BookingsService {
       }
       return created;
     });
+    if (repeated) return saved;
 
     if (dto.aiDiagnosisId) {
       try {
@@ -435,6 +447,28 @@ export class BookingsService {
     else await this.auditLogService.log(audit);
 
     return saved;
+  }
+
+  /**
+   * The same request sent again (a double tap, a retry after a lost reply) is the booking already made: a second one
+   * would hold the customer's money twice. Any difference makes it a new booking. The caller holds the customer's row.
+   */
+  private async repeatedGuaranteedBooking(manager: EntityManager, customerId: string, dto: CreateBookingDto,
+    window: { mode: string; slot: string | null; start: Date; end: Date }, deviceAttributes: unknown): Promise<Booking | null> {
+    const since = new Date(Date.now() - REPEATED_BOOKING_MS);
+    const held = (await manager.find(BookingGuarantee, { where: { customerId, status: 'HELD', heldAt: MoreThan(since) } })).filter(g => !!g.bookingId);
+    if (!held.length) return null;
+    const bookings = await manager.find(Booking, { where: { id: In(held.map(g => g.bookingId!)) }, relations: { media: true } });
+    // An urgent window, or tonight's once it has begun, starts when the request arrives.
+    const near = (a: Date | null | undefined, b: Date) => !!a && Math.abs(a.getTime() - b.getTime()) <= REPEATED_BOOKING_MS;
+    const photos = [...(dto.photoUploadIds ?? []).map(id => id.toLowerCase()), ...(dto.mediaUrls ?? [])].sort();
+    const same = bookings.find(b => b.serviceId === dto.serviceId && b.addressId === dto.addressId && b.quantity === Math.max(1, dto.quantity || 1)
+      && b.bookingMode === window.mode && (b.slot ?? null) === window.slot && near(b.preferredStartAt, window.start) && near(b.preferredEndAt, window.end)
+      && b.description === (dto.description?.trim() ?? '') && (b.customerNote ?? null) === (dto.customerNote?.trim() || null)
+      && b.urgency === (dto.urgency || UrgencyLevel.MEDIUM) && isDeepStrictEqual(b.deviceAttributesSnapshot ?? null, JSON.parse(JSON.stringify(deviceAttributes ?? null)))
+      && (b.catalogV2PricingSnapshot?.selectedVariant?.variantCode ?? null) === catalogV2SelectedVariantCode(dto)
+      && isDeepStrictEqual((b.media ?? []).map(m => m.privateUploadId ?? m.url).sort(), photos));
+    return same ? Object.assign(same, { guarantee: guaranteeView(held.find(g => g.bookingId === same.id)!, false) }) : null;
   }
 
   private validateCreateMediaInput(dto: CreateBookingDto): void {
