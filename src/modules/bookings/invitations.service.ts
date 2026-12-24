@@ -31,6 +31,7 @@ import { technicianDistances } from './technician-distance';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
+import { invitationContactEnabled } from './invitation-contact.service';
 import { notifyHighRiskUnmatched } from './high-risk-unmatched';
 
 type ManualNotice = Parameters<NotificationsService['createNotification']>[0];
@@ -264,10 +265,12 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     const devices = await visitDevicesOf(this.dataSource.manager, live.map(i => i.booking));
     // PO 24/12/2026: one batch for every customer on the list; a failure reads as false.
     const risk = await customerHighRiskMap(this.dataSource.manager, live.map(i => i.booking.customerId));
+    const contactAvailable = await invitationContactEnabled(this.configService);
     return live.map(invitation => toTechnicianInvitationPreview(invitation, {
       distanceKm: distances.get(invitation.bookingId) ?? null,
       visitDevices: devices.get(invitation.bookingId),
       customerHighRisk: risk.get(invitation.booking.customerId) === true,
+      contactAvailable,
     }));
   }
 

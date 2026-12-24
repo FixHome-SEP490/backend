@@ -9,7 +9,7 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { ConversationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
+import { BookingStatus, ConversationStatus, InvitationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
 import { EditMessageDto, ListMessagesQueryDto, SendAttachmentDto, SendMessageDto } from './messaging.dto';
 import { Service } from '../services/entities/service.entity';
 import { buildAcceptGreeting } from './accept-greeting';
@@ -204,7 +204,44 @@ export class MessagingService {
         'The order is completed; the chat opens again while a warranty claim is in progress',
       );
     }
+    await this.refuseLapsedInvitation(conversation);
     return conversation;
+  }
+
+  private async refuseLapsedInvitation(conversation: Conversation): Promise<void> {
+    if (await this.isInvitationLapsed(conversation)) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'This conversation is read-only');
+    }
+  }
+
+  /**
+   * PO 24/12/2026 (S5): before an order exists the thread belongs to the invitation. Neither side writes or calls once
+   * that invitation is answered, expired or replaced, or the booking stops matching, unless this technician got the job.
+   * Worked out each time, because an invitation expires on the clock with no row changing. Returns the lapsed threads.
+   */
+  private async lapsedInvitations(conversations: Array<Pick<Conversation, 'id' | 'serviceOrderId'>>): Promise<Set<string>> {
+    const ids = conversations.filter((conversation) => !conversation.serviceOrderId).map((conversation) => conversation.id);
+    if (ids.length === 0) return new Set();
+    const rows: Array<{ id: string }> | undefined = await this.conversationRepo.manager.query(
+      `SELECT c.id
+         FROM conversations c
+         JOIN bookings b ON b.id = c.booking_id
+        WHERE c.id = ANY($1::uuid[])
+          AND NOT (b.status::text = $2 AND EXISTS (
+                SELECT 1 FROM booking_invitations i
+                 WHERE i.booking_id = c.booking_id AND i.technician_id = c.technician_id
+                   AND i.status::text = $3 AND i.expires_at > now()))
+          AND NOT EXISTS (
+                SELECT 1 FROM technician_assignments ta
+                  JOIN service_orders o ON o.id = ta.service_order_id
+                 WHERE o.booking_id = c.booking_id AND ta.technician_id = c.technician_id AND ta.is_active)`,
+      [ids, BookingStatus.MATCHING, InvitationStatus.PENDING],
+    );
+    return new Set((rows ?? []).map((row) => row.id));
+  }
+
+  private async isInvitationLapsed(conversation: Pick<Conversation, 'id' | 'serviceOrderId'>): Promise<boolean> {
+    return (await this.lapsedInvitations([conversation])).has(conversation.id);
   }
 
   /**
@@ -286,9 +323,15 @@ export class MessagingService {
     if (!conversation) return null;
     if (conversation.status !== ConversationStatus.ACTIVE) return null;
     if (await this.isClosedByCompletion(conversation.serviceOrderId)) return null;
+    if (await this.isInvitationLapsed(conversation)) return null;
     if (conversation.customerId === userId) return conversation.technicianId;
     if (conversation.technicianId === userId) return conversation.customerId;
     return null;
+  }
+
+  /** The same rule as a message or a call, for socket hints such as typing. */
+  async canWrite(conversationId: string, userId: string): Promise<boolean> {
+    return (await this.resolveCallPeer(conversationId, userId)) !== null;
   }
 
   // ------------------------------------------------------------------ queries
@@ -312,10 +355,11 @@ export class MessagingService {
     if (conversations.length === 0) return [];
 
     const orderIds = conversations.map((conversation) => conversation.serviceOrderId);
-    const [unread, closed, codes] = await Promise.all([
+    const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
       this.closedByCompletion(orderIds),
       this.orderCodes(orderIds),
+      this.lapsedInvitations(conversations),
     ]);
     return conversations.map((conversation) =>
       this.toConversationView(
@@ -324,6 +368,7 @@ export class MessagingService {
         unread.get(conversation.id) ?? 0,
         !!conversation.serviceOrderId && closed.has(conversation.serviceOrderId),
         conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
+        lapsed.has(conversation.id),
       ),
     );
   }
@@ -333,10 +378,11 @@ export class MessagingService {
     actor: ChatActor,
   ): Promise<ConversationView> {
     const conversation = await this.loadReadable(conversationId, actor);
-    const [unread, closed, codes] = await Promise.all([
+    const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
       this.isClosedByCompletion(conversation.serviceOrderId),
       this.orderCodes([conversation.serviceOrderId]),
+      this.isInvitationLapsed(conversation),
     ]);
     return this.toConversationView(
       conversation,
@@ -344,6 +390,7 @@ export class MessagingService {
       unread.get(conversation.id) ?? 0,
       closed,
       conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
+      lapsed,
     );
   }
 
@@ -529,6 +576,13 @@ export class MessagingService {
         await this.attachmentStorage.discard(reference, conversation.id);
         return { message: this.toMessageView(first), conversation };
       }
+    }
+    // The upload takes seconds, long enough for the invitation to end meanwhile.
+    try {
+      await this.refuseLapsedInvitation(conversation);
+    } catch (error) {
+      await this.attachmentStorage.discard(reference, conversation.id);
+      throw error;
     }
     const saved = await this.messageRepo.save(
       this.messageRepo.create({
@@ -768,6 +822,7 @@ export class MessagingService {
     unreadCount: number,
     closedByCompletion = false,
     orderCode: string | null = null,
+    invitationLapsed = false,
   ): ConversationView {
     const viewerIsCustomer = conversation.customerId === actor.id;
     const counterpart = viewerIsCustomer
@@ -788,7 +843,8 @@ export class MessagingService {
       canSend:
         conversation.status === ConversationStatus.ACTIVE &&
         this.isParticipant(conversation, actor) &&
-        !closedByCompletion,
+        !closedByCompletion &&
+        !invitationLapsed,
       closedReason:
         conversation.status === ConversationStatus.ACTIVE && closedByCompletion ? 'order_completed' : null,
     };

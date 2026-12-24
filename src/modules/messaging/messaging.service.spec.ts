@@ -114,6 +114,17 @@ describe('MessagingService', () => {
     });
   });
 
+  it('ensureConversation reopens a thread lost earlier for a new invitation, off the old order', async () => {
+    const manager: any = {
+      findOneBy: vi.fn().mockResolvedValue(makeConversation({ status: ConversationStatus.READ_ONLY, serviceOrderId: 'so-old' })),
+      update: vi.fn(), save: vi.fn(),
+    };
+    const reopened = await service.ensureConversation(manager, { id: 'b1', customerId: CUSTOMER.id } as Booking, TECHNICIAN.id);
+    expect(reopened).toMatchObject({ id: 'conv1', status: ConversationStatus.ACTIVE, serviceOrderId: null });
+    expect(manager.update).toHaveBeenCalledWith(Conversation, 'conv1', { status: ConversationStatus.ACTIVE, serviceOrderId: null });
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
   describe('attachToServiceOrder (spec 8.6: losers become read-only)', () => {
     it('binds the winner to the order and freezes the other threads', async () => {
       const execute = vi.fn().mockResolvedValue(undefined);

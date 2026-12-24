@@ -165,6 +165,8 @@ export interface TechnicianInvitationPreviewDto {
   visitDevices?: TechnicianVisitDevicePreviewDto[];
   /** PO 24/12/2026: see TechnicianBookingPreviewDto.customerHighRisk. */
   customerHighRisk?: boolean;
+  /** PO 24/12/2026 (S5): the technician may open the customer's phone and chat for this invitation. Never the number itself. */
+  contactAvailable: boolean;
 }
 
 export interface TechnicianVisitDevicePreviewDto {
@@ -202,9 +204,9 @@ export function toTechnicianBookingPreview(
 
 export function toTechnicianInvitationPreview(
   invitation: BookingInvitation,
-  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }>; customerHighRisk?: boolean } = {},
+  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }>; customerHighRisk?: boolean; contactAvailable?: boolean } = {},
 ): TechnicianInvitationPreviewDto {
-  const { visitDevices, customerHighRisk, ...bookingExtras } = extras;
+  const { visitDevices, customerHighRisk, contactAvailable, ...bookingExtras } = extras;
   return {
     id: invitation.id,
     bookingId: invitation.bookingId,
@@ -221,5 +223,6 @@ export function toTechnicianInvitationPreview(
       })),
     } : {}),
     ...(typeof customerHighRisk === 'boolean' ? { customerHighRisk } : {}),
+    contactAvailable: contactAvailable === true,
   };
 }
