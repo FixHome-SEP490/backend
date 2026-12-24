@@ -455,12 +455,28 @@ Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài kho
 
 **`POST …/:pid/reject`** `{ commandId, note (10–500) }`: cùng điều kiện với người duyệt. **`POST …/:pid/withdraw`** `{ commandId }`: chỉ người đề xuất.
 
-**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước). Mỗi dòng:
+**`GET /support/cases/:id/refund-proposals/context`** (SM, Admin; `support:read_all`). Gọi trước khi mở form đề xuất. Chỉ đọc; lúc propose hệ thống kiểm lại toàn bộ.
+
+```json
+{ "caseId": "…", "invoiceId": "…", "invoicePaid": true, "hasVoucher": true, "invoiceGrandTotalVnd": 400000, "refundedBeforeVnd": 0,
+  "pendingProposedVnd": 0, "remainingRefundableVnd": null,
+  "grossRefund": { "originalGrossVnd": 400000, "refundedGrossVnd": 100000, "maxGrossRefundVnd": 300000 } }
+```
+
+- `hasVoucher: true`: bắt buộc gửi `grossRefundVnd` (từ 1 đến `grossRefund.maxGrossRefundVnd`); `amount` (phần khách thực nhận) được phép bằng 0. `remainingRefundableVnd` là null.
+- `hasVoucher: false`: không gửi `grossRefundVnd`; `amount` từ 1 đến `remainingRefundableVnd` (= tổng hoá đơn − đã hoàn − các đề xuất khác đang chờ của cùng đơn).
+- Hồ sơ không có hoá đơn: `invoiceId: null`, các số tiền null.
+
+**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước).
+- Ở danh sách theo hồ sơ, `capabilities.canApprove/canReject` được tính cho chính người gọi, từ quyền đọc mới của tài khoản: phải là SM có `refund:approve` (cùng `support:read_all`, `order:read_related`, `invoice:read_related`), không phải người đề xuất, không phải SM phụ trách hồ sơ. Admin luôn thấy `false`.
+- `proposedByName` và `decidedByName` chỉ là tên hiển thị, không có SĐT hay email.
+
+Mỗi dòng:
 
 ```json
 { "id": "…", "caseId": "…", "status": "PENDING", "amountVnd": 150000, "grossRefundVnd": null, "funded": false, "liableParty": "platform",
   "reason": "…", "invoiceGrandTotalVnd": 400000, "refundedBeforeVnd": 0, "remainingRefundableVnd": 400000,
-  "proposedBy": "…", "proposedAt": "…", "expiresAt": "…", "decidedBy": null, "decidedAt": null, "decisionNote": null, "failureCode": null,
+  "proposedBy": "…", "proposedByName": "Quản lý A", "proposedAt": "…", "expiresAt": "…", "decidedBy": null, "decidedByName": null, "decidedAt": null, "decisionNote": null, "failureCode": null,
   "customerWalletTransactionId": null, "capabilities": { "canWithdraw": false, "canApprove": true, "canReject": true } }
 ```
 

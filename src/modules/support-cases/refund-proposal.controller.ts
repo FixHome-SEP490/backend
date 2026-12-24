@@ -27,6 +27,15 @@ export class RefundProposalController {
     return this.proposals.queue(query, actor);
   }
 
+  @Get('cases/:id/refund-proposals/context')
+  @Roles(Role.SERVICE_MANAGER, Role.ADMIN)
+  @RequirePermission('support:read_all')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'D3: whether the invoice is voucher-funded (grossRefundVnd required) and what is still refundable' })
+  async context(@Param('id', ParseUUIDPipe) id: string) {
+    return { data: await this.proposals.refundContext(id) };
+  }
+
   @Get('cases/:id/refund-proposals')
   @Roles(Role.SERVICE_MANAGER, Role.ADMIN)
   @RequirePermission('support:read_all')

@@ -5,6 +5,7 @@ import { QueryFailedError } from 'typeorm';
 import { PERMISSION_KEY } from '../../common/decorators';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PaymentStatus, Role, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
+import { User } from '../users/entities/user.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { SupportCase, SupportCaseRefundProposal } from './entities';
 import { RefundProposalController } from './refund-proposal.controller';
@@ -25,6 +26,7 @@ function harness(options: {
   refunded?: number;
   execute?: () => Promise<unknown>;
   caseRow?: Row;
+  funded?: boolean;
 } = {}) {
   const supportCase: Row = {
     id: CASE, caseType: SupportCaseType.WARRANTY_DISPUTE, status: SupportCaseStatus.IN_REVIEW, workflowVersion: 3,
@@ -42,7 +44,10 @@ function harness(options: {
       if (text.includes('FROM users')) return [{ role: 'service_manager' }];
       if (text.includes('FROM user_scopes')) return params[0] as string in overrides ? [{ overrides: overrides[params[0] as string] }] : [];
       if (text.includes('FROM roles')) return SM_ROLE.map((code) => ({ code }));
-      if (text.includes('to_regclass')) return [{ rel: null }];
+      if (text.includes('to_regclass')) return [{ rel: options.funded ? 'x' : null }];
+      if (text.includes('allocation_snapshot AS allocation')) return [{ allocation: [{ invoiceId: 'inv-1', originalGrossVnd: 400000 }] }];
+      if (text.includes('FROM public.voucher_payment_links')) return options.funded ? [{ id: 'link-1' }] : [];
+      if (text.includes('voucher_funding_entries')) return [{ total: '100000' }];
       if (text.includes('SUM(amount_vnd)')) return [{ total: '0' }];
       if (text.includes('customer_wallet_transactions')) return [{ id: 'wtx-1' }];
       return [];
@@ -58,6 +63,11 @@ function harness(options: {
       return null;
     }),
     count: vi.fn(async () => 0),
+    find: vi.fn(async (entity: unknown) => {
+      if (entity === SupportCaseRefundProposal) return proposal ? [{ ...proposal }] : [];
+      if (entity === User) return [{ id: PROPOSER.id, fullName: 'Quản lý A' }];
+      return [];
+    }),
     update: vi.fn(async (entity: unknown, where: Row, data: Row) => {
       if (entity === SupportCaseRefundProposal && proposal && proposal.status === where.status) Object.assign(proposal, data);
       if (entity === SupportCase) Object.assign(supportCase, data);
@@ -215,6 +225,33 @@ describe('D3 generic resolve guard (C1)', () => {
   });
 });
 
+describe('D3 reads for Web', () => {
+  const pending = () => ({ id: 'prop-1', caseId: CASE, status: 'PENDING', proposedBy: PROPOSER.id, decidedBy: null,
+    proposedAt: new Date(), expiresAt: new Date(Date.now() + 3600_000), amountVnd: 150000, grossRefundVnd: null, funded: false,
+    invoiceGrandTotalVnd: 400000, refundedBeforeVnd: 0, evidenceRefs: null });
+
+  it('a case list lets a fresh approver decide, never the proposer or an account without refund:approve, and shows the proposer name', async () => {
+    const h = harness({ proposal: pending() });
+    const [asApprover] = await h.service.listForCase(CASE, APPROVER);
+    expect(asApprover.capabilities).toEqual({ canWithdraw: false, canApprove: true, canReject: true });
+    expect(asApprover.proposedByName).toBe('Quản lý A');
+    expect(JSON.stringify(asApprover)).not.toMatch(/phone|email/i);
+    const [asProposer] = await h.service.listForCase(CASE, PROPOSER);
+    expect(asProposer.capabilities).toEqual({ canWithdraw: true, canApprove: false, canReject: false });
+    const [noOverride] = await harness({ proposal: pending(), overrides: { [PROPOSER.id]: { 'refund:propose': true } } })
+      .service.listForCase(CASE, APPROVER);
+    expect(noOverride.capabilities.canApprove).toBe(false);
+  });
+
+  it('tells the propose form whether grossRefundVnd is required and how much is left', async () => {
+    const plain = await harness().service.refundContext(CASE);
+    expect(plain).toMatchObject({ hasVoucher: false, invoicePaid: true, remainingRefundableVnd: 400000, grossRefund: null });
+    const funded = await harness({ funded: true }).service.refundContext(CASE);
+    expect(funded).toMatchObject({ hasVoucher: true, remainingRefundableVnd: null,
+      grossRefund: { originalGrossVnd: 400000, refundedGrossVnd: 100000, maxGrossRefundVnd: 300000 } });
+  });
+});
+
 describe('D3 routes', () => {
   it('service managers only; propose/withdraw need refund:propose, approve/reject/queue refund:approve', () => {
     const proto = RefundProposalController.prototype;
@@ -223,5 +260,7 @@ describe('D3 routes', () => {
     expect(Reflect.getMetadata(PERMISSION_KEY, proto.withdraw)).toEqual(['refund:propose']);
     for (const handler of [proto.approve, proto.reject, proto.queue]) expect(Reflect.getMetadata(PERMISSION_KEY, handler)).toEqual(['refund:approve']);
     expect(Reflect.getMetadata(PERMISSION_KEY, proto.list)).toEqual(['support:read_all']);
+    expect(Reflect.getMetadata(PERMISSION_KEY, proto.context)).toEqual(['support:read_all']);
+    expect(Reflect.getMetadata(ROLES_KEY, proto.context)).toEqual([Role.SERVICE_MANAGER, Role.ADMIN]);
   });
 });

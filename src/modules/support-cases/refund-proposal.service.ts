@@ -2,7 +2,7 @@ import {
   ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash } from 'crypto';
-import { DataSource, QueryFailedError, type EntityManager } from 'typeorm';
+import { DataSource, In, QueryFailedError, type EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { PaymentStatus, Role, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
@@ -10,6 +10,7 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
 import { Invoice } from '../service-orders/entities/invoice.entity';
+import { User } from '../users/entities/user.entity';
 import { SupportCase, SupportCaseRefundProposal } from './entities';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
 import { assertNoSafetyPauseOnCase } from './safety-pause';
@@ -340,12 +341,69 @@ export class RefundProposalService {
     return { receipt: outcome.receipt, replayed: outcome.replayed };
   }
 
-  /** The proposals of one case, newest first, with what the reader may do. */
+  /** The proposals of one case, newest first, with what the reader may do (approve/reject from a fresh permission read). */
   async listForCase(caseId: string, actor: SupportCaseActor) {
     const supportCase = await this.dataSource.manager.findOne(SupportCase, { where: { id: caseId }, select: ['id', 'assignedManagerId'] });
     if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
     const rows = await this.dataSource.manager.find(SupportCaseRefundProposal, { where: { caseId }, order: { proposedAt: 'DESC' } });
-    return rows.map((row) => this.view(row, supportCase.assignedManagerId ?? null, actor, null));
+    const approver = actor.role === Role.SERVICE_MANAGER && rows.some((row) => row.status === 'PENDING')
+      && await this.dataSource.transaction((tx) => hasFreshServiceManagerPermissions(tx, actor.id, APPROVE_CODES));
+    const names = await this.displayNames(rows);
+    return rows.map((row) => this.view(row, supportCase.assignedManagerId ?? null, actor, approver, names));
+  }
+
+  /**
+   * What the propose form needs before the first proposal: whether the invoice is voucher-funded (then grossRefundVnd is
+   * required and amount may be 0) and how much is still refundable. Read only; propose re-checks everything under its locks.
+   */
+  async refundContext(caseId: string) {
+    const manager = this.dataSource.manager;
+    const supportCase = await manager.findOne(SupportCase, { where: { id: caseId } });
+    if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
+    const invoice = supportCase.serviceOrderId
+      ? await manager.findOne(Invoice, { where: { serviceOrderId: supportCase.serviceOrderId } }) : null;
+    if (!invoice) {
+      return { caseId, invoiceId: null, invoicePaid: false, hasVoucher: false, invoiceGrandTotalVnd: null, refundedBeforeVnd: null,
+        pendingProposedVnd: null, remainingRefundableVnd: null, grossRefund: null };
+    }
+    const hasVoucher = await this.isFunded(manager, invoice.id);
+    const grandTotal = Number(invoice.grandTotal);
+    const already = this.customerWalletService ? await this.customerWalletService.refundedForOrder(manager, invoice.serviceOrderId) : 0;
+    const [pending] = await manager.query(`SELECT COALESCE(SUM(amount_vnd), 0)::text AS total FROM support_case_refund_proposals
+      WHERE service_order_id = $1 AND status = 'PENDING' AND expires_at > now()`, [invoice.serviceOrderId]);
+    const pendingVnd = Number(pending?.total ?? 0);
+    return {
+      caseId, invoiceId: invoice.id, invoicePaid: invoice.paymentStatus === PaymentStatus.PAID, hasVoucher,
+      invoiceGrandTotalVnd: grandTotal, refundedBeforeVnd: already, pendingProposedVnd: pendingVnd,
+      remainingRefundableVnd: hasVoucher ? null : Math.max(grandTotal - already - pendingVnd, 0),
+      grossRefund: hasVoucher ? await this.grossLimit(manager, invoice.id) : null,
+    };
+  }
+
+  /** The frozen per-invoice voucher allocation: original gross, gross already reversed, and what is left. */
+  private async grossLimit(manager: EntityManager, invoiceId: string) {
+    const [link] = await manager.query('SELECT allocation_snapshot AS allocation FROM public.voucher_payment_links WHERE allocation_snapshot @> $1::jsonb LIMIT 1',
+      [JSON.stringify([{ invoiceId }])]);
+    const row = Array.isArray(link?.allocation)
+      ? (link.allocation as Array<{ invoiceId?: string; originalGrossVnd?: number }>).find((item) => item.invoiceId === invoiceId) : undefined;
+    const original = Number(row?.originalGrossVnd);
+    if (!Number.isSafeInteger(original) || original <= 0) return null;
+    const table = await manager.query(`SELECT to_regclass('public.voucher_funding_entries') AS rel`);
+    let reversed = 0;
+    if (table?.[0]?.rel) {
+      const [sum] = await manager.query(`SELECT COALESCE(SUM(amount_vnd), 0)::text AS total FROM public.voucher_funding_entries
+        WHERE invoice_id = $1 AND kind IN ('CUSTOMER_REFUND', 'SUBSIDY_REVERSAL')`, [invoiceId]);
+      reversed = Number(sum?.total ?? 0);
+    }
+    return { originalGrossVnd: original, refundedGrossVnd: reversed, maxGrossRefundVnd: Math.max(original - reversed, 0) };
+  }
+
+  /** Display names only (C7/D6): never phone numbers or email addresses. */
+  private async displayNames(rows: SupportCaseRefundProposal[]): Promise<Map<string, string | null>> {
+    const ids = [...new Set(rows.flatMap((row) => [row.proposedBy, row.decidedBy]).filter((id): id is string => !!id))];
+    if (!ids.length) return new Map();
+    const users = await this.dataSource.manager.find(User, { where: { id: In(ids) }, select: ['id', 'fullName'] });
+    return new Map(users.map((user) => [user.id, user.fullName ?? null]));
   }
 
   /** C8: the approver queue, pending and still in time, oldest first; the reader's own proposals are listed but not decidable. */
@@ -359,23 +417,25 @@ export class RefundProposalService {
       .orderBy('p.proposed_at', 'ASC').addOrderBy('p.id', 'ASC')
       .offset((page - 1) * limit).limit(limit);
     const [{ entities, raw }, total] = await Promise.all([qb.getRawAndEntities(), qb.getCount()]);
+    const names = await this.displayNames(entities);
     return {
-      data: entities.map((row, i) => this.view(row, (raw[i] as { assigned_manager_id?: string })?.assigned_manager_id ?? null, actor, true)),
+      data: entities.map((row, i) => this.view(row, (raw[i] as { assigned_manager_id?: string })?.assigned_manager_id ?? null, actor, true, names)),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
 
-  private view(row: SupportCaseRefundProposal, owner: string | null, actor: SupportCaseActor, approverQueue: boolean | null) {
+  private view(row: SupportCaseRefundProposal, owner: string | null, actor: SupportCaseActor, approver: boolean,
+    names: Map<string, string | null> = new Map()) {
     const live = row.status === 'PENDING' && row.expiresAt.getTime() > Date.now();
-    const canDecide = live && row.proposedBy !== actor.id && owner !== actor.id && approverQueue === true;
+    const canDecide = live && row.proposedBy !== actor.id && owner !== actor.id && approver;
     return {
       id: row.id, caseId: row.caseId, serviceOrderId: row.serviceOrderId, invoiceId: row.invoiceId,
       status: live || row.status !== 'PENDING' ? row.status : 'EXPIRED',
       amountVnd: row.amountVnd, grossRefundVnd: row.grossRefundVnd, funded: row.funded, liableParty: row.liableParty, reason: row.reason,
       evidenceRefs: row.evidenceRefs ?? [], invoiceGrandTotalVnd: row.invoiceGrandTotalVnd, refundedBeforeVnd: row.refundedBeforeVnd,
       remainingRefundableVnd: Math.max(row.invoiceGrandTotalVnd - row.refundedBeforeVnd, 0),
-      proposedBy: row.proposedBy, proposedAt: row.proposedAt, expiresAt: row.expiresAt,
-      decidedBy: row.decidedBy, decidedAt: row.decidedAt, decisionNote: row.decisionNote, failureCode: row.failureCode,
+      proposedBy: row.proposedBy, proposedByName: names.get(row.proposedBy) ?? null, proposedAt: row.proposedAt, expiresAt: row.expiresAt,
+      decidedBy: row.decidedBy, decidedByName: row.decidedBy ? names.get(row.decidedBy) ?? null : null, decidedAt: row.decidedAt, decisionNote: row.decisionNote, failureCode: row.failureCode,
       customerWalletTransactionId: row.customerWalletTransactionId,
       capabilities: { canWithdraw: live && row.proposedBy === actor.id, canApprove: canDecide, canReject: canDecide },
     };
