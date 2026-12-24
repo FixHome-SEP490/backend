@@ -1,3 +1,4 @@
+import type { QuoteDeclined } from '../booking-guarantee/quote-dispute';
 import type { ServiceOrder } from './entities/service-order.entity';
 
 // Deliberately narrow: old assignees may retain a work-history entry,
@@ -17,6 +18,8 @@ export interface HistoricalOrderSummary {
   serviceName?: string | null;
   /** Only for the technician who quoted a visit whose inspection fee is due: where to collect it. */
   inspectionVisitGroupId?: string;
+  /** This technician's quotation the customer refused, with the customer's reason; null when there is none. */
+  quoteDeclined?: QuoteDeclined | null;
 }
 
 export function historicalOrderSummary(order: ServiceOrder): HistoricalOrderSummary {

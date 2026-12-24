@@ -18,6 +18,7 @@ import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { SupportCaseRebookProposal } from '../support-cases/entities/support-case-rebook-proposal.entity';
 import { assertNoSafetyPauseOnCase, isSafetyPaused } from '../support-cases/safety-pause';
 import { rebookClosureOutcome } from '../support-cases/rebook-closure';
+import { lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
 import { closeOrderForRebook, SUPPORT_REBOOK_CONSENT_REASON } from './close-for-rebook';
 import { TechnicianAssignmentService } from './technician-assignment.service';
 
@@ -269,6 +270,7 @@ export class RebookProposalService {
     return this.dataSource.transaction(async manager => {
       const reference = await manager.findOneBy(SupportCase, { id: caseId });
       if (!reference || reference.customerId !== actor.id) return notFound();
+      await lockGuaranteeCustomer(manager, { serviceOrderId: reference.serviceOrderId ?? undefined });
       const { booking, order, supportCase } = await this.lockCaseChain(manager, caseId);
       const proposal = await manager.findOne(SupportCaseRebookProposal, { where: { id: proposalId, caseId }, lock: { mode: 'pessimistic_write' } });
       if (!proposal || supportCase.customerId !== actor.id || booking.customerId !== actor.id) return notFound();

@@ -4,6 +4,7 @@ import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { BookingStatus, PaymentStatus, Role, ServiceOrderStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
+import { type CancelGuaranteeView, previewGuaranteeOnCancel, visitScope } from '../booking-guarantee/booking-guarantee';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import type { ReputationService, ViolationTerms } from '../reputation/reputation.service';
@@ -124,6 +125,8 @@ export interface CancelPreview {
   snapshot: { expectedStatus: ServiceOrderStatus; expectedAssignmentId: string | null } | null;
   /** Omitted (not null) when the booking has no inspection-fee terms, so existing clients see the same shape. */
   inspectionFee?: CancelInspectionFeeView;
+  /** The booking guarantee this cancel would settle; null when none is held, the cancel is refused, or a technician asks. */
+  guarantee: CancelGuaranteeView | null;
   previewToken: string;
   computedAt: string;
 }
@@ -175,6 +178,7 @@ export function cancelPreviewToken(preview: Omit<CancelPreview, 'previewToken' |
     priorityBoostIfOnBehalf: preview.priorityBoostIfOnBehalf,
     snapshot: preview.snapshot,
     ...(preview.inspectionFee ? { inspectionFee: [preview.inspectionFee.agreedAmountVnd, preview.inspectionFee.policyVersion] } : {}),
+    ...(preview.guarantee ? { guarantee: [preview.guarantee.amountVnd, preview.guarantee.outcome, preview.guarantee.outcomeIfOnBehalf ?? null] } : {}),
   };
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
@@ -288,6 +292,7 @@ export async function previewOrderCancel(manager: EntityManager, order: ServiceO
     priorityBoostIfOnBehalf: staff ? arrived : null,
     snapshot: staff ? { expectedStatus: order.status, expectedAssignmentId: active?.id ?? null } : null,
     ...feeField(booking.inspectionFeeTerms),
+    guarantee: blockedReason === null && !technician ? await previewGuaranteeOnCancel(manager, booking, actor.role) : null,
   });
 }
 
@@ -319,7 +324,8 @@ export async function previewVisitCancel(manager: EntityManager, groupId: string
     let blockedReason: CancelBlockedReason | null = null;
     if (group.status === 'cancelled') blockedReason = 'VISIT_ALREADY_CANCELLED';
     else if (children.some(b => ![BookingStatus.SUBMITTED, BookingStatus.MATCHING, BookingStatus.CLOSED, BookingStatus.CANCELLED].includes(b.status))) blockedReason = 'STATE_NOT_CANCELLABLE';
-    return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds: false, ordersAffected: 0, penalty: noPoints('NO_TECHNICIAN_YET'), waivers: [] });
+    return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds: false, ordersAffected: 0, penalty: noPoints('NO_TECHNICIAN_YET'), waivers: [],
+      guarantee: blockedReason === null ? await previewGuaranteeOnCancel(manager, visitScope(groupId), actor.role) : null });
   }
   // Same order of refusals as cancelVisitLocked: every order is authorized (locked command), then checked, then
   // cancelled one by one through commitTransition.
@@ -341,5 +347,6 @@ export async function previewVisitCancel(manager: EntityManager, groupId: string
   // F1 review: the free whole-visit cancel after a delay notice (cancelDelayedVisit), refused whenever the cancel is.
   const waiverOrderId = blockedReason ? null : await visitDelayWaiver(manager, rows, deps.delayWindowMinutes);
   const waivers: CancelWaiverView[] = [{ code: 'DELAY_NOTICE_CANCEL', available: waiverOrderId !== null, orderId: waiverOrderId }];
-  return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds, ordersAffected: blockedReason === null ? rows.length : 0, penalty, waivers });
+  return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds, ordersAffected: blockedReason === null ? rows.length : 0, penalty, waivers,
+    guarantee: blockedReason === null ? await previewGuaranteeOnCancel(manager, visitScope(groupId), actor.role) : null });
 }

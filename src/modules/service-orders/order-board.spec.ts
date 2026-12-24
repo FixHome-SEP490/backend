@@ -111,7 +111,7 @@ async function createRealSqlServiceHarness(rows: Array<{ id: string; bookingId: 
 
   const service = Object.assign(Object.create(ServiceOrdersService.prototype), {
     orderRepo: { createQueryBuilder, findOneBy: vi.fn(async ({ id }) => rows.find((r) => r.id === id) ?? null) },
-    dataSource: { manager: {} },
+    dataSource: { manager: { findOneBy: vi.fn(async () => null) } },
     cancelOverdueOrders,
     presentOrders,
     presentOrder,

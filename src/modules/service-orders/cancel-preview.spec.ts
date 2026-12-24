@@ -48,6 +48,7 @@ function manager(holder: { id: string; technicianId: string } | null, extraActiv
       if (entity !== TechnicianAssignment || !holder) return [];
       return [row(options.where), ...Array.from({ length: extraActive }, (_, i) => ({ ...row(options.where), id: `assign-extra-${i}` }))];
     }),
+    findOne: vi.fn(async () => null),
   };
 }
 

@@ -34,6 +34,7 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
+import { lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
 import { closeOrderForRebook } from './close-for-rebook';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
 import { assertNoSafetyPauseOnCase } from '../support-cases/safety-pause';
@@ -156,6 +157,7 @@ export class TechnicianAssignmentService {
       if (!orderReference) throw new ConflictException('Support case order is unavailable');
       const bookingReference = await manager.findOne(Booking, { where: { id: orderReference.bookingId } });
       if (!bookingReference) throw new ConflictException('Support case booking is unavailable');
+      if (dto.action === InterruptionAction.CLOSE_FOR_REBOOK) await lockGuaranteeCustomer(manager, { bookingId: bookingReference.id });
       if (bookingReference.visitGroupId) {
         const lead = await manager.findOne(VisitGroupItem, { where: { groupId: bookingReference.visitGroupId }, order: { sequence: 'ASC' } });
         if (!lead) throw new ConflictException('VisitGroup lead is unavailable');

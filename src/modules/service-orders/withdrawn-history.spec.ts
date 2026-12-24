@@ -20,7 +20,7 @@ function harness() {
   for (const method of ['where', 'andWhere', 'innerJoin', 'leftJoin', 'orderBy', 'addOrderBy', 'skip', 'take']) qb[method] = vi.fn(() => qb);
   qb.getManyAndCount = vi.fn(async () => [orders, orders.length]);
   const manager = { findOne: vi.fn(async (_entity, { where }) => ({ id: randomUUID(), ...where, unassignReason: 'Synthetic withdrawal' })),
-    findOneBy: vi.fn(async () => null) };
+    findOneBy: vi.fn(async () => null), find: vi.fn(async () => []) };
   const cancellationRepo = { findOne: vi.fn(async (): Promise<Record<string, unknown> | null> => null) };
   const sweep = vi.fn(async () => undefined);
   const full = vi.fn(async order => order);
@@ -52,7 +52,7 @@ describe('former technician history opt-in', () => {
     expect(result.total).toBe(3);
     expect(result.data.map(row => row.status)).toEqual(h.orders.map(row => row.status));
     for (const row of result.data) {
-      expect(Object.keys(row).sort()).toEqual(['id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical', 'serviceName'].sort());
+      expect(Object.keys(row).sort()).toEqual(['id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical', 'serviceName', 'quoteDeclined'].sort());
       expect(row).toHaveProperty('historical', true);
     }
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE|bookingId|destination|grandTotal|customerNote/);

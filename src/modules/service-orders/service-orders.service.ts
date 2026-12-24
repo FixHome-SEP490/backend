@@ -1,6 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON } from './cancel-reasons';
+import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX } from './cancel-reasons';
 import { customerHighRiskMap, isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
@@ -94,6 +94,10 @@ import { assertCancelPreviewFresh, type CancelPreview, type CancelPreviewDeps, n
 import { assertNoOnsiteInterruption, hasOnsiteInterruption, ONSITE_INTERRUPTION_ACTION, ONSITE_STOP_ACTION, validAssignmentCheckIn, verifiedOnsiteInterruption } from './onsite-interruption';
 import { loadOnsiteStopFinance } from './onsite-stop-finance';
 import { loadVisitCharge } from '../finance/visit-charge';
+import {
+  guaranteeCoveredScopes, guaranteeOf, guaranteeView, lockGuaranteeCustomer, settleEndedGuarantee, sweepGuarantees, technicianGuarantees, UNKNOWN_GUARANTEE, visitScope,
+} from '../booking-guarantee/booking-guarantee';
+import { quoteDeclinedFor, withDisputes } from '../booking-guarantee/quote-dispute';
 import { inspectionFeeBasis } from '../finance/inspection-fee';
 import { groupSiblings, mirrorGroupStatus, recordVisitOutcome, refuseLoneGroupedBookingAction } from '../bookings/visit-group-guard';
 import { REPAIR_FAILURE_REASONS, type RepairFailedDto } from './dto/repair-failed.dto';
@@ -257,6 +261,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   private departureTimer: NodeJS.Timeout | null = null;
   private settlementTimer: NodeJS.Timeout | null = null;
   private handoverUpdateTimer: NodeJS.Timeout | null = null;
+  private guaranteeTimer: NodeJS.Timeout | null = null;
   /** When a paid order that could not complete or settle may be tried again (in memory, per instance). */
   private readonly paidSweepRetryAt = new Map<string, number>();
 
@@ -264,12 +269,14 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     this.departureTimer = startBackgroundJob('departure sweep', this.logger, () => this.sweepDepartures());
     this.settlementTimer = startBackgroundJob('paid order sweep', this.logger, async () => { await this.sweepPaidOrders(); });
     this.handoverUpdateTimer = startBackgroundJob('handover update sweep', this.logger, async () => { await this.sweepStaleHandoverUpdates(); });
+    this.guaranteeTimer = startBackgroundJob('booking guarantee sweep', this.logger, () => this.sweepBookingGuarantees());
   }
 
   onModuleDestroy(): void {
     if (this.departureTimer) clearInterval(this.departureTimer);
     if (this.settlementTimer) clearInterval(this.settlementTimer);
     if (this.handoverUpdateTimer) clearInterval(this.handoverUpdateTimer);
+    if (this.guaranteeTimer) clearInterval(this.guaranteeTimer);
   }
 
   constructor(
@@ -493,6 +500,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     return { completed, settled };
   }
 
+  /** What no command ends: a request whose window passed without a technician, an invoice the guarantee covers but whose command could not close it, an overdue review. */
+  async sweepBookingGuarantees(): Promise<void> {
+    await sweepGuarantees(this.dataSource, (id, error) => this.logger.warn(`Booking guarantee ${id} not settled: ${error instanceof Error ? error.message : String(error)}`));
+    for (const scopeId of await guaranteeCoveredScopes(this.dataSource)) await this.financeService.settleCoveredByGuarantee(scopeId);
+  }
+
   private async warnNoDeparture(id: string, graceMinutes: number, cancelMinutes: number): Promise<void> {
     const warned = await this.dataSource.transaction(async manager => {
       const ref = await manager.findOneBy(ServiceOrder, { id });
@@ -529,6 +542,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const ref = await manager.findOneBy(ServiceOrder, { id });
       if (!ref) return null;
       const source = await manager.findOneBy(Booking, { id: ref.bookingId });
+      await lockGuaranteeCustomer(manager, { bookingId: ref.bookingId });
       const members = source?.visitGroupId
         ? await this.lockVisitMembers(manager, source.visitGroupId)
         : await this.lockOrderMember(manager, id, ref.bookingId);
@@ -550,6 +564,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (booking.visitGroupId) await manager.update(VisitGroup, booking.visitGroupId, { status: 'cancelled' });
       // A visit cancelled together costs the points of one cancellation, as in cancelVisit.
       await this.reputationService?.penalize(manager, { userId: assignment!.technicianId, role: Role.TECHNICIAN, reason: `Không xuất phát đơn #${order.code} dù đã được nhắc`, serviceOrderId: order.id, cancellationId });
+      await settleEndedGuarantee(manager, booking);
       return { order, customerId: booking.customerId, technicianId: assignment!.technicianId };
     });
     if (!cancelled) return;
@@ -847,12 +862,14 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // A held order reads exactly as its detail does, net preview included.
     // PO 24/12/2026: the same customerHighRisk label as the detail, one batch for the whole page.
     const owners = heldOrders.length
-      ? await this.dataSource.manager.find(Booking, { where: { id: In(heldOrders.map(o => o.bookingId)) }, select: { id: true, customerId: true } }).catch(() => [] as Booking[])
+      ? await this.dataSource.manager.find(Booking, { where: { id: In(heldOrders.map(o => o.bookingId)) }, select: { id: true, customerId: true, visitGroupId: true } }).catch(() => [] as Booking[])
       : [];
     const customerOf = new Map(owners.map(b => [b.id, b.customerId]));
     const risk = await customerHighRiskMap(this.dataSource.manager, owners.map(b => b.customerId));
+    const guarantees = await technicianGuarantees(this.dataSource.manager, owners);
     const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, {
       ...o, technicianNetPreview: previews.get(o.id), customerHighRisk: risk.get(customerOf.get(o.bookingId) ?? '') === true,
+      ...(guarantees.get(o.bookingId) ?? UNKNOWN_GUARANTEE), quoteDeclined: null,
     } as ServiceOrder]));
     return {
       data: await Promise.all(data.map(order => full.get(order.id)
@@ -901,9 +918,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       });
       if (active) {
         // PO 24/12/2026: the label "Khách có rủi ro cao" for the technician holding the order, never the reason.
-        const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true } }).catch(() => null);
+        const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true, visitGroupId: true } }).catch(() => null);
         const customerHighRisk = owner ? await isCustomerHighRisk(this.dataSource.manager, owner.customerId) : false;
-        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk } as ServiceOrder;
+        const guarantee = (owner && (await technicianGuarantees(this.dataSource.manager, [owner])).get(owner.id)) || UNKNOWN_GUARANTEE;
+        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null } as ServiceOrder;
       }
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
@@ -912,7 +930,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException('Order not found or access denied');
     }
     await this.checkOrderAccess(order, actor);
-    return this.presentOrder(order, [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role));
+    const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
+    const presented = await this.presentOrder(order, staff);
+    const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
+    return Object.assign(presented, { guarantee: guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff) });
   }
 
   async getStoppedWorkFinance(id: string, actor: { id: string; role: string }) {
@@ -974,7 +995,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         : null);
     const technician = assignment ? await manager.findOneBy(User, { id: assignment.technicianId }) : null;
     const customer = await manager.findOneBy(User, { id: booking.customerId });
-    const quotation = await manager.findOne(Quotation, { where: { serviceOrderId: order.id }, relations: ['items'], order: { version: 'DESC' } });
+    const latest = await manager.findOne(Quotation, { where: { serviceOrderId: order.id }, relations: ['items'], order: { version: 'DESC' } });
+    const quotation = latest ? (await withDisputes(manager, [latest]))[0] : null;
     const history = await this.historyRepo.find({ where: { serviceOrderId: order.id }, order: { createdAt: 'ASC' } });
     // What the customer attached when booking; bytes are read through /bookings/:id/media, which already admits the technician holding the order.
     const bookingMedia = await manager.find(BookingMedia, { where: { bookingId: booking.id }, order: { createdAt: 'ASC' } });
@@ -1053,6 +1075,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const interrupted = new Set(interruptions.map(row => row.resourceId));
     const quotationBy = new Map<string, Quotation>();
     for (const q of quotations) if (!quotationBy.has(q.serviceOrderId)) quotationBy.set(q.serviceOrderId, q);
+    await withDisputes(manager, [...quotationBy.values()]);
     const historyBy = group(history, h => h.serviceOrderId);
     const mediaBy = group(media, m => m.bookingId);
     const confirmed = new Set(confirmations.map(c => c.serviceOrderId));
@@ -1109,6 +1132,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const summary = historicalOrderSummary(order);
     const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
     summary.serviceName = booking?.serviceNameSnapshot ?? null;
+    // Only the technician who quoted: why the customer refused, and whether they can still ask a manager to look at it.
+    summary.quoteDeclined = assignment ? (await quoteDeclinedFor(this.dataSource.manager, [order.id], assignment.technicianId)).get(order.id) ?? null : null;
     if (order.status === ServiceOrderStatus.CANCELLED) {
       const cancellation = await this.cancellationRepo.findOne({ where: { serviceOrderId: order.id }, order: { createdAt: 'DESC' } });
       const own = !!cancellation && cancellation.actorUserId === assignment?.technicianId;
@@ -1388,7 +1413,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
 
   async requestCompletion(orderId: string, body: { completionNote?: string }, actor: { id: string; role: string }): Promise<ServiceOrder> {
-    return this.dataSource.transaction(async manager => {
+    const handedOver = await this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       if (order.status !== ServiceOrderStatus.UNDER_REPAIR) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Order must be UNDER_REPAIR');
       await this.assertCompletionReady(manager, order);
@@ -1410,6 +1435,12 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       );
       return manager.findOneByOrFail(ServiceOrder, { id: orderId });
     });
+    return await this.closeCoveredInvoice(orderId) ? this.orderRepo.findOneByOrFail({ id: orderId }) : handedOver;
+  }
+
+  /** The booking guarantee may leave the customer nothing to pay: the invoice then closes by itself. */
+  private async closeCoveredInvoice(orderId: string): Promise<boolean> {
+    return await this.financeService?.settleCoveredByGuarantee?.(orderId) === true;
   }
 
 
@@ -1491,6 +1522,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         });
         if (!order) continue;
         expired += 1;
+        await this.closeCoveredInvoice(id);
         void this.notifyCustomerForOrder(id, 'Đơn đã sẵn sàng thanh toán',
           `Kỹ thuật viên chưa cập nhật linh kiện đơn #${order.code} trong 24 giờ nên hóa đơn được giữ theo danh sách hiện tại. Bạn có thể kiểm tra và thanh toán, hoặc liên hệ hỗ trợ nếu còn thiếu sót.`, 'HANDOVER_UPDATE_EXPIRED');
         const assignment = await this.dataSource.manager.findOneBy(TechnicianAssignment, { serviceOrderId: id, isActive: true });
@@ -1585,7 +1617,9 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       refuseLoneGroupedBookingAction(booking);
       if (deps && body.previewToken !== undefined) await this.assertOrderCancelPreview(manager, booking, orderId, body.previewToken, actor, deps);
       if (staff) await this.assertCancelSnapshot(manager, orderId, body, actor);
-      return this.cancelLocked(manager, booking, orderId, body, actor, undefined, false, notices, deps?.terms);
+      const cancelled = await this.cancelLocked(manager, booking, orderId, body, actor, undefined, false, notices, deps?.terms);
+      await settleEndedGuarantee(manager, booking, actor);
+      return cancelled;
     });
     this.publish(notices);
     return result;
@@ -1717,6 +1751,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       results.push(await this.cancelLocked(manager, booking, order.id, body, actor, { primary: index === held.length - 1 }, waivePenalty, notices, terms));
     }
     if (actor.role === Role.CUSTOMER) await manager.update(VisitGroup, groupId, { status: 'cancelled' });
+    // Once for the visit, after every device: a visit has one guarantee.
+    await settleEndedGuarantee(manager, visitScope(groupId), actor);
     return results;
   }
 
@@ -1826,7 +1862,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // cancels at the customer's request after the technician checked in, the record stays a staff
     // cancellation (who pressed it) but is marked eligible so the manager can grant the Priority Boost.
     const forCustomer = Boolean(body.onBehalfOfCustomer) && [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
-    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, technicianAssignmentId: assignment?.id ?? null, assignmentRecorded: true, reason: forCustomer ? `Theo yêu cầu của khách: ${body.reason}` : body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: forCustomer && arrived ? CompensationStatus.ELIGIBLE : CompensationStatus.NOT_ELIGIBLE }));
+    const cancellation = await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: orderId, actor: actor.role as unknown as CancelActor, actorUserId: actor.id, technicianAssignmentId: assignment?.id ?? null, assignmentRecorded: true, reason: forCustomer ? `${ON_BEHALF_OF_CUSTOMER_PREFIX}${body.reason}` : body.reason, stateAtCancel: from, strikeApplied: false, compensationStatus: forCustomer && arrived ? CompensationStatus.ELIGIBLE : CompensationStatus.NOT_ELIGIBLE }));
     // A customer who cancels an order a technician already holds loses points (PO 08/10/2026); staff cancellations cost nobody points.
     // A visit cancelled together costs the points of one cancellation.
     // waivePenalty: the customer cancels because the technician told them they would be late (PO 31/10/2026).
@@ -1887,6 +1923,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         const replay = await repairFailureIncident(manager, reference);
         if (replay?.incident.technicianId !== actor.id) throw new ForbiddenException('Order not found or access denied');
       }
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       const booking = await manager.findOneOrFail(Booking, { where: { id: reference.bookingId }, lock: { mode: 'pessimistic_write' } });
       // Replays authenticate against the strictly linked incident because the
       // successful command closes the assignment. Never reopen that assignment.
@@ -1952,8 +1989,11 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         { userId: booking.customerId, title: 'Thiết bị không sửa được', message: `Thiết bị của đơn #${order.code} không sửa được và không tính tiền sửa. FixHome đã ghi nhận để hỗ trợ bạn.`, type: REPAIR_FAILURE_ACTION, referenceId: orderId, referenceType: 'SERVICE_ORDER' },
         ...staff.map(user => ({ userId: user.id, title: 'Cần xử lý thiết bị không sửa được', message: `Đơn #${order.code} có báo cáo không sửa được. Vui lòng xem hồ sơ hỗ trợ và kiểm tra nghĩa vụ linh kiện.`, type: REPAIR_FAILURE_ACTION, referenceId: incident.id, referenceType: 'SUPPORT_CASE' })),
       ]);
+      await settleEndedGuarantee(manager, booking, actor);
       return manager.findOneByOrFail(ServiceOrder, { id: orderId });
     });
+    // The last device of a visit to end: the ones repaired may be covered already.
+    await this.closeCoveredInvoice(orderId);
     // The audit receipt is durable before this best-effort dispatch. A failed
     // dispatch must never undo the repair report; the voucher sweep retries it.
     if (incidentId && this.vouchersService) {
@@ -2082,6 +2122,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const source = decision === 'cancel' ? await this.dataSource.manager.findOneBy(Booking, { id: reference.bookingId }) : null;
     if (source?.visitGroupId) return this.cancelDelayedVisit(orderId, source.visitGroupId, windowMinutes, actor);
     const result = await this.dataSource.transaction(async manager => {
+      if (decision === 'cancel') await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       const booking = await manager.findOneOrFail(Booking, { where: { id: reference.bookingId }, lock: { mode: 'pessimistic_write' } });
       const order = await authorizeOrder(manager, orderId, actor, 'customer', true);
       if (!order.delayNoticedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Kỹ thuật viên chưa báo trễ cho đơn này.');
@@ -2108,6 +2149,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         await this.releaseCheckedOrder(manager, booking, order, { id: assignment.technicianId, role: Role.TECHNICIAN }, check.currentOrderCode ?? 'khác', notices);
       } else if (decision === 'cancel') {
         await this.cancelLocked(manager, booking, orderId, { reason: DELAY_NOTICE_CANCEL_REASON }, actor, undefined, true, notices);
+        await settleEndedGuarantee(manager, booking, actor);
       }
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_DELAY_DECISION', resourceType: 'service_order', resourceId: orderId, after: { decision, delayMinutes: order.delayNoticeMinutes } });
       return { order: await manager.findOneByOrFail(ServiceOrder, { id: orderId }), technicianId: assignment.technicianId, code: order.code };
