@@ -58,7 +58,17 @@ export class BookingDeviceAttributesDto implements CatalogV2DeviceAttributes {
   washerHasDryer?: boolean | null;
 }
 
+/** The inspection fee policy version the customer saw and agreed to (GET /inspection-fee/policy). */
+export class InspectionFeeConsentDto {
+  @ApiProperty({ example: 'IF1-50000', description: 'policyVersion trả về từ GET /inspection-fee/policy. Sai phiên bản: 409 INSPECTION_FEE_POLICY_CHANGED.' })
+  @IsString() @Matches(/^IF1-\d{1,7}$/) policyVersion: string;
+}
+
 export class CreateBookingDto extends ScheduleBookingDto {
+  @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Bắt buộc khi phí kiểm tra đang bật và thiết bị cần kiểm tra báo giá (422 INSPECTION_FEE_CONSENT_REQUIRED).' })
+  @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto)
+  inspectionFeeConsent?: InspectionFeeConsentDto;
+
   @ApiPropertyOptional({ description: 'Approved Catalog V2 variant code. Selecting it confirms its named work scope; AC/WM still require sufficient device facts.' })
   @IsOptional() @Matches(/^[A-Z]{2}-\d{2}-\d{2}$/)
   selectedVariantCode?: string | null;
