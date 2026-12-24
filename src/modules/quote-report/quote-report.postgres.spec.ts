@@ -103,9 +103,11 @@ describe.skipIf(!PG)('quote refusal report on isolated PostgreSQL', () => {
       for (const [index, status] of statuses.entries()) {
         await q(`INSERT INTO quotations(id,service_order_id,technician_id,status,version,labor_total,parts_total,sent_at,decided_at,created_at)
           VALUES ($1,$2,$3,$4,$5,100000,0,
-            CASE WHEN $4 = 'draft' THEN NULL ELSE now() - make_interval(days => $6) END,
-            CASE WHEN $4 IN ('approved','rejected') THEN now() - make_interval(days => $6) ELSE NULL END,
-            now() - make_interval(days => $6))`, [randomUUID(), orderId, technicianId, status, index + 1, daysAgo]);
+            CASE WHEN $7 THEN now() - make_interval(days => $6) ELSE NULL END,
+            CASE WHEN $8 THEN now() - make_interval(days => $6) ELSE NULL END,
+            now() - make_interval(days => $6))`,
+          // $4 only feeds the enum column; whether it was sent or decided travels as booleans (CI 906: 42P08 on $4).
+          [randomUUID(), orderId, technicianId, status, index + 1, daysAgo, status !== 'draft', status === 'approved' || status === 'rejected']);
       }
     });
     return orderId;
