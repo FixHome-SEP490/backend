@@ -442,7 +442,7 @@ export function registerDev1Cases(context: () => Context) {
       denied(await get('/cancellations?actor=nobody', manager));
     });
 
-    it('L02 review: the preview allows exactly what the real cancel then does, per actor and status, and a refusal writes nothing', async () => {
+    it('L02 review: per actor and status the real cancel does what the preview allowed, a refusal writes nothing, and a token never confirms a refused preview', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
@@ -508,6 +508,21 @@ export function registerDev1Cases(context: () => Context) {
       await db.query(`UPDATE service_orders SET payment_status = 'unpaid' WHERE id = $1`, [paid.id]);
       expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: true, penalty: { rule: 'TECHNICIAN_WITHDRAWAL' } });
       expect((await state(paid.id)).order.status).toBe('cancelled');
+
+      // Review L02-1: with a replacement waiting, the bare command would still withdraw from a paid order (the rematch
+      // decides); the preview cannot know that, so it sends the technician to a manager, and a confirm carrying its
+      // token is refused (409) with nothing written: no withdrawal, no points.
+      const h = await fixture();
+      const rematch = await accept(h);
+      await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [rematch.order.id]);
+      const refusedView = await preview(rematch.order.id, h.tech);
+      expect(refusedView).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false } });
+      const untouched = await state(rematch.order.id);
+      const confirm = await post(`/service-orders/${rematch.order.id}/cancel`, h.tech, { reason: 'Kẹt việc đột xuất', previewToken: refusedView.previewToken });
+      expect(confirm.status, JSON.stringify(confirm.body)).toBe(409);
+      expect(confirm.body.error.code).toBe('CANCEL_PREVIEW_STALE');
+      expect(await state(rematch.order.id)).toEqual(untouched);
+      expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(0);
     });
 
     it('L02 review: a rejected quotation records the assignment it ends, and stays outside the Priority Boost', async () => {

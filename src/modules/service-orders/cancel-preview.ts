@@ -163,9 +163,19 @@ function finish(body: Omit<CancelPreview, 'previewToken' | 'computedAt'>): Cance
 
 /** Refuse a confirm whose preview no longer matches the locked state; nothing has been written yet. The client previews again. */
 export function assertCancelPreviewFresh(previewToken: string | undefined, fresh: CancelPreview): void {
-  if (previewToken === undefined || previewToken === fresh.previewToken) return;
-  throw new BusinessException(ErrorCodes.CANCEL_PREVIEW_STALE, 'Thông tin hủy đơn đã thay đổi. Vui lòng xem lại số điểm và trạng thái trước khi xác nhận.');
+  if (previewToken === undefined) return;
+  if (previewToken !== fresh.previewToken) {
+    throw new BusinessException(ErrorCodes.CANCEL_PREVIEW_STALE, 'Thông tin hủy đơn đã thay đổi. Vui lòng xem lại số điểm và trạng thái trước khi xác nhận.');
+  }
+  // Review L02-1: a confirm is only for what the preview allowed. A refused preview (MANAGER_REVIEW_REQUIRED and the rest)
+  // is never carried out by sending its token anyway; a repeated confirm of something already cancelled keeps its usual answer.
+  if (!fresh.allowed && !REPLAYABLE_BLOCKS.has(fresh.blockedReason as CancelBlockedReason)) {
+    throw new BusinessException(ErrorCodes.CANCEL_PREVIEW_STALE, 'Không thể huỷ theo thông tin vừa xem. Vui lòng xem lại lý do và liên hệ quản lý dịch vụ nếu cần.');
+  }
 }
+
+/** Blocks a repeated confirm may meet: the cancel it confirms already happened. */
+const REPLAYABLE_BLOCKS = new Set<CancelBlockedReason>(['ALREADY_CANCELLED', 'VISIT_ALREADY_CANCELLED']);
 
 async function orderWaiver(manager: EntityManager, order: ServiceOrder, holder: TechnicianAssignment | null, blockedReason: CancelBlockedReason | null, windowMinutes: number): Promise<CancelWaiverView> {
   // decide-delay "cancel" ends in the same cancellation, so it is refused whenever the cancel itself is.

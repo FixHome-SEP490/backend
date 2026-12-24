@@ -342,6 +342,29 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     expect(answered.request).toMatchObject({ id: b.id, status: 'REQUESTED', version: 2 });
   }, 60000);
 
+  it('review L06-1: two devices sending a first request with episodeId only: one wins, the other never reopens or overwrites it', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-episode-only');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-episode-only');
+    const { receipt } = await exitNow(technician.id);
+    const send = (svc: Any, reason: string) => svc.requestReturn(technician.id, { reason, requestId: randomUUID(), episodeId: receipt.episodeId })
+      .then((r: Any) => ({ ok: r }), (error: unknown) => ({ code: codeOf(error) }));
+    const [one, two] = await Promise.all([
+      send(S.coopA, 'Gửi từ điện thoại, tôi muốn quay lại hợp tác.'),
+      send(S.coopB, 'Gửi từ máy tính bảng, tôi muốn quay lại hợp tác.'),
+    ]);
+    const outcomes = [one, two].map((o: Any) => o.ok ? 'ok' : o.code).sort();
+    expect(outcomes).toEqual(['COOPERATION_VERSION_CHANGED', 'ok']);
+    const rows = await dbA.query('SELECT id, status, version, reason FROM technician_return_requests WHERE episode_id = $1', [receipt.episodeId]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'REQUESTED', version: 0, reason: ((one as Any).ok ?? (two as Any).ok).request.reason });
+    // Asked for more information, the open request is still never overwritten by a screen that showed none.
+    await S.coopA.decide(rows[0].id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ.', expectedVersion: 0, commandId: randomUUID() },
+      { id: sm.id, role: Role.SERVICE_MANAGER });
+    expect((await send(S.coopA, 'Màn hình cũ, chưa thấy yêu cầu nào trước đó.') as Any).code).toBe('COOPERATION_VERSION_CHANGED');
+    expect((await dbA.query('SELECT status, version FROM technician_return_requests WHERE episode_id = $1', [receipt.episodeId])))
+      .toEqual([{ status: 'NEEDS_INFO', version: 1 }]);
+  }, 60000);
+
   it('V6 COOP-03/02: an exit counts only its own orders (and late claims on them), never work taken after a return', async () => {
     const { readObligations } = load('modules/technician-cooperation/cooperation-reads.js');
     const technician = await user(Role.TECHNICIAN, 'tech-scope');

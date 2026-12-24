@@ -193,6 +193,19 @@ describe('preview token', () => {
     expect((error as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({ code: ErrorCodes.CANCEL_PREVIEW_STALE });
     expect((error as { getStatus(): number }).getStatus()).toBe(409);
   });
+
+  it('review L02-1: a matching token never carries out a refused preview, except the replay of a cancel already done', async () => {
+    const paid = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED, { paymentStatus: PaymentStatus.PAID }), booking(), TECH, deps());
+    expect(paid).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED' });
+    let error: unknown;
+    try { assertCancelPreviewFresh(paid.previewToken, paid); } catch (e) { error = e; }
+    expect((error as { getResponse(): Record<string, unknown> }).getResponse()).toMatchObject({ code: ErrorCodes.CANCEL_PREVIEW_STALE });
+    expect((error as { getStatus(): number }).getStatus()).toBe(409);
+    expect(() => assertCancelPreviewFresh(undefined, paid)).not.toThrow();
+    const done = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.CANCELLED), booking(), CUSTOMER, deps());
+    expect(done.blockedReason).toBe('ALREADY_CANCELLED');
+    expect(() => assertCancelPreviewFresh(done.previewToken, done)).not.toThrow();
+  });
 });
 
 describe('previewVisitCancel', () => {
