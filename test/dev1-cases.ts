@@ -453,10 +453,9 @@ export function registerDev1Cases(context: () => Context) {
       denied(await get('/cancellations?actor=nobody', manager));
     });
 
-    it('L02 review: per actor and status the real cancel does what the preview allowed, a refusal writes nothing, and a token never confirms a refused preview', async () => {
-      const f = await fixture(), db = context().db;
-      const manager = await context().register();
-      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+    /** Shared probes for the L02 review cases: the preview's verdict, the state a refusal must leave untouched. */
+    function l02Kit(f: Awaited<ReturnType<typeof fixture>>, manager?: Session) {
+      const db = context().db;
       const preview = async (orderId: string, session: Session) => unwrap((await get(`/service-orders/${orderId}/cancel-preview`, session).expect(200)).body);
       const state = async (orderId: string) => ({
         order: (await db.query('SELECT status, payment_status FROM service_orders WHERE id = $1', [orderId]))[0],
@@ -469,12 +468,22 @@ export function registerDev1Cases(context: () => Context) {
       const parity = async (orderId: string, session: Session, reason = 'Lý do huỷ đơn kiểm thử parity') => {
         const view = await preview(orderId, session);
         const before = await state(orderId);
-        const staff = session === manager;
+        const staff = manager !== undefined && session === manager;
         const response = await post(`/service-orders/${orderId}/cancel`, session, { reason, ...(staff ? view.snapshot : {}) });
         expect(response.status < 300, JSON.stringify({ blockedReason: view.blockedReason, status: response.status, body: response.body })).toBe(view.allowed);
         if (!view.allowed) expect(await state(orderId)).toEqual(before);
         return view;
       };
+      return { db, preview, state, parity };
+    }
+
+    // CI 883: one case per fixture with its own time budget; one long case outran the 5 s default and kept registering
+    // in the background into the next case's throttle window.
+    it('L02 review: per actor and status the real cancel does what the preview allowed, and a refusal writes nothing', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      const { db, parity } = l02Kit(f, manager);
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
       const atDoor = async (orderId: string) => {
         await post(`/service-orders/${orderId}/en-route`, f.tech).expect(200);
         expect(unwrap((await post(`/service-orders/${orderId}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200)).body).result).toBe('valid');
@@ -505,11 +514,13 @@ export function registerDev1Cases(context: () => Context) {
       expect(await parity(repair.order.id, f.owner)).toMatchObject({ allowed: false, blockedReason: 'CUSTOMER_UNDER_REPAIR' });
       expect(await parity(repair.order.id, manager)).toMatchObject({ allowed: false, blockedReason: 'STAFF_UNDER_REPAIR_USE_RESOLVE' });
       expect(await parity(repair.order.id, f.tech)).toMatchObject({ allowed: false, blockedReason: 'TECHNICIAN_ARRIVED' });
+    }, 60000);
 
-      // A withdrawal with no replacement on a paid order needs a manager: the preview says so and the command refuses.
-      // Unpaid, the same withdrawal closes the order. (Two active assignments cannot exist here: uq_active_assignment;
-      // the staff MULTIPLE_ACTIVE_ASSIGNMENTS refusal is covered by the unit test.)
+    it('L02 review: a lone technician withdrawing from a paid order is sent to a manager; unpaid, the same withdrawal closes the order', async () => {
+      // (Two active assignments cannot exist here: uq_active_assignment; the staff MULTIPLE_ACTIVE_ASSIGNMENTS refusal is
+      // covered by the unit test.)
       const g = await fixture();
+      const { db, parity, state } = l02Kit(g);
       const lone = await g.create();
       await post(`/bookings/${lone.id}/shortlist`, g.owner, { technicianIds: [g.tech.user.id] }).expect(201);
       const invitation = await db.getRepository('BookingInvitation').findOneByOrFail({ bookingId: lone.id, status: 'pending' });
@@ -519,11 +530,14 @@ export function registerDev1Cases(context: () => Context) {
       await db.query(`UPDATE service_orders SET payment_status = 'unpaid' WHERE id = $1`, [paid.id]);
       expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: true, penalty: { rule: 'TECHNICIAN_WITHDRAWAL' } });
       expect((await state(paid.id)).order.status).toBe('cancelled');
+    }, 60000);
 
+    it('L02 review: a token never confirms a refused preview, while the same command without a token still withdraws', async () => {
       // Review L02-1: with a replacement waiting, the bare command would still withdraw from a paid order (the rematch
       // decides); the preview cannot know that, so it sends the technician to a manager, and a confirm carrying its
       // token is refused (409) with nothing written: no withdrawal, no points.
       const h = await fixture();
+      const { db, preview, state } = l02Kit(h);
       const rematch = await accept(h);
       await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [rematch.order.id]);
       const refusedView = await preview(rematch.order.id, h.tech);
@@ -540,7 +554,7 @@ export function registerDev1Cases(context: () => Context) {
       expect((await state(rematch.order.id)).active).not.toContain(untouched.active[0]);
       expect((await db.query(`SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'TECHNICIAN_WITHDRAWAL_REMATCH' AND resource_id = $1`, [rematch.order.id]))[0].n).toBe(1);
       expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(1);
-    });
+    }, 60000);
 
     it('L02 review: a rejected quotation records the assignment it ends, and stays outside the Priority Boost', async () => {
       const f = await fixture('inspection_required'), db = context().db;
@@ -557,7 +571,7 @@ export function registerDev1Cases(context: () => Context) {
       const row = unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
       expect(row).toMatchObject({ boostEligible: false, technicianAtCancel: { status: 'recorded', assignmentId: held.id, technicianId: f.tech.user.id } });
       expect(unwrap((await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body).some((c: any) => c.serviceOrderId === order.id)).toBe(false);
-    });
+    }, 60000);
 
     it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
       const f = await fixture(), db = context().db;
