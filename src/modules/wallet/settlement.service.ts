@@ -5,6 +5,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import {
   CashSettlementStatus,
   CommissionDueStatus,
+  InvoiceKind,
   PaymentStatus,
   ServiceOrderStatus,
   WalletTransactionType,
@@ -16,6 +17,7 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { WalletTransaction } from './entities';
 import { WalletService } from './wallet.service';
+import { inspectionInvoiceBasis } from '../finance/inspection-invoice-guard';
 
 @Injectable()
 export class SettlementService {
@@ -44,7 +46,15 @@ export class SettlementService {
       if (!order) {
         return { settled: false, reason: 'ORDER_NOT_FOUND' };
       }
-      if (order.status !== ServiceOrderStatus.COMPLETED) {
+      // The one settlement of a non-completed order: a valid INSPECTION invoice of a cancelled one.
+      let inspectionTechnicianId: string | null = null;
+      if (order.status === ServiceOrderStatus.CANCELLED) {
+        const feeInvoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId } });
+        if (feeInvoice?.kind === InvoiceKind.INSPECTION) {
+          inspectionTechnicianId = (await inspectionInvoiceBasis(manager, feeInvoice))?.technicianId ?? null;
+        }
+      }
+      if (order.status !== ServiceOrderStatus.COMPLETED && !inspectionTechnicianId) {
         this.logger.debug(
           `Order ${orderId} not COMPLETED yet (${order.status}); deferring settlement`,
         );
@@ -83,7 +93,7 @@ export class SettlementService {
       });
 
       const technicianId =
-        assignment?.technicianId ?? cashSettlement?.declaredByTechnicianId;
+        inspectionTechnicianId ?? assignment?.technicianId ?? cashSettlement?.declaredByTechnicianId;
       if (!technicianId) {
         this.logger.warn(
           `No technician found for order ${orderId}; cannot settle wallet`,

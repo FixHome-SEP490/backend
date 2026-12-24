@@ -56,7 +56,7 @@ export class BookingsController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Customer: create a Booking', description: 'Send catalog serviceId, saved addressId, description and ISO 8601 arrival window. photoUploadIds are optional PHOTO IDs, not technician IDs. Creates a submitted Booking, not a ServiceOrder or payment.' })
   async create(@Body() dto: CreateBookingDto, @Req() req: { user: { id: string; role: string } }) {
-    const booking = await this.bookingsService.create(dto, req.user);
+    const booking = await this.bookingsService.create(dto, req.user, undefined, { applyInspectionFee: true });
     return { data: toBookingResponse(booking) };
   }
 

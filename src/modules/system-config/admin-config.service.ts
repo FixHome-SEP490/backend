@@ -127,6 +127,9 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off'] },
   // FINAL F11: fake-money ledger for UAT; has no effect unless the server also sets COOPERATION_RESERVE_SANDBOX=1.
   'technician.cooperation_reserve_sandbox': { type: 'enum', enumValues: ['off', 'on'] },
+  // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
+  'inspection_fee.enabled':             { type: 'boolean' },
+  'inspection_fee.amount_vnd':          { type: 'int', min: 5000, max: 1000000 },
 };
 
 /**
@@ -160,6 +163,9 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: 'Sandbox ledger only (fake money, no wallet row); ignored unless the server env sets COOPERATION_RESERVE_SANDBOX=1.',
   },
+  // Read for new bookings only; each booking keeps the terms it agreed to.
+  'inspection_fee.enabled': { status: 'ACTIVE', evidence: null },
+  'inspection_fee.amount_vnd': { status: 'ACTIVE', evidence: null },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,

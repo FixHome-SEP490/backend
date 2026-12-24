@@ -12,6 +12,16 @@ import { QueryFailedError } from 'typeorm';
 import { logPath } from '../../shared/utils/log-path';
 import { recordRefusal } from '../../modules/security/refusals';
 
+/**
+ * BusinessException details stay server-side by default. These codes carry the fee the
+ * customer must see to agree or acknowledge (amountVnd, policyVersion), so their details pass.
+ */
+export const DETAILS_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  'INSPECTION_FEE_CONSENT_REQUIRED',
+  'INSPECTION_FEE_POLICY_CHANGED',
+  'INSPECTION_FEE_ACK_REQUIRED',
+]);
+
 export const THROTTLED_MESSAGE = 'Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút.';
 
 /**
@@ -92,6 +102,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
         message = (responseObj.message as string) || message;
         if (responseObj.code) {
           code = String(responseObj.code);
+        }
+
+        if (DETAILS_PASSTHROUGH_CODES.has(code) && responseObj.details !== undefined && responseObj.details !== null) {
+          details = responseObj.details;
         }
 
         if (Array.isArray(responseObj.message)) {

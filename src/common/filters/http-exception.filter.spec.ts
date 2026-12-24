@@ -8,6 +8,8 @@ import {
 } from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
 import { HttpExceptionFilter, THROTTLED_MESSAGE } from './http-exception.filter';
+import { BusinessException } from '../exceptions/business.exception';
+import { ErrorCodes } from '../../shared/constants';
 
 describe('HttpExceptionFilter', () => {
   const filter = new HttpExceptionFilter();
@@ -45,6 +47,19 @@ describe('HttpExceptionFilter', () => {
         path: '/api/v1/users/999',
       }),
     );
+  });
+
+  it('passes BusinessException details only for the inspection-fee allow-list', () => {
+    const allowed = createMockArgumentsHost('/api/v1/quotations/q-1/decide');
+    filter.catch(new BusinessException(ErrorCodes.INSPECTION_FEE_ACK_REQUIRED, 'Vui lòng xác nhận phí kiểm tra',
+      { amountVnd: 50000, policyVersion: 'IF1-50000' }), allowed.host);
+    expect(allowed.statusMock).toHaveBeenCalledWith(422);
+    expect(allowed.jsonMock.mock.calls[0][0].error).toEqual({ code: 'INSPECTION_FEE_ACK_REQUIRED',
+      message: 'Vui lòng xác nhận phí kiểm tra', details: { amountVnd: 50000, policyVersion: 'IF1-50000' } });
+
+    const other = createMockArgumentsHost('/api/v1/vouchers');
+    filter.catch(new BusinessException(ErrorCodes.VOUCHER_NOT_APPLICABLE_INSPECTION_FEE, 'Không áp dụng', { secret: 'x' }), other.host);
+    expect(other.jsonMock.mock.calls[0][0].error).toEqual({ code: 'VOUCHER_NOT_APPLICABLE_INSPECTION_FEE', message: 'Không áp dụng' });
   });
 
   it('says a throttled request in Vietnamese and keeps the code TOO_MANY_REQUESTS', () => {

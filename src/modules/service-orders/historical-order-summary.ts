@@ -15,6 +15,8 @@ export interface HistoricalOrderSummary {
   /** Only a system sentence or this technician's own words; never what a customer typed. */
   cancelReason?: string | null;
   serviceName?: string | null;
+  /** Only for the technician who quoted a visit whose inspection fee is due: where to collect it. */
+  inspectionVisitGroupId?: string;
 }
 
 export function historicalOrderSummary(order: ServiceOrder): HistoricalOrderSummary {
