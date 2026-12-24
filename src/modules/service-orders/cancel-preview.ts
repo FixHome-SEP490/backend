@@ -13,6 +13,7 @@ import { ServiceOrder } from './entities/service-order.entity';
 import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { hasOnsiteInterruption } from './onsite-interruption';
 import { checkOverrunRelease } from './overrun-release';
+import { INSPECTION_FEE_LINE_LABEL, readInspectionFeeTerms } from '../finance/inspection-fee-terms';
 import { ServiceOrderStateMachine } from './service-order-state-machine';
 
 /**
@@ -83,6 +84,27 @@ export interface CancelPreviewRow {
   activeAssignmentId: string | null;
 }
 
+/**
+ * Present only when the booking froze inspection-fee terms (policy ON at booking time). A cancel never charges the fee:
+ * it is issued only when the customer refuses the official quotation after a valid check-in (inspectionFeeBasis).
+ */
+export interface CancelInspectionFeeView {
+  label: string;
+  agreedAmountVnd: number;
+  policyVersion: string;
+  /** Always 0 for a cancel. */
+  amountVnd: 0;
+  appliesOnCancel: false;
+  appliesWhen: 'QUOTATION_REFUSED_AFTER_CHECK_IN';
+}
+
+export function cancelInspectionFeeView(terms: unknown): CancelInspectionFeeView | null {
+  const t = readInspectionFeeTerms(terms);
+  if (!t) return null;
+  return { label: INSPECTION_FEE_LINE_LABEL, agreedAmountVnd: t.amountVnd, policyVersion: t.policyVersion, amountVnd: 0,
+    appliesOnCancel: false, appliesWhen: 'QUOTATION_REFUSED_AFTER_CHECK_IN' };
+}
+
 export interface CancelPreview {
   scope: 'order' | 'visit_group';
   orderId: string | null;
@@ -100,6 +122,8 @@ export interface CancelPreview {
   priorityBoostIfOnBehalf: boolean | null;
   /** Staff only: the values the staff cancel command requires (expectedStatus / expectedAssignmentId). */
   snapshot: { expectedStatus: ServiceOrderStatus; expectedAssignmentId: string | null } | null;
+  /** Omitted (not null) when the booking has no inspection-fee terms, so existing clients see the same shape. */
+  inspectionFee?: CancelInspectionFeeView;
   previewToken: string;
   computedAt: string;
 }
@@ -150,8 +174,14 @@ export function cancelPreviewToken(preview: Omit<CancelPreview, 'previewToken' |
     waivers: preview.waivers.map(w => [w.code, w.available, w.orderId]),
     priorityBoostIfOnBehalf: preview.priorityBoostIfOnBehalf,
     snapshot: preview.snapshot,
+    ...(preview.inspectionFee ? { inspectionFee: [preview.inspectionFee.agreedAmountVnd, preview.inspectionFee.policyVersion] } : {}),
   };
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function feeField(terms: unknown): { inspectionFee?: CancelInspectionFeeView } {
+  const view = cancelInspectionFeeView(terms);
+  return view ? { inspectionFee: view } : {};
 }
 
 function finish(body: Omit<CancelPreview, 'previewToken' | 'computedAt'>): CancelPreview {
@@ -257,6 +287,7 @@ export async function previewOrderCancel(manager: EntityManager, order: ServiceO
     waivers: customer && !booking.visitGroupId ? [await orderWaiver(manager, order, holder, blockedReason, deps.delayWindowMinutes)] : [],
     priorityBoostIfOnBehalf: staff ? arrived : null,
     snapshot: staff ? { expectedStatus: order.status, expectedAssignmentId: active?.id ?? null } : null,
+    ...feeField(booking.inspectionFeeTerms),
   });
 }
 
@@ -283,7 +314,7 @@ export async function previewVisitCancel(manager: EntityManager, groupId: string
   }
   const base = { scope: 'visit_group' as const, orderId: null, visitGroupId: groupId, actorRole: actor.role, status: null,
     orders: rows.map(({ order, holder }) => ({ orderId: order.id, status: order.status, activeAssignmentId: holder?.id ?? null })),
-    priorityBoostIfOnBehalf: null, snapshot: null };
+    priorityBoostIfOnBehalf: null, snapshot: null, ...feeField(children.find(b => readInspectionFeeTerms(b.inspectionFeeTerms))?.inspectionFeeTerms) };
   if (!rows.length) {
     let blockedReason: CancelBlockedReason | null = null;
     if (group.status === 'cancelled') blockedReason = 'VISIT_ALREADY_CANCELLED';

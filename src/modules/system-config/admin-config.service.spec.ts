@@ -45,6 +45,8 @@ describe('AdminConfigService', () => {
     makeConfig('reputation.penalty_2_hours', '168', 'int'),
     makeConfig('reputation.penalty_3_at_most_points', '20', 'int'),
     makeConfig('reputation.penalty_3_hours', '720', 'int'),
+    makeConfig('inspection_fee.enabled', 'false', 'boolean'),
+    makeConfig('inspection_fee.amount_vnd', '50000', 'int'),
   ];
 
   beforeEach(() => {
@@ -65,6 +67,28 @@ describe('AdminConfigService', () => {
       mockAuditLogService,
       {} as any,
     );
+  });
+
+  describe('inspection fee keys (feature default OFF)', () => {
+    it('both keys are ACTIVE and the seed keeps the switch off', async () => {
+      const result = await adminConfigService.findAll();
+      const enabled = result.find((r) => r.key === 'inspection_fee.enabled');
+      const amount = result.find((r) => r.key === 'inspection_fee.amount_vnd');
+      expect(enabled?.effectStatus).toBe('ACTIVE');
+      expect(amount?.effectStatus).toBe('ACTIVE');
+      expect(enabled?.value).toBe('false');
+    });
+
+    it('amount accepts 5000..1000000 only; the switch accepts booleans only', async () => {
+      for (const bad of ['4999', '1000001', '0', '-5000', 'abc']) {
+        await expect(adminConfigService.update('inspection_fee.amount_vnd', bad, 'user-uuid', 'admin')).rejects.toThrow();
+      }
+      for (const ok of ['5000', '1000000']) {
+        await expect(adminConfigService.update('inspection_fee.amount_vnd', ok, 'user-uuid', 'admin')).resolves.toMatchObject({ value: ok });
+      }
+      await expect(adminConfigService.update('inspection_fee.enabled', 'yes', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('inspection_fee.enabled', 'true', 'user-uuid', 'admin')).resolves.toMatchObject({ value: 'true' });
+    });
   });
 
   describe('findAll', () => {

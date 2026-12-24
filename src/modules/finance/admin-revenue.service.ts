@@ -48,9 +48,16 @@ export class AdminRevenueService {
     const scope = `
       FROM service_orders so
       LEFT JOIN invoices i ON i.service_order_id = so.id
-     WHERE so.status = 'completed'
+     WHERE ((so.status = 'completed'
        AND so.completed_at >= ($1::date)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'
-       AND so.completed_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`;
+       AND so.completed_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'))
+        -- Inspection fee: a cancelled order's paid INSPECTION invoice counts on the day it was paid.
+        -- With no INSPECTION invoice this branch matches nothing and the report is what it was.
+        OR (so.status::text = 'cancelled' AND i.kind = 'INSPECTION' AND LOWER(i.payment_status::text) = 'paid'
+       AND i.paid_at >= ($1::date)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh'
+       AND i.paid_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')))`;
+    /** When the revenue happened: completion, or the payment of an inspection fee. */
+    const at = `CASE WHEN so.status = 'completed' THEN so.completed_at ELSE i.paid_at END`;
     const money = `
       COALESCE(i.grand_total, so.grand_total, 0) AS order_value,
       COALESCE(i.labor_total, so.labor_total, 0) AS labor_total,
@@ -58,7 +65,7 @@ export class AdminRevenueService {
       COALESCE(i.commission_amount, 0) AS commission,
       COALESCE(i.parts_warranty_ops_fee, 0) AS parts_ops_fee,
       COALESCE(i.technician_shipping_share, 0) AS shipping_share,
-      (LOWER(so.payment_status::text) = 'paid') AS paid`;
+      (CASE WHEN i.kind = 'INSPECTION' THEN LOWER(i.payment_status::text) = 'paid' ELSE LOWER(so.payment_status::text) = 'paid' END) AS paid`;
     const [[totals], trend, rows] = await Promise.all([
       this.dataSource.query(
         `SELECT COUNT(*)::int AS orders,
@@ -74,23 +81,23 @@ export class AdminRevenueService {
         [from, to],
       ),
       this.dataSource.query(
-        `SELECT to_char((m.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, 'YYYY-MM-DD') AS day,
+        `SELECT to_char((m.revenue_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, 'YYYY-MM-DD') AS day,
                 COUNT(*)::int AS orders,
                 COALESCE(SUM(m.order_value), 0)::bigint AS order_value,
                 COALESCE(SUM(m.commission + m.parts_ops_fee), 0)::bigint AS platform_fee
-           FROM (SELECT so.completed_at, ${money} ${scope}) m
+           FROM (SELECT ${at} AS revenue_at, ${money} ${scope}) m
           GROUP BY 1 ORDER BY 1`,
         [from, to],
       ),
       this.dataSource.query(
-        `SELECT so.id AS order_id, so.code, so.completed_at, b.service_name_snapshot AS service_name,
+        `SELECT so.id AS order_id, so.code, ${at} AS completed_at, i.kind AS invoice_kind, b.service_name_snapshot AS service_name,
                 cu.full_name AS customer_name, tu.full_name AS technician_name, ${money}
            ${scope.replace('LEFT JOIN invoices i ON i.service_order_id = so.id', `LEFT JOIN invoices i ON i.service_order_id = so.id
       JOIN bookings b ON b.id = so.booking_id
       LEFT JOIN users cu ON cu.id = b.customer_id
       LEFT JOIN technician_assignments ta ON ta.service_order_id = so.id AND ta.is_active = true
       LEFT JOIN users tu ON tu.id = ta.technician_id`)}
-          ORDER BY so.completed_at DESC, so.id DESC
+          ORDER BY ${at} DESC, so.id DESC
           LIMIT $3 OFFSET $4`,
         [from, to, limit, (page - 1) * limit],
       ),
@@ -120,6 +127,8 @@ export class AdminRevenueService {
           platformFee,
           technicianNet: n(r.labor_total) + n(r.parts_total) - platformFee - n(r.shipping_share),
           paid: r.paid === true,
+          // Only on an inspection fee row (cancelled order, completedAt = when the fee was paid); repair rows are unchanged.
+          ...(r.invoice_kind === 'INSPECTION' ? { kind: 'INSPECTION' as const } : {}),
         };
       }),
       meta: {

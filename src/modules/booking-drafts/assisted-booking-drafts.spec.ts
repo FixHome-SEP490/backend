@@ -115,7 +115,7 @@ describe('D2 assisted request allow-list (DECISIONS_R4 D1)', () => {
   it('accepts a scheduled booking and refuses uploads, AI sessions, free windows, urgent mode and links', () => {
     expect(parseAssistedRequest(request()).kind).toBe('booking');
     for (const extra of [{ photoUploadIds: [uuid(1)] }, { mediaUrls: ['x'] }, { aiSessionId: 'abc' }, { aiDiagnosisId: uuid(2) },
-      { preferredStartAt: '2030-01-01T00:00:00Z' }, { mode: 'urgent' }, { description: 'xem https://evil.example' }, { customerNote: 'a\u0007b' }]) {
+      { preferredStartAt: '2030-01-01T00:00:00Z' }, { mode: 'urgent' }, { description: 'xem https://evil.example' }, { customerNote: 'a\u0007b' }, { inspectionFeeConsent: { policyVersion: 'IF1-50000' } }]) {
       expect(() => parseAssistedRequest(request(extra))).toThrow();
     }
     expect(() => parseAssistedRequest({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'scheduled', date: futureDate(),

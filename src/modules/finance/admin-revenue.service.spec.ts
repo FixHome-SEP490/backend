@@ -49,6 +49,20 @@ describe('Admin revenue report', () => {
     expect(result.data[0]).toMatchObject({ code: 'SO-2', platformFee: 41000, technicianNet: 350000 + 400000 - 41000 - 10000, paid: true });
   });
 
+  it('inspection fee: adds only paid INSPECTION invoices of cancelled orders, on their payment day, and labels only those rows', async () => {
+    query.mockClear();
+    const result = await service.report({ from: '2026-12-22', to: '2026-12-23' }, NOW);
+    for (const [sql] of query.mock.calls as unknown as Array<[string]>) {
+      expect(sql).toMatch(/so\.status::text = 'cancelled' AND i\.kind = 'INSPECTION' AND LOWER\(i\.payment_status::text\) = 'paid'/);
+      expect(sql).toContain('i.paid_at >= ($1::date)');
+    }
+    expect(result.data.every((row) => !('kind' in row))).toBe(true);
+    const feeRow = { ...rows[1], order_id: 'o3', code: 'SO-3', invoice_kind: 'INSPECTION', order_value: '50000', labor_total: '50000', commission: '5000', paid: true };
+    query.mockImplementationOnce(async () => [totals]).mockImplementationOnce(async () => trend).mockImplementationOnce(async () => [feeRow]);
+    const withFee = await service.report({ from: '2026-12-22', to: '2026-12-23' }, NOW);
+    expect(withFee.data[0]).toMatchObject({ code: 'SO-3', kind: 'INSPECTION', platformFee: 5000, technicianNet: 45000, paid: true });
+  });
+
   it('pages at most 500 rows', async () => {
     query.mockClear();
     const result = await service.report({ page: 3, pageSize: 99999 }, NOW);

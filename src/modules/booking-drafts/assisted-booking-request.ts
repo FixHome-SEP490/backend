@@ -6,7 +6,8 @@ import { assertBoundedDraftJson, parseDraftSubmit } from './booking-draft.dto';
 export type AssistedRequest = { kind: 'booking'; data: CreateBookingDto } | { kind: 'visit_group'; data: CreateVisitGroupDto };
 
 /** DECISIONS_R4 D1: customer-owned uploads, AI sessions, client keys and free time windows are never staff input. */
-const FORBIDDEN_DATA_KEYS = ['mediaUrls', 'photoUploadIds', 'aiDiagnosisId', 'aiSessionId', 'idempotencyKey', 'preferredStartAt', 'preferredEndAt'];
+// inspectionFeeConsent: a staff-assisted booking never carries the inspection fee (only the customer agrees to it, on their own booking).
+const FORBIDDEN_DATA_KEYS = ['mediaUrls', 'photoUploadIds', 'aiDiagnosisId', 'aiSessionId', 'idempotencyKey', 'preferredStartAt', 'preferredEndAt', 'inspectionFeeConsent'];
 const FORBIDDEN_ITEM_KEYS = ['photoUploadIds', 'mediaUrls'];
 const TEXT_KEYS = ['description', 'customerNote', 'deviceLabel'];
 
@@ -35,7 +36,7 @@ export function parseAssistedRequest(value: unknown): AssistedRequest {
   assertBoundedDraftJson(value);
   if (!record(value) || !record(value.data)) return invalid();
   const data = value.data;
-  if (FORBIDDEN_DATA_KEYS.some((key) => key in data)) invalid('Bản nháp của nhân viên không gửi kèm ảnh, phiên trợ lý hay khung giờ tự do.');
+  if (FORBIDDEN_DATA_KEYS.some((key) => key in data)) invalid('Bản nháp của nhân viên không gửi kèm ảnh, phiên trợ lý, khung giờ tự do hay đồng ý phí kiểm tra.');
   if (data.mode !== 'scheduled' || typeof data.date !== 'string' || typeof data.slot !== 'string') {
     invalid('Bản nháp cần chọn ngày và buổi (mode scheduled).');
   }

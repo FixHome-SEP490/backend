@@ -289,6 +289,45 @@ describe('previewVisitCancel', () => {
   });
 });
 
+describe('inspection fee line (feature default OFF)', () => {
+  const FEE = { enabled: true, amountVnd: 50000, policyVersion: 'IF1-50000', acceptedAt: '2026-12-20T00:00:00.000Z' };
+  const withTerms = (t: unknown) => ({ id: 'booking-1', customerId: 'cust-1', visitGroupId: null, inspectionFeeTerms: t }) as unknown as Booking;
+
+  it('no terms: the response keeps its shape (no inspectionFee key) and the token is unchanged', async () => {
+    const plain = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
+    const nullTerms = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), withTerms(null), CUSTOMER, deps(75));
+    const malformed = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), withTerms({ enabled: true, amountVnd: 0 }), CUSTOMER, deps(75));
+    for (const p of [plain, nullTerms, malformed]) expect('inspectionFee' in p).toBe(false);
+    expect(nullTerms.previewToken).toBe(plain.previewToken);
+    expect(malformed.previewToken).toBe(plain.previewToken);
+  });
+
+  it('agreed terms: shows the agreed fee, never charged by a cancel, and the token covers it', async () => {
+    const plain = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), booking(), CUSTOMER, deps(75));
+    const p = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), withTerms(FEE), CUSTOMER, deps(75));
+    expect(p.inspectionFee).toEqual({ label: 'Phí kiểm tra', agreedAmountVnd: 50000, policyVersion: 'IF1-50000', amountVnd: 0,
+      appliesOnCancel: false, appliesWhen: 'QUOTATION_REFUSED_AFTER_CHECK_IN' });
+    expect(p.previewToken).not.toBe(plain.previewToken);
+    const staff = await previewOrderCancel(manager(HOLDER) as never, order(ServiceOrderStatus.ACCEPTED), withTerms(FEE), SM, deps(75));
+    expect(cancelPreviewToken({ ...staff, computedAt: 'x' } as never)).toBe(staff.previewToken);
+    expect(cancelPreviewToken({ ...staff, inspectionFee: undefined, computedAt: 'x' } as never)).not.toBe(staff.previewToken);
+  });
+
+  it('visit: shown from the child booking that carries terms, absent otherwise', async () => {
+    const children = [{ id: 'b-lead', status: BookingStatus.SUBMITTED, inspectionFeeTerms: FEE }];
+    const m = {
+      findOneBy: vi.fn(async (entity: unknown) => (entity === VisitGroup ? { id: 'g-1', customerId: 'cust-1', status: 'active' } : null)),
+      find: vi.fn(async (entity: unknown) => (entity === Booking ? children : [])),
+      findOne: vi.fn(async (entity: unknown) => (entity === VisitGroupItem ? { bookingId: 'b-lead' } : null)),
+    };
+    const p = await previewVisitCancel(m as never, 'g-1', CUSTOMER, deps(75));
+    expect(p.inspectionFee).toMatchObject({ agreedAmountVnd: 50000, amountVnd: 0 });
+    children[0] = { id: 'b-lead', status: BookingStatus.SUBMITTED, inspectionFeeTerms: null as never };
+    const q = await previewVisitCancel(m as never, 'g-1', CUSTOMER, deps(75));
+    expect('inspectionFee' in q).toBe(false);
+  });
+});
+
 describe('ServiceOrdersService.cancel with a preview token', () => {
   function harness(points: number) {
     const ord = { id: 'order-1', bookingId: 'booking-1', status: ServiceOrderStatus.ACCEPTED, delayNoticedAt: null };
