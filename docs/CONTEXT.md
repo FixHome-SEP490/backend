@@ -697,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-23 11:21 (UTC+7) | ToanAltF4 | fix/audit-log-actor-name | Nhật ký kiểm toán trả tên người thực hiện; thanh toán admin có xu hướng theo ngày và số hoàn/huỷ; phí nền tảng có mã đơn; tỷ lệ bảo hành theo đơn có yêu cầu (không vượt 100%)
 - 2026-12-23 10:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: lệnh rút của khách dùng FAILED (bảng không có REJECTED); reset giữ lại và đóng booking có hoá đơn thay vì xoá.
 - 2026-12-23 10:24 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: reset không gỡ liên kết dòng sẽ bị xoá (xoá theo savepoint), chặn rút tiền cho fixture (số dư dưới mức rút, cổng PAYOUT_PROVIDER, xoá tài khoản ngân hàng khi reset).
-- 2026-12-23 10:20 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Sửa ca PG F08 (khách đã xác thực SĐT); fixture UAT thêm ca chat, ca tiền mặt, duyệt khuôn mặt, lệnh rút đã từ chối; hàng duyệt hồ sơ thêm `hasVisit`.
