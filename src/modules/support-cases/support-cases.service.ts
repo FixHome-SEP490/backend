@@ -1115,6 +1115,23 @@ export class SupportCasesService {
     return { resolvedCase: await manager.getRepository(SupportCase).findOneByOrFail({ id: supportCase.id }), refund };
   }
 
+  /**
+   * PO 24/12/2026: after a proposal commits, every active admin who may approve it is told once, since it expires in 72 hours.
+   * No customer name or contact in the text. The caller swallows a failure: the proposal stands without the notice.
+   */
+  async notifyRefundProposed(caseId: string, amountVnd: number): Promise<void> {
+    if (!this.notificationsService) return;
+    const admins: { id: string }[] = await this.supportCaseRepository.manager.query(
+      `SELECT u.id FROM users u WHERE u.role::text = $1 AND u.is_active = true AND u.status::text = 'active'
+         AND EXISTS (SELECT 1 FROM roles r JOIN role_permissions rp ON rp.role_id = r.id JOIN permissions p ON p.id = rp.permission_id
+           WHERE r.code = u.role::text AND p.code = 'refund:approve')`, [Role.ADMIN]);
+    await this.notificationsService.createManyNotifications(admins.map((admin) => ({
+      userId: admin.id, title: 'Có đề xuất hoàn tiền chờ duyệt',
+      message: `Quản lý dịch vụ đề xuất hoàn ${amountVnd.toLocaleString('vi-VN')} ₫ vào ví khách. Đề xuất hết hạn sau 72 giờ nếu chưa được duyệt hoặc từ chối.`,
+      type: 'SUPPORT_REFUND_PROPOSED', referenceId: caseId, referenceType: 'SUPPORT_CASE',
+    })));
+  }
+
   /** D3: after an approved refund commits, the parties are told the decision and the customer the amount. */
   async notifyRefundExecuted(resolvedCase: SupportCase, refund: { customerId: string; amount: number; orderCode: string }): Promise<void> {
     await this.notifyParties(resolvedCase, 'Đã ghi nhận kết luận hỗ trợ', 'Hồ sơ đã được duyệt hoàn tiền vào ví.',

@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 20:30 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_refund_admin_approve
+> Cập nhật lần cuối: 2026-12-24 20:32 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_refund_admin_approve
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -550,7 +550,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 
 ## 8. Việc đang dở và rủi ro đã biết
 - N01 + L03 còn nợ (điều phối ghi 24/12/2026): workbench chưa có `subject`/`recentCases`/`allowedResolutionCodes` cho case general (tên chỉ lấy qua đơn nên đang null); bộ lọc `scope`/`category` trên `GET /support/cases` và `GET /support/cases/inbox` chưa có (mới trả trường); appeal chưa nhận `evidenceRefs` (ảnh của chính thợ trên đơn).
-- D3 còn mở (SM UAT 23/12/2026): câu 2 và câu 3 đã chốt 24/12/2026 (Admin duyệt, resolve chung không hoàn tiền); chưa có thông báo cho Admin khi có đề xuất mới (Admin xem hàng chờ); chỗ chưa nhất quán hủy bảo hành funded/ordinary trong `refundToWallet` ghi câu hỏi cho Ngô Hoàng (C9); test PG `refund-admin-approval.postgres.spec.ts` và HTTP (`test/dev1-cases.ts`) đã viết, chờ CI chạy. Báo Phạm Toàn: `refund:approve` rời danh sách chỉ cấp theo tài khoản SM, thành quyền role Admin (chạm Admin RBAC).
+- D3 còn mở (SM UAT 23/12/2026): câu 2 và câu 3 đã chốt 24/12/2026 (Admin duyệt, resolve chung không hoàn tiền); đề xuất mới báo Admin bằng `SUPPORT_REFUND_PROPOSED`, chưa nhắc lại khi sắp hết hạn 72 giờ; chỗ chưa nhất quán hủy bảo hành funded/ordinary trong `refundToWallet` ghi câu hỏi cho Ngô Hoàng (C9); test PG `refund-admin-approval.postgres.spec.ts` và HTTP (`test/dev1-cases.ts`) đã viết, chờ CI chạy. Báo Phạm Toàn: `refund:approve` rời danh sách chỉ cấp theo tài khoản SM, thành quyền role Admin (chạm Admin RBAC).
 - D2 còn mở (SM UAT 23/12/2026): "availability" chỉ là buổi hợp lệ + vùng mở + còn lượt chờ, không phải lịch rảnh của thợ (báo PO, D13); SM thấy địa chỉ đầy đủ đã lưu của khách trong hồ sơ mình phụ trách (câu PO số 8 trong WS0); TTL 48 giờ theo D9; chưa có test PG/HTTP cho D2 (hai thiết bị accept cùng lúc, vùng tạm dừng, đủ 2 lượt chờ, đổi giá sau propose); web/mobile chưa có màn.
 - Nợ B7 tìm SĐT (SM UAT 23/12/2026, L07): `GET /service-manager/customers|technicians?search=` vẫn khớp một phần số điện thoại. Chỉ bỏ phần khớp SĐT ở backend khi web đã chuyển sang `POST …/contact-lookup`; backend và web phải release cùng lúc, nếu không màn tìm cũ mất kết quả.
 - V3 C còn mở: D02 (thiếu số dư / lệnh rút chờ khi giữ thật, hiện `OWNER_REVIEW`), D04 (adapter nghĩa vụ chính thức Booking/Warranty, tranh chấp; hiện job nền quét `obligations_cleared_at`, chưa gắn sự kiện sau commit), D05 (lời văn điều khoản `policyVersion 2026-12`, thời gian lưu). Giữ tiền thật khóa ở `off`. PG gate C chưa chạy ở máy (chỉ CI).
@@ -658,7 +658,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
-- 2026-12-24 20:30 (UTC+7) | hoangtruong01 | hoang_refund_admin_approve | PO chốt lại hoàn tiền: SM đề xuất, Admin duyệt (thay C8). `refund:approve` thành quyền role Admin (migration `1799200000007`, seed), override cũ của SM vô hiệu; resolve chung `refund_to_wallet` → 409 `REFUND_REQUIRES_APPROVAL` với mọi hồ sơ; chi tiết hồ sơ xác nhận đã hoàn khi Admin duyệt. Gate tĩnh/unit; PG/e2e NOT RUN, chờ CI.
+- 2026-12-24 20:32 (UTC+7) | hoangtruong01 | hoang_refund_admin_approve | PO chốt lại hoàn tiền: SM đề xuất, Admin duyệt (thay C8). `refund:approve` thành quyền role Admin (migration `1799200000007`, seed), override cũ của SM vô hiệu; resolve chung `refund_to_wallet` → 409 `REFUND_REQUIRES_APPROVAL` với mọi hồ sơ; chi tiết hồ sơ xác nhận đã hoàn khi Admin duyệt; đề xuất mới báo Admin (`SUPPORT_REFUND_PROPOSED`). Gate tĩnh/unit; PG/e2e NOT RUN, chờ CI.
 - 2026-12-24 15:27 (UTC+7) | hoangtruong01 | hoang_quote_report | Phần B: `GET /service-manager/reports/quote-refusals` (quyền mới `quote_report:read`, mặc định SM+Admin, bật/tắt theo tài khoản SM; Phần A thêm `customer_risk:read` và `customer_risk:override` chỉ theo tài khoản — báo Phạm Toàn). Định nghĩa CHỜ PO xác nhận: quotations = số đơn có báo giá chính thức (sent/approved/rejected/superseded, sửa lại tính 1), refused = đơn có báo giá REJECTED (superseded không tính), mỗi máy 1 đơn; flagged = tỉ lệ ≥ 0.5 và ≥ 5 đơn (`quote-report-rules.ts`); phí kiểm tra đã thu tính cho thợ của báo giá bị từ chối. Drawer thợ SM có `quoteStats30d`.
 - 2026-12-24 15:25 (UTC+7) | hoangtruong01 | hoang_risk_dispute | Cờ rủi ro khách: hoá đơn phí kiểm tra đang khiếu nại (case khách mở, chưa resolved/rejected) không tính nợ; đóng case mà chưa trả thì tính lại theo `issued_at`.
 - 2026-12-24 14:51 (UTC+7) | hoangtruong01 | hoang_risk_queue_open | Bucket `high_risk` chỉ giữ unit còn mở (chưa có đơn, chưa có lời mời đã nhận), list và counts chung vị từ.

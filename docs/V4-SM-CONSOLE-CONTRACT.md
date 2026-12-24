@@ -445,6 +445,7 @@ Mỗi lệnh đọc lại quyền của chính tài khoản trong transaction, n
 - Chỉ áp dụng cho hồ sơ `warranty_dispute` đang mở, có đơn và có khách, hoá đơn đã thanh toán, không phải case chung hay khiếu nại sau hủy, không đang tạm dừng an toàn, không có phương án đặt lại đang chạy.
 - Hoá đơn có voucher: bắt buộc gửi `grossRefundVnd`, `amount` (phần khách thực nhận) được phép bằng 0. Hoá đơn thường: không gửi `grossRefundVnd`, `amount > 0`.
 - `amount` không vượt phần còn hoàn được = tổng hoá đơn − đã hoàn − các đề xuất khác đang chờ của cùng đơn.
+- Sau khi lưu xong, mỗi Admin đang hoạt động có `refund:approve` nhận một thông báo `SUPPORT_REFUND_PROPOSED` (`referenceType: SUPPORT_CASE`, `referenceId`: id hồ sơ); gửi lại cùng `commandId` không báo lại, lỗi gửi không ảnh hưởng đề xuất.
 - Đề xuất **không chuyển tiền**. `workflowVersion` của hồ sơ tăng 1; đề xuất hết hạn sau 72 giờ.
 - 201 `{ data: { receipt }, meta: { replayed } }`. Mỗi hồ sơ có tối đa một đề xuất đang chờ và một đề xuất đã thực hiện.
 

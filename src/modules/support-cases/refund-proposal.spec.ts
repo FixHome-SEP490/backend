@@ -10,6 +10,7 @@ import { Invoice } from '../service-orders/entities/invoice.entity';
 import { SupportCase, SupportCaseRefundProposal } from './entities';
 import { RefundProposalController } from './refund-proposal.controller';
 import { REFUND_PROPOSAL_TTL_MS, RefundProposalService } from './refund-proposal.service';
+import { SupportCasesService } from './support-cases.service';
 import { assertGenericRefundClosureAllowed, assertNotGenericRefund } from './refund-closure';
 
 const PROPOSER = { id: 'sm-propose', role: Role.SERVICE_MANAGER };
@@ -90,6 +91,7 @@ function harness(options: {
     executeApprovedRefund: vi.fn(options.execute ?? (async () => ({ resolvedCase: { ...supportCase, workflowVersion: 4 },
       refund: { customerId: 'cust-1', amount: 150000, orderCode: 'FH-1' } }))),
     notifyRefundExecuted: vi.fn(async () => undefined),
+    notifyRefundProposed: vi.fn(async () => undefined),
   };
   const audit = { logWithManagerStrict: vi.fn(async (_tx: unknown, entry: Row) => { audits.push(entry); }) };
   const wallet = { refundedForOrder: vi.fn(async () => options.refunded ?? 0) };
@@ -141,6 +143,38 @@ describe('D3 propose', () => {
     await h.service.propose(CASE, proposeBody, PROPOSER);
     await expect(h.service.propose(CASE, proposeBody, PROPOSER)).resolves.toMatchObject({ replayed: true });
     await expect(h.service.propose(CASE, { ...proposeBody, amount: 100000 }, PROPOSER)).rejects.toMatchObject({ status: 409 });
+  });
+});
+
+describe('PO 24/12/2026: admins hear about a new proposal', () => {
+  it('once, after the transaction, and never on a replay or a refusal; a failed notice leaves the proposal standing', async () => {
+    const h = harness();
+    let inside = false;
+    const run = (h.service as any).dataSource.transaction.getMockImplementation();
+    (h.service as any).dataSource.transaction.mockImplementation(async (work: unknown) => { inside = true; try { return await run(work); } finally { inside = false; } });
+    h.supportCases.notifyRefundProposed.mockImplementation(async () => { expect(inside).toBe(false); throw new Error('notifications down'); });
+    const first = await h.service.propose(CASE, proposeBody, PROPOSER);
+    expect(first.receipt.status).toBe('PENDING');
+    expect(h.supportCases.notifyRefundProposed.mock.calls).toEqual([[CASE, 150000]]);
+    expect((await h.service.propose(CASE, proposeBody, PROPOSER)).replayed).toBe(true);
+    expect(h.supportCases.notifyRefundProposed).toHaveBeenCalledTimes(1);
+    const refused = harness({ overrides: {} });
+    await expect(refused.service.propose(CASE, proposeBody, PROPOSER)).rejects.toMatchObject({ status: 403 });
+    expect(refused.supportCases.notifyRefundProposed).not.toHaveBeenCalled();
+  });
+
+  it('goes to the admins the database names, on the case, without customer details', async () => {
+    const query = vi.fn(async (_sql: string, _params: unknown[]) => [{ id: 'admin-1' }, { id: 'admin-2' }]);
+    const createManyNotifications = vi.fn(async (_rows: Row[]) => []);
+    const none = {} as never;
+    const cases = new SupportCasesService({ manager: { query } } as never, none, none, none, none, none, none, none, { createManyNotifications } as never);
+    await cases.notifyRefundProposed(CASE, 150000);
+    expect(query.mock.calls[0][0]).toMatch(/is_active = true[\s\S]*'active'[\s\S]*'refund:approve'/);
+    expect(query.mock.calls[0][1]).toEqual([Role.ADMIN]);
+    const rows = createManyNotifications.mock.calls[0][0];
+    expect(rows.map((row) => row.userId)).toEqual(['admin-1', 'admin-2']);
+    for (const row of rows) expect(row).toMatchObject({ type: 'SUPPORT_REFUND_PROPOSED', referenceType: 'SUPPORT_CASE', referenceId: CASE });
+    expect(rows[0].message).toContain('150.000');
   });
 });
 

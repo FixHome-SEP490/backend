@@ -1571,6 +1571,8 @@ export function registerDev1Cases(context: () => Context) {
       denied(await propose(caseId, { reason: partial }));
       const proposed = await propose(caseId, { reason: partial, amount: 150000 });
       expect(proposed.status, JSON.stringify(proposed.body)).toBe(201);
+      expect(await db.query("SELECT reference_type FROM notifications WHERE user_id = $1 AND type = 'SUPPORT_REFUND_PROPOSED' AND reference_id = $2",
+        [admin.user.id, caseId])).toEqual([{ reference_type: 'SUPPORT_CASE' }]);
       const proposals = `/support/cases/${caseId}/refund-proposals`;
       const decision = `${proposals}/${unwrap(proposed.body).receipt.proposalId}`;
       const command = { commandId: randomUUID() };

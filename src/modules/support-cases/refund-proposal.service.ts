@@ -190,7 +190,8 @@ export class RefundProposalService {
         after: { proposalId: proposal.id, commandId: dto.commandId, amountVnd: dto.amount, grossRefundVnd: dto.grossRefundVnd ?? null,
           funded, liableParty: dto.liableParty, workflowVersion: version },
       });
-      return { kind: 'ok', receipt: this.receipt('REFUND_PROPOSED', dto.commandId, proposal, version), replayed: false };
+      return { kind: 'ok', receipt: this.receipt('REFUND_PROPOSED', dto.commandId, proposal, version), replayed: false,
+        notify: () => this.supportCases.notifyRefundProposed(caseId, proposal.amountVnd) };
     });
     return this.finish(outcome);
   }

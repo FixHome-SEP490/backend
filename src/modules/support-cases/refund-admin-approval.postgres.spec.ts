@@ -48,6 +48,7 @@ describe.skipIf(!PG)('admin refund approval on isolated PostgreSQL', () => {
   let created = false;
   let cases: SupportCasesService;
   let proposals: RefundProposalService;
+  const notices: { userId: string; type?: string; referenceId?: string }[] = [];
 
   beforeAll(async () => {
     admin = await new DataSource({ ...connection, database: 'postgres' }).initialize();
@@ -68,7 +69,8 @@ describe.skipIf(!PG)('admin refund approval on isolated PostgreSQL', () => {
     const wallets = new CustomerWalletService(db.getRepository(CustomerWallet), db.getRepository(CustomerWalletTransaction), db);
     const unused = {} as never;
     cases = new SupportCasesService(db.getRepository(SupportCase), db.getRepository(Booking), db.getRepository(ServiceOrder),
-      unused, unused, unused, audit, unused, undefined, wallets);
+      unused, unused, unused, audit, unused,
+      { createManyNotifications: async (rows: typeof notices) => { notices.push(...rows); return []; }, createNotification: async () => ({}) } as never, wallets);
     proposals = new RefundProposalService(db, cases, audit, wallets);
   }, 300000);
 
@@ -197,6 +199,18 @@ describe.skipIf(!PG)('admin refund approval on isolated PostgreSQL', () => {
     expect(await grants()).toEqual(['admin']);
     const [scope] = await db.query('SELECT permission_overrides AS o FROM user_scopes WHERE user_id=$1', [manager.id]);
     expect(scope.o).toEqual({ 'refund:approve': true });
+  });
+
+  it('a new proposal tells every active admin once, never a manager with the old setting or a locked admin', async () => {
+    const active = await account(Role.ADMIN), locked = await account(Role.ADMIN);
+    const old = await account(Role.SERVICE_MANAGER, { 'refund:approve': true });
+    await db.query('UPDATE users SET is_active=false WHERE id=$1', [locked.id]);
+    const p = await pendingProposal();
+    const told = notices.filter((n) => n.type === 'SUPPORT_REFUND_PROPOSED' && n.referenceId === p.caseId).map((n) => n.userId);
+    expect(told.filter((id) => id === active.id)).toHaveLength(1);
+    expect(told).not.toContain(locked.id);
+    expect(told).not.toContain(old.id);
+    expect(told).not.toContain(p.manager.id);
   });
 
   it('two admins approve at the same time: one refund, the other is told the proposal is no longer pending', async () => {
