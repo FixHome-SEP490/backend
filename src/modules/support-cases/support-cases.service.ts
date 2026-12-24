@@ -16,6 +16,7 @@ import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
 import { assertGenericRefundClosureAllowed } from './refund-closure';
+import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
 import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
@@ -928,6 +929,8 @@ export class SupportCasesService {
         // D3 (C1, C4): a live refund proposal blocks the generic close; a case that ever had one is refunded only
         // through a proposal. Under the case lock, so a concurrent propose or approve waits.
         await assertGenericRefundClosureAllowed(manager, id, resolutionCode);
+        // D2: a decided case ends its pending booking drafts under this case lock, so none can be accepted afterwards.
+        await invalidateAssistedDraftsForCase(manager, id);
         if (supportCase.reasonClass || supportCase.interruptionCommandId) {
           if (!canCloseAdminIncident(supportCase, actor.id) || resolutionCode !== 'no_action'
             || finalStatus !== SupportCaseStatus.RESOLVED || dto.amount !== undefined || dto.liableParty !== undefined
@@ -1060,6 +1063,7 @@ export class SupportCasesService {
     }
     await assertGenericRebookClosureAllowed(manager, supportCase.id);
     await assertNoSafetyPauseOnCase(manager, supportCase.id);
+    await invalidateAssistedDraftsForCase(manager, supportCase.id);
     const updates: Partial<SupportCase> = {
       status: SupportCaseStatus.RESOLVED,
       resolutionCode: 'refund_to_wallet',

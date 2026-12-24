@@ -1,0 +1,51 @@
+import { BadRequestException } from '@nestjs/common';
+import type { CreateBookingDto } from '../bookings/booking.dto';
+import type { CreateVisitGroupDto } from '../visit-groups/visit-group.dto';
+import { assertBoundedDraftJson, parseDraftSubmit } from './booking-draft.dto';
+
+export type AssistedRequest = { kind: 'booking'; data: CreateBookingDto } | { kind: 'visit_group'; data: CreateVisitGroupDto };
+
+/** DECISIONS_R4 D1: customer-owned uploads, AI sessions, client keys and free time windows are never staff input. */
+const FORBIDDEN_DATA_KEYS = ['mediaUrls', 'photoUploadIds', 'aiDiagnosisId', 'aiSessionId', 'idempotencyKey', 'preferredStartAt', 'preferredEndAt'];
+const FORBIDDEN_ITEM_KEYS = ['photoUploadIds', 'mediaUrls'];
+const TEXT_KEYS = ['description', 'customerNote', 'deviceLabel'];
+
+const invalid = (message = 'Nội dung bản nháp đặt lịch không hợp lệ.'): never => { throw new BadRequestException(message); };
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+
+/** No links, no control characters: the customer reads this text as written by FixHome. */
+export function assertPlainStaffText(value: unknown, max: number): string {
+  if (typeof value !== 'string' || value.length > max) return invalid();
+  if ([...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code === 127 || (code < 32 && ![9, 10, 13].includes(code));
+  }) || /(?:https?:|data:|blob:|file:|www\.)/i.test(value)) invalid('Nội dung không được chứa đường dẫn hoặc ký tự điều khiển.');
+  return value;
+}
+
+function checkTexts(source: Record<string, unknown>): void {
+  for (const key of TEXT_KEYS) if (key in source && source[key] !== null && source[key] !== undefined) assertPlainStaffText(source[key], 5000);
+}
+
+/**
+ * Staff request for a booking or a visit group, as the customer's accept will submit it. Validated by the same
+ * parser the customer's own draft submit uses, plus the D1 allow-list: scheduled date and session only.
+ */
+export function parseAssistedRequest(value: unknown): AssistedRequest {
+  assertBoundedDraftJson(value);
+  if (!record(value) || !record(value.data)) return invalid();
+  const data = value.data;
+  if (FORBIDDEN_DATA_KEYS.some((key) => key in data)) invalid('Bản nháp của nhân viên không gửi kèm ảnh, phiên trợ lý hay khung giờ tự do.');
+  if (data.mode !== 'scheduled' || typeof data.date !== 'string' || typeof data.slot !== 'string') {
+    invalid('Bản nháp cần chọn ngày và buổi (mode scheduled).');
+  }
+  checkTexts(data);
+  if (value.kind === 'visit_group') {
+    if (!Array.isArray(data.items)) return invalid();
+    for (const item of data.items) {
+      if (!record(item) || FORBIDDEN_ITEM_KEYS.some((key) => key in item)) invalid('Bản nháp của nhân viên không gửi kèm ảnh.');
+      checkTexts(item as Record<string, unknown>);
+    }
+  }
+  return parseDraftSubmit(value) as AssistedRequest;
+}

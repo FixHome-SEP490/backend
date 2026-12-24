@@ -88,6 +88,8 @@ export const ErrorCodes = {
   REFUND_EXECUTION_FAILED: 'REFUND_EXECUTION_FAILED',
   /** D3: the case, the invoice or the refunds of the order changed after the proposal; propose again. */
   REFUND_PROPOSAL_STALE: 'REFUND_PROPOSAL_STALE',
+  /** D2: the price or scope changed after the service manager prepared the draft; nothing was created. */
+  ASSISTED_DRAFT_QUOTE_CHANGED: 'ASSISTED_DRAFT_QUOTE_CHANGED',
 
   // Technician cooperation (V3 C)
   /** technician.cooperation_exit_enabled is off: no new exit can start. */
@@ -154,6 +156,7 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.SUPPORT_OPEN_CASE_LIMIT]: 409,
   [ErrorCodes.REFUND_EXECUTION_FAILED]: 409,
   [ErrorCodes.REFUND_PROPOSAL_STALE]: 409,
+  [ErrorCodes.ASSISTED_DRAFT_QUOTE_CHANGED]: 409,
   [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
   [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
   [ErrorCodes.CANCEL_PREVIEW_STALE]: 409,

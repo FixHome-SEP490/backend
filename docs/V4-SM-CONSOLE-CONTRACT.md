@@ -455,12 +455,28 @@ Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài kho
 
 **`POST …/:pid/reject`** `{ commandId, note (10–500) }`: cùng điều kiện với người duyệt. **`POST …/:pid/withdraw`** `{ commandId }`: chỉ người đề xuất.
 
-**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước). Mỗi dòng:
+**`GET /support/cases/:id/refund-proposals/context`** (SM, Admin; `support:read_all`). Gọi trước khi mở form đề xuất. Chỉ đọc; lúc propose hệ thống kiểm lại toàn bộ.
+
+```json
+{ "caseId": "…", "invoiceId": "…", "invoicePaid": true, "hasVoucher": true, "invoiceGrandTotalVnd": 400000, "refundedBeforeVnd": 0,
+  "pendingProposedVnd": 0, "remainingRefundableVnd": null,
+  "grossRefund": { "originalGrossVnd": 400000, "refundedGrossVnd": 100000, "maxGrossRefundVnd": 300000 } }
+```
+
+- `hasVoucher: true`: bắt buộc gửi `grossRefundVnd` (từ 1 đến `grossRefund.maxGrossRefundVnd`); `amount` (phần khách thực nhận) được phép bằng 0. `remainingRefundableVnd` là null.
+- `hasVoucher: false`: không gửi `grossRefundVnd`; `amount` từ 1 đến `remainingRefundableVnd` (= tổng hoá đơn − đã hoàn − các đề xuất khác đang chờ của cùng đơn).
+- Hồ sơ không có hoá đơn: `invoiceId: null`, các số tiền null.
+
+**`GET /support/cases/:id/refund-proposals`** (`support:read_all`) và **`GET /support/refund-proposals?page&limit≤50`** (hàng chờ của người duyệt, cần `refund:approve`, cũ nhất trước).
+- Ở danh sách theo hồ sơ, `capabilities.canApprove/canReject` được tính cho chính người gọi, từ quyền đọc mới của tài khoản: phải là SM có `refund:approve` (cùng `support:read_all`, `order:read_related`, `invoice:read_related`), không phải người đề xuất, không phải SM phụ trách hồ sơ. Admin luôn thấy `false`.
+- `proposedByName` và `decidedByName` chỉ là tên hiển thị, không có SĐT hay email.
+
+Mỗi dòng:
 
 ```json
 { "id": "…", "caseId": "…", "status": "PENDING", "amountVnd": 150000, "grossRefundVnd": null, "funded": false, "liableParty": "platform",
   "reason": "…", "invoiceGrandTotalVnd": 400000, "refundedBeforeVnd": 0, "remainingRefundableVnd": 400000,
-  "proposedBy": "…", "proposedAt": "…", "expiresAt": "…", "decidedBy": null, "decidedAt": null, "decisionNote": null, "failureCode": null,
+  "proposedBy": "…", "proposedByName": "Quản lý A", "proposedAt": "…", "expiresAt": "…", "decidedBy": null, "decidedByName": null, "decidedAt": null, "decisionNote": null, "failureCode": null,
   "customerWalletTransactionId": null, "capabilities": { "canWithdraw": false, "canApprove": true, "canReject": true } }
 ```
 
@@ -470,3 +486,65 @@ Quyền: `refund:propose` và `refund:approve` chỉ bật cho **từng tài kho
 - Hồ sơ có đề xuất đang chờ còn hạn → 409 với mọi kết luận.
 - Hồ sơ đã từng có đề xuất → không dùng được `refund_to_wallet`.
 - Hồ sơ chưa từng có đề xuất giữ nguyên hành vi cũ (chờ owner quyết, câu 2).
+
+## D2 · Bản nháp đặt lịch do SM soạn cho khách (SM UAT closure 23/12, 24/12/2026)
+
+Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. Bản nháp cá nhân của khách (`/booking-drafts/current`) không bị đọc hay ghi.
+
+**Quyền.** Mã `booking:draft_assist` chỉ bật cho từng tài khoản SM qua `PUT /admin/rbac/service-manager/accounts/:userId/permissions/booking:draft_assist`. Ngoài mã này, mỗi lệnh còn kiểm lại trong transaction `booking:read_all`, `support:read_all` và `support:resolve`.
+
+**Điều kiện hồ sơ.** Chỉ SM đang phụ trách hồ sơ (`assignedManagerId`) được soạn. Hồ sơ phải `OPEN` hoặc `IN_REVIEW` và có `customerId`. Hồ sơ khiếu nại sau hủy (`historical_appeal`) bị từ chối. Khách gọi điện thì mở hồ sơ hỗ trợ chung N01 trước.
+
+**Nội dung yêu cầu (`request`).** Cùng dạng khách tự gửi: `{ "kind": "booking", "data": CreateBookingDto }` hoặc `{ "kind": "visit_group", "data": CreateVisitGroupDto }`.
+- Bắt buộc `mode: "scheduled"` kèm `date` và `slot`.
+- Không được gửi: `photoUploadIds`, `mediaUrls`, `aiDiagnosisId`, `aiSessionId`, `idempotencyKey`, `preferredStartAt`, `preferredEndAt`.
+- Các trường chữ không chứa đường dẫn hay ký tự điều khiển.
+- `addressId` phải là địa chỉ đã lưu của khách trong hồ sơ và không nằm ở vùng tạm dừng.
+- `visit_group` chỉ dùng được khi tính năng đặt nhiều thiết bị đang mở.
+
+### Endpoint cho SM (`@Roles(SERVICE_MANAGER)`)
+
+| Endpoint | Việc |
+|---|---|
+| `GET /assisted-booking-drafts/context?caseId=` | `{ addresses[{id,label,text,isDefault,areaPaused}], pendingVisitQuotaOk, customerSuspended, visitGroupEnabled, ttlHours: 48, workflowVersion }`. Không trả SĐT hay email. |
+| `GET /assisted-booking-drafts?caseId=` | 20 bản nháp mới nhất của hồ sơ |
+| `POST /assisted-booking-drafts/preview` `{caseId, request}` | Không ghi gì. Trả `{ quote: {lines[], computedAt, fingerprint}, availability: {slotValid, areaPaused, pendingVisitQuotaOk, customerSuspended} }` |
+| `POST /assisted-booking-drafts` `{caseId, commandId(uuid v4), request, contextNote?(≤500), expectedQuoteFingerprint}` | 201. Tạo bản nháp `PENDING` và báo khách. **Không tạo lịch.** |
+| `PATCH /assisted-booking-drafts/:id` `{commandId, expectedVersion, request, contextNote?, expectedQuoteFingerprint}` | Sửa bản nháp đang chờ; `version` tăng 1; khách được báo lại |
+| `POST /assisted-booking-drafts/:id/withdraw` `{commandId}` | Chỉ người soạn mới rút được |
+
+- `quote.lines[]`: `{serviceId, serviceName, pricingMode, unitPriceVnd|null, quantity, variantCode|null, scope|null}`. Không có tổng tiền hay hoa hồng.
+- "availability" chỉ gồm: buổi còn hợp lệ, vùng không tạm dừng, khách còn lượt chờ. Đây **không** phải lịch rảnh của thợ.
+- Hạn bản nháp = sớm hơn giữa lúc buổi hẹn bắt đầu (nếu là buổi tối đang diễn ra thì lúc buổi kết thúc) và 48 giờ sau khi gửi.
+- Mỗi hồ sơ chỉ có một bản nháp `PENDING`.
+- Hồ sơ được kết luận (resolve/reject, hoặc hoàn tiền D3 được duyệt) thì các bản nháp đang chờ chuyển `INVALIDATED` (`invalidatedReason: CASE_CLOSED`).
+
+### Endpoint cho khách (`@Roles(CUSTOMER)`)
+
+| Endpoint | Việc |
+|---|---|
+| `GET /assisted-booking-drafts/mine?caseId&status&page&limit≤50` | Danh sách, mới nhất trước. `caseId` (uuid) lọc theo một hồ sơ; luôn chỉ trong bản nháp của chính khách, hồ sơ của người khác trả danh sách rỗng |
+| `GET /assisted-booking-drafts/mine/:id` | Chi tiết, kèm `address{id,label,text,areaPaused}`, `proposedByName`, `currentQuote` tính lại lúc đọc, `availability` và `quoteChanged` |
+| `POST /assisted-booking-drafts/mine/:id/accept` `{operationKey(uuid v4), expectedVersion, quoteFingerprint}` | Chung RiskLimit với `booking-create` |
+| `POST /assisted-booking-drafts/mine/:id/decline` `{operationKey, expectedVersion, note?(1–500)}` | Từ chối, không tạo lịch |
+
+- Bản nháp của khách khác hiện là 404. SM gọi route của khách bị 403.
+- Accept tạo lịch đúng như khách tự đặt, khách là người thực hiện: hệ thống kiểm lại buổi hẹn, vùng, hạn mức 2 lượt chờ, quyền sở hữu địa chỉ và tình trạng khoá đặt lịch.
+- `quoteFingerprint` gửi lên phải là `currentQuote.fingerprint` mà khách đã xem. Nếu giá hoặc phạm vi thực lưu vào lịch khác đi thì trả 409 `ASSISTED_DRAFT_QUOTE_CHANGED`, kèm `details.quote` (báo giá mới) và `details.version`. Khi đó không có gì được tạo.
+- Gửi lại cùng `operationKey` trả đúng `bookingId`/`visitGroupId` cũ (`meta.replayed: true`). Cùng mã mà nội dung khác thì trả 409 `SUPPORT_COMMAND_REUSED`.
+- 409 `SUPPORT_ACTION_UNAVAILABLE` khi bản nháp đã hết hạn (chuyển `EXPIRED`) hoặc không còn hiệu lực (chuyển `INVALIDATED`). Lý do không còn hiệu lực: hồ sơ đã đóng, đổi người phụ trách, hoặc người soạn bị thu quyền.
+
+**Mẫu phản hồi** (`{ data: { receipt, draft }, meta: { replayed } }`):
+
+```json
+{ "data": { "receipt": { "kind": "ASSISTED_DRAFT_ACCEPTED", "draftId": "…", "caseId": "…", "status": "ACCEPTED", "version": 2,
+  "bookingId": "…", "visitGroupId": null, "at": "2026-12-24T02:10:00.000Z" },
+  "draft": { "id": "…", "caseId": "…", "status": "ACCEPTED", "version": 2, "kind": "booking",
+    "schedule": { "mode": "scheduled", "date": "2026-12-26", "slot": "morning" }, "request": { "kind": "booking", "data": { } },
+    "quote": { "lines": [], "computedAt": "…", "fingerprint": "<64hex>" }, "contextNote": null, "proposedBy": "…",
+    "expiresAt": "…", "decidedAt": "…", "declineNote": null, "invalidatedReason": null, "bookingId": "…", "visitGroupId": null,
+    "capabilities": { "canRevise": false, "canWithdraw": false, "canAccept": false, "canDecline": false } } },
+  "meta": { "replayed": false } }
+```
+
+**Loại thông báo:** `ASSISTED_BOOKING_DRAFT_PROPOSED`, `…_REVISED` và `…_WITHDRAWN` gửi cho khách; `…_ACCEPTED` và `…_DECLINED` gửi cho SM. Tất cả có `referenceType: SUPPORT_CASE` và `referenceId: caseId`.
