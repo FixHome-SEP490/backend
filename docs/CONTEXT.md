@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 09:27 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 09:31 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -536,6 +536,8 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
+- N01 + L03 còn nợ (điều phối ghi 24/12/2026): workbench chưa có `subject`/`recentCases`/`allowedResolutionCodes` cho case general (tên chỉ lấy qua đơn nên đang null); bộ lọc `scope`/`category` trên `GET /support/cases` và `GET /support/cases/inbox` chưa có (mới trả trường); appeal chưa nhận `evidenceRefs` (ảnh của chính thợ trên đơn).
+- D3 hoàn tiền đề xuất/duyệt (SM UAT 23/12/2026, đang làm trên `hoang_sm_r4`): bước 1 xong là mã quyền chỉ cấp theo tài khoản SM `refund:propose`, `refund:approve` (`SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS`, DECISIONS_R4 A2/A5): `effectivePermissions` chỉ tính khi override của chính tài khoản là true, không bao giờ lấy từ role; màn bật cho cả role không hiện, PUT cả role trả 422; PUT theo tài khoản ghi override và audit strict trong một transaction. Không migration (override không đọc bảng permissions). Bảng đề xuất, lệnh propose/approve và chặn resolve chung chưa có. Báo Phạm Toàn (chủ Admin RBAC).
 - Nợ B7 tìm SĐT (SM UAT 23/12/2026, L07): `GET /service-manager/customers|technicians?search=` vẫn khớp một phần số điện thoại. Chỉ bỏ phần khớp SĐT ở backend khi web đã chuyển sang `POST …/contact-lookup`; backend và web phải release cùng lúc, nếu không màn tìm cũ mất kết quả.
 - V3 C còn mở: D02 (thiếu số dư / lệnh rút chờ khi giữ thật, hiện `OWNER_REVIEW`), D04 (adapter nghĩa vụ chính thức Booking/Warranty, tranh chấp; hiện job nền quét `obligations_cleared_at`, chưa gắn sự kiện sau commit), D05 (lời văn điều khoản `policyVersion 2026-12`, thời gian lưu). Giữ tiền thật khóa ở `off`. PG gate C chưa chạy ở máy (chỉ CI).
 
@@ -641,6 +643,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 09:31 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D3 bước 1: mã quyền chỉ cấp theo tài khoản SM (`refund:propose`, `refund:approve`), không lấy từ role, PUT theo tài khoản ghi override + audit strict cùng transaction; ghi §8 ba mục N01 còn nợ. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:27 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 2: `POST /support/cases/general`, `POST /support/cases/historical-appeals`, `GET mine/threads`; scope/category trên các đường đọc và `subject` ở inbox; chặn follow-up, dedupe và resolve tiền cho case có scope; mã lỗi `SUPPORT_OPEN_CASE_LIMIT`; e2e HTTP trong dev1-cases. Merge origin/dev c0febd0 (D4) và hoang_sm_r4_migfix 7bea024 (CHECK không nhắc reason_class). Gate tĩnh/unit; PG/e2e NOT RUN.
 - 2026-12-24 09:24 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4_rep | D4: `GET /reputation` che SĐT/email cho quản lý dịch vụ, `search` của SM chỉ khớp họ tên; Admin không đổi. Duyệt hồ sơ/kỹ năng/xác minh khách giữ dữ liệu đầy đủ (ghi lý do ở §7). Web `/console/reputation` cần đổi placeholder "Tìm tên, email, số điện thoại". Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:22 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4 | D4 B1: `GET /users` và `GET /users/:id` che SĐT/email cho quản lý dịch vụ (dùng lại hàm che của danh bạ), SM tìm theo họ tên; Admin không đổi. Web và mobile không gọi hai endpoint này nên không màn nào bị ảnh hưởng. Ghi vào §7 các endpoint SM khác còn trả dữ liệu gốc (duyệt hồ sơ, uy tín). Không migration. Gate tĩnh/unit; PG NOT RUN.
@@ -680,4 +683,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-22 11:55 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V5 SM: danh sách đơn của thợ có `technicianNetPreview` giống chi tiết (đọc một lượt cho cả trang); đọc chat chỉ tới tin cuối đã thấy (`throughMessageId` tùy chọn, gửi tin không còn là đã đọc); Admin trả lời chỉ là "chờ bạn chốt" khi đóng được, còn lại "xem kết quả". Không migration, không quyền mới.
 - 2026-12-21 19:12 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V4b B1: vị ngữ “Đến lượt bạn” dùng chung cho work-summary và `GET /support/cases?actionable=true` (`meta.appliedScope`); loại ca chỉ chờ khách/lịch/thợ/Admin, gọi lại theo cuộc gọi mới nhất từng bên, đơn mới thật; nguồn duyệt hồ sơ chạm trần không trộn mục. Không migration, không quyền mới.
 - 2026-12-21 16:14 (UTC+7) | hoangtruong01 | hoang_sm_r2 | V4 SM Console backend: inbox hỗ trợ theo ca–kênh, work-summary, tìm đơn theo SĐT chính xác, `expectedVersion` tùy chọn khi nhận ca; hợp đồng `docs/V4-SM-CONSOLE-CONTRACT.md`; thêm PG gate CI. Không migration, không quyền mới.
-- 2026-12-21 11:30 (UTC+7) | Hgnv11 | dev | Linh kiện thợ khai vào hóa đơn một lượt cùng phí vận hành bảo hành, khiếu nại bàn giao và phát hành lại hóa đơn, tiền bảo hành theo phần thợ thực nhận, mở rộng finance-trace; migration 1798800000000 chưa chạy.

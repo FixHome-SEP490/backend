@@ -11,14 +11,16 @@ function build(grantedCodes: string[], account: unknown = { id: 'sm-1', fullName
   const roleRepo = { findOne: vi.fn().mockResolvedValue({ id: 'role-sm' }) };
   const permissionRepo = { findOne: vi.fn().mockResolvedValue({ id: 'perm-1' }) };
   const rbac = { invalidateCache: vi.fn() };
-  const audit = { log: vi.fn().mockResolvedValue(undefined) };
+  const audit = { log: vi.fn().mockResolvedValue(undefined), logWithManagerStrict: vi.fn().mockResolvedValue(undefined) };
   const userQb: Record<string, unknown> = {};
   for (const m of ['leftJoin', 'select', 'addSelect', 'where', 'orderBy']) userQb[m] = vi.fn(() => userQb);
   userQb.getRawOne = vi.fn().mockResolvedValue(account);
   const userRepo = { createQueryBuilder: vi.fn(() => userQb) };
-  const scopeRepo = { query: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue({ affected: 1 }) };
+  const tx = { query: vi.fn().mockResolvedValue(undefined) };
+  const scopeRepo = { query: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue({ affected: 1 }),
+    manager: { transaction: vi.fn(async (work: (t: typeof tx) => Promise<unknown>) => work(tx)) } };
   const service = new AdminRbacService(roleRepo as never, permissionRepo as never, rolePermissionRepo as never, rbac as never, audit as never, scopeRepo as never, userRepo as never);
-  return { service, qb, rolePermissionRepo, rbac, audit, scopeRepo };
+  return { service, qb, rolePermissionRepo, rbac, audit, scopeRepo, tx };
 }
 
 describe('BUG 177 service manager permissions', () => {
@@ -45,7 +47,7 @@ describe('BUG 177 service manager permissions', () => {
     expect(qb.values).toHaveBeenCalledWith({ roleId: 'role-sm', permissionId: 'perm-1' });
   });
 
-  it.each(['config:update', 'user:lock', 'service:manage', 'order:read_related', '', '💥'])(
+  it.each(['refund:approve', 'refund:propose', 'config:update', 'user:lock', 'service:manage', 'order:read_related', '', '💥'])(
     'refuses a permission outside the service manager list: %s',
     async (code) => {
       const { service, rolePermissionRepo } = build([]);
@@ -93,5 +95,27 @@ describe('BUG 261 permissions of one service manager account', () => {
     const { service, scopeRepo } = build([]);
     await expect(service.setAccountPermission('sm-1', 'config:update', true, { id: 'a', role: 'admin' })).rejects.toThrow();
     expect(scopeRepo.query).not.toHaveBeenCalled();
+  });
+});
+
+describe('SM UAT closure A2/A5: account-only refund codes', () => {
+  it('are listed per account, off unless this account turned them on, never from the role', async () => {
+    const { service } = build(['order:cancel'], { id: 'sm-1', fullName: 'SM', email: 'sm@x', isActive: true, role: 'service_manager', overrides: { 'refund:approve': true } });
+    const { permissions } = await service.getAccountPermissions('sm-1');
+    expect(permissions.find((p) => p.code === 'refund:approve')).toMatchObject({ granted: true, roleGranted: false, overridden: true });
+    expect(permissions.find((p) => p.code === 'refund:propose')).toMatchObject({ granted: false, roleGranted: false, overridden: false });
+    const roleScreen = await service.listServiceManagerPermissions();
+    expect(roleScreen.map((p) => p.code)).not.toContain('refund:approve');
+  });
+
+  it('grant and strict audit commit in one transaction', async () => {
+    const { service, scopeRepo, tx, audit, rbac } = build([]);
+    await service.setAccountPermission('sm-1', 'refund:approve', true, { id: 'admin-1', role: 'admin' });
+    expect(scopeRepo.manager.transaction).toHaveBeenCalledTimes(1);
+    expect(tx.query).toHaveBeenCalledWith(expect.stringContaining('ON CONFLICT'), ['sm-1', 'refund:approve', true]);
+    expect(audit.logWithManagerStrict).toHaveBeenCalledWith(tx, expect.objectContaining({ action: 'RBAC_ACCOUNT_PERMISSION_GRANTED' }));
+    expect(audit.log).not.toHaveBeenCalled();
+    expect(scopeRepo.query).not.toHaveBeenCalled();
+    expect(rbac.invalidateCache).toHaveBeenCalled();
   });
 });

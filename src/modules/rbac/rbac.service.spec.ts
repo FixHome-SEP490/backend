@@ -27,6 +27,13 @@ describe('BUG 261 per-account permissions over the role', () => {
     expect(effectivePermissions('service_manager', smRole, { 'order:cancel': 'no' } as never).has('order:cancel')).toBe(true);
   });
 
+  it('A2: account-only refund codes come only from the account\'s own true setting, never from a role', () => {
+    expect(effectivePermissions('service_manager', smRole, { 'refund:approve': true }).has('refund:approve')).toBe(true);
+    expect(effectivePermissions('service_manager', new Set([...smRole, 'refund:approve']), null).has('refund:approve')).toBe(false);
+    expect(effectivePermissions('service_manager', new Set([...smRole, 'refund:propose']), { 'refund:propose': false }).has('refund:propose')).toBe(false);
+    expect(effectivePermissions('admin', new Set(['refund:approve']), { 'refund:approve': true }).has('refund:approve')).toBe(false);
+  });
+
   it('checks from the cache with two queries per refresh, not per request', async () => {
     const rpRepo = { find: vi.fn().mockResolvedValue([
       { role: { code: 'service_manager' }, permission: { code: 'order:cancel' } },
