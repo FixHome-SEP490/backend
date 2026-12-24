@@ -408,4 +408,18 @@ describe('reputation stat cards (BUG 318)', () => {
     await other.service.list({ state: 'bogus' });
     expect(other.calls.wheres.some((w) => w.includes('reputationPoints') || w.includes('locked'))).toBe(false);
   });
+
+  it('D4: a service manager gets phone and email masked and searches by name only; an admin sees and searches them in full', async () => {
+    const row = () => [{ id: 'u1', fullName: 'Nguyễn Văn A', email: 'nguyenvana@example.com', phoneNumber: '0912345678', reputationPoints: '60' }];
+    const sm = recordingQb(undefined, row());
+    const smPage = await sm.service.list({ search: '0912345' }, { forServiceManager: true });
+    expect(smPage.data[0]).toMatchObject({ fullName: 'Nguyễn Văn A', email: 'n***@example.com', phoneNumber: '091••••678', reputationPoints: 60 });
+    expect(sm.calls.wheres.join(' ')).toContain('u.fullName');
+    expect(sm.calls.wheres.join(' ')).not.toMatch(/u\.(email|phoneNumber)/);
+
+    const admin = recordingQb(undefined, row());
+    const adminPage = await admin.service.list({ search: '0912345' });
+    expect(adminPage.data[0]).toMatchObject({ email: 'nguyenvana@example.com', phoneNumber: '0912345678' });
+    expect(admin.calls.wheres.join(' ')).toMatch(/u\.phoneNumber/);
+  });
 });
