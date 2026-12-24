@@ -1,5 +1,6 @@
 import { snapshotLaborWarranty } from '../service-orders/labor-warranty';
 import { Injectable, ForbiddenException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { customerHighRiskMap } from '../customer-risk/customer-risk';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
@@ -254,9 +255,12 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     );
     const distances = await technicianDistances(this.dataSource.manager, technicianId, live.map(i => i.booking));
     const devices = await visitDevicesOf(this.dataSource.manager, live.map(i => i.booking));
+    // PO 24/12/2026: one batch for every customer on the list; a failure reads as false.
+    const risk = await customerHighRiskMap(this.dataSource.manager, live.map(i => i.booking.customerId));
     return live.map(invitation => toTechnicianInvitationPreview(invitation, {
       distanceKm: distances.get(invitation.bookingId) ?? null,
       visitDevices: devices.get(invitation.bookingId),
+      customerHighRisk: risk.get(invitation.booking.customerId) === true,
     }));
   }
 

@@ -317,6 +317,7 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
           fixedUnitPrice: null,
           distanceBand: null,
         },
+        customerHighRisk: false,
       }],
     });
     expect(stringify(serialized)).not.toContain('PRIVATE_');
@@ -390,6 +391,7 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
         pricingMode: null,
         fixedUnitPrice: null,
         distanceBand: null,
+        customerHighRisk: false,
       },
     });
     expect(stringify(serialized)).not.toContain('PRIVATE_');

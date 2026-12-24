@@ -1,6 +1,7 @@
 import { initialRating } from '../technicians/initial-rating';
 // src/modules/bookings/bookings.service.ts
 import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { createHash } from 'crypto';
 import { firstEligible } from './first-eligible';
 import { explainEmptyCandidates, type CandidateEmptyReason } from './candidate-empty-reason';
@@ -608,7 +609,7 @@ export class BookingsService {
         // PO 18/10/2026: photos, videos and the description help the technician decide.
         current.media = await manager.find(BookingMedia, { where: { bookingId: id } });
         const distances = await technicianDistances(manager, actor.id, [current]);
-        return toTechnicianBookingPreview(current, { distanceKm: distances.get(id) ?? null });
+        return toTechnicianBookingPreview(current, { distanceKm: distances.get(id) ?? null, customerHighRisk: await isCustomerHighRisk(this.dataSource.manager, current.customerId) });
       }
       // The active assignment below is what proves the technician holds the
       // job; an accepted invitation is not required, because a technician
@@ -634,7 +635,9 @@ export class BookingsService {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
       }
       fullBooking.invitations = (fullBooking.invitations ?? []).filter(item => item.technicianId === actor.id);
-      return this.addBookingReadDetails(fullBooking, order, manager);
+      const detailed = await this.addBookingReadDetails(fullBooking, order, manager);
+      // PO 24/12/2026: the technician holding the job sees the label too (never the reason).
+      return Object.assign(detailed, { customerHighRisk: await isCustomerHighRisk(this.dataSource.manager, fullBooking.customerId) });
     });
   }
   private async findFullBooking(id: string): Promise<Booking> {
