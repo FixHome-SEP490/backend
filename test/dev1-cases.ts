@@ -232,9 +232,13 @@ export function registerDev1Cases(context: () => Context) {
       await context().db.getRepository('User').update(f.owner.user.id, { fullName: 'Khách Trò Chuyện' });
       const older = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.tech.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(Date.now() - 60000), lastMessagePreview: 'cũ' });
       const newer = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.spare.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(), lastMessagePreview: 'mới' });
+      // PO 24/12/2026 (S5): before an order exists only a technician with a live invitation has an open thread.
+      await context().db.getRepository('Booking').update(b.id, { status: 'matching' });
+      const invited = await save('BookingInvitation', { bookingId: b.id, technicianId: f.tech.user.id, status: 'pending', expiresAt: new Date(Date.now() + 600000) });
       const mine = unwrap((await get('/conversations', f.owner).expect(200)).body);
       expect(mine.map((c: any) => c.id)).toEqual([newer.id, older.id]);
       expect(mine[1]).toMatchObject({ bookingId: b.id, serviceName: 'Repair fixture', lastMessagePreview: 'cũ', status: 'active', canSend: true });
+      expect(mine[0]).toMatchObject({ status: 'active', canSend: false });
       expect(mine[1].counterpart).toEqual({ id: f.tech.user.id, fullName: 'Thợ Trò Chuyện', avatarUrl: null, role: 'technician' });
       expect(JSON.stringify(mine)).not.toMatch(/email|phone|password/i);
       const theirs = unwrap((await get('/conversations', f.tech).expect(200)).body);
@@ -242,6 +246,7 @@ export function registerDev1Cases(context: () => Context) {
       expect(theirs[0].counterpart).toMatchObject({ id: f.owner.user.id, fullName: 'Khách Trò Chuyện' });
       // PO 18/10/2026: threads about the same service with the same person are told apart by the order code.
       expect(mine[1].orderCode).toBeNull();
+      await context().db.getRepository('BookingInvitation').update(invited.id, { status: 'expired' });
       const { order } = await accept(f);
       const withOrder = unwrap((await get('/conversations', f.owner).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
       expect(withOrder?.orderCode).toBe(order.code);
