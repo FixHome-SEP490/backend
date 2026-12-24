@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 14:51 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_risk_queue_open
+> Cập nhật lần cuối: 2026-12-24 15:27 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_quote_report
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -658,6 +658,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 15:27 (UTC+7) | hoangtruong01 | hoang_quote_report | Phần B: `GET /service-manager/reports/quote-refusals` (quyền mới `quote_report:read`, mặc định SM+Admin, bật/tắt theo tài khoản SM; Phần A thêm `customer_risk:read` và `customer_risk:override` chỉ theo tài khoản — báo Phạm Toàn). Định nghĩa CHỜ PO xác nhận: quotations = số đơn có báo giá chính thức (sent/approved/rejected/superseded, sửa lại tính 1), refused = đơn có báo giá REJECTED (superseded không tính), mỗi máy 1 đơn; flagged = tỉ lệ ≥ 0.5 và ≥ 5 đơn (`quote-report-rules.ts`); phí kiểm tra đã thu tính cho thợ của báo giá bị từ chối. Drawer thợ SM có `quoteStats30d`.
 - 2026-12-24 14:51 (UTC+7) | hoangtruong01 | hoang_risk_queue_open | Bucket `high_risk` chỉ giữ unit còn mở (chưa có đơn, chưa có lời mời đã nhận), list và counts chung vị từ.
 - 2026-12-24 14:47 (UTC+7) | hoangtruong01 | hoang_risk_queue | Hàng đợi SM: `customerHighRisk`/`refusedCount`/`expiredInviteCount` mỗi unit, bucket `high_risk`; thông báo `BOOKING_HIGH_RISK_UNMATCHED` một lần mỗi booking qua matching sweep, chống trùng bằng `customer_risk_unmatched_notices`.
 - 2026-12-24 14:23 (UTC+7) | hoangtruong01 | hoang_risk_fee_holes | Cờ rủi ro khách: hoá đơn phí kiểm tra đã khai tiền mặt không tính nợ; lý do huỷ loại trừ dùng hằng số chung (`cancel-reasons.ts`, test khoá giá trị) và thêm đặt lại do hỗ trợ, huỷ booking đã đóng vì hết thợ (audit BOOKING_CANCEL/VISIT_GROUP_CANCEL ghi `fromStatus`).
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-23 10:36 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: lệnh rút của khách dùng FAILED (bảng không có REJECTED); reset giữ lại và đóng booking có hoá đơn thay vì xoá.
 - 2026-12-23 10:24 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Fixture UAT: reset không gỡ liên kết dòng sẽ bị xoá (xoá theo savepoint), chặn rút tiền cho fixture (số dư dưới mức rút, cổng PAYOUT_PROVIDER, xoá tài khoản ngân hàng khi reset).
 - 2026-12-23 10:20 (UTC+7) | hoangtruong01 | hoang_sm_r3 | Sửa ca PG F08 (khách đã xác thực SĐT); fixture UAT thêm ca chat, ca tiền mặt, duyệt khuôn mặt, lệnh rút đã từ chối; hàng duyệt hồ sơ thêm `hasVisit`.
-- 2026-12-23 10:11 (UTC+7) | hoangtruong01 | hoang_sm_r3 | FINAL Wave C: F11 khoản bảo đảm dùng chung một hold/thợ trên sổ thử nghiệm (migration 1799000000000 + script DEV), F09 tìm kiếm và lọc ngày cho hàng duyệt, script seed/reset fixture UAT có 3 cổng chặn và cổng PG cho CI.

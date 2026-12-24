@@ -55,6 +55,11 @@ jobs:
         run: npx vitest run src/modules/customer-risk/customer-risk.postgres.spec.ts
         env:
           CUSTOMER_RISK_ISOLATED_PG: '1'
+      - name: Isolated quote refusal report PostgreSQL gate
+        # Fresh database with every migration: per-order quotation counting, window, paid inspection fees, thresholds, paging.
+        run: npx vitest run src/modules/quote-report/quote-report.postgres.spec.ts
+        env:
+          QUOTE_REPORT_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
@@ -231,6 +236,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSISTED_BOOKING_DRAFTS_DEV_RELEASE=1 backend node dist/database/assisted-booking-drafts-dev-release.js
             # Phần A customer risk (PO 24/12/2026): customer_risk_overrides + customer_risk_unmatched_notices + two permission codes (additive).
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CUSTOMER_RISK_OVERRIDES_DEV_RELEASE=1 backend node dist/database/customer-risk-overrides-dev-release.js
+            # Phần B quote refusal report (PO 24/12/2026): one permission code for service managers and admins (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e QUOTE_REPORT_PERMISSION_DEV_RELEASE=1 backend node dist/database/quote-report-permission-dev-release.js
             # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
             # Inspection fee: invoices.kind + bookings.inspection_fee_terms + guard triggers + two config keys seeded OFF; applied here because the KYC/cash gates refuse any other pending migration.

@@ -22,6 +22,7 @@ export const SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS: ReadonlyArray<{
   { code: 'rating:moderate', group: 'Vi phạm và uy tín', label: 'Kiểm duyệt đánh giá' },
   { code: 'user:read_all', group: 'Người dùng', label: 'Xem danh sách người dùng' },
   { code: 'customer_risk:read', group: 'Người dùng', label: 'Xem lý do nhãn khách rủi ro cao và lịch sử gỡ nhãn' },
+  { code: 'quote_report:read', group: 'Người dùng', label: 'Xem báo cáo thợ bị khách từ chối báo giá' },
   { code: 'config:read', group: 'Hệ thống', label: 'Xem cấu hình hệ thống' },
   { code: 'audit:read', group: 'Hệ thống', label: 'Xem nhật ký thao tác' },
 ];

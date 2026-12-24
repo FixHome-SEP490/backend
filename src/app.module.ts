@@ -36,6 +36,7 @@ import { CustomerVerificationsModule } from './modules/customer-verifications/cu
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
 import { CustomerRiskModule } from './modules/customer-risk/customer-risk.module';
+import { QuoteReportModule } from './modules/quote-report/quote-report.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { MailModule } from './modules/mail/mail.module';
 import { SmsModule } from './modules/sms/sms.module';
@@ -98,6 +99,7 @@ import { FinanceTraceModule } from './modules/service-order-finance-trace/financ
     TechnicianSkillVerificationsModule,
     SupportCasesModule,
     CustomerRiskModule,
+    QuoteReportModule,
     FinanceModule,
     WalletModule,
     VouchersModule,
