@@ -47,6 +47,7 @@ export class DeclineAssistedDraftDto {
 }
 
 export class QueryMyAssistedDraftsDto {
+  @ApiPropertyOptional({ format: 'uuid', description: 'Only drafts of this support case (one of the customer\'s own cases).' }) @IsOptional() @IsUUID() caseId?: string;
   @ApiPropertyOptional({ enum: ASSISTED_DRAFT_STATUSES }) @IsOptional() @IsIn(ASSISTED_DRAFT_STATUSES) status?: AssistedDraftStatus;
   @ApiPropertyOptional({ default: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(1000) page?: number;
   @ApiPropertyOptional({ default: 20, maximum: 50 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) limit?: number;

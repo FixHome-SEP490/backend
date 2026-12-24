@@ -507,7 +507,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 
 | Endpoint | Việc |
 |---|---|
-| `GET /assisted-booking-drafts/mine?status&page&limit≤50` | Danh sách, mới nhất trước |
+| `GET /assisted-booking-drafts/mine?caseId&status&page&limit≤50` | Danh sách, mới nhất trước. `caseId` (uuid) lọc theo một hồ sơ; luôn chỉ trong bản nháp của chính khách, hồ sơ của người khác trả danh sách rỗng |
 | `GET /assisted-booking-drafts/mine/:id` | Chi tiết, kèm `address{id,label,text,areaPaused}`, `proposedByName`, `currentQuote` tính lại lúc đọc, `availability` và `quoteChanged` |
 | `POST /assisted-booking-drafts/mine/:id/accept` `{operationKey(uuid v4), expectedVersion, quoteFingerprint}` | Chung RiskLimit với `booking-create` |
 | `POST /assisted-booking-drafts/mine/:id/decline` `{operationKey, expectedVersion, note?(1–500)}` | Từ chối, không tạo lịch |

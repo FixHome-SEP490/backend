@@ -262,6 +262,15 @@ describe('D2 customer decides', () => {
       .rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
   });
 
+  it('lists the customer\'s own drafts, optionally for one case only', async () => {
+    const h = harness();
+    await previewAndPropose(h);
+    expect((await h.svc.mine({ caseId: CASE_ID }, CUSTOMER)).data).toHaveLength(1);
+    expect((await h.svc.mine({ caseId: uuid(88) }, CUSTOMER)).data).toHaveLength(0);
+    expect((await h.svc.mine({ caseId: CASE_ID }, { id: uuid(55), role: Role.CUSTOMER })).data).toHaveLength(0);
+    expect(h.tx.findAndCount.mock.calls.at(-1)[1].where).toEqual({ customerId: uuid(55), caseId: CASE_ID });
+  });
+
   it('closing the case invalidates pending drafts only', async () => {
     const h = harness();
     await previewAndPropose(h);

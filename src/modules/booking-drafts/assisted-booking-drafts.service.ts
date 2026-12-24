@@ -199,7 +199,7 @@ export class AssistedBookingDraftsService {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 50);
     const [rows, total] = await this.dataSource.manager.findAndCount(AssistedBookingDraft, {
-      where: { customerId: customer.id, ...(query.status ? { status: query.status } : {}) },
+      where: { customerId: customer.id, ...(query.status ? { status: query.status } : {}), ...(query.caseId ? { caseId: query.caseId } : {}) },
       order: { createdAt: 'DESC' }, skip: (page - 1) * limit, take: limit,
     });
     return { data: rows.map((row) => this.view(row, customer)), meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
