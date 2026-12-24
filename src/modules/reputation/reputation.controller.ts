@@ -22,8 +22,8 @@ export class ReputationController {
   @Get()
   @RequirePermission('strike:read_all')
   @ApiOperation({ summary: 'SM / Admin: customers and technicians by reputation points, lowest first' })
-  list(@Query() query: QueryReputationDto) {
-    return this.service.list(query);
+  list(@Query() query: QueryReputationDto, @Req() req: Req) {
+    return this.service.list(query, { forServiceManager: req.user.role === Role.SERVICE_MANAGER });
   }
 
   @Get('stats')

@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { User } from '../users/entities/user.entity';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { BusinessConfigService } from '../system-config/business-config.service';
@@ -283,7 +284,11 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     return changed.length;
   }
 
-  async list(query: { role?: string; search?: string; state?: string; page?: number; pageSize?: number }) {
+  /**
+   * `forServiceManager` (D4, Tab BA 24/12/2026): phone and email come back masked with the SM directory masks and the
+   * search matches the name only, the same as GET /users for a service manager. An admin sees and searches them in full.
+   */
+  async list(query: { role?: string; search?: string; state?: string; page?: number; pageSize?: number }, options: { forServiceManager?: boolean } = {}) {
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
     const qb = this.userRepo.createQueryBuilder('u')
@@ -291,12 +296,16 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       .select(['u.id AS id', 'u.fullName AS "fullName"', 'u.email AS email', 'u.phoneNumber AS "phoneNumber"', 'u.role AS role', 'u.status AS status',
         'u.reputationPoints AS "reputationPoints"', 'u.bookingSuspendedUntil AS "bookingSuspendedUntil"', 'tp.workSuspendedUntil AS "workSuspendedUntil"'])
       .where('u.role IN (:...roles)', { roles: query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'] });
-    andWhereTextMatches(qb, ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
+    andWhereTextMatches(qb, options.forServiceManager ? ['u.fullName'] : ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
     if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`, { lowBelow: (await this.penaltyRules()).suspendBelow });
     const total = await qb.getCount();
     const data = await qb.orderBy('u.reputationPoints', 'ASC').addOrderBy('u.fullName', 'ASC').offset((page - 1) * pageSize).limit(pageSize).getRawMany();
     return {
-      data: data.map((r) => ({ ...r, reputationPoints: Number(r.reputationPoints) })),
+      data: data.map((r) => ({
+        ...r,
+        ...(options.forServiceManager ? { email: maskEmail(r.email ?? null), phoneNumber: maskPhone(r.phoneNumber ?? null) } : {}),
+        reputationPoints: Number(r.reputationPoints),
+      })),
       meta: { page, limit: pageSize, total, totalPages: Math.ceil(total / pageSize) },
     };
   }

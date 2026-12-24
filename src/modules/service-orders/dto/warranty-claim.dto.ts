@@ -715,17 +715,17 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'A workmanship fault without parts, approved by the system instead of a manager' })
   autoApproved?: boolean;
 
-  @ApiProperty({ description: 'The claim waits for a service manager (the same rule as the needs_action view and the inbox badge)' })
-  needsAction: boolean;
+  @ApiPropertyOptional({ description: 'Managers only (left out of technician reads): the claim waits for a service manager (the same rule as the needs_action view and the inbox badge)' })
+  needsAction?: boolean;
 
-  @ApiProperty({ enum: WARRANTY_NEEDS_ACTION_REASONS, nullable: true, description: 'Why it waits for a manager (first matching rule); null when it does not' })
-  needsActionReason: WarrantyNeedsActionReason | null;
+  @ApiPropertyOptional({ enum: WARRANTY_NEEDS_ACTION_REASONS, nullable: true, description: 'Managers only: why it waits for a manager (first matching rule); null when it does not' })
+  needsActionReason?: WarrantyNeedsActionReason | null;
 
-  @ApiProperty({ type: String, format: 'date-time', nullable: true, description:
-      'When the wait for a manager began; null when it does not wait. For no_technician and technician_locked it is the claim\'s '
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true, description:
+      'Managers only: when the wait for a manager began; null when it does not wait. For no_technician and technician_locked it is the claim\'s '
       + 'submission (the lock time is not stored): label it "since submission", not "since the step began". For inspected it is the '
       + 'latest inspection report. Only a claim from before these times were kept falls back to its last change.' })
-  needsActionSince: string | null;
+  needsActionSince?: string | null;
 }
 
 const boolFromQuery = ({ value }: { value: unknown }): unknown =>
