@@ -75,6 +75,11 @@ jobs:
         run: npx vitest run src/modules/booking-guarantee/booking-guarantee.postgres.spec.ts
         env:
           BOOKING_GUARANTEE_ISOLATED_PG: '1'
+      - name: Isolated invitation contact PostgreSQL gate
+        # Fresh database with every migration: only the invited technician with a live invitation reads the phone or writes in the chat; expired, declined, reassigned, cancelled and flag OFF are refused; the audit row without the phone.
+        run: npx vitest run src/modules/bookings/invitation-contact.postgres.spec.ts
+        env:
+          INVITATION_CONTACT_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:

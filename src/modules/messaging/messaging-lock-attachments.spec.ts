@@ -117,6 +117,39 @@ describe('Chat closes when the order is completed (PO 18/10/2026)', () => {
     expect(before.query).not.toHaveBeenCalledWith(expect.stringContaining('FROM service_orders so'), expect.anything());
   });
 
+  it('before an order, the thread follows the invitation: once it lapses nobody writes, calls or types, and history stays readable', async () => {
+    const { service, conversationRepo, messageRepo, storage, query } = harness();
+    const lapse = (lapsed: boolean) => query.mockImplementation(async (sql: string, params: unknown[]) =>
+      lapsed && sql.includes('FROM booking_invitations') ? (params[0] as string[]).map((id) => ({ id })) : []);
+    const thread = conversation({ serviceOrderId: null });
+    conversationRepo.findOne.mockResolvedValue(thread);
+    conversationRepo.find.mockResolvedValue([thread]);
+
+    lapse(false);
+    await expect(service.sendMessage(CONVERSATION_ID, TECHNICIAN, { content: 'Em xác nhận lịch ạ' })).resolves.toBeDefined();
+    expect(await service.canWrite(CONVERSATION_ID, TECHNICIAN.id)).toBe(true);
+    expect((await service.getConversation(CONVERSATION_ID, TECHNICIAN)).canSend).toBe(true);
+    messageRepo.save.mockClear();
+
+    lapse(true);
+    for (const actor of [TECHNICIAN, CUSTOMER]) {
+      expect(await errorCode(service.sendMessage(CONVERSATION_ID, actor, { content: 'Alo' }))).toBe(ErrorCodes.CONFLICT);
+      expect(await service.resolveCallPeer(CONVERSATION_ID, actor.id)).toBeNull();
+      expect(await service.canWrite(CONVERSATION_ID, actor.id)).toBe(false);
+      expect((await service.getConversation(CONVERSATION_ID, actor)).canSend).toBe(false);
+      expect((await service.listMyConversations(actor))[0]).toMatchObject({ canSend: false, closedReason: null });
+    }
+
+    // It ends while the photo is uploading: the file is discarded and nothing is saved.
+    lapse(false);
+    const discard = vi.fn(async () => undefined);
+    (storage as Record<string, unknown>).discard = discard;
+    storage.upload.mockImplementation(async () => { lapse(true); return 'cloudinary://chat-media/x'; });
+    expect(await errorCode(service.sendAttachment(CONVERSATION_ID, TECHNICIAN, {}, { buffer: JPEG, mimetype: 'image/jpeg', size: JPEG.length } as never))).toBe(ErrorCodes.CONFLICT);
+    expect(discard).toHaveBeenCalledOnce();
+    expect(messageRepo.save).not.toHaveBeenCalled();
+  });
+
   it('keeps a losing thread read-only with no closed reason', async () => {
     const { service, conversationRepo } = harness([ORDER_ID]);
     conversationRepo.find.mockResolvedValue([conversation({ status: ConversationStatus.READ_ONLY })]);

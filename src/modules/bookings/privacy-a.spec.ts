@@ -135,7 +135,7 @@ function makeBookingsHarness(
   return { service, bookingRepo, manager, diagnosis, dataSource };
 }
 
-function makeInvitationsHarness(invitation: Record<string, unknown>, booking: ReturnType<typeof makeBooking>) {
+function makeInvitationsHarness(invitation: Record<string, unknown>, booking: ReturnType<typeof makeBooking>, contactFlag?: string) {
   const invitationRepo = {
     find: vi.fn(async (options: { where: unknown }) => {
       if (Array.isArray(options.where)) return [invitation];
@@ -156,7 +156,7 @@ function makeInvitationsHarness(invitation: Record<string, unknown>, booking: Re
     invitationRepo as never,
     {} as never,
     dataSource as never,
-    {} as never,
+    { getString: async (key: string, fallback: string) => (key === 'invitation_contact.enabled' ? contactFlag ?? fallback : fallback) } as never,
     {} as never,
     {} as never,
   );
@@ -320,8 +320,12 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
           distanceBand: null,
         },
         customerHighRisk: false,
+        contactAvailable: false,
       }],
     });
+    // The flag only announces that the contact can be opened; the list carries no more than before.
+    const on = await new InvitationsController(makeInvitationsHarness(invitation, booking, 'true').service).getMyInvitations({ user: { id: technicianId } });
+    expect((await transformAndSerializeControllerResponse(on) as { data: unknown[] }).data).toEqual([{ ...(serialized as { data: object[] }).data[0], contactAvailable: true }]);
     expect(stringify(serialized)).not.toContain('PRIVATE_');
     expect(stringify(serialized)).not.toContain('PRIVATE_OTHER_TECHNICIAN_SENTINEL');
     expect(stringify(serialized)).not.toContain('gate code');

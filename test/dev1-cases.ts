@@ -232,9 +232,13 @@ export function registerDev1Cases(context: () => Context) {
       await context().db.getRepository('User').update(f.owner.user.id, { fullName: 'Khách Trò Chuyện' });
       const older = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.tech.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(Date.now() - 60000), lastMessagePreview: 'cũ' });
       const newer = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.spare.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(), lastMessagePreview: 'mới' });
+      // PO 24/12/2026 (S5): before an order exists only a technician with a live invitation has an open thread.
+      await context().db.getRepository('Booking').update(b.id, { status: 'matching' });
+      const invited = await save('BookingInvitation', { bookingId: b.id, technicianId: f.tech.user.id, status: 'pending', expiresAt: new Date(Date.now() + 600000) });
       const mine = unwrap((await get('/conversations', f.owner).expect(200)).body);
       expect(mine.map((c: any) => c.id)).toEqual([newer.id, older.id]);
       expect(mine[1]).toMatchObject({ bookingId: b.id, serviceName: 'Repair fixture', lastMessagePreview: 'cũ', status: 'active', canSend: true });
+      expect(mine[0]).toMatchObject({ status: 'active', canSend: false });
       expect(mine[1].counterpart).toEqual({ id: f.tech.user.id, fullName: 'Thợ Trò Chuyện', avatarUrl: null, role: 'technician' });
       expect(JSON.stringify(mine)).not.toMatch(/email|phone|password/i);
       const theirs = unwrap((await get('/conversations', f.tech).expect(200)).body);
@@ -242,6 +246,7 @@ export function registerDev1Cases(context: () => Context) {
       expect(theirs[0].counterpart).toMatchObject({ id: f.owner.user.id, fullName: 'Khách Trò Chuyện' });
       // PO 18/10/2026: threads about the same service with the same person are told apart by the order code.
       expect(mine[1].orderCode).toBeNull();
+      await context().db.getRepository('BookingInvitation').update(invited.id, { status: 'expired' });
       const { order } = await accept(f);
       const withOrder = unwrap((await get('/conversations', f.owner).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
       expect(withOrder?.orderCode).toBe(order.code);
@@ -2340,6 +2345,24 @@ export function registerDev1Cases(context: () => Context) {
         }
         const searched = unwrap((await get(`/service-manager/customer-withdrawals?status=FAILED&search=${encodeURIComponent('nguyen van khach')}`, manager).expect(200)).body);
         expect(searched.map((w: any) => w.id)).toEqual([failed.id]);
+        // C01 (PO 24/12/2026): a manager reads the customer's contact masked and finds it only by the whole value; an admin in full.
+        const [contact] = await db.query('SELECT email, phone_number AS phone FROM users WHERE id = $1', [customer.user.id]);
+        const phone = contact.phone ?? `08${String(Date.now()).slice(-8)}`;
+        if (!contact.phone) await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', [phone, customer.user.id]);
+        const foundPayouts = async (search: string, staff: Session) =>
+          unwrap((await get(`/service-manager/customer-withdrawals?page=1&limit=100&search=${encodeURIComponent(search)}`, staff).expect(200)).body)
+            .filter((w: any) => w.customer?.id === customer.user.id);
+        for (const whole of [phone, contact.email]) {
+          const [forManager] = await foundPayouts(whole, manager), [forAdmin] = await foundPayouts(whole, admin);
+          expect(forManager.customer.email).toContain('***@');
+          expect(JSON.stringify(forManager)).not.toContain(phone);
+          expect(JSON.stringify(forManager)).not.toContain(contact.email);
+          expect(forAdmin.customer).toMatchObject({ phoneNumber: phone, email: contact.email });
+        }
+        for (const piece of [phone.slice(0, -1), phone.slice(3), contact.email.slice(0, -1)]) {
+          expect(await foundPayouts(piece, manager)).toEqual([]);
+          expect((await foundPayouts(piece, admin)).length).toBeGreaterThan(0);
+        }
         const totals = unwrap((await get('/service-manager/customer-withdrawals/payout-overview', manager).expect(200)).body);
         expect(totals).toMatchObject({ sourceBalance: 100_000_000 });
         expect(totals.paidOut.amount).toBeGreaterThanOrEqual(150000);
