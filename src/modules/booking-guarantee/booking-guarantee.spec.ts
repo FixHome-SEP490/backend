@@ -12,6 +12,7 @@ import {
   previewGuaranteeOnCancel, releaseGuarantee, splitRetained, technicianGuarantees, visitScope,
 } from './booking-guarantee';
 import { BookingGuarantee } from './entities/booking-guarantee.entity';
+import { BookingGuaranteeController } from './booking-guarantee.controller';
 import { GuaranteeConsentDto, guaranteeOffer, guaranteeOffered, readGuaranteePolicy } from './guarantee-policy';
 import { ReportQuotationDto } from './quote-dispute';
 
@@ -53,6 +54,17 @@ describe('booking guarantee policy (contract 09B section 1)', () => {
     expect(query).not.toHaveBeenCalled();
     expect(await guaranteeOffered({ query } as never, { ...policy, cohort: 'all' }, 'c1')).toBe(true);
     expect(await guaranteeOffered({ query } as never, policy, 'c1')).toBe(false);
+  });
+
+  it('the policy read always says whether an invited technician may make contact, offered or not (contract 9.9)', async () => {
+    const read = async (values: Record<string, string>) => {
+      const query = vi.fn(async (sql: string) => (sql.includes('customer_wallets') ? [{ balance: '20000' }] : []));
+      return (await new BookingGuaranteeController({ query, manager: { query } } as never, config(values) as never).policy({ user: { id: 'c1' } })).data;
+    };
+    expect(await read({ 'invitation_contact.enabled': 'true' })).toMatchObject({ offered: true, availableBalanceVnd: 20000, invitedContact: true });
+    expect(await read({ 'invitation_contact.enabled': 'true', 'booking_guarantee.enabled': 'false' })).toMatchObject({ offered: false, invitedContact: true });
+    expect(await read({ 'invitation_contact.enabled': 'false' })).toMatchObject({ offered: true, invitedContact: false });
+    expect(await read({ 'booking_guarantee.enabled': 'false' })).toMatchObject({ offered: false, invitedContact: false });
   });
 
   it('the offer says how much is missing, never below zero', async () => {

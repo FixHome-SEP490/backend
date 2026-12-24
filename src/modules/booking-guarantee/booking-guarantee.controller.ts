@@ -5,6 +5,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { invitationContactEnabled } from '../bookings/invitation-contact.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { guaranteeOffer, guaranteeOffered, readGuaranteePolicy } from './guarantee-policy';
 
@@ -19,13 +20,14 @@ export class BookingGuaranteeController {
 
   @Get('policy')
   @Header('Cache-Control', 'no-store')
-  @ApiOperation({ summary: 'Khách: khoản đảm bảo có áp dụng không, số tiền, phiên bản điều khoản và số dư ví hiện có' })
-  @ApiOkResponse({ schema: { example: { data: { offered: false, amountVnd: 50000, policyVersion: 'BG1-50000-9000', availableBalanceVnd: 0, shortfallVnd: 50000, minTopUpVnd: 10000 } } } })
+  @ApiOperation({ summary: 'Khách: khoản đảm bảo có áp dụng không, số tiền, phiên bản điều khoản, số dư ví hiện có; thợ được mời có được liên hệ trước khi nhận không' })
+  @ApiOkResponse({ schema: { example: { data: { offered: false, amountVnd: 50000, policyVersion: 'BG1-50000-9000', availableBalanceVnd: 0, shortfallVnd: 50000, minTopUpVnd: 10000, invitedContact: false } } } })
   async policy(@Req() req: { user: { id: string } }) {
     const policy = await readGuaranteePolicy(this.config);
     const offered = await guaranteeOffered(this.dataSource.manager, policy, req.user.id);
     const [wallet] = await this.dataSource.query('SELECT balance FROM customer_wallets WHERE user_id = $1', [req.user.id]) as Array<{ balance: string }>;
-    return { data: guaranteeOffer(policy, offered, Number(wallet?.balance ?? 0)) };
+    // Always answered, offered or not: the consent screen tells the customer who may contact them.
+    return { data: { ...guaranteeOffer(policy, offered, Number(wallet?.balance ?? 0)), invitedContact: await invitationContactEnabled(this.config) } };
   }
 }
 
