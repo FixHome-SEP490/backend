@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 09:07 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 09:13 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -533,6 +533,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
+- N01 + L03 (SM UAT 23/12/2026, nhánh `hoang_sm_r4`, đang làm): migration `1799200000002-SupportCaseScope` thêm `support_cases.case_scope` (`general` | `historical_appeal`, NULL = case theo đơn), `support_category` (chỉ case general), `request_fingerprint`; CHECK hình dạng từng loại (general: `case_type='other'`, không booking/đơn, tối đa một bên; appeal: `cancellation_review`, không khách, không booking, có đơn), unique index appeal đang mở theo (đơn, thợ). Không enum mới, không bảng mới, không quyền mới. Deploy DEV: `dist/database/support-case-scope-dev-release.js` (cờ `SUPPORT_CASE_SCOPE_DEV_RELEASE=1`) trước KYC gate. Endpoint tạo case general/appeal và các đường đọc chưa có (commit sau); chưa áp dụng trên DB nào.
 - Nợ B7 tìm SĐT (SM UAT 23/12/2026, L07): `GET /service-manager/customers|technicians?search=` vẫn khớp một phần số điện thoại. Chỉ bỏ phần khớp SĐT ở backend khi web đã chuyển sang `POST …/contact-lookup`; backend và web phải release cùng lúc, nếu không màn tìm cũ mất kết quả.
 - V3 C còn mở: D02 (thiếu số dư / lệnh rút chờ khi giữ thật, hiện `OWNER_REVIEW`), D04 (adapter nghĩa vụ chính thức Booking/Warranty, tranh chấp; hiện job nền quét `obligations_cleared_at`, chưa gắn sự kiện sau commit), D05 (lời văn điều khoản `policyVersion 2026-12`, thời gian lưu). Giữ tiền thật khóa ở `off`. PG gate C chưa chạy ở máy (chỉ CI).
 
@@ -638,6 +639,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 09:13 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 1: migration `1799200000002-SupportCaseScope` (case_scope/support_category/request_fingerprint, CHECK hình dạng, unique appeal mở), entity, dev-release, bước CI, replayExcludedNames, spec migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:07 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L08: mốc dateFrom/dateTo đọc một lần thành thời điểm UTC dùng chung cho SQL, so sánh và phản hồi (dạng tuần/ngày-trong-năm → 400, không còn 500/503); serviceOrderId và referenceId kiểu UUID khớp không phân biệt hoa thường. Merge origin/dev af51b52 (L05 bảo hành). Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:01 (UTC+7) | hoangtruong01 | hoang_sm_r4_warranty | L05 hàng đợi bảo hành của quản lý: `GET /service-manager/warranty-claims` thêm `view=all|needs_action|following|closed` (mặc định all, mới nhất trước theo submitted_at rồi id; needs_action chờ lâu nhất trước; following là ca còn mở không cần quản lý; closed là resolved/rejected), `needsAction=true` vẫn hiểu là needs_action. Tìm kiếm và lọc áp trước phân trang; `meta.counts {all, needs_action, following, closed}` đếm cùng phạm vi lọc và luôn cộng đủ. Mỗi ca trả thêm `needsAction`, `needsActionReason` (disputed, inspected, no_show, no_response, declined, unfixable, no_technician, technician_locked, legacy_agreed) và `needsActionSince` (inspected tính từ lần kiểm tra gần nhất; no_technician và technician_locked tính từ lúc gửi yêu cầu vì không lưu thời điểm khóa thợ). Điều kiện, lý do và thời điểm chờ sinh từ một danh sách luật trong `warranty-needs-action.ts`; `NEEDS_ACTION_SQL` (dùng chung cho badge support-inbox) chỉ thêm nhánh cũ awaiting_customer + agreed + không còn prompt, và ca đã resolved/rejected không bao giờ tính là cần xử lý. Không có migration. Web cần backend này trước khi dùng view following/closed. Đã ghi đổi nghĩa badge vào §7 và nợ mốc thời gian khoá thợ vào §8.
 - 2026-12-24 09:00 (UTC+7) | hoangtruong01 | hoang_sm_r4 | L08 sổ ví thợ: lọc theo kỳ/đơn/tham chiếu trên danh sách giao dịch (SM/Admin và thợ), link theo FK (đơn chỉ khi đủ order:read_related + invoice:read_related), `GET …/transactions/summary` (opening/credits/debits/closing từ snapshot, integrity theo từng dòng), finance trace thêm `walletId`; PG gate mới `test/wallet-ledger.e2e-spec.ts` + bước CI. Gate tĩnh/unit; PG NOT RUN.
@@ -677,4 +679,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-21 10:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3 A01: canAccept theo policy lệnh accept, test hồi quy version 0/stale/tranh chấp/phương án rút, bảng hợp đồng và fixture Web/Mobile. Không migration.
 - 2026-12-20 23:58 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM FINAL: thêm script + bước deploy DEV cho migration 1798600000000-SupportCaseChangeNotify, loại khỏi replay e2e; cập nhật unit test theo hành vi FINAL (giữ hoàn tất trong giao dịch, consent khóa ca, link đơn mới cho khách).
 - 2026-12-20 19:34 (UTC+7) | Hgnv11 | dev | `GET /service-orders/:id/part-declarations` trả thêm linh kiện `replaced` (lịch sử thay); kết luận bảo hành của khách có `inspection.faultyPartIds`. Không migration.
-- 2026-12-20 05:13 (UTC+7) | Hgnv11 | dev | Bật lại `covered_part` (PO 20/12/2026): `faultyPartIds`, tự duyệt, chặn hoàn tất tới khi thay linh kiện, `not_covered` luôn cần ảnh; migration 1798700000000 chưa chạy trên DB dùng chung.
