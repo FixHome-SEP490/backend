@@ -42,6 +42,9 @@ type Bind = (value: unknown) => string;
 /** The verified-exhaustion test shared by the queue bucket, its sort order and the bucket counts. */
 const VERIFIED_EXHAUSTION_SQL = `f.booking_status='closed' AND f.latest_group_exhausted_at IS NOT NULL AND f.latest_invite_group_id IS NOT NULL AND f.latest_group_invite_count>0 AND f.latest_group_invite_count=f.latest_group_terminal_customer_count AND f.pending_count=0 AND f.standby_count=0 AND f.accepted_count=0 AND f.order_id IS NULL AND NOT f.has_group_order AND f.preferred_end_at IS NOT NULL AND NOT f.overdue`;
 
+/** A unit nobody has taken yet: open booking, no service order (any device of a visit), no accepted invitation. */
+const HIGH_RISK_OPEN_SQL = `f.booking_status IN ('submitted','matching') AND f.order_id IS NULL AND NOT f.has_group_order AND f.accepted_count=0`;
+
 /** F5 (DECISIONS_R4): one predicate per bucket, used by the list and by the counts, so the two can never disagree. */
 const BUCKET_SQL: Record<MatchingBucket, string | null> = {
   waiting: `f.booking_status IN ('submitted','matching')`,
@@ -49,8 +52,9 @@ const BUCKET_SQL: Record<MatchingBucket, string | null> = {
   exhausted: VERIFIED_EXHAUSTION_SQL,
   closed_other: `f.booking_status='closed' AND NOT (${VERIFIED_EXHAUSTION_SQL})`,
   overdue: `f.overdue`,
-  // Plus "the customer is labelled high risk", bound per request from highRiskCustomerIds (the label is not SQL).
-  high_risk: HIGH_RISK_MISSES_SQL,
+  // Still open (the notice's candidates: no technician yet), over the refused/expired threshold, plus "the customer is
+  // labelled high risk", bound per request from highRiskCustomerIds (the label is not SQL).
+  high_risk: `${HIGH_RISK_OPEN_SQL} AND ${HIGH_RISK_MISSES_SQL}`,
   all: null,
 };
 type Access = { role: string; orders: boolean; support: boolean; canDispatch: boolean };
@@ -314,7 +318,7 @@ export class ServiceManagerMatchingService {
   private async highRiskCustomerIds(query: MatchingQueueCountsQueryDto): Promise<string[]> {
     const params: unknown[] = [];
     const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
-    const where = [HIGH_RISK_MISSES_SQL, ...this.unitFilters(query, bind)];
+    const where = [BUCKET_SQL.high_risk as string, ...this.unitFilters(query, bind)];
     const rows = await this.query<{ customer_id: string }>(
       `${this.unitCte()} SELECT DISTINCT f.customer_id FROM facts f JOIN users cu ON cu.id=f.customer_id WHERE ${where.join(' AND ')}`,
       params,

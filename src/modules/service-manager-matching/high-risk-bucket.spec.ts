@@ -15,6 +15,7 @@ const unit = (customerId: string, declined: number, expired: number) => ({
 });
 
 type Call = [string, unknown[]];
+const OPEN = `f.booking_status IN ('submitted','matching') AND f.order_id IS NULL AND NOT f.has_group_order AND f.accepted_count=0`;
 function makeService(responses: unknown[][]) {
   const calls: Call[] = [];
   const query = vi.fn(async (sql: string, params: unknown[] = []) => { calls.push([sql, params]); return responses.shift() ?? []; });
@@ -55,8 +56,25 @@ describe('SM queue: high-risk customers', () => {
     const result = await service.queueCounts('staff', {} as never);
     expect(result.counts.high_risk).toBe(1);
     const [countSql, params] = calls.find(([sql]) => sql.includes('AS "all"'))!;
-    expect(countSql).toContain('COUNT(*) FILTER (WHERE (f.declined_count + f.expired_count) >= 2 AND f.customer_id = ANY($1::uuid[]))::int AS "high_risk"');
+    expect(countSql).toContain(`COUNT(*) FILTER (WHERE ${OPEN} AND (f.declined_count + f.expired_count) >= 2 AND f.customer_id = ANY($1::uuid[]))::int AS "high_risk"`);
     expect(params).toEqual([['risky-1']]);
+  });
+
+  it('keeps only units nobody has taken yet: the label is read for open units only, and the list filters the same way', async () => {
+    const { service, calls } = makeService([[granted], [], [], [{ total: 0 }], [granted]]);
+    await service.queue('staff', { page: 1, pageSize: 20, bucket: 'high_risk' } as never);
+    const [candidateSql] = calls[1];
+    expect(candidateSql).toContain(`WHERE ${OPEN} AND (f.declined_count + f.expired_count) >= 2`);
+    const [listSql] = calls.find(([sql]) => sql.includes('COUNT(*)::int AS total'))!;
+    expect(listSql).toContain(`WHERE ${OPEN} AND (f.declined_count + f.expired_count) >= 2`);
+    for (const sql of [candidateSql, listSql]) {
+      expect(sql).toContain("f.booking_status IN ('submitted','matching')");
+      expect(sql).toContain('f.order_id IS NULL');
+      expect(sql).toContain('NOT f.has_group_order');
+      expect(sql).toContain('f.accepted_count=0');
+    }
+    // No open unit over the threshold: no customer is sent to the label read (only the empty page is).
+    expect(riskMock.customerHighRiskAfterOverride.mock.calls.every(([, ids]) => (ids as string[]).length === 0)).toBe(true);
   });
 
   it('skips the label read when no unit reaches the threshold', async () => {
