@@ -15,6 +15,7 @@ import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
+import { assertGenericRefundClosureAllowed } from './refund-closure';
 import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
@@ -924,6 +925,9 @@ export class SupportCasesService {
             `Hồ sơ này chỉ ghi kết quả: ${GENERAL_RESOLUTION_CODES.join(', ')}, không có tiền hay thay đổi đơn.`);
         }
         await assertGenericRebookClosureAllowed(manager, id);
+        // D3 (C1, C4): a live refund proposal blocks the generic close; a case that ever had one is refunded only
+        // through a proposal. Under the case lock, so a concurrent propose or approve waits.
+        await assertGenericRefundClosureAllowed(manager, id, resolutionCode);
         if (supportCase.reasonClass || supportCase.interruptionCommandId) {
           if (!canCloseAdminIncident(supportCase, actor.id) || resolutionCode !== 'no_action'
             || finalStatus !== SupportCaseStatus.RESOLVED || dto.amount !== undefined || dto.liableParty !== undefined
@@ -1034,6 +1038,75 @@ export class SupportCasesService {
       }).catch(() => undefined);
     }
     return this.toDetailDto(resolvedCase);
+  }
+
+  /**
+   * D3 (DECISIONS_R4 C2): an approved refund proposal resolves its case with the same guards, the same conditional
+   * update and the same refund as the generic resolve. The caller holds the case and proposal locks (C4) and owns the
+   * transaction. The case keeps the proposing manager as assignedManagerId (the funded refund needs it); the approver is
+   * the actor of the SUPPORT_CASE_RESOLVE audit.
+   */
+  async executeApprovedRefund(
+    manager: EntityManager, supportCase: SupportCase,
+    proposal: { id: string; amountVnd: number; grossRefundVnd: number | null; liableParty: string; reason: string;
+      evidenceRefs: string[] | null; proposedBy: string },
+    approver: SupportCaseActor,
+  ): Promise<{ resolvedCase: SupportCase; refund: { customerId: string; amount: number; orderCode: string } }> {
+    if (supportCase.status !== SupportCaseStatus.OPEN && supportCase.status !== SupportCaseStatus.IN_REVIEW) {
+      throw new ConflictException('Support case is already terminal');
+    }
+    if (supportCase.caseScope || supportCase.reasonClass || supportCase.interruptionCommandId) {
+      throw new BusinessException(ErrorCodes.SUPPORT_ACTION_UNAVAILABLE, 'Hồ sơ này không hoàn tiền vào ví.');
+    }
+    await assertGenericRebookClosureAllowed(manager, supportCase.id);
+    await assertNoSafetyPauseOnCase(manager, supportCase.id);
+    const updates: Partial<SupportCase> = {
+      status: SupportCaseStatus.RESOLVED,
+      resolutionCode: 'refund_to_wallet',
+      resolutionReason: proposal.reason,
+      evidenceRefs: proposal.evidenceRefs ?? supportCase.evidenceRefs ?? null,
+      resolvedAt: new Date(),
+      holdCompletion: false,
+      workflowVersion: (supportCase.workflowVersion ?? 0) + 1,
+      liableParty: proposal.liableParty as SupportCase['liableParty'],
+      amount: proposal.amountVnd,
+      voucherGrossRefundVnd: proposal.grossRefundVnd ?? null,
+    };
+    const updated = await manager.getRepository(SupportCase).update(
+      { id: supportCase.id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) }, updates);
+    if (updated.affected !== 1) throw new ConflictException('Support case is already terminal');
+    // The funded seam reads the case it resolves, so it sees the update above in this transaction.
+    const refund = await this.refundToWallet(manager, { ...supportCase, ...updates } as SupportCase, SupportCaseStatus.RESOLVED,
+      proposal.amountVnd, proposal.grossRefundVnd ?? undefined);
+    await this.auditLogService.logWithManagerStrict(manager, {
+      actorUserId: approver.id,
+      actorRole: approver.role,
+      action: 'SUPPORT_CASE_RESOLVE',
+      resourceType: 'support_case',
+      resourceId: supportCase.id,
+      before: { status: supportCase.status },
+      after: {
+        status: SupportCaseStatus.RESOLVED, finalStatus: SupportCaseStatus.RESOLVED, resolutionCode: 'refund_to_wallet',
+        reason: proposal.reason, liableParty: updates.liableParty, amount: updates.amount, workflowVersion: updates.workflowVersion,
+        resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', refundProposalId: proposal.id, proposedBy: proposal.proposedBy,
+      },
+    });
+    return { resolvedCase: await manager.getRepository(SupportCase).findOneByOrFail({ id: supportCase.id }), refund };
+  }
+
+  /** D3: after an approved refund commits, the same notices as the generic resolve's refund. */
+  async notifyRefundExecuted(resolvedCase: SupportCase, refund: { customerId: string; amount: number; orderCode: string }): Promise<void> {
+    await this.notifyParties(resolvedCase, 'Đã ghi nhận kết luận hỗ trợ', 'Quản lý dịch vụ đã ghi nhận kết luận và hoàn tiền vào ví.',
+      'SUPPORT_CASE_RESOLVED');
+    if (!this.notificationsService) return;
+    await this.notificationsService.createNotification({
+      userId: refund.customerId,
+      title: 'Đã hoàn tiền vào ví',
+      message: `${refund.amount.toLocaleString('vi-VN')} ₫ của đơn #${refund.orderCode} đã được hoàn vào ví FixHome của bạn, dùng để thanh toán lần sau.`,
+      type: 'WALLET_REFUND',
+      referenceId: resolvedCase.id,
+      referenceType: 'SUPPORT_CASE',
+    }).catch(() => undefined);
   }
 
   /** Existing resolve transport, but escalation is explicitly NON-terminal. */

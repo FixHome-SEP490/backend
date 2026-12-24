@@ -9,3 +9,5 @@ export { SupportCaseContactAttempt, CONTACT_OUTCOMES, CONTACT_PARTIES } from './
 export type { ContactOutcome, ContactParty } from './support-case-contact-attempt.entity';
 export { SupportCaseSafetyPause } from './support-case-safety-pause.entity';
 export { SupportCaseAdminResponse } from './support-case-admin-response.entity';
+export { SupportCaseRefundProposal, REFUND_PROPOSAL_STATUSES } from './support-case-refund-proposal.entity';
+export type { RefundProposalStatus } from './support-case-refund-proposal.entity';
