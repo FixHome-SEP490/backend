@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 09:07 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 09:22 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4_d4
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -464,6 +464,8 @@ W3 physical: GET `/part-requests/:id/delivery-physical/preview` chỉ CUSTOMER s
 
 ## 7. Quyết định đã chốt
 
+- D4 B1 (DECISIONS_R4): `GET /users` và `GET /users/:id` che số điện thoại và email khi người gọi là quản lý dịch vụ, dùng cùng hàm che với danh bạ SM (`maskPhone`, `maskEmail`); với SM, `search` chỉ khớp họ tên (không khớp SĐT/email để tránh dò số). Admin giữ nguyên dữ liệu đầy đủ và tìm theo SĐT/email. Màn theo đơn giữ nguyên (B8), lệnh rút tiền của khách ở finance không đổi (PO 16/10). Các màn duyệt hồ sơ (xác minh thợ, xác minh kỹ năng, xác minh khách) và danh sách uy tín (`GET /reputation`) vẫn trả SĐT/email đầy đủ cho SM: chưa che, chờ chốt nghiệp vụ.
+
 - Hồ sơ linh kiện (PO 11/12/2026): giá linh kiện chỉ để tham khảo; tem là tem tự do, chỉ chụp ảnh, không quản lý mã tem; hồ sơ là bằng chứng cho bảo hành tay nghề chứ không tạo bảo hành linh kiện; thiếu hồ sơ thì chặn bàn giao; chặn lách hoa hồng bằng sàn tiền công `services.min_price`, ảnh hóa đơn khi linh kiện giá cao và cờ cho SM. Phạm vi đợt này là Backend và Mobile, Web chưa làm. Linh kiện thay trong lượt bảo hành cũng chỉ là hồ sơ: bản cũ được giữ và đánh dấu `replaced`, không tạo bảo hành linh kiện. PO 20/12/2026 đổi quyết định cũ: `covered_part` được bật lại cho lỗi do linh kiện (không do khách), công thay lại do thợ chịu, FixHome chỉ làm nền tảng theo dõi.
 
 - Owner W3 06/11/2026: “tôi phê duyệt hết, admin có thể config nếu ko phù hợp chỉnh 0đ hết” được ghi nhận BUSINESS direction cho cap riêng của phí giao W3 mới, mặc định 0. Không phải Finance/legal signature, seller/tax issuer/payee, funding hoặc mandate. 0 cap không miễn khoản phải trả vận chuyển thực tế; không sửa nghĩa vụ/giá/consent quá khứ. Commission 0 và operating-preview ceiling 0 vẫn độc lập; money BLOCKED.
@@ -638,6 +640,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 09:22 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4 | D4 B1: `GET /users` và `GET /users/:id` che SĐT/email cho quản lý dịch vụ (dùng lại hàm che của danh bạ), SM tìm theo họ tên; Admin không đổi. Web và mobile không gọi hai endpoint này nên không màn nào bị ảnh hưởng. Ghi vào §7 các endpoint SM khác còn trả dữ liệu gốc (duyệt hồ sơ, uy tín). Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:07 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L08: mốc dateFrom/dateTo đọc một lần thành thời điểm UTC dùng chung cho SQL, so sánh và phản hồi (dạng tuần/ngày-trong-năm → 400, không còn 500/503); serviceOrderId và referenceId kiểu UUID khớp không phân biệt hoa thường. Merge origin/dev af51b52 (L05 bảo hành). Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:07 (UTC+7) | hoangtruong01 | hoang_sm_r4_warranty | Bảo hành L05 sau review: lý do `legacy_agreed` đổi tên thành `customer_agreed` (code hiện tại vẫn ghi "khách đồng ý" không kèm prompt, sweep tự đóng sau 72 giờ); `needsAction`, `needsActionReason`, `needsActionSince` bỏ khỏi dữ liệu bảo hành trả cho thợ (DTO đánh dấu chỉ dành cho quản lý); ghi vào §7 rằng thứ tự mặc định của hàng đợi giờ là mới nhất trước.
 - 2026-12-24 09:01 (UTC+7) | hoangtruong01 | hoang_sm_r4_warranty | L05 hàng đợi bảo hành của quản lý: `GET /service-manager/warranty-claims` thêm `view=all|needs_action|following|closed` (mặc định all, mới nhất trước theo submitted_at rồi id; needs_action chờ lâu nhất trước; following là ca còn mở không cần quản lý; closed là resolved/rejected), `needsAction=true` vẫn hiểu là needs_action. Tìm kiếm và lọc áp trước phân trang; `meta.counts {all, needs_action, following, closed}` đếm cùng phạm vi lọc và luôn cộng đủ. Mỗi ca trả thêm `needsAction`, `needsActionReason` (disputed, inspected, no_show, no_response, declined, unfixable, no_technician, technician_locked, legacy_agreed) và `needsActionSince` (inspected tính từ lần kiểm tra gần nhất; no_technician và technician_locked tính từ lúc gửi yêu cầu vì không lưu thời điểm khóa thợ). Điều kiện, lý do và thời điểm chờ sinh từ một danh sách luật trong `warranty-needs-action.ts`; `NEEDS_ACTION_SQL` (dùng chung cho badge support-inbox) chỉ thêm nhánh cũ awaiting_customer + agreed + không còn prompt, và ca đã resolved/rejected không bao giờ tính là cần xử lý. Không có migration. Web cần backend này trước khi dùng view following/closed. Đã ghi đổi nghĩa badge vào §7 và nợ mốc thời gian khoá thợ vào §8.
@@ -677,4 +680,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-21 10:17 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3: lọc ca của tôi theo `bookingId`; ghi rõ người nhận `support-case:updated` khi ca chưa có người nhận. Không migration.
 - 2026-12-21 10:09 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM V3 A01: canAccept theo policy lệnh accept, test hồi quy version 0/stale/tranh chấp/phương án rút, bảng hợp đồng và fixture Web/Mobile. Không migration.
 - 2026-12-20 23:58 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM FINAL: thêm script + bước deploy DEV cho migration 1798600000000-SupportCaseChangeNotify, loại khỏi replay e2e; cập nhật unit test theo hành vi FINAL (giữ hoàn tất trong giao dịch, consent khóa ca, link đơn mới cho khách).
-- 2026-12-20 19:34 (UTC+7) | Hgnv11 | dev | `GET /service-orders/:id/part-declarations` trả thêm linh kiện `replaced` (lịch sử thay); kết luận bảo hành của khách có `inspection.faultyPartIds`. Không migration.
