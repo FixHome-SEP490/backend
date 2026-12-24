@@ -634,6 +634,15 @@ describe('L07 parent context and exact contact lookup (SM UAT closure 23/12)', (
     await expect(missing.service.contactLookup(ACTOR, 'technician', { phone: '0901234567' } as never)).rejects.toMatchObject({ status: 503 });
   });
 
+  it('L07 review 3: a database error while reading the lookup rows is 503, never 500, and nothing is audited', async () => {
+    for (const target of ['technician', 'customer'] as const) {
+      const failing = fixture({ rows: [target === 'technician' ? technicianRow(uuid(1)) : customerRow(uuid(2))] });
+      failing.qb.getRawMany = vi.fn(async () => { throw new Error('connection reset'); }) as never;
+      await expect(failing.service.contactLookup(ACTOR, target, { phone: '0901234567' } as never)).rejects.toMatchObject({ status: 503 });
+      expect(failing.audit?.logWithManagerStrict).not.toHaveBeenCalled();
+    }
+  });
+
   it('withholds lookup rows when the base permission is revoked before return, after recording the lookup', async () => {
     const revoked = fixture({ rows: [technicianRow(uuid(1))], accessSnapshots: [
       staffAccess(['user:read_all']),

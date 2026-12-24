@@ -28,11 +28,16 @@ describe('V4 B2: phone number normalising', () => {
     // L07 review: the trunk 0 some people keep after the country code.
     ['+84 090 123 4567', '0901234567'],
     ['840901234567', '0901234567'],
+    // L07 review 2: 84 + trunk 0 + a 10-digit landline is accepted without the + as with it.
+    ['8402838123456', '02838123456'],
+    ['+8402838123456', '02838123456'],
   ])('%s is the whole number %s', (input, expected) => {
     expect(canonicalLookupPhone(input)).toBe(expected);
   });
 
-  it.each(['4567', '090123', 'abc0901234567', '+1 650 555 0100', '09012345678901', '', '   ', '0901234567x', 'FH-3012'])(
+  it.each(['4567', '090123', 'abc0901234567', '+1 650 555 0100', '09012345678901', '', '   ', '0901234567x', 'FH-3012',
+    // L07 review 1: a trunk 0 is dropped only after a country code; "00…" on its own is never turned into a number.
+    '006512345678', '00 65 1234 5678', '00901234567'])(
     'refuses %j (not one whole Vietnamese number, never a fragment or an order code)', (input) => {
       expect(canonicalLookupPhone(input)).toBeNull();
     },

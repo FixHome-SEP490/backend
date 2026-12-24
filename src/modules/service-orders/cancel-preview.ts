@@ -174,7 +174,10 @@ export function assertCancelPreviewFresh(previewToken: string | undefined, fresh
   }
 }
 
-/** Blocks a repeated confirm may meet: the cancel it confirms already happened. */
+/**
+ * Blocks a repeated confirm may meet: the cancel it confirms already happened. Only a backstop: today every caller
+ * returns early for an order or visit that is already cancelled, so production never reaches this check with them.
+ */
 const REPLAYABLE_BLOCKS = new Set<CancelBlockedReason>(['ALREADY_CANCELLED', 'VISIT_ALREADY_CANCELLED']);
 
 async function orderWaiver(manager: EntityManager, order: ServiceOrder, holder: TechnicianAssignment | null, blockedReason: CancelBlockedReason | null, windowMinutes: number): Promise<CancelWaiverView> {

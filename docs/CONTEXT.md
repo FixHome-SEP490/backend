@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 08:43 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 08:49 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -531,6 +531,7 @@ Owner xác nhận lịch sử tài khoản/đơn là demo; fixture cô lập có
 - F3 wallet-only source amendment still requires CI review/merge before DEV. Original settled-payment proof and transaction idempotency remain hard gates; real authenticated E2E belongs to owner.
 
 ## 8. Việc đang dở và rủi ro đã biết
+- Nợ B7 tìm SĐT (SM UAT 23/12/2026, L07): `GET /service-manager/customers|technicians?search=` vẫn khớp một phần số điện thoại. Chỉ bỏ phần khớp SĐT ở backend khi web đã chuyển sang `POST …/contact-lookup`; backend và web phải release cùng lúc, nếu không màn tìm cũ mất kết quả.
 - V3 C còn mở: D02 (thiếu số dư / lệnh rút chờ khi giữ thật, hiện `OWNER_REVIEW`), D04 (adapter nghĩa vụ chính thức Booking/Warranty, tranh chấp; hiện job nền quét `obligations_cleared_at`, chưa gắn sự kiện sau commit), D05 (lời văn điều khoản `policyVersion 2026-12`, thời gian lưu). Giữ tiền thật khóa ở `off`. PG gate C chưa chạy ở máy (chỉ CI).
 
 - F01–F08 lượt 20/12/2026: TEST NOT RUN theo chỉ thị người dùng (gồm context-doc); lint/typecheck/build/PG race/UAT/runtime NOT VERIFIED. Chưa commit/push/merge/deploy, không cập nhật release whitelist. Chủ dự án tự chạy kiểm thử trên môi trường cô lập, review migration và chỉ tích hợp/phát hành khi có chỉ thị mới. ACCEPTED chưa có đơn mới không cung cấp NOT_REBOOKED vì chưa có chính sách kết thúc nguồn lịch; không đặt timeout hoặc backfill lịch sử.
@@ -634,6 +635,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 08:49 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Sửa CI 882 (429 ở /auth/register trong e2e DEV1: mỗi fixture xoá bộ đếm throttle, không nới throttle ở src) và review L07: số 0 trung kế chỉ bỏ sau +84/84 (`00…` đứng một mình → 400), nhận `84 0` + 10 số; lỗi DB khi contact-lookup đọc hàng → 503; ghi nợ B7 vào §8, hợp đồng V4 B2 ghi chuẩn hoá dùng chung; PG case L02-1 thêm lệnh không token vẫn rút đơn. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 08:43 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L02-1/L06-1/DOC-1: confirm huỷ kèm token của preview bị chặn → 409 `CANCEL_PREVIEW_STALE` (trừ đơn/lượt đã huỷ); return-request chỉ gửi `episodeId` mà đã có yêu cầu REQUESTED/NEEDS_INFO → 409 `COOPERATION_VERSION_CHANGED`; viết lại mục hợp đồng L02/L06 ở trên
 - 2026-12-24 08:33 (UTC+7) | hoangtruong01 | hoang_sm_r4 | L07: `context` (order/booking/general/restricted) cho ref hỗ trợ/bảo hành ở danh bạ SM; POST contact-lookup khách/thợ (nguyên số 0/+84/84 hoặc email, hàng đã che, audit nghiêm ngặt, 503 khi audit lỗi, RiskLimit 30/10 phút); `GET /service-manager/matching/queue/counts` (đếm theo đơn vị điều phối, cùng bộ lọc với hàng chờ, 503 khi đọc lỗi). Không migration
 - 2026-12-24 00:35 (UTC+7) | ToanAltF4 | feat/admin-finance-insights | Admin (PO 23/12): GET /admin/revenue (doanh thu sàn theo kỳ từ hoá đơn, thẻ/xu hướng/bảng cùng WHERE); payments có trigger NOTIFY, staff nhận payment:updated; ai.timeout_ms, ai.rate_limit_per_user_per_hour, evidence.max_file_mb nối vào code (ACTIVE), ai.provider và commission.base ẩn (STALE_REVIEW); migration AdminFinanceInsights1799300000000 + admin-finance-insights-dev-release. GET /admin/platform-dues và /withdrawals nhận thêm from/to (ngày VN, YYYY-MM-DD) để lọc và xuất file theo kỳ; khoảng ngược trả 400.
@@ -673,4 +675,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-20 03:43 (UTC+7) | Hgnv11 | dev | Thêm hồ sơ linh kiện thay trong lượt bảo hành (trạng thái `replaced`, route `part-replacements`, `replacedPartRecords`); migration đã chạy trên DB dùng chung.
 - 2026-12-19 09:10 (UTC+7) | hoangtruong01 | hoang_sm_r2 | Sửa CI e2e đỏ sau merge R2: FinanceService inject SupportCasesService bằng forwardRef (vòng import, thứ tự nạp đổi do rebook-proposal.controller).
 - 2026-12-19 01:20 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2: thêm cổng PostgreSQL cô lập (`test/sm-r2.e2e-spec.ts`, bước CI riêng) cho tranh chấp intake, đồng ý/rút/chat, tạm dừng an toàn và ca tiếp nối.
-- 2026-12-19 00:40 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 D02: Admin trả kết quả về cùng ca (quyền `support:admin_respond` chỉ admin, bảng mới, migration 1798500000000 kèm bước deploy DEV), không tự đóng ca.

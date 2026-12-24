@@ -9,15 +9,19 @@ export function canonicalLookupPhone(input: unknown): string | null {
   const raw = input.trim();
   if (!raw || raw.length > 32 || !/^\+?[\d\s.()-]+$/.test(raw)) return null;
   let digits = raw.replace(/\D/g, '');
+  let fromCountryCode = false;
   if (raw.startsWith('+')) {
     if (!digits.startsWith('84')) return null;
     digits = '0' + digits.slice(2);
-  } else if (digits.startsWith('84') && (digits.length === 11 || digits.length === 12)) {
+    fromCountryCode = true;
+  } else if (digits.startsWith('84') && (digits.length === 11 || digits.length === 12 || (digits.length === 13 && digits[2] === '0'))) {
     digits = '0' + digits.slice(2);
+    fromCountryCode = true;
   }
   // "+84 090…" / "84090…": the national trunk 0 written after the country code is dropped, never kept as "00…".
-  if (digits.startsWith('00')) digits = digits.slice(1);
-  return /^0\d{9,10}$/.test(digits) ? digits : null;
+  // Only after a country code: "00 65…" or "0090…" typed on their own are not Vietnamese numbers and stay refused.
+  if (fromCountryCode && digits.startsWith('00')) digits = digits.slice(1);
+  return /^0[1-9]\d{8,9}$/.test(digits) ? digits : null;
 }
 
 /** Both ways the same number may sit in users.phone_number once non-digits are stripped: 0xxx and 84xxx. */

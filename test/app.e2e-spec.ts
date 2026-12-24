@@ -379,10 +379,15 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       expect(refused.status, JSON.stringify(body)).toBe(400);
       expect(refused.body.data ?? null).toBeNull();
     }
-    // Staff only; the lookup is never a GET with the number in the URL.
+    // Staff only.
     await http().post(lookup).set('Authorization', bearer(customer)).send({ phone }).expect(403);
     await http().post('/api/v1/service-manager/technicians/contact-lookup').set('Authorization', bearer(technician)).send({ phone }).expect(403);
-    expect((await http().get(`${lookup}?phone=${phone}`).set('Authorization', bearer(reviewer))).status).toBe(400);
+    // There is no GET lookup: the path falls to GET customers/:id, whose UUID pipe refuses it, so no row comes back.
+    const viaGet = await http().get(`${lookup}?phone=${phone}`).set('Authorization', bearer(reviewer));
+    expect(viaGet.status).toBe(400);
+    expect(viaGet.body.data ?? null).toBeNull();
+    expect(JSON.stringify(viaGet.body)).toMatch(/uuid/i);
+    expect(JSON.stringify(viaGet.body)).not.toContain(phone.slice(1));
 
     const counted = await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(reviewer)).expect(200);
     expect(counted.headers['cache-control']).toBe('no-store');

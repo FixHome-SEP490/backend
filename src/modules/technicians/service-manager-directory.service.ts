@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -284,6 +284,17 @@ export class ServiceManagerDirectoryService {
     try {
       return (await this.dataSource.query(sql, params)) as T[];
     } catch {
+      this.logger.warn('Service Manager directory read failed');
+      throw new ServiceUnavailableException('Unable to read the operational directory');
+    }
+  }
+
+  /** L07 review 3: a query-builder read that fails is the same 503 as this.query(), never a bare 500. */
+  private async readOrUnavailable<T>(read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
       this.logger.warn('Service Manager directory read failed');
       throw new ServiceUnavailableException('Unable to read the operational directory');
     }
@@ -590,12 +601,12 @@ export class ServiceManagerDirectoryService {
     const meta = (total: number) => ({ page, pageSize, total, totalPages: Math.ceil(total / pageSize), match: match.method });
 
     if (target === 'technician') {
-      const { data, total } = await this.technicianPage(qb, access, new Date(), 'name_asc', page, pageSize);
+      const { data, total } = await this.readOrUnavailable(() => this.technicianPage(qb, access, new Date(), 'name_asc', page, pageSize));
       await this.recordContactLookup(actorId, access.role, target, match.method, total, data.map((row) => row.id));
       const sections = await this.finalAccess(actorId, access);
       return { data: data.map((row) => this.restrictTechnicianSectionFields(row as unknown as DbRow, sections)), meta: meta(total) };
     }
-    const { data, total } = await this.customerPage(qb, access, 'name_asc', page, pageSize);
+    const { data, total } = await this.readOrUnavailable(() => this.customerPage(qb, access, 'name_asc', page, pageSize));
     await this.recordContactLookup(actorId, access.role, target, match.method, total, data.map((row) => row.id));
     const sections = await this.finalAccess(actorId, access);
     return { data: this.restrictCustomerSectionFields(data, sections), meta: meta(total) };

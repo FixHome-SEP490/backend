@@ -157,6 +157,9 @@ Body:
   thợ đã rời đơn không khớp), `BOTH` (mặc định).
 - Các bộ lọc còn lại giống hệt `GET /service-orders/board` (lọc ngày theo lịch ICT). `search` bị từ chối (400).
 - Số sai: **400** `"Số điện thoại không hợp lệ. Nhập đủ một số điện thoại."`, không lặp lại số đã nhập.
+- Chuẩn hóa dùng chung với L07 contact-lookup (`canonicalLookupPhone`, từ 24/12/2026): nhận thêm `+84 0…` và `84 0…`
+  (số 0 trung kế viết sau mã nước bị bỏ, kể cả số bàn `8402838123456`). Số 0 đó chỉ bị bỏ khi đi sau `+84`/`84`;
+  `00…` đứng một mình (ví dụ `0090…`, `00 65…`) vẫn **400**.
 
 ```json
 {
