@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { createHash } from 'crypto';
 import { DataSource, In, type EntityManager } from 'typeorm';
@@ -54,6 +54,10 @@ export class ScopedSupportCasesService {
 
   async openGeneral(dto: CreateGeneralSupportCaseDto, actor: Actor): Promise<ScopedCaseOutcome> {
     if (actor.role !== Role.CUSTOMER && actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Customer or technician role required');
+    // D10: "Đặt dịch vụ" is a customer group only; a technician gets 400 before anything is written or replayed.
+    if (actor.role === Role.TECHNICIAN && dto.category === 'booking_help') {
+      throw new BadRequestException('Nhóm "Đặt dịch vụ" chỉ dành cho khách hàng.');
+    }
     const message = dto.message.trim();
     const fp = fingerprint({ kind: 'general', actorId: actor.id, role: actor.role, category: dto.category, message });
     const outcome = await this.create('general', dto.requestId, fp, actor, async (tx) => {

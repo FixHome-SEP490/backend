@@ -83,6 +83,15 @@ describe('N01 general support case', () => {
     expect(h.notifications.createManyNotifications).toHaveBeenCalledTimes(1);
   });
 
+  it('D10: a technician cannot open a "booking_help" case (400, nothing written); a customer can', async () => {
+    const store: Store = { cases: [], messages: [] };
+    await expect(harness(store).service.openGeneral(general(undefined, 'booking_help'), TECH)).rejects.toMatchObject({ status: 400 });
+    expect(store.cases).toHaveLength(0);
+    expect(store.messages).toHaveLength(0);
+    await harness(store).service.openGeneral(general(undefined, 'booking_help'), CUSTOMER);
+    expect(store.cases[0]).toMatchObject({ supportCategory: 'booking_help', customerId: CUSTOMER.id });
+  });
+
   it('a technician case has only the technician party and thread', async () => {
     const store: Store = { cases: [], messages: [] };
     await harness(store).service.openGeneral(general(), TECH);

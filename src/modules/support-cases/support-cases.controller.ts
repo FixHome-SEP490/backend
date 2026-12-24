@@ -75,7 +75,7 @@ export class SupportCasesController {
   @RiskLimit('support-case-create')
   @ApiOperation({ summary: 'N01 Customer/Technician: open a general support case (no order); the message is the first chat message' })
   @ApiCreatedResponse({ description: 'The caller\'s own case (same shape as GET mine/:id) plus firstMessageId; meta.replayed for the same requestId' })
-  @ApiBadRequestResponse({ description: 'Invalid body or unknown field (booking/order fields are refused)' })
+  @ApiBadRequestResponse({ description: 'Invalid body or unknown field (booking/order fields are refused); category booking_help from a technician (D10)' })
   @ApiConflictResponse({ description: 'SUPPORT_COMMAND_REUSED (requestId used for another request) or SUPPORT_OPEN_CASE_LIMIT (3 open general cases)' })
   async createGeneral(@Body() dto: CreateGeneralSupportCaseDto, @CurrentUser() actor: SupportCaseActor) {
     return this.scopedReceipt(await this.scopedCases.openGeneral(dto, actor), actor);
