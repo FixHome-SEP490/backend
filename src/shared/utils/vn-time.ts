@@ -56,3 +56,28 @@ export function ageInYearsOnVnToday(
     (today.month === birthMonth && today.day >= birthDay);
   return today.year - birthYear - (hadBirthday ? 0 : 1);
 }
+
+const VN_DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A real calendar day written YYYY-MM-DD (refuses 2026-02-30). */
+export function isVnDayKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !VN_DAY_KEY.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * The instants of a filter by Vietnam days (PO 23/12/2026, admin lists read by period): `from` is
+ * 00:00 of that day in Vietnam, `toExclusive` 00:00 of the day after `to`. Null when the days are
+ * not real days or `from` is after `to`; the caller answers 400.
+ */
+export function vnDayRange(from?: string, to?: string): { from?: Date; toExclusive?: Date } | null {
+  if (from !== undefined && from !== '' && !isVnDayKey(from)) return null;
+  if (to !== undefined && to !== '' && !isVnDayKey(to)) return null;
+  if (from && to && from > to) return null;
+  const start = (key: string) => new Date(Date.parse(`${key}T00:00:00Z`) - VN_OFFSET_MS);
+  return {
+    ...(from ? { from: start(from) } : {}),
+    ...(to ? { toExclusive: new Date(start(to).getTime() + 86_400_000) } : {}),
+  };
+}

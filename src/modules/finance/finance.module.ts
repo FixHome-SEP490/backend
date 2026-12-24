@@ -7,6 +7,8 @@ import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module'
 import { CustomerWalletController } from './customer-wallet.controller';
 import { AdminPaymentsController } from './admin-payments.controller';
 import { AdminPaymentsService } from './admin-payments.service';
+import { AdminRevenueController } from './admin-revenue.controller';
+import { AdminRevenueService } from './admin-revenue.service';
 import { WalletModule } from '../wallet/wallet.module';
 import { Booking } from '../bookings/entities/booking.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
@@ -48,10 +50,11 @@ import { VouchersModule } from '../vouchers/vouchers.module';
       CashPaymentIntent,
     ]),
   ],
-  controllers: [FinanceController, FundedFinanceController, CashIntentController, VnpayController, CustomerWalletController, AdminPaymentsController],
+  controllers: [FinanceController, FundedFinanceController, CashIntentController, VnpayController, CustomerWalletController, AdminPaymentsController, AdminRevenueController],
   providers: [
     FinanceService,
     AdminPaymentsService,
+    AdminRevenueService,
     UnconfiguredPaymentVerificationAdapter,
     {
       provide: PAYMENT_VERIFICATION_PORT,

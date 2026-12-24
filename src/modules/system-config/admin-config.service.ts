@@ -9,6 +9,8 @@ import { BusinessConfigService } from './business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { SystemConfig } from './entities/system-config.entity';
 import { DEFAULT_PENALTY_RULES, PENALTY_HOURS_MAX, PENALTY_RULE_KEYS, penaltyRulesProblem, type PenaltyRules } from '../reputation/reputation-rules';
+import { AI_HOURLY_MAX, AI_HOURLY_MIN, AI_TIMEOUT_MAX_MS, AI_TIMEOUT_MIN_MS } from '../ai-diagnosis/ai-config-limits';
+import { EVIDENCE_HARD_MAX_MB } from '../media/evidence-limits';
 
 /**
  * Effect status of a config key at runtime.
@@ -72,7 +74,7 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'parts.warranty_ops_fee_bps':         { type: 'int', min: 0, max: 500 },
   'parts.reference_ratio_flag':         { type: 'int', min: 1, max: 100 },
   'parts.customer_paid_mismatch_pct':   { type: 'int', min: 0, max: 1000 },
-  'evidence.max_file_mb':               { type: 'int', min: 1, max: 50 },
+  'evidence.max_file_mb':               { type: 'int', min: 1, max: EVIDENCE_HARD_MAX_MB },
   'strike.window.days':                 { type: 'int', min: 1, max: 365 },
   'strike.customer.threshold':          { type: 'int', min: 1, max: 20 },
   'strike.technician.threshold':        { type: 'int', min: 1, max: 20 },
@@ -88,8 +90,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.default_days':              { type: 'int', min: 0, max: 3650 },
   'warranty.max_days':                  { type: 'int', min: 0, max: 3650 },
   'ai.provider':                        { type: 'enum', enumValues: ['stub', 'gemini', 'openai', 'fixhome'] },
-  'ai.timeout_ms':                      { type: 'int', min: 1000, max: 60000 },
-  'ai.rate_limit_per_user_per_hour':    { type: 'int', min: 1, max: 1000 },
+  'ai.timeout_ms':                      { type: 'int', min: AI_TIMEOUT_MIN_MS, max: AI_TIMEOUT_MAX_MS },
+  'ai.rate_limit_per_user_per_hour':    { type: 'int', min: AI_HOURLY_MIN, max: AI_HOURLY_MAX },
   'payment.mode':                       { type: 'enum', enumValues: ['DEMO', 'LIVE'] },
   'wallet.minimum_balance':             { type: 'bigint', min: 0, max: 100000000 },
   'warranty.tech_remind_hours':         { type: 'int', min: 1, max: 720 },
@@ -225,11 +227,11 @@ const KEY_EFFECT: Record<
   'parts.warranty_ops_fee_bps': { status: 'ACTIVE', evidence: null },
   'parts.reference_ratio_flag': { status: 'ACTIVE', evidence: null },
   'parts.customer_paid_mismatch_pct': { status: 'ACTIVE', evidence: null },
-  // TO_WIRE: KYC DTO still hard-codes 10 MB limit; no BusinessConfigService read found
+  // ACTIVE (PO 23/12/2026): OrderEvidenceStorage.validate reads it for every order, part and
+  // warranty photo; the 10 MB multer limit of each route stays the ceiling.
   'evidence.max_file_mb': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/technician-verifications/ DTO (and likely media upload DTOs) hard-code a 10 MB size limit rather than reading this key from BusinessConfigService. Wire into file-validation middleware/DTO to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
   // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.window.days': {
@@ -268,12 +270,11 @@ const KEY_EFFECT: Record<
     evidence:
       'v1.4 §4 removed monetary Customer arrival-cancellation compensation. Value corrected to 0. Key preserved to avoid breaking any reader. Do not build new compensation logic against this value.',
   },
-  // TO_WIRE: service-orders.service.ts hard-codes `const commissionBase = \'LABOR\'`
-  // rather than reading from BusinessConfigService.
+  // Not admin-settable: commission is on labour only by business rule (v1.4); the platform's cut on
+  // parts is parts.warranty_ops_fee_bps. LABOR is the only allowed value, so the page hides it.
   'commission.base': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/service-orders/service-orders.service.ts — commission base is hard-coded as \'LABOR\' (const commissionBase = \'LABOR\'); this key is NOT consumed from the DB. Wire BusinessConfigService.getString(\'commission.base\', \'LABOR\') to make ACTIVE.',
+    status: 'STALE_REVIEW',
+    evidence: 'Commission is on labour only (v1.4); the cut on parts is parts.warranty_ops_fee_bps. LABOR is the only value, so there is nothing to set.',
   },
   // ACTIVE: generateInvoice reads it and snapshots it on the invoice; dues and
   // settlement use that snapshot (backend #71).
@@ -339,22 +340,21 @@ const KEY_EFFECT: Record<
     evidence:
       'src/modules/service-orders/labor-warranty.ts — maxLaborWarrantyDays() caps the technician default, per-service warranty and quotation/additional-cost labor warrantyDays.',
   },
-  // TO_WIRE: ai-diagnosis module exists but reads provider/timeout from .env/ConfigService,
-  // not from BusinessConfigService. These DB config values have no runtime consumer yet.
+  // The AI engine is chosen by the server (AI_ENGINE and the AI Service address in .env); the
+  // providers this key lists are not how FixHome calls AI, so the page hides it (PO 23/12/2026).
   'ai.provider': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI provider is configured via environment variable (AI_PROVIDER or similar), not read from BusinessConfigService. Wire BusinessConfigService.getString(\'ai.provider\', \'stub\') to make ACTIVE.',
+    status: 'STALE_REVIEW',
+    evidence: 'The AI engine is set by the server environment (AI_ENGINE, AI_SERVICE_URL); stub/gemini/openai are not used. Not admin-settable.',
   },
+  // ACTIVE (PO 23/12/2026): AiDiagnosisService.requestTimeoutMs, 5 to 60 s.
   'ai.timeout_ms': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI timeout is configured via environment/static constant, not read from BusinessConfigService. Wire BusinessConfigService.getInt(\'ai.timeout_ms\', 15000) to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
+  // ACTIVE (PO 23/12/2026): AiThrottlerGuard counts every AI call per person per hour, 10 to 1000.
   'ai.rate_limit_per_user_per_hour': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI rate limit is not read from BusinessConfigService; no rate-limiting consumer found in current source. Wire into AI diagnosis rate-limiting logic to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
   // ACTIVE: src/modules/finance/finance.service.ts getPaymentMode() gates both
   // initiateInvoicePayment (legacy sync verify) and createVnpayPaymentUrl (VNPay redirect).

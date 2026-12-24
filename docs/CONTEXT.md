@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 00:28 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm_r4
+> Cập nhật lần cuối: 2026-12-24 00:35 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: feat/admin-finance-insights
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -633,6 +633,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - `README.md`, `CONTRIBUTING.md`, `docs/AI-TECHNICAL-GUIDE.md` còn vài đoạn cũ (Postgres chạy local, nhánh `develop`, vòng đời có `PENDING_CONFIRMATION`); khi lệch, file này và code là chuẩn.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 00:35 (UTC+7) | ToanAltF4 | feat/admin-finance-insights | Admin (PO 23/12): GET /admin/revenue (doanh thu sàn theo kỳ từ hoá đơn, thẻ/xu hướng/bảng cùng WHERE); payments có trigger NOTIFY, staff nhận payment:updated; ai.timeout_ms, ai.rate_limit_per_user_per_hour, evidence.max_file_mb nối vào code (ACTIVE), ai.provider và commission.base ẩn (STALE_REVIEW); migration AdminFinanceInsights1799300000000 + admin-finance-insights-dev-release. GET /admin/platform-dues và /withdrawals nhận thêm from/to (ngày VN, YYYY-MM-DD) để lọc và xuất file theo kỳ; khoảng ngược trả 400.
 - 2026-12-24 00:28 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L06+L02: `POST return-requests` nhận thêm `returnRequestId`; gửi kèm bất kỳ guard nào (episodeId/expectedVersion/returnRequestId, null = không gửi) mà đợt dừng đã kết thúc hoặc yêu cầu mới nhất khác → 409 COOPERATION_VERSION_CHANGED. cancel-preview: token v2, `waivers[].orderId` (waiver DELAY_NOTICE_CANCEL cho cả lượt theo luật cancelDelayedVisit; đơn thuộc lượt không có waiver riêng), `orders[].activeAssignmentId` chỉ SM/Admin thấy, blockedReason mới MULTIPLE_ACTIVE_ASSIGNMENTS và MANAGER_REVIEW_REQUIRED (thợ rút đơn đã thanh toán, chặt hơn lệnh thật); close-for-rebook và từ chối báo giá ghi `technician_assignment_id` + `assignment_recorded`, Boost không đổi; câu thông báo trừ điểm của khách nêu đúng tình huống
 - 2026-12-24 00:20 (UTC+7) | hoangtruong01 | hoang_sm_r4_warranty | Bảo hành `lineFindings` (đổi mục 23/12 của Hgnv11): dòng công (`kind: labor`) chỉ bắt buộc lý do (≥10 ký tự), ảnh 0–3 tùy chọn, thiếu `evidenceRefs` thì lưu `[]`; linh kiện giữ lý do và 1–3 ảnh. Mọi ảnh đã gửi phải là link đã tải lên (không `file:`/`content:`/`data:`/`blob:`, không rỗng, không trùng); lỗi nêu vị trí dòng. Tập id vẫn khớp chính xác; `lineCompletions`, không bảo hành và bằng chứng tại chỗ không đổi. Chưa kiểm ref ảnh có thuộc claim/thợ (câu hỏi cho Ngô Hoàng). Không migration.
 - 2026-12-24 00:05 (UTC+7) | hoangtruong01 | hoang_sm_r4 | L06: `reserve.sharedHold` ở exit-preview (hold được trả trước confirm → STALE); `POST return-requests` nhận `episodeId`/`expectedVersion` tùy chọn, lệch → 409 COOPERATION_VERSION_CHANGED
@@ -672,4 +673,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-19 00:40 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 D02: Admin trả kết quả về cùng ca (quyền `support:admin_respond` chỉ admin, bảng mới, migration 1798500000000 kèm bước deploy DEV), không tự đóng ca.
 - 2026-12-19 00:05 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 D01: tạm dừng an toàn giữ hoàn tất đơn (bảng mới, migration 1798400000000 kèm bước deploy DEV), chặn ở mọi cổng hoàn tất và khi đóng ca.
 - 2026-12-18 23:40 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 C06: ca tiếp nối của ca đã đóng (cột mới, migration 1798300000000 kèm bước deploy DEV), cờ `canFollowUp`; ghi rủi ro Mobile chưa trả lời được phương án.
-- 2026-12-18 23:20 (UTC+7) | hoangtruong01 | hoang_sm_r2 | SM R2 C05: ghi kết quả cuộc gọi và hẹn gọi lại (bảng mới, migration 1798200000000 kèm bước deploy DEV), workbench thêm lịch sử gọi và cờ nhắc gọi lại.

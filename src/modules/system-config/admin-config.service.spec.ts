@@ -99,11 +99,11 @@ describe('AdminConfigService', () => {
       expect(pm?.effectStatus).toBe('ACTIVE');
     });
 
-    it('annotates commission.base as TO_WIRE (hard-coded in service-orders)', async () => {
+    it('hides commission.base: labour only by business rule, the cut on parts is its own key (PO 23/12/2026)', async () => {
       const result = await adminConfigService.findAll();
       const cb = result.find((r) => r.key === 'commission.base');
-      expect(cb?.effectStatus).toBe('TO_WIRE');
-      expect(cb?.consumerEvidence).toContain('hard-coded');
+      expect(cb?.effectStatus).toBe('STALE_REVIEW');
+      expect(cb?.consumerEvidence).toContain('parts.warranty_ops_fee_bps');
     });
 
     it('annotates matching.max_shortlist as informational: the shortlist is fixed at 1 or 2 (PO 07/10/2026)', async () => {
@@ -141,10 +141,20 @@ describe('AdminConfigService', () => {
       expect(k?.effectStatus).toBe('ACTIVE');
     });
 
-    it('annotates ai.provider as TO_WIRE (env var, not BusinessConfigService)', async () => {
+    it('hides ai.provider (the server picks the AI engine) and wires the AI wait, the AI hourly limit and the photo size (PO 23/12/2026)', async () => {
       const result = await adminConfigService.findAll();
-      const k = result.find((r) => r.key === 'ai.provider');
-      expect(k?.effectStatus).toBe('TO_WIRE');
+      const status = (key: string) => result.find((r) => r.key === key)?.effectStatus;
+      expect(status('ai.provider')).toBe('STALE_REVIEW');
+      for (const key of ['ai.timeout_ms', 'ai.rate_limit_per_user_per_hour', 'evidence.max_file_mb']) {
+        if (result.some((r) => r.key === key)) expect(status(key)).toBe('ACTIVE');
+      }
+    });
+
+    it('keeps the wired AI and photo keys inside what the code can apply', async () => {
+      await expect(adminConfigService.update('evidence.max_file_mb', '11', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('ai.timeout_ms', '4000', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('ai.timeout_ms', '61000', 'user-uuid', 'admin')).rejects.toThrow();
+      await expect(adminConfigService.update('ai.rate_limit_per_user_per_hour', '5', 'user-uuid', 'admin')).rejects.toThrow();
     });
   });
 

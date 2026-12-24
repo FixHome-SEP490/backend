@@ -111,6 +111,16 @@ export class PlatformDueQueryDto extends PaginationDto {
   @IsOptional()
   @IsEnum(PlatformDueStatus)
   status?: PlatformDueStatus;
+
+  @ApiPropertyOptional({ description: 'Từ ngày, giờ Việt Nam (YYYY-MM-DD), PO 23/12/2026', example: '2026-12-01' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from?: string;
+
+  @ApiPropertyOptional({ description: 'Đến ngày (tính cả ngày này), giờ Việt Nam (YYYY-MM-DD)', example: '2026-12-31' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to?: string;
 }
 
 export class InvoiceItemResponseDto {

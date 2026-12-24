@@ -55,6 +55,8 @@ export const CHAT_EVENTS = {
   NOTIFICATION_NEW: 'notification:new',
   SUPPORT_CASE_UPDATED: 'support-case:updated',
   WALLET_UPDATED: 'wallet:updated',
+  /** Staff only: a payment attempt changed (pending, paid, failed, cancelled). No ids, no amounts. */
+  PAYMENT_UPDATED: 'payment:updated',
   REALTIME_RESYNC: 'realtime:resync',
 } as const;
 

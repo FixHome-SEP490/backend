@@ -1509,6 +1509,48 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get(`/technicians/me/earnings?from=${yesterday}&to=${yesterday}`, f.tech).expect(200)).body).totalCompletedOrders).toBe(0);
       denied(await get(`/technicians/me/earnings?from=${today}&to=${yesterday}`, f.tech));
       denied(await get('/technicians/me/earnings?from=12-10-2026', f.tech));
+      // Platform revenue of a period (PO 23/12/2026): cards, trend and rows read one WHERE and the
+      // order shows the same cut as on the technician's earnings.
+      const revenue = await get(`/admin/revenue?from=${today}&to=${today}&page=1&pageSize=500`, admin).expect(200);
+      const revenueRows = unwrap(revenue.body) as any[];
+      const mine = revenueRows.find((r) => r.orderId === order.id);
+      expect(mine).toMatchObject({ code: orderCode, orderValue: total, paid: true, platformFee: todayEarnings.payouts[0].platformFee, technicianNet: todayEarnings.payouts[0].net });
+      const sum = (key: string) => revenueRows.reduce((acc, r) => acc + r[key], 0);
+      expect(revenue.body.meta.total).toBe(revenueRows.length);
+      expect(revenue.body.meta.summary).toMatchObject({ orders: revenueRows.length, orderValue: sum('orderValue'), platformFee: sum('platformFee'), commission: sum('commission'), technicianNet: sum('technicianNet') });
+      expect(revenue.body.meta.trend).toEqual([{ day: today, orders: revenueRows.length, orderValue: sum('orderValue'), platformFee: sum('platformFee') }]);
+      const [{ n: completedToday }] = await db.query(`SELECT count(*)::int AS n FROM service_orders WHERE status = 'completed' AND (completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect(revenue.body.meta.summary.orders).toBe(completedToday);
+      expect(unwrap((await get(`/admin/revenue?from=${yesterday}&to=${yesterday}`, admin).expect(200)).body).some((r: any) => r.orderId === order.id)).toBe(false);
+      denied(await get(`/admin/revenue?from=${today}&to=${yesterday}`, admin));
+      denied(await get('/admin/revenue?from=2020-01-01&to=2026-12-23', admin));
+      for (const user of [manager, f.owner, f.tech]) denied(await get('/admin/revenue', user));
+      // Platform dues and technician withdrawals read by period too, for the admin exports (PO 23/12/2026).
+      const [{ n: duesToday }] = await db.query(`SELECT count(*)::int AS n FROM platform_dues WHERE (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect((await get(`/finance/platform-dues?from=${today}&to=${today}&page=1&limit=1`, admin).expect(200)).body.meta.total).toBe(duesToday);
+      const [{ n: withdrawalsToday }] = await db.query(`SELECT count(*)::int AS n FROM withdrawal_requests WHERE (requested_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect((await get(`/service-manager/withdrawals?from=${today}&to=${today}&page=1&limit=1`, admin).expect(200)).body.meta.total).toBe(withdrawalsToday);
+      for (const path of ['/finance/platform-dues', '/service-manager/withdrawals']) {
+        denied(await get(`${path}?from=${today}&to=${yesterday}`, admin));
+        denied(await get(`${path}?from=2026-02-30`, admin));
+        denied(await get(`${path}?from=23-12-2026`, admin));
+      }
+      // A payment attempt that changes notifies, with only its id, so the admin payments page follows it live.
+      const listener = db.createQueryRunner();
+      await listener.connect();
+      try {
+        const pg = (listener as any).databaseConnection;
+        const heard: string[] = [];
+        pg.on('notification', (m: { channel: string; payload?: string }) => { if (m.channel === 'fixhome_changes' && m.payload) heard.push(m.payload); });
+        await listener.query('LISTEN fixhome_changes');
+        const [{ id: paymentId }] = await db.query(`SELECT p.id FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.service_order_id = $1 LIMIT 1`, [order.id]);
+        await db.query('UPDATE payments SET status = status WHERE id = $1', [paymentId]);
+        for (let i = 0; i < 50 && !heard.some((p) => p.includes(paymentId)); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(heard.map((p) => JSON.parse(p))).toContainEqual({ t: 'payments', id: paymentId });
+      } finally {
+        await listener.query('UNLISTEN fixhome_changes').catch(() => undefined);
+        await listener.release();
+      }
       const claims = await get('/warranty-claims/mine?page=1&pageSize=5', f.tech).expect(200);
       expect(claims.body.meta).toMatchObject({ page: 1, pageSize: 5, total: 0 });
     });
