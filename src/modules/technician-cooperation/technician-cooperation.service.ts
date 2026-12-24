@@ -236,10 +236,14 @@ export class TechnicianCooperationService {
    */
   async requestReturn(technicianId: string, dto: ReturnRequestDto): Promise<{ request: ReturnRequestView; replayed: boolean }> {
     const reason = dto.reason.trim();
-    // L06: the optional guards join the fingerprint only when sent, so an older app's resend still replays.
-    const guarded = dto.episodeId !== undefined || dto.expectedVersion !== undefined;
+    // L06: the optional guards join the fingerprint only when sent, so an older app's resend still replays. null counts
+    // as not sent, exactly like a missing field.
+    const episodeGuard = dto.episodeId ?? null;
+    const versionGuard = dto.expectedVersion ?? null;
+    const requestGuard = dto.returnRequestId ?? null;
+    const guarded = episodeGuard !== null || versionGuard !== null || requestGuard !== null;
     const fingerprint = sha(guarded
-      ? { technicianId, reason, episodeId: dto.episodeId ?? null, expectedVersion: dto.expectedVersion ?? null }
+      ? { technicianId, reason, episodeId: episodeGuard, expectedVersion: versionGuard, ...(requestGuard !== null ? { returnRequestId: requestGuard } : {}) }
       : { technicianId, reason });
     return this.dataSource.transaction(async (manager) => {
       await manager.findOne(User, { where: { id: technicianId }, lock: { mode: 'pessimistic_write' } });
@@ -252,17 +256,21 @@ export class TechnicianCooperationService {
       }
       const cooperation = await this.lockCooperation(manager, technicianId);
       if (cooperation.state !== 'EXITED' || !cooperation.currentEpisodeId) {
+        // L06 (b): a guarded call comes from an app that showed an exit; it ended meanwhile (approved while typing).
+        if (guarded) fail('COOPERATION_VERSION_CHANGED', 'Lần dừng hợp tác này đã kết thúc. Vui lòng tải lại.');
         fail('COOPERATION_RETURN_OPEN', 'Bạn đang hợp tác với FixHome, không cần gửi yêu cầu quay lại.');
       }
       // L06 (b): what the app showed must still hold. A manager who decided while the technician was typing an answer to
       // NEEDS_INFO would otherwise turn that answer into a new request; refuse it and let the app reload.
-      if (dto.episodeId !== undefined && dto.episodeId !== cooperation.currentEpisodeId) {
+      if (episodeGuard !== null && episodeGuard !== cooperation.currentEpisodeId) {
         fail('COOPERATION_VERSION_CHANGED', 'Lần dừng hợp tác này không còn hiệu lực. Vui lòng tải lại.');
       }
-      if (dto.expectedVersion !== undefined) {
+      // Every new request in an exit starts at version 0, so a version alone could match another request than the one
+      // shown: the id the app showed is compared too when sent.
+      if (versionGuard !== null || requestGuard !== null) {
         const latest = await manager.findOne(TechnicianReturnRequest, {
           where: { episodeId: cooperation.currentEpisodeId! }, order: { createdAt: 'DESC', id: 'DESC' }, lock: { mode: 'pessimistic_write' } });
-        if (!latest || latest.version !== dto.expectedVersion) {
+        if (!latest || (requestGuard !== null && latest.id !== requestGuard) || (versionGuard !== null && latest.version !== versionGuard)) {
           fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu quay lại vừa được FixHome cập nhật. Vui lòng tải lại trước khi gửi.');
         }
       }

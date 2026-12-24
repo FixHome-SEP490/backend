@@ -22,6 +22,8 @@ export interface ReputationViolation {
   reason: string;
   serviceOrderId?: string | null;
   cancellationId?: string | null;
+  /** What the user is told happened, before the points (defaults to the historical "Huỷ đơn đã có …" line). */
+  notice?: string;
 }
 
 /** The violation cost and penalty steps in force, read once for a preview and the deduction it promises. */
@@ -80,7 +82,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     await manager.insert(Notification, {
       userId: user.id,
       title: 'Bạn bị trừ điểm uy tín',
-      message: `Huỷ đơn đã có ${v.role === Role.CUSTOMER ? 'thợ nhận' : 'khách đặt'}: trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
+      message: `${v.notice ?? `Huỷ đơn đã có ${v.role === Role.CUSTOMER ? 'thợ nhận' : 'khách đặt'}`}: trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
       type: 'REPUTATION_CHANGED',
       referenceId: v.serviceOrderId ?? null,
       referenceType: v.serviceOrderId ? 'SERVICE_ORDER' : null,

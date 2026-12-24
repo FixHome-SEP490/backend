@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { BookingStatus, Role, ServiceOrderStatus } from '../../shared/enums';
+import { BookingStatus, PaymentStatus, Role, ServiceOrderStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
@@ -32,7 +32,11 @@ export type CancelBlockedReason =
   | 'TECHNICIAN_ARRIVED'
   | 'ONSITE_INTERRUPTION'
   | 'STATE_NOT_CANCELLABLE'
-  | 'VISIT_ALREADY_CANCELLED';
+  | 'VISIT_ALREADY_CANCELLED'
+  /** Staff: more than one active assignment; the staff cancel refuses it whatever snapshot is sent. */
+  | 'MULTIPLE_ACTIVE_ASSIGNMENTS'
+  /** Technician withdrawal on a paid order: closed only by a manager if no replacement is found, which the preview cannot know. */
+  | 'MANAGER_REVIEW_REQUIRED';
 
 export type CancelPenaltyRule =
   | 'CUSTOMER_CANCEL_HELD_ORDER'
@@ -63,13 +67,19 @@ export interface CancelPenaltyView {
 
 export interface CancelWaiverView {
   code: 'DELAY_NOTICE_CANCEL';
-  /** The customer can instead answer the delay notice with "hủy không phí" (a separate command, no points). */
+  /**
+   * The customer can instead answer the delay notice with "hủy không phí" (decide-delay, a separate command, no points).
+   * For a visit that answer cancels every device together.
+   */
   available: boolean;
+  /** The order whose delay notice to answer (decide-delay on this order); null when not available. */
+  orderId: string | null;
 }
 
 export interface CancelPreviewRow {
   orderId: string;
   status: ServiceOrderStatus;
+  /** Staff only (as on the order read); null for the customer and the technician. The token still covers it. */
   activeAssignmentId: string | null;
 }
 
@@ -131,13 +141,13 @@ async function pointsView(manager: EntityManager, deps: CancelPreviewDeps, userI
 /** sha256 of every value the preview shows (no timestamp), the stale-confirm guard. */
 export function cancelPreviewToken(preview: Omit<CancelPreview, 'previewToken' | 'computedAt'>): string {
   const canonical = {
-    v: 1, scope: preview.scope, orderId: preview.orderId, visitGroupId: preview.visitGroupId, actorRole: preview.actorRole,
+    v: 2, scope: preview.scope, orderId: preview.orderId, visitGroupId: preview.visitGroupId, actorRole: preview.actorRole,
     allowed: preview.allowed, blockedReason: preview.blockedReason, status: preview.status, technicianHolds: preview.technicianHolds,
     ordersAffected: preview.ordersAffected,
     orders: [...preview.orders].sort((a, b) => a.orderId.localeCompare(b.orderId)).map(r => [r.orderId, r.status, r.activeAssignmentId]),
     penalty: [preview.penalty.penaltyKnown, preview.penalty.applies, preview.penalty.subject, preview.penalty.rule, preview.penalty.configuredPoints,
       preview.penalty.pointsBefore, preview.penalty.delta, preview.penalty.pointsAfter, preview.penalty.consequence],
-    waivers: preview.waivers.map(w => [w.code, w.available]),
+    waivers: preview.waivers.map(w => [w.code, w.available, w.orderId]),
     priorityBoostIfOnBehalf: preview.priorityBoostIfOnBehalf,
     snapshot: preview.snapshot,
   };
@@ -145,7 +155,10 @@ export function cancelPreviewToken(preview: Omit<CancelPreview, 'previewToken' |
 }
 
 function finish(body: Omit<CancelPreview, 'previewToken' | 'computedAt'>): CancelPreview {
-  return { ...body, previewToken: cancelPreviewToken(body), computedAt: new Date().toISOString() };
+  const previewToken = cancelPreviewToken(body);
+  // Which assignment holds the order is staff information (the order read shows it to staff only).
+  const orders = STAFF.includes(body.actorRole) ? body.orders : body.orders.map(row => ({ ...row, activeAssignmentId: null }));
+  return { ...body, orders, previewToken, computedAt: new Date().toISOString() };
 }
 
 /** Refuse a confirm whose preview no longer matches the locked state; nothing has been written yet. The client previews again. */
@@ -154,11 +167,32 @@ export function assertCancelPreviewFresh(previewToken: string | undefined, fresh
   throw new BusinessException(ErrorCodes.CANCEL_PREVIEW_STALE, 'Thông tin hủy đơn đã thay đổi. Vui lòng xem lại số điểm và trạng thái trước khi xác nhận.');
 }
 
+async function orderWaiver(manager: EntityManager, order: ServiceOrder, holder: TechnicianAssignment | null, blockedReason: CancelBlockedReason | null, windowMinutes: number): Promise<CancelWaiverView> {
+  // decide-delay "cancel" ends in the same cancellation, so it is refused whenever the cancel itself is.
+  const available = blockedReason === null && await delayWaiver(manager, order, holder, windowMinutes);
+  return { code: 'DELAY_NOTICE_CANCEL', available, orderId: available ? order.id : null };
+}
+
 /** Whether the customer could answer the current technician's delay notice with a free cancel instead (decideDelay's rules). */
 async function delayWaiver(manager: EntityManager, order: ServiceOrder, assignment: TechnicianAssignment | null, windowMinutes: number): Promise<boolean> {
   if (!order.delayNoticedAt || order.delayDecision || !assignment || noticePredates(order, assignment)) return false;
   const check = await checkOverrunRelease(manager, order, assignment.technicianId, windowMinutes);
   return !(check.block === 'NOT_ASSIGNED' || check.block === 'ORDER_NOT_WAITING' || check.block === 'ALREADY_ARRIVED');
+}
+
+/**
+ * cancelDelayedVisit's rules: one order of the visit whose current technician's delay notice is still unanswered, and
+ * every open order still waiting for its technician. Returns that order, or null.
+ */
+async function visitDelayWaiver(manager: EntityManager, rows: Array<{ order: ServiceOrder; holder: TechnicianAssignment | null }>, windowMinutes: number): Promise<string | null> {
+  const reported = rows.find(({ order, holder }) => !!order.delayNoticedAt && !order.delayDecision && !!holder && !noticePredates(order, holder));
+  if (!reported) return null;
+  for (const { order, holder } of rows) {
+    if (!holder) return null;
+    const check = await checkOverrunRelease(manager, order, holder.technicianId, windowMinutes);
+    if (check.block === 'NOT_ASSIGNED' || check.block === 'ORDER_NOT_WAITING' || check.block === 'ALREADY_ARRIVED') return null;
+  }
+  return reported.order.id;
 }
 
 /** One order, as `cancel` and `cancelLocked` would treat it for this actor. The caller has authorized the actor on the order. */
@@ -170,22 +204,28 @@ export async function previewOrderCancel(manager: EntityManager, order: ServiceO
     ? await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, technicianId: actor.id, isActive: true })
     : await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true });
   const holder = technician ? await manager.findOneBy(TechnicianAssignment, { serviceOrderId: order.id, isActive: true }) : active;
+  // assertCancelSnapshot refuses a staff cancel while more than one assignment is active.
+  const activeCount = staff ? (await manager.find(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true } })).length : 0;
   const arrived = active ? Boolean(await findArrival(manager, order.id, active)) : false;
   // A technician before arrival withdraws (order kept for a replacement); everybody else moves the order to cancelled,
   // and that transition refuses a recorded on-site interruption whatever the status.
   const withdrawal = technician && [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE].includes(order.status);
   const onsiteChecked = !withdrawal || order.status === ServiceOrderStatus.EN_ROUTE;
   const onsite = onsiteChecked && order.status !== ServiceOrderStatus.CANCELLED ? await hasOnsiteInterruption(manager, order.id) : false;
-  // Same order of refusals as cancel -> cancelLocked -> commitTransition.
+  // Same order of refusals as cancel -> assertCancelSnapshot -> cancelLocked -> commitTransition.
   let blockedReason: CancelBlockedReason | null = null;
   if (booking.visitGroupId) blockedReason = 'VISIT_GROUP_USE_VISIT_CANCEL';
   else if (technician && onsite && [ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status)) blockedReason = 'ONSITE_INTERRUPTION';
   else if (order.status === ServiceOrderStatus.CANCELLED) blockedReason = 'ALREADY_CANCELLED';
+  else if (staff && activeCount > 1) blockedReason = 'MULTIPLE_ACTIVE_ASSIGNMENTS';
   else if (staff && order.status === ServiceOrderStatus.UNDER_REPAIR) blockedReason = 'STAFF_UNDER_REPAIR_USE_RESOLVE';
   else if (technician && arrived) blockedReason = 'TECHNICIAN_ARRIVED';
   else if (customer && order.status === ServiceOrderStatus.UNDER_REPAIR) blockedReason = 'CUSTOMER_UNDER_REPAIR';
   else if (!withdrawal && onsite) blockedReason = 'ONSITE_INTERRUPTION';
   else if (!withdrawal && !ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.CANCELLED)) blockedReason = 'STATE_NOT_CANCELLABLE';
+  // A withdrawal with no replacement closes the order only when it is unpaid; whether a replacement will be found is
+  // decided by the rematch itself, so the preview sends the technician to a manager instead of promising either.
+  else if (withdrawal && (order.paymentStatus === PaymentStatus.PAID || !ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.CANCELLED))) blockedReason = 'MANAGER_REVIEW_REQUIRED';
 
   let penalty: CancelPenaltyView;
   if (blockedReason) penalty = noPoints('NO_POINTS');
@@ -200,7 +240,8 @@ export async function previewOrderCancel(manager: EntityManager, order: ServiceO
     ordersAffected: blockedReason === null ? 1 : 0,
     orders: [{ orderId: order.id, status: order.status, activeAssignmentId: holder?.id ?? null }],
     penalty,
-    waivers: customer ? [{ code: 'DELAY_NOTICE_CANCEL', available: await delayWaiver(manager, order, holder, deps.delayWindowMinutes) }] : [],
+    // An order of a visit is cancelled with its visit, so its waiver is the visit's (previewVisitCancel).
+    waivers: customer && !booking.visitGroupId ? [await orderWaiver(manager, order, holder, blockedReason, deps.delayWindowMinutes)] : [],
     priorityBoostIfOnBehalf: staff ? arrived : null,
     snapshot: staff ? { expectedStatus: order.status, expectedAssignmentId: active?.id ?? null } : null,
   });
@@ -253,5 +294,8 @@ export async function previewVisitCancel(manager: EntityManager, groupId: string
   // One cancellation's points for the whole visit: cancelVisitLocked marks only the last order (the lead) primary.
   const penalty = blockedReason ? noPoints('NO_POINTS') : await pointsView(manager, deps, actor.id, Role.CUSTOMER, rows[rows.length - 1].order.id,
     technicianHolds ? 'CUSTOMER_CANCEL_HELD_ORDER' : 'CUSTOMER_CANCEL_WAITING_REPLACEMENT');
-  return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds, ordersAffected: blockedReason === null ? rows.length : 0, penalty, waivers: [] });
+  // F1 review: the free whole-visit cancel after a delay notice (cancelDelayedVisit), refused whenever the cancel is.
+  const waiverOrderId = blockedReason ? null : await visitDelayWaiver(manager, rows, deps.delayWindowMinutes);
+  const waivers: CancelWaiverView[] = [{ code: 'DELAY_NOTICE_CANCEL', available: waiverOrderId !== null, orderId: waiverOrderId }];
+  return finish({ ...base, allowed: blockedReason === null, blockedReason, technicianHolds, ordersAffected: blockedReason === null ? rows.length : 0, penalty, waivers });
 }

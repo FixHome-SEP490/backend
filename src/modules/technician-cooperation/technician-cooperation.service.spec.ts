@@ -1,9 +1,12 @@
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { randomUUID } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Role, WarrantyStatus } from '../../shared/enums';
 import { heldReserveTotal, readObligations } from './cooperation-reads';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 import { COOPERATION_POLICY_VERSION } from './cooperation.types';
+import { ReturnRequestDto } from './cooperation.dto';
 
 type Row = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 const TECH = '11111111-1111-4111-8111-111111111111';
@@ -295,6 +298,70 @@ describe('V3 C technician cooperation: return', () => {
     await expect(h.service.requestReturn(TECH, { ...answer, expectedVersion: 2 })).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
     // An older app (no fields) gets the old answers: one open request at a time.
     await expect(ask()).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+  });
+
+  it('L06 (b) review: a version alone could match another request; the shown request id keeps the answer on it', async () => {
+    await exit(h);
+    const a = (await ask()).request;
+    await h.service.decide(a.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    // The web shows A (NEEDS_INFO, v1). Meanwhile A is rejected, an older app sends B, and B gets NEEDS_INFO: also v1.
+    await h.service.decide(a.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    // A was sent well before B (the in-memory store would otherwise tie both on the same millisecond).
+    h.tables.TechnicianReturnRequest.find((r) => r.id === a.id)!.createdAt = new Date(Date.now() - 60_000);
+    const b = (await ask('Tôi gửi lại yêu cầu từ ứng dụng cũ, đủ dài.')).request;
+    await h.service.decide(b.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ mới.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const answerForA = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, returnRequestId: a.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answerForA)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest.find((r) => r.id === b.id)).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(2);
+    // The id with a version from the other request is refused as well; the request really shown is answered.
+    await expect(h.service.requestReturn(TECH, { ...answerForA, requestId: randomUUID(), returnRequestId: b.id, expectedVersion: 2 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    const answerForB = { ...answerForA, requestId: randomUUID(), returnRequestId: b.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answerForB)).resolves.toMatchObject({ replayed: false, request: { id: b.id, status: 'REQUESTED', version: 2 } });
+    // The id is part of the command: resent, it replays; the same requestId naming another request is another command.
+    await expect(h.service.requestReturn(TECH, answerForB)).resolves.toMatchObject({ replayed: true });
+    await expect(h.service.requestReturn(TECH, { ...answerForB, returnRequestId: a.id })).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+  });
+
+  it('L06 (b) review: an exit approved while the technician typed is a 409 for a guarded call; an older app keeps its answer', async () => {
+    await exit(h);
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    await h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    expect(h.tables.TechnicianCooperation[0]).toMatchObject({ state: 'ACTIVE', currentEpisodeId: null });
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, returnRequestId: request.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answer)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    for (const only of [{ episodeId }, { expectedVersion: 1 }, { returnRequestId: request.id }]) {
+      await expect(h.service.requestReturn(TECH, { reason: answer.reason, requestId: randomUUID(), ...only }))
+        .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    }
+    await expect(ask('Đã bổ sung giấy khám sức khỏe theo yêu cầu.')).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+    expect(h.tables.TechnicianReturnRequest).toHaveLength(1);
+    expect(h.tables.TechnicianReturnRequest[0]).toMatchObject({ status: 'APPROVED', version: 2 });
+  });
+
+  it('L06 (b) review: null guards count as not sent, so they never turn into a permanent 409', async () => {
+    await exit(h);
+    const requestId = randomUUID();
+    const reason = 'Tôi đã sắp xếp được thời gian, muốn quay lại.';
+    const sent = await h.service.requestReturn(TECH, { reason, requestId, episodeId: null, expectedVersion: null, returnRequestId: null });
+    expect(sent).toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+    // Same command as an older app without the fields: it replays.
+    await expect(h.service.requestReturn(TECH, { reason, requestId })).resolves.toMatchObject({ replayed: true, request: { id: sent.request.id } });
+    await h.service.decide(sent.request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    await expect(h.service.requestReturn(TECH, { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId: null, expectedVersion: null, returnRequestId: null }))
+      .resolves.toMatchObject({ replayed: false, request: { id: sent.request.id, status: 'REQUESTED', version: 2 } });
+  });
+
+  it('L06 (b) review: the body lets null guards through (handled as not sent) and refuses a malformed request id', async () => {
+    const options = { whitelist: true, forbidNonWhitelisted: true };
+    const base = { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() };
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, episodeId: null, expectedVersion: null, returnRequestId: null }), options)).toHaveLength(0);
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, returnRequestId: randomUUID(), expectedVersion: 1 }), options)).toHaveLength(0);
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, returnRequestId: 'not-a-uuid' }), options)).not.toHaveLength(0);
   });
 
   it('only a service manager decides', async () => {

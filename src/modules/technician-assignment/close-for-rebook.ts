@@ -26,8 +26,10 @@ export async function closeOrderForRebook(manager: EntityManager, input: {
   await manager.update(AdditionalCostRequest, { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL },
     { status: AdditionalCostStatus.CANCELLED, decidedAt: now });
   await closeBookingForCancelledOrder(manager, booking.id);
+  // L02 review: the assignment this close ends is recorded, so the history never reads a new row as legacy data.
   await manager.save(Cancellation, manager.create(Cancellation, { serviceOrderId: order.id,
     actor: input.cancellation.actor, actorUserId: input.cancellation.actorUserId, reason: input.cancellation.reason,
+    technicianAssignmentId: input.assignmentId, assignmentRecorded: true,
     stateAtCancel: order.status, strikeApplied: false, compensationStatus: CompensationStatus.NOT_ELIGIBLE }));
   await manager.update(TechnicianAssignment, input.assignmentId, { isActive: false, unassignedAt: now, unassignReason: input.unassignReason });
   if (booking.visitGroupId) {

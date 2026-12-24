@@ -19,10 +19,12 @@ export class ExitConfirmDto {
 export class ReturnRequestDto {
   @ApiProperty({ minLength: 10, maxLength: 2000 }) @IsString() @Length(10, 2000) reason: string;
   @ApiProperty({ format: 'uuid' }) @IsUUID('4') requestId: string;
-  @ApiPropertyOptional({ format: 'uuid', description: 'L06: the exit the app shows (currentReceipt.episodeId). Another current exit: 409 COOPERATION_VERSION_CHANGED. Omitted: not checked (older apps).' })
-  @IsOptional() @IsUUID() episodeId?: string;
-  @ApiPropertyOptional({ minimum: 0, description: 'L06: returnRequest.version the app shows (answering NEEDS_INFO, or asking again after REJECTED). Changed meanwhile, or no request any more: 409 COOPERATION_VERSION_CHANGED, nothing written. Omit when the app showed no request.' })
-  @IsOptional() @IsInt() @Min(0) expectedVersion?: number;
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'L06: the exit the app shows (currentReceipt.episodeId). Another current exit, or the exit ended meanwhile: 409 COOPERATION_VERSION_CHANGED. Omitted or null: not checked (older apps).' })
+  @IsOptional() @IsUUID() episodeId?: string | null;
+  @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'L06: returnRequest.id the app shows. Send it with expectedVersion: every new request starts at version 0, so the id tells which request the version belongs to. Another latest request: 409 COOPERATION_VERSION_CHANGED. Omit (or null) when the app showed no request.' })
+  @IsOptional() @IsUUID() returnRequestId?: string | null;
+  @ApiPropertyOptional({ minimum: 0, nullable: true, description: 'L06: returnRequest.version the app shows (answering NEEDS_INFO, or asking again after REJECTED). Changed meanwhile, or no request any more: 409 COOPERATION_VERSION_CHANGED, nothing written. Omit (or null) when the app showed no request.' })
+  @IsOptional() @IsInt() @Min(0) expectedVersion?: number | null;
 }
 
 export const RETURN_DECISIONS = ['APPROVE', 'REJECT', 'NEEDS_INFO'] as const;

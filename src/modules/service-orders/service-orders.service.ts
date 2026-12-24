@@ -1801,7 +1801,11 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // A visit cancelled together costs the points of one cancellation.
     // waivePenalty: the customer cancels because the technician told them they would be late (PO 31/10/2026).
     // F3: the same rule while the order waits for a replacement technician; only the wording says so.
-    if (actor.role === Role.CUSTOMER && !secondary && !waivePenalty) await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.CUSTOMER, reason: `Huỷ đơn #${order.code} ${assignment ? 'đã có thợ nhận' : 'đang chờ thợ thay thế'}: ${body.reason}`, serviceOrderId: orderId, cancellationId: cancellation.id }, terms ?? undefined);
+    if (actor.role === Role.CUSTOMER && !secondary && !waivePenalty) {
+      const situation = assignment ? 'đã có thợ nhận' : 'đang chờ thợ thay thế';
+      await this.reputationService?.penalize(manager, { userId: actor.id, role: Role.CUSTOMER, reason: `Huỷ đơn #${order.code} ${situation}: ${body.reason}`,
+        notice: `Huỷ đơn ${situation}`, serviceOrderId: orderId, cancellationId: cancellation.id }, terms ?? undefined);
+    }
     await manager.update(TechnicianAssignment, { serviceOrderId: orderId, isActive: true }, { isActive: false, unassignedAt: new Date(), unassignReason: body.reason });
     await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: arrived ? 'CANCELLATION_REQUIRES_REVIEW' : 'ORDER_CANCEL', resourceType: 'service_order', resourceId: orderId, after: { reason: body.reason, strikeApplied: false } });
     if (!secondary) {

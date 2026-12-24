@@ -385,10 +385,12 @@ export function registerDev1Cases(context: () => Context) {
       const [second] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
       const ownerView = await preview(order.id, f.owner);
       expect(ownerView).toMatchObject({ allowed: true, technicianHolds: true, snapshot: null, priorityBoostIfOnBehalf: null,
-        orders: [{ orderId: order.id, activeAssignmentId: second.id }],
+        // L02 review: the assignment id is staff-only; the customer's copy names none.
+        orders: [{ orderId: order.id, activeAssignmentId: null }],
         penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', pointsBefore: 100, delta: -10, pointsAfter: 90 },
-        waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false }] });
-      expect(await preview(order.id, manager)).toMatchObject({ penalty: { applies: false, rule: 'STAFF_CANCEL_NO_POINTS' }, snapshot: await seen(order.id, manager) });
+        waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }] });
+      expect(await preview(order.id, manager)).toMatchObject({ penalty: { applies: false, rule: 'STAFF_CANCEL_NO_POINTS' }, snapshot: await seen(order.id, manager),
+        orders: [{ orderId: order.id, activeAssignmentId: second.id }], waivers: [] });
       // A stranger, and the technician who left, read nothing; a malformed token is refused.
       denied(await get(`/service-orders/${order.id}/cancel-preview`, f.outsider));
       denied(await get(`/service-orders/${order.id}/cancel-preview`, f.tech));
@@ -438,6 +440,91 @@ export function registerDev1Cases(context: () => Context) {
       expect(pending.meta.total).toBe(pending.meta.counts.boostReviewPending);
       expect(unwrap(pending).every((r: any) => r.boostEligible === true)).toBe(true);
       denied(await get('/cancellations?actor=nobody', manager));
+    });
+
+    it('L02 review: the preview allows exactly what the real cancel then does, per actor and status, and a refusal writes nothing', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const preview = async (orderId: string, session: Session) => unwrap((await get(`/service-orders/${orderId}/cancel-preview`, session).expect(200)).body);
+      const state = async (orderId: string) => ({
+        order: (await db.query('SELECT status, payment_status FROM service_orders WHERE id = $1', [orderId]))[0],
+        booking: (await db.query('SELECT b.status FROM bookings b JOIN service_orders o ON o.booking_id = b.id WHERE o.id = $1', [orderId]))[0],
+        cancellations: (await db.query('SELECT COUNT(*)::int n FROM cancellations WHERE service_order_id = $1', [orderId]))[0].n,
+        active: (await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [orderId])).map((r: any) => r.id),
+        events: (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE service_order_id = $1', [orderId]))[0].n,
+      });
+      /** The preview's verdict, then the real command without a token: allowed exactly when the command succeeds. */
+      const parity = async (orderId: string, session: Session, reason = 'Lý do huỷ đơn kiểm thử parity') => {
+        const view = await preview(orderId, session);
+        const before = await state(orderId);
+        const staff = session === manager;
+        const response = await post(`/service-orders/${orderId}/cancel`, session, { reason, ...(staff ? view.snapshot : {}) });
+        expect(response.status < 300, JSON.stringify({ blockedReason: view.blockedReason, status: response.status, body: response.body })).toBe(view.allowed);
+        if (!view.allowed) expect(await state(orderId)).toEqual(before);
+        return view;
+      };
+      const atDoor = async (orderId: string) => {
+        await post(`/service-orders/${orderId}/en-route`, f.tech).expect(200);
+        expect(unwrap((await post(`/service-orders/${orderId}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200)).body).result).toBe('valid');
+        await evidence(orderId, f.tech, 'checkin_face').expect(201);
+      };
+
+      // Accepted: staff may cancel, at no points.
+      const accepted = await accept(f);
+      expect(await parity(accepted.order.id, manager)).toMatchObject({ allowed: true, blockedReason: null, penalty: { rule: 'STAFF_CANCEL_NO_POINTS' } });
+
+      // At the door: the technician is refused (arrived), the customer may cancel and loses the previewed points.
+      const door = await accept(f);
+      await atDoor(door.order.id);
+      expect(await parity(door.order.id, f.tech)).toMatchObject({ allowed: false, blockedReason: 'TECHNICIAN_ARRIVED' });
+      const customerView = await parity(door.order.id, f.owner);
+      expect(customerView).toMatchObject({ allowed: true, penalty: { applies: true, rule: 'CUSTOMER_CANCEL_HELD_ORDER' } });
+      expect((await db.query('SELECT delta FROM reputation_events WHERE service_order_id = $1', [door.order.id]))[0].delta).toBe(customerView.penalty.delta);
+
+      // On the way, not arrived: the technician withdraws and a replacement is invited.
+      const road = await accept(f);
+      await post(`/service-orders/${road.order.id}/en-route`, f.tech).expect(200);
+      expect(await parity(road.order.id, f.tech)).toMatchObject({ allowed: true, penalty: { applies: true, rule: 'TECHNICIAN_WITHDRAWAL' } });
+
+      // Under repair: everybody is refused, each with its own reason, and nothing is written.
+      const repair = await accept(f);
+      await arrived(repair.order.id, f.tech);
+      await post(`/service-orders/${repair.order.id}/start-repair`, f.tech).expect(200);
+      expect(await parity(repair.order.id, f.owner)).toMatchObject({ allowed: false, blockedReason: 'CUSTOMER_UNDER_REPAIR' });
+      expect(await parity(repair.order.id, manager)).toMatchObject({ allowed: false, blockedReason: 'STAFF_UNDER_REPAIR_USE_RESOLVE' });
+      expect(await parity(repair.order.id, f.tech)).toMatchObject({ allowed: false, blockedReason: 'TECHNICIAN_ARRIVED' });
+
+      // A withdrawal with no replacement on a paid order needs a manager: the preview says so and the command refuses.
+      // Unpaid, the same withdrawal closes the order. (Two active assignments cannot exist here: uq_active_assignment;
+      // the staff MULTIPLE_ACTIVE_ASSIGNMENTS refusal is covered by the unit test.)
+      const g = await fixture();
+      const lone = await g.create();
+      await post(`/bookings/${lone.id}/shortlist`, g.owner, { technicianIds: [g.tech.user.id] }).expect(201);
+      const invitation = await db.getRepository('BookingInvitation').findOneByOrFail({ bookingId: lone.id, status: 'pending' });
+      const paid = unwrap((await post(`/invitations/${invitation.id}/respond`, g.tech, { action: 'ACCEPT' }).expect(200)).body).serviceOrder;
+      await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [paid.id]);
+      expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false } });
+      await db.query(`UPDATE service_orders SET payment_status = 'unpaid' WHERE id = $1`, [paid.id]);
+      expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: true, penalty: { rule: 'TECHNICIAN_WITHDRAWAL' } });
+      expect((await state(paid.id)).order.status).toBe('cancelled');
+    });
+
+    it('L02 review: a rejected quotation records the assignment it ends, and stays outside the Priority Boost', async () => {
+      const f = await fixture('inspection_required'), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f), path = `/service-orders/${order.id}`;
+      await arrived(order.id, f.tech);
+      const [held] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const quote = unwrap((await post(path + '/quotations', f.tech, { items: [{ type: 'labor', description: 'Diagnosis and repair', quantity: 1, unitPrice: 100000, warrantyDays: 30 }] }).expect(201)).body);
+      await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'REJECT' }).expect(200);
+      expect(await db.query('SELECT actor, state_at_cancel, compensation_status, technician_assignment_id, assignment_recorded FROM cancellations WHERE service_order_id = $1', [order.id]))
+        .toEqual([{ actor: 'customer', state_at_cancel: 'en_route', compensation_status: 'not_eligible', technician_assignment_id: held.id, assignment_recorded: true }]);
+      expect(await db.query('SELECT COUNT(*)::int n FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id])).toEqual([{ n: 0 }]);
+      const row = unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
+      expect(row).toMatchObject({ boostEligible: false, technicianAtCancel: { status: 'recorded', assignmentId: held.id, technicianId: f.tech.user.id } });
+      expect(unwrap((await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body).some((c: any) => c.serviceOrderId === order.id)).toBe(false);
     });
 
     it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
@@ -961,7 +1048,10 @@ export function registerDev1Cases(context: () => Context) {
         // L02: the preview shows one cancellation's points for the whole visit; only its owner reads it.
         const visitView = unwrap((await get(`/visit-groups/${group.id}/cancel-preview`, f.owner).expect(200)).body);
         expect(visitView).toMatchObject({ scope: 'visit_group', allowed: true, ordersAffected: 2, technicianHolds: true,
-          penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', delta: -10 } });
+          penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', delta: -10 },
+          // L02 review: the visit has one delay waiver (none reported here); the customer's copy names no assignment.
+          waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }] });
+        expect(visitView.orders.every((o: any) => o.activeAssignmentId === null)).toBe(true);
         denied(await get(`/visit-groups/${group.id}/cancel-preview`, f.outsider));
         const cancelled = unwrap((await post(`/visit-groups/${group.id}/cancel`, f.owner, { reason: 'Đi công tác', previewToken: visitView.previewToken }).expect(201)).body);
         const [visitEvent] = await db.query('SELECT delta, points_after FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [f.owner.user.id]);

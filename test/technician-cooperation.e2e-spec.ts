@@ -282,6 +282,66 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     expect(await rows()).toHaveLength(1);
   }, 60000);
 
+  it('L06 (b) review: an answer racing an approval lands first or gets a 409, and never reopens the exit', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-approve-race');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-approve-race');
+    const manager = { id: sm.id, role: Role.SERVICE_MANAGER };
+    const { receipt } = await exitNow(technician.id);
+    const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    await S.coopA.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ.', expectedVersion: 0, commandId: randomUUID() }, manager);
+    const answer = {
+      reason: 'Đã bổ sung giấy tờ theo yêu cầu của FixHome.', requestId: randomUUID(),
+      episodeId: receipt.episodeId, returnRequestId: request.id, expectedVersion: 1,
+    };
+    const [sent, approved] = await Promise.all([
+      S.coopA.requestReturn(technician.id, answer).catch((error: unknown) => error),
+      S.coopB.decide(request.id, { decision: 'APPROVE', expectedVersion: 1, commandId: randomUUID() }, manager).catch((error: unknown) => error),
+    ]);
+    const rows = await dbA.query('SELECT id, status, version FROM technician_return_requests WHERE episode_id = $1', [receipt.episodeId]);
+    expect(rows).toHaveLength(1);
+    const [cooperation] = await dbA.query(
+      'SELECT state, current_episode_id AS "currentEpisodeId" FROM technician_cooperations WHERE technician_id = $1', [technician.id]);
+    if ((sent as Any)?.request) {
+      expect(codeOf(approved)).toBe('COOPERATION_VERSION_CHANGED');
+      expect(rows[0]).toMatchObject({ id: request.id, status: 'REQUESTED', version: 2 });
+      expect(cooperation).toMatchObject({ state: 'EXITED', currentEpisodeId: receipt.episodeId });
+    } else {
+      expect(codeOf(sent)).toBe('COOPERATION_VERSION_CHANGED');
+      expect(rows[0]).toMatchObject({ id: request.id, status: 'APPROVED', version: 2 });
+      expect(cooperation).toMatchObject({ state: 'ACTIVE', currentEpisodeId: null });
+      // Resending after the approval stays a 409 for the guarded app; nothing is written.
+      const late = await S.coopA.requestReturn(technician.id, { ...answer, requestId: randomUUID() }).catch((error: unknown) => error);
+      expect(codeOf(late)).toBe('COOPERATION_VERSION_CHANGED');
+      expect(await dbA.query('SELECT id FROM technician_return_requests WHERE technician_id = $1', [technician.id])).toHaveLength(1);
+    }
+  }, 60000);
+
+  it('L06 (b) review: the shown request id keeps an answer off a newer request that reached the same version', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-other-request');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-other-request');
+    const manager = { id: sm.id, role: Role.SERVICE_MANAGER };
+    const { receipt } = await exitNow(technician.id);
+    const a = (await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() })).request;
+    await S.coopA.decide(a.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ.', expectedVersion: 0, commandId: randomUUID() }, manager);
+    await S.coopA.decide(a.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, manager);
+    const b = (await S.coopA.requestReturn(technician.id, { reason: 'Tôi gửi lại từ ứng dụng cũ, muốn quay lại.', requestId: randomUUID() })).request;
+    await S.coopA.decide(b.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ mới.', expectedVersion: 0, commandId: randomUUID() }, manager);
+    const answerForA = {
+      reason: 'Đã bổ sung giấy tờ theo yêu cầu của FixHome.', requestId: randomUUID(),
+      episodeId: receipt.episodeId, returnRequestId: a.id, expectedVersion: 1,
+    };
+    const refused = await S.coopA.requestReturn(technician.id, answerForA).catch((error: unknown) => error);
+    expect(codeOf(refused)).toBe('COOPERATION_VERSION_CHANGED');
+    const byId = async () => Object.fromEntries((await dbA.query(
+      'SELECT id, status, version FROM technician_return_requests WHERE episode_id = $1', [receipt.episodeId])).map((r: Any) => [r.id, r]));
+    expect(await byId()).toMatchObject({ [a.id]: { status: 'REJECTED', version: 2 }, [b.id]: { status: 'NEEDS_INFO', version: 1 } });
+    const [{ count }] = await dbA.query(
+      "SELECT count(*)::int AS count FROM audit_logs WHERE action = 'TECHNICIAN_RETURN_REQUESTED' AND actor_user_id = $1", [technician.id]);
+    expect(count).toBe(2);
+    const answered = await S.coopA.requestReturn(technician.id, { ...answerForA, requestId: randomUUID(), returnRequestId: b.id });
+    expect(answered.request).toMatchObject({ id: b.id, status: 'REQUESTED', version: 2 });
+  }, 60000);
+
   it('V6 COOP-03/02: an exit counts only its own orders (and late claims on them), never work taken after a return', async () => {
     const { readObligations } = load('modules/technician-cooperation/cooperation-reads.js');
     const technician = await user(Role.TECHNICIAN, 'tech-scope');

@@ -26,9 +26,9 @@ Admin sửa các khóa này qua `PATCH /admin/config/:key` có sẵn.
 | `POST /technicians/me/cooperation/exit-preview` | `{reasonCode: TEMPORARY_BREAK\|CHANGE_JOB\|OTHER, reasonText?}`. `reasonText` 5–500 ký tự, bắt buộc khi `OTHER` | `{previewId, expiresAt, policyVersion, reasonCode, reasonText, obligations, reserve}` |
 | `POST /technicians/me/cooperation/exit-confirm` | `{previewId, acceptedPolicyVersion, requestId: UUIDv4}` | `{data: ExitReceipt, meta: {replayed}}` |
 | `GET /technicians/me/cooperation/receipts/:episodeId` | — | `ExitReceipt`. Chỉ chủ biên nhận xem được, người khác nhận 404. |
-| `POST /technicians/me/cooperation/return-requests` | `{reason (10–2000 ký tự), requestId: UUIDv4}` | `{data: ReturnRequest, meta: {replayed}}` |
+| `POST /technicians/me/cooperation/return-requests` | `{reason (10–2000 ký tự), requestId: UUIDv4, episodeId?, returnRequestId?, expectedVersion?}`. Ba trường sau là tùy chọn (L06), xem mục 1.3 | `{data: ReturnRequest, meta: {replayed}}` |
 
-Bản xem trước sống 15 phút và không gây thay đổi gì. Khi xác nhận, máy chủ đọc lại mọi thứ dưới khóa. Nếu ý nghĩa đã khác bản xem trước (có việc mới nhận, cấu hình đổi, khoản bảo đảm đổi kết quả) thì trả 409 `COOPERATION_PREVIEW_STALE`.
+Bản xem trước sống 15 phút và không gây thay đổi gì. Khi xác nhận, máy chủ đọc lại mọi thứ dưới khóa. Nếu ý nghĩa đã khác bản xem trước (có việc mới nhận, cấu hình đổi, khoản bảo đảm đổi kết quả, khoản giữ dùng chung đổi hoặc đã được trả lại) thì trả 409 `COOPERATION_PREVIEW_STALE`.
 
 App xử lý như sau:
 - Khi nhận 409 `COOPERATION_PREVIEW_STALE`: tạo bản xem trước mới và cho KTV xem lại.
@@ -58,7 +58,10 @@ Các kiểu dữ liệu dùng chung:
 - `Obligations = { activeOrders, activeWarranties, openClaims, observedAt }`.
 - `ExitReceipt = { episodeId, receiptNo, confirmedAt, reasonCode, reasonText, policyVersion, obligationsAtConfirm: Obligations, obligationsClearedAt, endedAt, reserve }`.
 - `reserve = { state: NONE|HELD|RELEASED|OWNER_REVIEW, amountVnd, live, quoteStatus: NOT_APPLIED|QUOTED|UNKNOWN, heldAt, releasedAt }`.
-- `reserve` trong bản xem trước = `{ status: NOT_APPLIED|QUOTED|UNKNOWN, amountVnd, live, sufficient }`.
+- `reserve` trong bản xem trước = `{ status: NOT_APPLIED|QUOTED|UNKNOWN, amountVnd, live, sufficient, sandbox, sharedHold }` (L06):
+  - `sandbox: true` khi khoản giữ chỉ ghi trên sổ sandbox (tiền giả, không đụng ví). App hiện nhãn "Môi trường thử nghiệm".
+  - `sharedHold = { id, amountVnd } | null`: khoản giữ `HELD` sẵn có mà lần dừng này sẽ dùng chung thay vì giữ thêm (chỉ khi `reserve_live` tắt). `amountVnd` là số của chính khoản giữ đó, không phải mức cấu hình mới.
+  - Nếu khoản giữ này đổi hoặc được trả lại trước khi xác nhận, xác nhận trả 409 `COOPERATION_PREVIEW_STALE`.
 
 ### 1.2 Điều khoản có phiên bản (V5)
 
@@ -79,6 +82,27 @@ Gợi ý hiển thị:
 | `state` = `OWNER_REVIEW` | "FixHome đang xem xét" |
 
 Khi yêu cầu ở trạng thái `NEEDS_INFO`, KTV trả lời bằng cách gửi lại `return-requests` với `requestId` mới. Yêu cầu cũ mở lại ở `REQUESTED` và `version` tăng thêm 1. Sau khi bị `REJECTED`, KTV gửi được một yêu cầu mới.
+
+### 1.3 Chặn trả lời nhầm khi SM vừa xét (L06 b)
+
+App mới gửi kèm những gì đang hiện trên màn hình, để câu trả lời không bị ghi vào một yêu cầu khác:
+- `episodeId` = `currentReceipt.episodeId`.
+- `returnRequestId` = `returnRequest.id` đang hiện.
+- `expectedVersion` = `returnRequest.version` đang hiện.
+- Lần gửi đầu (chưa có yêu cầu nào): chỉ gửi `episodeId`, không gửi hai trường sau.
+- Gửi `returnRequestId` cùng `expectedVersion`. Mỗi yêu cầu mới trong một lần dừng đều bắt đầu từ `version` 0, nên chỉ riêng `version` có thể khớp nhầm sang yêu cầu khác.
+
+Máy chủ kiểm dưới khóa (`User → technician_cooperations → return request`), sai một điều là trả 409 `COOPERATION_VERSION_CHANGED` và không ghi gì:
+- lần dừng đang hiện đã kết thúc (ví dụ SM vừa APPROVE trong lúc KTV gõ) hoặc khác lần dừng hiện tại;
+- yêu cầu mới nhất của lần dừng không phải `returnRequestId`;
+- `version` của nó khác `expectedVersion`;
+- không còn yêu cầu nào mà app lại gửi `returnRequestId`/`expectedVersion`.
+
+App nhận 409 này thì đọc lại `GET me/cooperation` và cho KTV xem trạng thái mới trước khi gửi.
+
+Tương thích app cũ:
+- Thiếu trường hoặc gửi `null` đều coi là không gửi, máy chủ không kiểm và trả lời như trước (`COOPERATION_RETURN_OPEN` khi đang có yêu cầu chờ hoặc KTV đang hợp tác).
+- Các trường guard chỉ vào fingerprint khi có gửi. Cùng `requestId` gửi lại đúng nội dung thì `replayed: true`; cùng `requestId` nhưng khác `returnRequestId`/`expectedVersion` thì 409 `COOPERATION_COMMAND_REUSED`.
 
 ## 2. API cho SM (Web)
 
@@ -104,8 +128,8 @@ Khi hai SM xét cùng lúc, chỉ một người thành công. Người còn l�
 | `COOPERATION_EXIT_DISABLED` | Cờ đang tắt |
 | `COOPERATION_PREVIEW_STALE` | Bản xem trước hết hạn, khác phiên bản điều khoản, hoặc ý nghĩa đã đổi |
 | `COOPERATION_ALREADY_EXITED` | KTV đã dừng hợp tác rồi |
-| `COOPERATION_RETURN_OPEN` | Đã có yêu cầu đang chờ, hoặc KTV đang hợp tác |
-| `COOPERATION_VERSION_CHANGED` | Sai `expectedVersion`, yêu cầu đã được xét, hoặc lần dừng không còn |
+| `COOPERATION_RETURN_OPEN` | Đã có yêu cầu đang chờ, hoặc KTV đang hợp tác (lời gọi không kèm trường guard) |
+| `COOPERATION_VERSION_CHANGED` | SM: sai `expectedVersion`, yêu cầu đã được xét, hoặc lần dừng không còn. KTV (có gửi guard, mục 1.3): lần dừng đã kết thúc hoặc khác, yêu cầu mới nhất không phải `returnRequestId`, hoặc `version` đã đổi |
 | `COOPERATION_COMMAND_REUSED` | `requestId`/`commandId` đã dùng với nội dung khác |
 | `TECHNICIAN_COOPERATION_EXITED` | SM mời chủ động hoặc gán bảo hành cho KTV đã dừng |
 
@@ -119,7 +143,8 @@ Các đường giao việc khác vẫn trả lý do "không đủ điều kiện
   - SM mời chủ động: nay khóa dòng `users` của KTV (FOR SHARE) trước khi kiểm.
   - SM gán bảo hành: danh sách KTV loại người đã dừng, trừ KTV đã làm đơn đó; khi gán thì kiểm lại dưới khóa User.
 - Thứ tự khóa:
-  - Lệnh dừng: `User FOR UPDATE → technician_cooperations → Wallet → reserve`.
+  - Lệnh dừng: `User FOR UPDATE → technician_cooperations → Wallet → reserve/khoản giữ (security hold)`. Xác nhận khóa khoản giữ dùng chung trước khi so ý nghĩa với bản xem trước.
+  - Gửi yêu cầu quay lại và SM xét: `User FOR UPDATE → technician_cooperations → return request`.
   - Các đường giao việc: `Booking → … → User`.
 - Kết quả là chỉ có 2 khả năng:
   - Dừng trước: đường giao việc từ chối.
