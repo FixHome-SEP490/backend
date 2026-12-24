@@ -1,5 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
+import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON } from './cancel-reasons';
 import { customerHighRiskMap, isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
@@ -2106,7 +2107,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (decision === 'switch') {
         await this.releaseCheckedOrder(manager, booking, order, { id: assignment.technicianId, role: Role.TECHNICIAN }, check.currentOrderCode ?? 'khác', notices);
       } else if (decision === 'cancel') {
-        await this.cancelLocked(manager, booking, orderId, { reason: 'Khách hủy vì kỹ thuật viên báo trễ' }, actor, undefined, true, notices);
+        await this.cancelLocked(manager, booking, orderId, { reason: DELAY_NOTICE_CANCEL_REASON }, actor, undefined, true, notices);
       }
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_DELAY_DECISION', resourceType: 'service_order', resourceId: orderId, after: { decision, delayMinutes: order.delayNoticeMinutes } });
       return { order: await manager.findOneByOrFail(ServiceOrder, { id: orderId }), technicianId: assignment.technicianId, code: order.code };
@@ -2136,7 +2137,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const current = await authorizeOrder(manager, orderId, actor, 'customer');
       // The same answer sent again (a retry) returns the finished result.
       if (current.delayDecision === 'cancel' && current.status === ServiceOrderStatus.CANCELLED) return current;
-      await this.cancelVisitLocked(manager, groupId, { reason: 'Khách hủy cả lượt vì kỹ thuật viên báo trễ' }, actor, notices, async held => {
+      await this.cancelVisitLocked(manager, groupId, { reason: DELAY_NOTICE_VISIT_CANCEL_REASON }, actor, notices, async held => {
         const reported = held.find(member => member.order.id === orderId)?.order;
         if (!reported?.delayNoticedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Kỹ thuật viên chưa báo trễ cho đơn này.');
         if (reported.delayDecision) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Bạn đã trả lời thông báo báo trễ này.');
