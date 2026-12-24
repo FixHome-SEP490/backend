@@ -35,6 +35,8 @@ export const SERVICE_MANAGER_TOGGLEABLE_CODES = new Set(
  * SM UAT closure 23/12/2026 (DECISIONS_R4 A2): codes an admin grants to one service manager account at a time, never to
  * the role. They count only while that account's own setting is true; a role grant never gives them. They are not on
  * the role-wide screen, and the role-wide toggle refuses them.
+ * `refund:approve` left this list on 24/12/2026 (PO: a manager proposes, an admin approves). It is an ordinary permission
+ * of the admin role now, and an old `refund:approve` setting on a service manager account grants nothing.
  */
 export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
   code: string;
@@ -42,9 +44,10 @@ export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
   label: string;
 }> = [
   { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
-  { code: 'refund:approve', group: 'Hoàn tiền', label: 'Duyệt và thực hiện đề xuất hoàn tiền của người khác' },
   { code: 'booking:draft_assist', group: 'Đặt lịch', label: 'Soạn bản nháp đặt lịch gửi khách xác nhận' },
   { code: 'customer_risk:override', group: 'Người dùng', label: 'Tạm gỡ hoặc khôi phục nhãn khách rủi ro cao' },
+  { code: 'user:reveal_customer_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của khách (có lý do, ghi nhật ký)' },
+  { code: 'user:reveal_technician_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của thợ (có lý do, ghi nhật ký)' },
 ];
 
 export const SERVICE_MANAGER_ACCOUNT_ONLY_CODES = new Set(

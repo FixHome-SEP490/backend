@@ -68,8 +68,8 @@ export class ServiceManagerTechnicianCooperationController {
 
   @Get()
   @ApiOperation({ summary: 'Staff: technicians who stopped, with their latest return request (paged)' })
-  list(@Query() query: CooperationListQueryDto) {
-    return this.cooperation.list(query);
+  list(@Query() query: CooperationListQueryDto, @Req() req: Req) {
+    return this.cooperation.list(query, { contactSearch: req.user.role === Role.ADMIN });
   }
 
   @Get('holds/:holdId/ledger')

@@ -27,7 +27,7 @@ import {
 } from './dto';
 import { CustomerWithdrawalPayoutService } from './customer-withdrawal-payout.service';
 import { WalletService } from './wallet.service';
-import { payoutMessage, toWithdrawalResponse } from './withdrawal.mapper';
+import { payoutMessage, toStaffWithdrawalResponse } from './withdrawal.mapper';
 import { WithdrawalPayoutService } from './withdrawal-payout.service';
 
 /**
@@ -53,8 +53,8 @@ export class ServiceManagerWalletController {
   @ApiOperation({
     summary: 'SM/Admin: Danh sách ví Kỹ thuật viên kèm trạng thái đủ điều kiện nhận việc',
   })
-  async listWallets(@Query() query: QueryWalletsDto) {
-    const result = await this.walletService.listWallets(query);
+  async listWallets(@Query() query: QueryWalletsDto, @CurrentUser('role') callerRole: Role) {
+    const result = await this.walletService.listWallets(query, { fullContact: callerRole === Role.ADMIN });
     return {
       data: result.data,
       meta: {
@@ -118,10 +118,10 @@ export class ServiceManagerWalletController {
   @ApiOperation({
     summary: 'SM/Admin: Theo dõi các lệnh rút tiền của Kỹ thuật viên',
   })
-  async listWithdrawals(@Query() query: QueryWithdrawalsDto) {
+  async listWithdrawals(@Query() query: QueryWithdrawalsDto, @CurrentUser('role') callerRole: Role) {
     const result = await this.walletService.listWithdrawals(query);
     return {
-      data: result.data.map((r) => toWithdrawalResponse(r)),
+      data: result.data.map((r) => toStaffWithdrawalResponse(r, callerRole)),
       meta: {
         page: query.page || 1,
         limit: query.limit || 20,
@@ -144,10 +144,10 @@ export class ServiceManagerWalletController {
   @ApiOperation({
     summary: 'SM/Admin: Hỏi lại payOS kết quả của một lệnh rút đang chuyển',
   })
-  async reconcileWithdrawal(@Param('id', ParseUUIDPipe) id: string) {
+  async reconcileWithdrawal(@Param('id', ParseUUIDPipe) id: string, @CurrentUser('role') callerRole: Role) {
     const result = await this.payoutService.reconcile(id);
     return {
-      ...toWithdrawalResponse(result),
+      ...toStaffWithdrawalResponse(result, callerRole),
       message: payoutMessage(result.status, 'manager'),
     };
   }

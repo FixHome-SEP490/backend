@@ -15,7 +15,7 @@ import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
-import { assertGenericRefundClosureAllowed } from './refund-closure';
+import { assertGenericRefundClosureAllowed, assertNotGenericRefund } from './refund-closure';
 import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
 import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
@@ -919,7 +919,9 @@ export class SupportCasesService {
       10,
       SUPPORT_CASE_MAX_RESOLUTION_REASON_LENGTH,
     );
-    if (dto.grossRefundVnd !== undefined && resolutionCode !== 'refund_to_wallet') {
+    // PO 24/12/2026: refused for every case, before anything is read or locked.
+    assertNotGenericRefund(resolutionCode);
+    if (dto.grossRefundVnd !== undefined) {
       throw new BadRequestException('Gross refund basis is only valid for a wallet refund.');
     }
     const evidenceRefs =
@@ -931,7 +933,6 @@ export class SupportCasesService {
       return this.escalateAdmin(id, dto, actor, reason, evidenceRefs);
     }
 
-    let refunded: { customerId: string; amount: number; orderCode: string } | null = null;
     const resolvedCase = await this.supportCaseRepository.manager.transaction(
       async (manager: EntityManager) => {
         const repository = manager.getRepository(SupportCase);
@@ -957,9 +958,9 @@ export class SupportCasesService {
             `Hồ sơ này chỉ ghi kết quả: ${GENERAL_RESOLUTION_CODES.join(', ')}, không có tiền hay thay đổi đơn.`);
         }
         await assertGenericRebookClosureAllowed(manager, id);
-        // D3 (C1, C4): a live refund proposal blocks the generic close; a case that ever had one is refunded only
-        // through a proposal. Under the case lock, so a concurrent propose or approve waits.
-        await assertGenericRefundClosureAllowed(manager, id, resolutionCode);
+        // D3 (C1, C4): a live refund proposal blocks the generic close. Under the case lock, so a concurrent propose or
+        // approve waits.
+        await assertGenericRefundClosureAllowed(manager, id);
         // D2: a decided case ends its pending booking drafts under this case lock, so none can be accepted afterwards.
         await invalidateAssistedDraftsForCase(manager, id);
         if (supportCase.reasonClass || supportCase.interruptionCommandId) {
@@ -1001,10 +1002,9 @@ export class SupportCasesService {
           resolvedAt: new Date(),
           holdCompletion: false,
           workflowVersion: (supportCase.workflowVersion ?? 0) + 1,
-          // A refund into the wallet is FixHome's to bear unless the manager says otherwise (PO 09/10/2026).
-          liableParty: dto.liableParty ?? supportCase.liableParty ?? (resolutionCode === 'refund_to_wallet' ? 'platform' : null),
+          liableParty: dto.liableParty ?? supportCase.liableParty ?? null,
           amount: dto.amount ?? supportCase.amount ?? null,
-          voucherGrossRefundVnd: dto.grossRefundVnd ?? supportCase.voucherGrossRefundVnd ?? null,
+          voucherGrossRefundVnd: supportCase.voucherGrossRefundVnd ?? null,
         };
 
         const updateResult = await repository.update(
@@ -1026,9 +1026,6 @@ export class SupportCasesService {
           actor,
           reason,
         );
-        if (resolutionCode === 'refund_to_wallet') {
-          refunded = await this.refundToWallet(manager, supportCase, finalStatus, dto.amount, dto.grossRefundVnd);
-        }
 
         await this.auditLogService.logWithManagerStrict(manager, {
           actorUserId: actor.id,
@@ -1045,7 +1042,7 @@ export class SupportCasesService {
             liableParty: updates.liableParty ?? null,
             amount: updates.amount ?? null,
             workflowVersion: updates.workflowVersion,
-            resolutionExecutionKind: refunded || cashExecuted ? 'DOMAIN_ACTION_EXECUTED' : 'DECISION_RECORDED',
+            resolutionExecutionKind: cashExecuted ? 'DOMAIN_ACTION_EXECUTED' : 'DECISION_RECORDED',
           },
         });
 
@@ -1060,17 +1057,6 @@ export class SupportCasesService {
       'Quản lý dịch vụ đã ghi nhận kết luận. Việc ghi nhận không tự thay đổi giá, bảo hành, hoàn tiền hoặc xử lý vi phạm; các thao tác đó chưa thực hiện nếu chưa có xác nhận riêng.',
       'SUPPORT_CASE_RESOLVED',
     );
-    const refund = refunded as { customerId: string; amount: number; orderCode: string } | null;
-    if (refund && this.notificationsService) {
-      await this.notificationsService.createNotification({
-        userId: refund.customerId,
-        title: 'Đã hoàn tiền vào ví',
-        message: `${refund.amount.toLocaleString('vi-VN')} ₫ của đơn #${refund.orderCode} đã được hoàn vào ví FixHome của bạn, dùng để thanh toán lần sau.`,
-        type: 'WALLET_REFUND',
-        referenceId: resolvedCase.id,
-        referenceType: 'SUPPORT_CASE',
-      }).catch(() => undefined);
-    }
     return this.toDetailDto(resolvedCase);
   }
 
@@ -1129,9 +1115,26 @@ export class SupportCasesService {
     return { resolvedCase: await manager.getRepository(SupportCase).findOneByOrFail({ id: supportCase.id }), refund };
   }
 
-  /** D3: after an approved refund commits, the same notices as the generic resolve's refund. */
+  /**
+   * PO 24/12/2026: after a proposal commits, every active admin who may approve it is told once, since it expires in 72 hours.
+   * No customer name or contact in the text. The caller swallows a failure: the proposal stands without the notice.
+   */
+  async notifyRefundProposed(caseId: string, amountVnd: number): Promise<void> {
+    if (!this.notificationsService) return;
+    const admins: { id: string }[] = await this.supportCaseRepository.manager.query(
+      `SELECT u.id FROM users u WHERE u.role::text = $1 AND u.is_active = true AND u.status::text = 'active'
+         AND EXISTS (SELECT 1 FROM roles r JOIN role_permissions rp ON rp.role_id = r.id JOIN permissions p ON p.id = rp.permission_id
+           WHERE r.code = u.role::text AND p.code = 'refund:approve')`, [Role.ADMIN]);
+    await this.notificationsService.createManyNotifications(admins.map((admin) => ({
+      userId: admin.id, title: 'Có đề xuất hoàn tiền chờ duyệt',
+      message: `Quản lý dịch vụ đề xuất hoàn ${amountVnd.toLocaleString('vi-VN')} ₫ vào ví khách. Đề xuất hết hạn sau 72 giờ nếu chưa được duyệt hoặc từ chối.`,
+      type: 'SUPPORT_REFUND_PROPOSED', referenceId: caseId, referenceType: 'SUPPORT_CASE',
+    })));
+  }
+
+  /** D3: after an approved refund commits, the parties are told the decision and the customer the amount. */
   async notifyRefundExecuted(resolvedCase: SupportCase, refund: { customerId: string; amount: number; orderCode: string }): Promise<void> {
-    await this.notifyParties(resolvedCase, 'Đã ghi nhận kết luận hỗ trợ', 'Quản lý dịch vụ đã ghi nhận kết luận và hoàn tiền vào ví.',
+    await this.notifyParties(resolvedCase, 'Đã ghi nhận kết luận hỗ trợ', 'Hồ sơ đã được duyệt hoàn tiền vào ví.',
       'SUPPORT_CASE_RESOLVED');
     if (!this.notificationsService) return;
     await this.notificationsService.createNotification({
@@ -1519,7 +1522,9 @@ export class SupportCasesService {
       const events = await this.supportCaseRepository.manager.find(AuditLog, {
         where: { resourceType: 'support_case', resourceId: supportCase.id, action: 'SUPPORT_CASE_RESOLVE' },
       });
-      const matching = events.filter(event => event.actorRole === Role.SERVICE_MANAGER && !!event.actorUserId
+      // An admin counts only as the approver of a refund proposal (PO 24/12/2026).
+      const matching = events.filter(event => !!event.actorUserId
+        && (event.actorRole === Role.SERVICE_MANAGER || (event.actorRole === Role.ADMIN && !!event.after?.refundProposalId))
         && event.after?.resolutionExecutionKind === 'DOMAIN_ACTION_EXECUTED'
         && event.after?.resolutionCode === supportCase.resolutionCode
         && event.after?.status === SupportCaseStatus.RESOLVED

@@ -1,5 +1,6 @@
-import { WithdrawalStatus } from '../../shared/enums';
+import { Role, WithdrawalStatus } from '../../shared/enums';
 import { maskAccountNumber } from '../../shared/utils/bank-account-mask';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { WithdrawalResponseDto } from './dto';
 import { WithdrawalRequest } from './entities';
 
@@ -42,6 +43,17 @@ export function toWithdrawalResponse(
         }
       : undefined,
   };
+}
+
+/**
+ * D4 (DECISIONS_R4): staff follow the money, so only an admin gets the technician's phone and email in full; anyone else gets
+ * the SM directory masks. The bank details stay as they were (the account number is already masked).
+ */
+export function toStaffWithdrawalResponse(withdrawal: WithdrawalRequest, callerRole: Role | null | undefined): WithdrawalResponseDto {
+  const response = toWithdrawalResponse(withdrawal);
+  if (callerRole === Role.ADMIN || !response.technician) return response;
+  const { phoneNumber, email } = response.technician;
+  return { ...response, technician: { ...response.technician, phoneNumber: maskPhone(phoneNumber ?? null) ?? undefined, email: maskEmail(email ?? null) } };
 }
 
 /**

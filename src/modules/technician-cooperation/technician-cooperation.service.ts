@@ -304,8 +304,11 @@ export class TechnicianCooperationService {
 
   // ── Service manager ───────────────────────────────────────────────────────
 
-  /** One row per technician (latest exit), newest first; filters by exit state and return request status. */
-  async list(query: CooperationListQueryDto) {
+  /**
+   * One row per technician (latest exit), newest first; filters by exit state and return request status. The search matches
+   * the name only; `contactSearch` (admins) adds phone and email, which a manager must not be able to guess here (D4).
+   */
+  async list(query: CooperationListQueryDto, options: { contactSearch?: boolean } = {}) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const params: unknown[] = [];
@@ -316,7 +319,8 @@ export class TechnicianCooperationService {
     else if (query.returnStatus) { params.push(query.returnStatus); where.push(`r.status = $${params.length}`); }
     if (query.search?.trim()) {
       params.push(`%${query.search.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-      where.push(`(u.full_name ILIKE $${params.length} OR u.email ILIKE $${params.length} OR u.phone_number ILIKE $${params.length})`);
+      const columns = options.contactSearch ? ['u.full_name', 'u.email', 'u.phone_number'] : ['u.full_name'];
+      where.push(`(${columns.map((column) => `${column} ILIKE $${params.length}`).join(' OR ')})`);
     }
     const base = `
       FROM (SELECT DISTINCT ON (technician_id) * FROM technician_exit_episodes ORDER BY technician_id, confirmed_at DESC) e

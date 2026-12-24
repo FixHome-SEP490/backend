@@ -1531,19 +1531,65 @@ export function registerDev1Cases(context: () => Context) {
       expect(earning.map((t: any) => t.type)).toContain('ONLINE_EARNING');
       const [payment] = await db.query("SELECT provider, status FROM payments WHERE invoice_id = $1 AND status = 'verified'", [invoice.id]);
       expect(payment).toMatchObject({ provider: 'wallet', status: 'verified' });
-      // A refund goes into the wallet only for a faulty part or a warranty failure, FixHome bearing it (PO 09/10/2026).
+      // A refund goes into the wallet only for a warranty failure, FixHome bearing it (PO 09/10/2026, 22/12/2026). PO 24/12/2026:
+      // the generic resolve never refunds; the manager proposes and an admin approves, which moves the money.
       const manager = await context().register();
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      // The old refund:approve setting stays on the account on purpose: it grants nothing any more.
+      await db.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"refund:propose": true, "refund:approve": true}'::jsonb)`, [manager.user.id]);
+      // The outsider of the fixture becomes the admin: one more sign-up would hit the register rate limit.
+      const admin = f.outsider;
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      const { RbacService } = runtimeRequire('./dist/modules/rbac/rbac.service.js');
+      context().app.get(RbacService).invalidateCache();
+      const balance = async () => unwrap((await get('/customer/wallet', f.owner).expect(200)).body).balance;
+      const oldRefund = async (id: string, body: Record<string, unknown>) => {
+        const refused = await post(`/support/cases/${id}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', ...body });
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(JSON.stringify(refused.body)).toContain('REFUND_REQUIRES_APPROVAL');
+        expect(await balance()).toBe(600000);
+      };
+      const propose = async (id: string, body: Record<string, unknown>) => {
+        const [row] = await db.query('SELECT workflow_version FROM support_cases WHERE id = $1', [id]);
+        return post(`/support/cases/${id}/refund-proposals`, manager, { commandId: randomUUID(), expectedVersion: row.workflow_version, liableParty: 'platform', ...body });
+      };
       const quality = unwrap((await post('/support/cases', f.owner, { caseType: 'quality', reason: 'Máy vẫn kêu sau khi sửa', serviceOrderId: order.id }).expect(201)).body).id;
-      denied(await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
+      await oldRefund(quality, { reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 });
+      await post(`/support/cases/${quality}/review`, manager).expect(200);
+      denied(await propose(quality, { reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
       const opened = await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
       expect(opened.status, JSON.stringify(opened.body)).toBe(201);
       const caseId = unwrap(opened.body).id;
       // Customers open parts disputes, which no longer refund; a warranty failure is a manager-side case (PO 22/12/2026).
       await db.query("UPDATE support_cases SET case_type = 'warranty_dispute' WHERE id = $1", [caseId]);
-      denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: total + 1 }));
-      denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt' }));
-      await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: 150000 }).expect(200);
+      const partial = 'Hoàn một phần vì sửa chưa đạt';
+      await oldRefund(caseId, { reason: partial, amount: total + 1 });
+      await oldRefund(caseId, { reason: partial });
+      await oldRefund(caseId, { reason: partial, amount: 150000 });
+      await post(`/support/cases/${caseId}/review`, manager).expect(200);
+      denied(await propose(caseId, { reason: partial, amount: total + 1 }));
+      denied(await propose(caseId, { reason: partial }));
+      const proposed = await propose(caseId, { reason: partial, amount: 150000 });
+      expect(proposed.status, JSON.stringify(proposed.body)).toBe(201);
+      expect(await db.query("SELECT reference_type FROM notifications WHERE user_id = $1 AND type = 'SUPPORT_REFUND_PROPOSED' AND reference_id = $2",
+        [admin.user.id, caseId])).toEqual([{ reference_type: 'SUPPORT_CASE' }]);
+      const proposals = `/support/cases/${caseId}/refund-proposals`;
+      const decision = `${proposals}/${unwrap(proposed.body).receipt.proposalId}`;
+      const command = { commandId: randomUUID() };
+      // A manager, even with the old setting, neither reads the queue nor decides; the admin does both.
+      await get('/support/refund-proposals', manager).expect(403);
+      await post(`${decision}/approve`, manager, command).expect(403);
+      await post(`${decision}/reject`, manager, { ...command, note: 'Quản lý không được từ chối đề xuất' }).expect(403);
+      expect(unwrap((await get(proposals, manager).expect(200)).body)[0].capabilities).toMatchObject({ canApprove: false, canReject: false });
+      expect(await balance()).toBe(600000);
+      const queued = unwrap((await get('/support/refund-proposals?limit=50', admin).expect(200)).body);
+      expect(queued.map((row: any) => row.caseId)).toContain(caseId);
+      expect(unwrap((await get(proposals, admin).expect(200)).body)[0].capabilities).toMatchObject({ canApprove: true, canReject: true });
+      await post(`${decision}/approve`, admin, command).expect(200);
+      const again = await post(`${decision}/approve`, admin, command).expect(200);
+      expect(again.body.meta.replayed).toBe(true);
+      expect(unwrap((await get(`/support/cases/${caseId}`, manager).expect(200)).body)).toMatchObject({ status: 'resolved',
+        resolutionCode: 'refund_to_wallet', resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false });
       const wallet = unwrap((await get('/customer/wallet', f.owner).expect(200)).body);
       expect(wallet.balance).toBe(750000);
       expect(wallet.transactions.map((t: any) => t.type)).toEqual(['refund', 'invoice_payment']);
@@ -1551,12 +1597,17 @@ export function registerDev1Cases(context: () => Context) {
       expect(refundCase.liable_party).toBe('platform');
       await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'no_action', reason: 'Không hoàn tiền cho khiếu nại chất lượng' }).expect(200);
       const second = unwrap((await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện vẫn hỏng', serviceOrderId: order.id }).expect(201)).body).id;
-      denied(await post(`/support/cases/${second}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn thêm phần còn lại của đơn', amount: total - 150000 + 1 }));
+      const rest = { reason: 'Hoàn thêm phần còn lại của đơn', amount: total - 150000 + 1 };
+      const closed = await post(`/support/cases/${second}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', ...rest });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(409);
+      // A warranty case again, so it is the cap that refuses the proposal and not the case type.
+      await db.query("UPDATE support_cases SET case_type = 'warranty_dispute' WHERE id = $1", [second]);
+      await post(`/support/cases/${second}/review`, manager).expect(200);
+      const overCap = await propose(second, rest);
+      expect(overCap.status, JSON.stringify(overCap.body)).toBe(422);
+      expect(await balance()).toBe(750000);
       denied(await get('/customer/wallet', f.tech));
       // The admin sees every customer wallet and corrects one with a reason, audited (PO 09/10/2026).
-      // The outsider of the fixture becomes the admin: one more sign-up would hit the register rate limit.
-      const admin = f.outsider;
-      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
       const owner = `/admin/customer-wallets/${f.owner.user.id}`;
       const [{ email: ownerEmail }] = await db.query('SELECT email FROM users WHERE id = $1', [f.owner.user.id]);
       const listed = await get(`/admin/customer-wallets?withBalance=true&search=${encodeURIComponent(ownerEmail)}`, admin).expect(200);
@@ -1635,6 +1686,39 @@ export function registerDev1Cases(context: () => Context) {
         denied(await get(`${path}?from=2026-02-30`, admin));
         denied(await get(`${path}?from=23-12-2026`, admin));
       }
+      // D4: on the wallet, withdrawal and cooperation lists a manager gets the technician's contact masked and cannot guess it
+      // through the search, a whole number included; an admin reads and searches it in full.
+      clearThrottles();
+      const named = `Thợ Che Liên Hệ ${randomUUID().replace(/[^a-f]/g, '')}xyz`, techPhone = `08${String(Date.now()).slice(-8)}`;
+      await db.query('UPDATE users SET full_name = $1, phone_number = $2 WHERE id = $3', [named, techPhone, f.tech.user.id]);
+      const [{ email: techEmail }] = await db.query('SELECT email FROM users WHERE id = $1', [f.tech.user.id]);
+      const [{ id: techWallet }] = await db.query('SELECT id FROM wallets WHERE technician_id = $1', [f.tech.user.id]);
+      const payout = await save('WithdrawalRequest', { walletId: techWallet, technicianId: f.tech.user.id, amount: 50000, status: 'SUCCESS',
+        bankName: 'Vietcombank', bankAccountNumber: '0123456789', bankAccountName: 'THO CHE LIEN HE' });
+      const exit = { technicianId: f.tech.user.id, reasonCode: 'TEMPORARY_BREAK', policyVersion: 'e2e', configSnapshot: {}, obligationSnapshot: {} };
+      const preview = await save('TechnicianExitPreview', { ...exit, reserveQuote: {}, fingerprint: '0'.repeat(64), expiresAt: new Date() });
+      // Already ended, so the technician keeps working in the rest of this case.
+      await save('TechnicianExitEpisode', { ...exit, previewId: preview.id, requestId: randomUUID(), requestFingerprint: '0'.repeat(64),
+        receiptNo: `E2E-${randomUUID().slice(0, 8)}`, confirmedAt: new Date(), obligationsClearedAt: new Date(), endedAt: new Date() });
+      const listOf = async (path: string, actor: Session, search?: string) =>
+        unwrap((await get(`${path}?page=1&limit=100${search ? `&search=${encodeURIComponent(search)}` : ''}`, actor).expect(200)).body)
+          .filter((row: any) => row.technicianId === f.tech.user.id);
+      for (const path of ['/service-manager/wallets', '/service-manager/technician-cooperation']) {
+        expect(await listOf(path, manager, named)).toHaveLength(1);
+        for (const guess of [techPhone, techPhone.slice(2, 7), techEmail, techEmail.slice(0, 8)]) {
+          expect(await listOf(path, manager, guess), `${path} ${guess.length}`).toHaveLength(0);
+          expect(await listOf(path, admin, guess), `${path} ${guess.length}`).toHaveLength(1);
+        }
+      }
+      for (const path of ['/service-manager/wallets', '/service-manager/withdrawals']) {
+        const [forManager] = await listOf(path, manager), [forAdmin] = await listOf(path, admin);
+        expect(forManager.technician).toMatchObject({ fullName: named, phoneNumber: `${techPhone.slice(0, 3)}••••${techPhone.slice(-3)}`, email: expect.stringContaining('***@') });
+        expect(JSON.stringify(forManager)).not.toContain(techPhone);
+        expect(JSON.stringify(forManager)).not.toContain(techEmail);
+        expect(forAdmin.technician).toMatchObject({ fullName: named, phoneNumber: techPhone, email: techEmail });
+      }
+      expect((await listOf('/service-manager/withdrawals', manager)).find((row: any) => row.id === payout.id))
+        .toMatchObject({ bankName: 'Vietcombank', bankAccountNumber: '••••6789', bankAccountName: 'THO CHE LIEN HE' });
       // A payment attempt that changes notifies, with only its id, so the admin payments page follows it live.
       const listener = db.createQueryRunner();
       await listener.connect();

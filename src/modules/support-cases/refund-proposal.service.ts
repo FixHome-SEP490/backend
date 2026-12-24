@@ -8,7 +8,7 @@ import { ErrorCodes } from '../../shared/constants';
 import { PaymentStatus, Role, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
-import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
+import { hasFreshAdminPermissions, hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { User } from '../users/entities/user.entity';
 import { SupportCase, SupportCaseRefundProposal } from './entities';
@@ -49,10 +49,10 @@ const fingerprint = (value: Record<string, unknown>) => createHash('sha256').upd
 const sqlState = (error: unknown) => (error as { driverError?: { code?: string } })?.driverError?.code ?? (error as { code?: string })?.code;
 
 /**
- * D3 (SM UAT closure 23/12/2026, DECISIONS_R4 C1–C10): wallet refunds on a support case need two service managers.
- * One proposes (no money moves); another, holding `refund:approve` on their own account and neither the proposer nor
- * the case owner, approves, which runs the existing refund in the same transaction, or rejects.
- * Lock order everywhere (C4): users / user_scopes FOR SHARE → support_cases FOR UPDATE → proposal FOR UPDATE → plain reads.
+ * D3 (SM UAT closure 23/12/2026, DECISIONS_R4 C1–C10): wallet refunds on a support case need two people.
+ * A service manager proposes (no money moves). PO 24/12/2026 (replaces C8): an ADMIN holding `refund:approve`, neither
+ * the proposer nor the case owner, approves, which runs the existing refund in the same transaction, or rejects.
+ * Lock order everywhere (C4): users / user_scopes (or the admin grants) FOR SHARE → support_cases FOR UPDATE → proposal FOR UPDATE → plain reads.
  * Nothing here locks invoices, orders or bookings; the refund it calls takes the invoice lock as it always did.
  */
 @Injectable()
@@ -66,10 +66,18 @@ export class RefundProposalService {
     @Optional() private readonly customerWalletService?: CustomerWalletService,
   ) {}
 
-  /** A3: the account's own permissions, read fresh inside the transaction; the shared row locks hold off a revoke. */
-  private async freshPermissions(tx: EntityManager, actor: SupportCaseActor, codes: string[]): Promise<void> {
-    const deny = () => new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản chưa có quyền cho thao tác hoàn tiền này.');
-    if (actor.role !== Role.SERVICE_MANAGER || !await hasFreshServiceManagerPermissions(tx, actor.id, codes)) throw deny();
+  /** A3: the proposer's own permissions, read fresh inside the transaction; the shared row locks hold off a revoke. */
+  private async assertMayPropose(tx: EntityManager, actor: SupportCaseActor): Promise<void> {
+    if (actor.role !== Role.SERVICE_MANAGER || !await hasFreshServiceManagerPermissions(tx, actor.id, PROPOSE_CODES)) {
+      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản chưa có quyền đề xuất hoàn tiền.');
+    }
+  }
+
+  /** PO 24/12/2026: an active admin with the codes, read fresh the same way. A manager is refused, old setting or not. */
+  private async assertMayDecide(tx: EntityManager, actor: SupportCaseActor): Promise<void> {
+    if (actor.role !== Role.ADMIN || !await hasFreshAdminPermissions(tx, actor.id, APPROVE_CODES)) {
+      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Chỉ Admin có quyền duyệt hoàn tiền mới duyệt hoặc từ chối đề xuất.');
+    }
   }
 
   private async lockCase(tx: EntityManager, caseId: string): Promise<SupportCase> {
@@ -114,7 +122,7 @@ export class RefundProposalService {
     const fp = fingerprint({ caseId, actor: actor.id, amount: dto.amount, gross: dto.grossRefundVnd ?? null, liable: dto.liableParty,
       reason, refs: dto.evidenceRefs ?? null, version: dto.expectedVersion });
     const outcome = await this.run(async (tx) => {
-      await this.freshPermissions(tx, actor, PROPOSE_CODES);
+      await this.assertMayPropose(tx, actor);
       const supportCase = await this.lockCase(tx, caseId);
       const prior = await tx.findOne(SupportCaseRefundProposal, { where: { proposeCommandId: dto.commandId } });
       if (prior) {
@@ -182,7 +190,8 @@ export class RefundProposalService {
         after: { proposalId: proposal.id, commandId: dto.commandId, amountVnd: dto.amount, grossRefundVnd: dto.grossRefundVnd ?? null,
           funded, liableParty: dto.liableParty, workflowVersion: version },
       });
-      return { kind: 'ok', receipt: this.receipt('REFUND_PROPOSED', dto.commandId, proposal, version), replayed: false };
+      return { kind: 'ok', receipt: this.receipt('REFUND_PROPOSED', dto.commandId, proposal, version), replayed: false,
+        notify: () => this.supportCases.notifyRefundProposed(caseId, proposal.amountVnd) };
     });
     return this.finish(outcome);
   }
@@ -209,7 +218,7 @@ export class RefundProposalService {
     const note = dto.note.trim();
     const fp = fingerprint({ op: 'reject', actor: actor.id, note });
     return this.finish(await this.run(async (tx) => {
-      await this.freshPermissions(tx, actor, APPROVE_CODES);
+      await this.assertMayDecide(tx, actor);
       const supportCase = await this.lockCase(tx, caseId);
       const proposal = await this.lockProposal(tx, caseId, proposalId);
       const replay = this.replayDecision(proposal, dto.commandId, fp, 'REFUND_REJECTED', supportCase);
@@ -234,7 +243,7 @@ export class RefundProposalService {
   async approve(caseId: string, proposalId: string, dto: DecideRefundProposalDto, actor: SupportCaseActor) {
     const fp = fingerprint({ op: 'approve', actor: actor.id });
     return this.finish(await this.run(async (tx) => {
-      await this.freshPermissions(tx, actor, APPROVE_CODES);
+      await this.assertMayDecide(tx, actor);
       const supportCase = await this.lockCase(tx, caseId);
       const proposal = await this.lockProposal(tx, caseId, proposalId);
       const replay = this.replayDecision(proposal, dto.commandId, fp, 'REFUND_EXECUTED', supportCase);
@@ -282,7 +291,7 @@ export class RefundProposalService {
     }));
   }
 
-  /** C5/C8: never the proposer, never the manager who owns the case. */
+  /** C5: never the proposer, never the owner of the case (an admin who was the manager on it before). */
   private assertFourEyes(proposal: SupportCaseRefundProposal, supportCase: SupportCase, actor: SupportCaseActor): void {
     if (proposal.proposedBy === actor.id || supportCase.assignedManagerId === actor.id) {
       throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Người đề xuất hoặc quản lý phụ trách hồ sơ không tự duyệt đề xuất của mình.');
@@ -346,8 +355,8 @@ export class RefundProposalService {
     const supportCase = await this.dataSource.manager.findOne(SupportCase, { where: { id: caseId }, select: ['id', 'assignedManagerId'] });
     if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
     const rows = await this.dataSource.manager.find(SupportCaseRefundProposal, { where: { caseId }, order: { proposedAt: 'DESC' } });
-    const approver = actor.role === Role.SERVICE_MANAGER && rows.some((row) => row.status === 'PENDING')
-      && await this.dataSource.transaction((tx) => hasFreshServiceManagerPermissions(tx, actor.id, APPROVE_CODES));
+    const approver = actor.role === Role.ADMIN && rows.some((row) => row.status === 'PENDING')
+      && await this.dataSource.transaction((tx) => hasFreshAdminPermissions(tx, actor.id, APPROVE_CODES));
     const names = await this.displayNames(rows);
     return rows.map((row) => this.view(row, supportCase.assignedManagerId ?? null, actor, approver, names));
   }
@@ -406,7 +415,7 @@ export class RefundProposalService {
     return new Map(users.map((user) => [user.id, user.fullName ?? null]));
   }
 
-  /** C8: the approver queue, pending and still in time, oldest first; the reader's own proposals are listed but not decidable. */
+  /** The admin approval queue, pending and still in time, oldest first; the reader's own proposals are listed but not decidable. */
   async queue(query: QueryRefundProposalQueueDto, actor: SupportCaseActor) {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 50);
@@ -419,7 +428,7 @@ export class RefundProposalService {
     const [{ entities, raw }, total] = await Promise.all([qb.getRawAndEntities(), qb.getCount()]);
     const names = await this.displayNames(entities);
     return {
-      data: entities.map((row, i) => this.view(row, (raw[i] as { assigned_manager_id?: string })?.assigned_manager_id ?? null, actor, true, names)),
+      data: entities.map((row, i) => this.view(row, (raw[i] as { assigned_manager_id?: string })?.assigned_manager_id ?? null, actor, actor.role === Role.ADMIN, names)),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }

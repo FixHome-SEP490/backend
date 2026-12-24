@@ -100,19 +100,22 @@ describe('BUG 261 permissions of one service manager account', () => {
 
 describe('SM UAT closure A2/A5: account-only refund codes', () => {
   it('are listed per account, off unless this account turned them on, never from the role', async () => {
-    const { service } = build(['order:cancel'], { id: 'sm-1', fullName: 'SM', email: 'sm@x', isActive: true, role: 'service_manager', overrides: { 'refund:approve': true } });
+    const { service } = build(['order:cancel'], { id: 'sm-1', fullName: 'SM', email: 'sm@x', isActive: true, role: 'service_manager', overrides: { 'refund:propose': true, 'refund:approve': true } });
     const { permissions } = await service.getAccountPermissions('sm-1');
-    expect(permissions.find((p) => p.code === 'refund:approve')).toMatchObject({ granted: true, roleGranted: false, overridden: true });
-    expect(permissions.find((p) => p.code === 'refund:propose')).toMatchObject({ granted: false, roleGranted: false, overridden: false });
+    expect(permissions.find((p) => p.code === 'refund:propose')).toMatchObject({ granted: true, roleGranted: false, overridden: true });
+    expect(permissions.find((p) => p.code === 'customer_risk:override')).toMatchObject({ granted: false, roleGranted: false, overridden: false });
+    // PO 24/12/2026: approving belongs to the admin role; an old setting is neither listed nor settable again.
+    expect(permissions.map((p) => p.code)).not.toContain('refund:approve');
+    await expect(service.setAccountPermission('sm-1', 'refund:approve', true, { id: 'admin-1', role: 'admin' })).rejects.toMatchObject({ status: 422 });
     const roleScreen = await service.listServiceManagerPermissions();
-    expect(roleScreen.map((p) => p.code)).not.toContain('refund:approve');
+    expect(roleScreen.map((p) => p.code)).not.toContain('refund:propose');
   });
 
   it('grant and strict audit commit in one transaction', async () => {
     const { service, scopeRepo, tx, audit, rbac } = build([]);
-    await service.setAccountPermission('sm-1', 'refund:approve', true, { id: 'admin-1', role: 'admin' });
+    await service.setAccountPermission('sm-1', 'refund:propose', true, { id: 'admin-1', role: 'admin' });
     expect(scopeRepo.manager.transaction).toHaveBeenCalledTimes(1);
-    expect(tx.query).toHaveBeenCalledWith(expect.stringContaining('ON CONFLICT'), ['sm-1', 'refund:approve', true]);
+    expect(tx.query).toHaveBeenCalledWith(expect.stringContaining('ON CONFLICT'), ['sm-1', 'refund:propose', true]);
     expect(audit.logWithManagerStrict).toHaveBeenCalledWith(tx, expect.objectContaining({ action: 'RBAC_ACCOUNT_PERMISSION_GRANTED' }));
     expect(audit.log).not.toHaveBeenCalled();
     expect(scopeRepo.query).not.toHaveBeenCalled();

@@ -46,7 +46,7 @@ export const RETURN_STATUSES = ['NONE', 'REQUESTED', 'NEEDS_INFO', 'APPROVED', '
 export class CooperationListQueryDto {
   @ApiPropertyOptional({ enum: COOPERATION_LIST_STATES }) @IsOptional() @IsIn(COOPERATION_LIST_STATES) state?: typeof COOPERATION_LIST_STATES[number];
   @ApiPropertyOptional({ enum: RETURN_STATUSES }) @IsOptional() @IsIn(RETURN_STATUSES) returnStatus?: typeof RETURN_STATUSES[number];
-  @ApiPropertyOptional({ maxLength: 100, description: 'Technician name, phone or email' }) @IsOptional() @IsString() @MaxLength(100) search?: string;
+  @ApiPropertyOptional({ maxLength: 100, description: 'Technician name; an admin may also search by phone or email' }) @IsOptional() @IsString() @MaxLength(100) search?: string;
   @ApiPropertyOptional({ minimum: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) page?: number;
   @ApiPropertyOptional({ minimum: 1, maximum: 100 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
 }
