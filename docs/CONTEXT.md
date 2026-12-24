@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-24 15:25 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_risk_dispute
+> Cập nhật lần cuối: 2026-12-24 15:27 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_quote_report
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -658,6 +658,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-24 15:27 (UTC+7) | hoangtruong01 | hoang_quote_report | Phần B: `GET /service-manager/reports/quote-refusals` (quyền mới `quote_report:read`, mặc định SM+Admin, bật/tắt theo tài khoản SM; Phần A thêm `customer_risk:read` và `customer_risk:override` chỉ theo tài khoản — báo Phạm Toàn). Định nghĩa CHỜ PO xác nhận: quotations = số đơn có báo giá chính thức (sent/approved/rejected/superseded, sửa lại tính 1), refused = đơn có báo giá REJECTED (superseded không tính), mỗi máy 1 đơn; flagged = tỉ lệ ≥ 0.5 và ≥ 5 đơn (`quote-report-rules.ts`); phí kiểm tra đã thu tính cho thợ của báo giá bị từ chối. Drawer thợ SM có `quoteStats30d`.
 - 2026-12-24 15:25 (UTC+7) | hoangtruong01 | hoang_risk_dispute | Cờ rủi ro khách: hoá đơn phí kiểm tra đang khiếu nại (case khách mở, chưa resolved/rejected) không tính nợ; đóng case mà chưa trả thì tính lại theo `issued_at`.
 - 2026-12-24 14:51 (UTC+7) | hoangtruong01 | hoang_risk_queue_open | Bucket `high_risk` chỉ giữ unit còn mở (chưa có đơn, chưa có lời mời đã nhận), list và counts chung vị từ.
 - 2026-12-24 14:47 (UTC+7) | hoangtruong01 | hoang_risk_queue | Hàng đợi SM: `customerHighRisk`/`refusedCount`/`expiredInviteCount` mỗi unit, bucket `high_risk`; thông báo `BOOKING_HIGH_RISK_UNMATCHED` một lần mỗi booking qua matching sweep, chống trùng bằng `customer_risk_unmatched_notices`.

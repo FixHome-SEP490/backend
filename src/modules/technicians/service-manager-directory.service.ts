@@ -16,6 +16,7 @@ import { deriveReviewStage } from '../technician-office-visits/office-visit-rule
 import { OfficeVisitStatus } from '../technician-office-visits/entities/office-visit.entity';
 import { displayRating } from './technician-earnings';
 import { customerHighRiskAfterOverride } from '../customer-risk/customer-risk';
+import { technicianQuoteStats } from '../quote-report/quote-report.service';
 import {
   CustomerDirectorySort,
   CustomerDirectoryQueryDto,
@@ -35,6 +36,7 @@ const FRESH_PERMISSION_CODES = [
   'strike:read_all',
   'technician:verify',
   'customer_risk:read',
+  'quote_report:read',
 ] as const;
 const ACTIVE_ORDER_STATUSES = [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR];
 const ACTIVE_BOOKING_STATUSES = [BookingStatus.SUBMITTED, BookingStatus.MATCHING];
@@ -51,7 +53,8 @@ type DirectorySections = {
   kyc: boolean;
 };
 // Phần A: `risk` gates the customer list's highRisk column (customer_risk:read); absent in older test doubles.
-type DirectoryAccess = DirectorySections & { role: string; risk?: boolean };
+// Phần B: `quotes` gates the technician drawer's quoteStats30d (quote_report:read).
+type DirectoryAccess = DirectorySections & { role: string; risk?: boolean; quotes?: boolean };
 type TechListRow = DbRow & {
   id: string;
   profileId: string | null;
@@ -354,6 +357,7 @@ export class ServiceManagerDirectoryService {
       reputation: permissions.has('strike:read_all'),
       kyc: permissions.has('technician:verify'),
       risk: permissions.has('customer_risk:read'),
+      quotes: permissions.has('quote_report:read'),
     };
   }
 
@@ -951,9 +955,12 @@ export class ServiceManagerDirectoryService {
     const orderCountsMap = access.orders
       ? Object.fromEntries(orderCounts.map((row) => [String(row.status), numberOr(row.count)])) as Record<string, number>
       : null;
+    // Phần B: the last 30 days of official quotations, same counting as the quote refusal report; null without the permission.
+    const quoteStats30d = access.quotes ? await technicianQuoteStats(this.dataSource.manager, id, now) : null;
     const sections = await this.finalAccess(actorId, access);
     return {
       ...this.restrictTechnicianSectionFields(mapped as unknown as typeof mapped, sections),
+      quoteStats30d,
       skills: skills.map((row) => ({
         id: String(row.id), serviceId: String(row.serviceId), serviceCode: String(row.serviceCode), serviceName: String(row.serviceName),
         categoryCode: String(row.categoryCode), categoryName: String(row.categoryName), level: String(row.level),
