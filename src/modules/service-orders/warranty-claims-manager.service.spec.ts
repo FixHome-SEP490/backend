@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
@@ -19,7 +20,8 @@ import {
   ReviewWarrantyDeclineDto,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsManagerController } from './warranty-claims-manager.controller';
-import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
+import { NEEDS_ACTION_SQL, WarrantyClaimsManagerService } from './warranty-claims-manager.service';
+import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL } from './warranty-needs-action';
 
 import { resolveCoveredLines } from './warranty-covered-lines';
 vi.mock('./warranty-covered-lines', () => ({
@@ -67,20 +69,25 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
   });
   const visitTx = { update: vi.fn().mockResolvedValue({ affected: 1 }) };
   const rows = [...(options.queryRows ?? [])];
-  const queryBuilder = {
+  const makeBuilder = () => ({
     leftJoin: vi.fn().mockReturnThis(),
     leftJoinAndSelect: vi.fn().mockReturnThis(),
     andWhere: vi.fn().mockReturnThis(),
+    select: vi.fn().mockReturnThis(),
     addSelect: vi.fn().mockReturnThis(),
     orderBy: vi.fn().mockReturnThis(),
     addOrderBy: vi.fn().mockReturnThis(),
     skip: vi.fn().mockReturnThis(),
     take: vi.fn().mockReturnThis(),
     getManyAndCount: vi.fn().mockResolvedValue([[makeClaim()], 1]),
-  };
+    getRawOne: vi.fn().mockResolvedValue({ count_all: '6', count_needs_action: '2', count_following: '3', count_closed: '1' }),
+  });
+  // The list is built first, then its counts (L05).
+  const queryBuilder = makeBuilder();
+  const countBuilder = makeBuilder();
   const claimRepo = {
     findOne: vi.fn().mockResolvedValue('claim' in options ? options.claim : makeClaim()),
-    createQueryBuilder: vi.fn().mockReturnValue(queryBuilder),
+    createQueryBuilder: vi.fn().mockReturnValueOnce(queryBuilder).mockReturnValueOnce(countBuilder),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
     manager: {
       transaction: vi.fn(async (cb: any) =>
@@ -122,38 +129,90 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     dataSource as any,
     cost as any,
   );
-  return { service, claimRepo, queryBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost, userTx, exitedQuery };
+  return { service, claimRepo, queryBuilder, countBuilder, claimTx, visitTx, visitRepo, userRepo, reader, notifier, auditLog, decisionTx, cost, userTx, exitedQuery };
 };
 
 describe('manager warranty queue', () => {
-  it('filters by status and by unassigned claims with bounded pages', async () => {
+  const COUNTS = { all: 6, needs_action: 2, following: 3, closed: 1 };
+  const query = (fields: Record<string, unknown> = {}) => Object.assign(new QueryWarrantyClaimsDto(), { page: 1, limit: 20, ...fields });
+
+  it('L05 default view "all": every claim in scope, newest first with a stable id tie-break, no needs-action priority', async () => {
     const { service, queryBuilder } = makeService();
 
-    const result = await service.list(
-      Object.assign(new QueryWarrantyClaimsDto(), { page: 2, limit: 10, status: WarrantyClaimStatus.SUBMITTED, unassigned: true }),
-    );
+    const result = await service.list(query({ page: 2, limit: 10, status: WarrantyClaimStatus.SUBMITTED, unassigned: true }));
 
     expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
     expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id IS NULL');
+    expect(queryBuilder.andWhere).toHaveBeenCalledTimes(2);
     expect(queryBuilder.skip).toHaveBeenCalledWith(10);
     expect(queryBuilder.take).toHaveBeenCalledWith(10);
-    expect(queryBuilder.orderBy).toHaveBeenCalledWith('needs_action', 'DESC');
-    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
-    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
-    expect(result).toEqual({ data: [{ id: 'claim-1' }], total: 1 });
+    expect(queryBuilder.orderBy.mock.calls).toEqual([['claim.submittedAt', 'DESC']]);
+    expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.id', 'DESC']]);
+    // The old "needs_action DESC first" priority is gone from the default view.
+    expect(queryBuilder.addSelect).not.toHaveBeenCalled();
+    expect(result).toEqual({ data: [{ id: 'claim-1' }], total: 1, counts: COUNTS });
   });
 
-  it('combines literal search and filters before count/page, keeps legacy joins optional, and uses a stable tie order', async () => {
+  it('L05 needs_action: only claims waiting for a manager, the longest wait first, then submission and id ascending', async () => {
+    const { service, queryBuilder } = makeService();
+
+    await service.list(query({ view: 'needs_action' }));
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(NEEDS_ACTION_SQL);
+    // Ordered through a selected alias: TypeORM's skip/take path cannot order by an unselected raw expression.
+    expect(queryBuilder.addSelect).toHaveBeenCalledWith(NEEDS_ACTION_SINCE_SQL, 'needs_action_since');
+    expect(queryBuilder.orderBy.mock.calls).toEqual([['needs_action_since', 'ASC', 'NULLS LAST']]);
+    expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.submittedAt', 'ASC'], ['claim.id', 'ASC']]);
+  });
+
+  it('L05 keeps needsAction=true without a view as the needs_action view (old clients); an explicit view wins', async () => {
+    const old = makeService();
+    await old.service.list(query({ needsAction: true }));
+    expect(old.queryBuilder.andWhere).toHaveBeenCalledWith(NEEDS_ACTION_SQL);
+    expect(old.queryBuilder.orderBy).toHaveBeenCalledWith('needs_action_since', 'ASC', 'NULLS LAST');
+
+    const explicit = makeService();
+    await explicit.service.list(query({ needsAction: true, view: 'all' }));
+    expect(explicit.queryBuilder.andWhere).not.toHaveBeenCalled();
+    expect(explicit.queryBuilder.orderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
+  });
+
+  it('L05 following: open claims that do not wait for a manager (NULL-safe), newest first', async () => {
+    const { service, queryBuilder } = makeService();
+
+    await service.list(query({ view: 'following' }));
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(FOLLOWING_SQL);
+    expect(FOLLOWING_SQL).toContain(`claim.status NOT IN ('resolved', 'rejected')`);
+    // NOT (NULL) is NULL: a claim with no flag at all would vanish from every view, so the negation is IS NOT TRUE.
+    expect(FOLLOWING_SQL).toContain(`${NEEDS_ACTION_SQL} IS NOT TRUE`);
+    expect(queryBuilder.orderBy.mock.calls).toEqual([['claim.submittedAt', 'DESC']]);
+    expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.id', 'DESC']]);
+  });
+
+  it('L05 closed: resolved or rejected, most recently closed first, never-closed dates last', async () => {
+    const { service, queryBuilder } = makeService();
+
+    await service.list(query({ view: 'closed' }));
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(CLOSED_SQL);
+    expect(CLOSED_SQL).toBe(`claim.status IN ('resolved', 'rejected')`);
+    expect(queryBuilder.orderBy.mock.calls).toEqual([['claim.resolvedAt', 'DESC', 'NULLS LAST']]);
+    expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.id', 'DESC']]);
+  });
+
+  it('combines literal search and filters before the view and paging, keeps legacy joins optional', async () => {
     const { service, queryBuilder, reader } = makeService();
     queryBuilder.getManyAndCount.mockResolvedValueOnce([[makeClaim({ id: 'a-matching-claim' })], 21]);
 
-    const result = await service.list(Object.assign(new QueryWarrantyClaimsDto(), {
+    const result = await service.list(query({
       page: 2,
       limit: 10,
       search: '  FH_100%  ',
       status: WarrantyClaimStatus.SUBMITTED,
       technicianId: 'tech-1',
       declineReview: 'pending' as const,
+      view: 'needs_action',
     }));
 
     expect(queryBuilder.leftJoin.mock.calls).toEqual([
@@ -171,13 +230,64 @@ describe('manager warranty queue', () => {
     expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('booking.service_name_snapshot');
     expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('technician.full_name');
     expect(queryBuilder.andWhere.mock.calls[3][1]).toEqual({ search: 'FH_100%' });
+    // The view comes after every filter and the search, and paging after the view.
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(5, NEEDS_ACTION_SQL);
+    const lastWhere = Math.max(...queryBuilder.andWhere.mock.invocationCallOrder);
+    expect(queryBuilder.skip.mock.invocationCallOrder[0]).toBeGreaterThan(lastWhere);
+    expect(queryBuilder.take.mock.invocationCallOrder[0]).toBeGreaterThan(lastWhere);
     expect(queryBuilder.skip).toHaveBeenCalledWith(10);
     expect(queryBuilder.take).toHaveBeenCalledWith(10);
-    expect(queryBuilder.orderBy).toHaveBeenCalledWith('needs_action', 'DESC');
-    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.submittedAt', 'DESC');
-    expect(queryBuilder.addOrderBy).toHaveBeenCalledWith('claim.id', 'DESC');
-    expect(result).toEqual({ data: [{ id: 'a-matching-claim' }], total: 21 });
+    expect(result).toEqual({ data: [{ id: 'a-matching-claim' }], total: 21, counts: COUNTS });
     expect(reader.toStaffViews).toHaveBeenCalledWith([expect.objectContaining({ id: 'a-matching-claim' })]);
+  });
+
+  it('L05 counts the four views in one statement in the same filter/search scope, without view or paging', async () => {
+    const { service, queryBuilder, countBuilder } = makeService();
+
+    const result = await service.list(query({ search: 'FH-1', status: WarrantyClaimStatus.SUBMITTED, technicianId: 'tech-1', declineReview: 'pending' as const, view: 'closed' }));
+
+    // Same joins (the technician one is needed by NEEDS_ACTION_SQL and the search), not selected.
+    expect(countBuilder.leftJoin.mock.calls).toEqual([['claim.technician', 'technician'], ...queryBuilder.leftJoin.mock.calls]);
+    expect(countBuilder.leftJoinAndSelect).not.toHaveBeenCalled();
+    // Same scope: every filter and the search, and nothing of the view.
+    expect(countBuilder.andWhere.mock.calls).toEqual(queryBuilder.andWhere.mock.calls.slice(0, 4));
+    expect(countBuilder.andWhere.mock.calls.flat()).not.toContain(CLOSED_SQL);
+    expect(countBuilder.skip).not.toHaveBeenCalled();
+    expect(countBuilder.take).not.toHaveBeenCalled();
+    expect(countBuilder.select).toHaveBeenCalledWith('COUNT(*)', 'count_all');
+    expect(countBuilder.addSelect.mock.calls).toEqual([
+      [`COUNT(*) FILTER (WHERE ${NEEDS_ACTION_SQL})`, 'count_needs_action'],
+      [`COUNT(*) FILTER (WHERE ${FOLLOWING_SQL})`, 'count_following'],
+      [`COUNT(*) FILTER (WHERE ${CLOSED_SQL})`, 'count_closed'],
+    ]);
+    // The counts are read as the database returns them; that the three views split every claim (so they add up to all)
+    // is proven on the SQL itself by the truth table in warranty-needs-action.spec.ts, not on these mocked numbers.
+    expect(result.counts).toEqual(COUNTS);
+  });
+
+  it('L05 reads missing count rows as zero', async () => {
+    const { service, countBuilder } = makeService();
+    countBuilder.getRawOne.mockResolvedValueOnce(undefined);
+    expect((await service.list(query())).counts).toEqual({ all: 0, needs_action: 0, following: 0, closed: 0 });
+  });
+
+  it('L05 controller returns the counts in meta next to the page fields', async () => {
+    const list = vi.fn().mockResolvedValue({ data: [{ id: 'claim-1' }], total: 21, counts: COUNTS });
+    const controller = new WarrantyClaimsManagerController({ list } as any, {} as any, {} as any);
+
+    const body = await controller.list(query({ page: 2, limit: 10, view: 'following' }));
+
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ view: 'following' }));
+    expect(body).toEqual({ data: [{ id: 'claim-1' }], meta: { page: 2, limit: 10, total: 21, totalPages: 3, counts: COUNTS } });
+  });
+
+  it('L05 validates the view and keeps needsAction as a query alias', async () => {
+    const parse = (raw: Record<string, unknown>) => plainToInstance(QueryWarrantyClaimsDto, raw);
+    for (const view of ['all', 'needs_action', 'following', 'closed']) expect(await validate(parse({ view }))).toEqual([]);
+    expect((await validate(parse({ view: 'mine' })))[0]?.property).toBe('view');
+    const alias = parse({ needsAction: 'true' });
+    expect(await validate(alias)).toEqual([]);
+    expect(alias.needsAction).toBe(true);
   });
 
   it('answers 404 for an unknown claim', async () => {
