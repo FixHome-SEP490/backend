@@ -21,6 +21,7 @@ export const SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS: ReadonlyArray<{
   { code: 'strike:waive', group: 'Vi phạm và uy tín', label: 'Gỡ vi phạm, điều chỉnh điểm uy tín' },
   { code: 'rating:moderate', group: 'Vi phạm và uy tín', label: 'Kiểm duyệt đánh giá' },
   { code: 'user:read_all', group: 'Người dùng', label: 'Xem danh sách người dùng' },
+  { code: 'customer_risk:read', group: 'Người dùng', label: 'Xem lý do nhãn khách rủi ro cao và lịch sử gỡ nhãn' },
   { code: 'config:read', group: 'Hệ thống', label: 'Xem cấu hình hệ thống' },
   { code: 'audit:read', group: 'Hệ thống', label: 'Xem nhật ký thao tác' },
 ];
@@ -42,6 +43,7 @@ export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
   { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
   { code: 'refund:approve', group: 'Hoàn tiền', label: 'Duyệt và thực hiện đề xuất hoàn tiền của người khác' },
   { code: 'booking:draft_assist', group: 'Đặt lịch', label: 'Soạn bản nháp đặt lịch gửi khách xác nhận' },
+  { code: 'customer_risk:override', group: 'Người dùng', label: 'Tạm gỡ hoặc khôi phục nhãn khách rủi ro cao' },
 ];
 
 export const SERVICE_MANAGER_ACCOUNT_ONLY_CODES = new Set(

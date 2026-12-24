@@ -50,6 +50,11 @@ jobs:
         run: npx vitest run src/modules/vouchers/voucher-campaign.postgres.spec.ts
         env:
           VOUCHER_CAMPAIGN_ISOLATED_PG: '1'
+      - name: Isolated customer-risk PostgreSQL gate
+        # Fresh database with every migration: declared-cash NOT EXISTS (cash_settlements, visit_group_payments jsonb), excluded cancel reasons, audit fromStatus.
+        run: npx vitest run src/modules/customer-risk/customer-risk.postgres.spec.ts
+        env:
+          CUSTOMER_RISK_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
@@ -224,6 +229,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SCOPE_DEV_RELEASE=1 backend node dist/database/support-case-scope-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_REFUND_PROPOSALS_DEV_RELEASE=1 backend node dist/database/support-case-refund-proposals-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSISTED_BOOKING_DRAFTS_DEV_RELEASE=1 backend node dist/database/assisted-booking-drafts-dev-release.js
+            # Phần A customer risk (PO 24/12/2026): customer_risk_overrides + customer_risk_unmatched_notices + two permission codes (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CUSTOMER_RISK_OVERRIDES_DEV_RELEASE=1 backend node dist/database/customer-risk-overrides-dev-release.js
             # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
             # Inspection fee: invoices.kind + bookings.inspection_fee_terms + guard triggers + two config keys seeded OFF; applied here because the KYC/cash gates refuse any other pending migration.

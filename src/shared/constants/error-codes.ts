@@ -90,6 +90,10 @@ export const ErrorCodes = {
   REFUND_PROPOSAL_STALE: 'REFUND_PROPOSAL_STALE',
   /** D2: the price or scope changed after the service manager prepared the draft; nothing was created. */
   ASSISTED_DRAFT_QUOTE_CHANGED: 'ASSISTED_DRAFT_QUOTE_CHANGED',
+  /** Phần A: the customer's risk override changed (one is already active, or none is left to revoke). */
+  CUSTOMER_RISK_OVERRIDE_STATE_CHANGED: 'CUSTOMER_RISK_OVERRIDE_STATE_CHANGED',
+  /** Phần A: a requestId already used for a different command. */
+  CUSTOMER_RISK_REQUEST_REUSED: 'CUSTOMER_RISK_REQUEST_REUSED',
 
   // Technician cooperation (V3 C)
   /** technician.cooperation_exit_enabled is off: no new exit can start. */
@@ -162,6 +166,8 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.REFUND_EXECUTION_FAILED]: 409,
   [ErrorCodes.REFUND_PROPOSAL_STALE]: 409,
   [ErrorCodes.ASSISTED_DRAFT_QUOTE_CHANGED]: 409,
+  [ErrorCodes.CUSTOMER_RISK_OVERRIDE_STATE_CHANGED]: 409,
+  [ErrorCodes.CUSTOMER_RISK_REQUEST_REUSED]: 409,
   [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
   [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
   [ErrorCodes.CANCEL_PREVIEW_STALE]: 409,

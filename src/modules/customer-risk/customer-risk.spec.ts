@@ -17,12 +17,12 @@ describe('evaluateCustomerRisk (PO 24/12/2026)', () => {
 
   it('1. unpaid inspection fee: 23h no, 25h yes', () => {
     expect(evaluateCustomerRisk({ ...none, unpaidInspectionIssuedAt: [hoursAgo(23)] }, NOW)).toEqual([]);
-    expect(evaluateCustomerRisk({ ...none, unpaidInspectionIssuedAt: [hoursAgo(25)] }, NOW)).toEqual(['UNPAID_INSPECTION_FEE']);
+    expect(evaluateCustomerRisk({ ...none, unpaidInspectionIssuedAt: [hoursAgo(25)] }, NOW)).toEqual(['INSPECTION_FEE_OVERDUE']);
   });
 
   it('2. cancels after a technician took the job: 2 no, 3 yes within 30 days; older ones do not count', () => {
     expect(evaluateCustomerRisk({ ...none, cancels: acts(2, daysAgo(10), true) }, NOW)).toEqual([]);
-    expect(evaluateCustomerRisk({ ...none, cancels: acts(3, daysAgo(10), true) }, NOW)).toEqual(['CANCELS_AFTER_ACCEPT']);
+    expect(evaluateCustomerRisk({ ...none, cancels: acts(3, daysAgo(10), true) }, NOW)).toEqual(['CANCEL_AFTER_ASSIGN']);
     expect(evaluateCustomerRisk({ ...none, cancels: [...acts(2, daysAgo(10), true), ...acts(1, daysAgo(31), true, 'old')] }, NOW)).toEqual([]);
   });
 
@@ -39,7 +39,7 @@ describe('evaluateCustomerRisk (PO 24/12/2026)', () => {
 
   it('4. own cancels, before or after a technician: 2 no, 3 yes within 7 days; day 8 does not count', () => {
     expect(evaluateCustomerRisk({ ...none, cancels: acts(2, daysAgo(2), false) }, NOW)).toEqual([]);
-    expect(evaluateCustomerRisk({ ...none, cancels: [...acts(2, daysAgo(2), false), ...acts(1, daysAgo(3), true, 'a')] }, NOW)).toEqual(['SELF_CANCELS']);
+    expect(evaluateCustomerRisk({ ...none, cancels: [...acts(2, daysAgo(2), false), ...acts(1, daysAgo(3), true, 'a')] }, NOW)).toEqual(['SELF_CANCEL_STREAK']);
     expect(evaluateCustomerRisk({ ...none, cancels: [...acts(2, daysAgo(2), false), ...acts(1, daysAgo(8), false, 'old')] }, NOW)).toEqual([]);
   });
 
@@ -50,24 +50,25 @@ describe('evaluateCustomerRisk (PO 24/12/2026)', () => {
 });
 
 describe('customerHighRiskMap', () => {
-  function manager(rows: { invoices?: unknown[]; cancels?: unknown[]; users?: unknown[] }) {
+  function manager(rows: { invoices?: unknown[]; cancels?: unknown[]; users?: unknown[]; overrides?: unknown[] }) {
     return {
       query: vi.fn(async (sql: string, _params?: unknown[]): Promise<any> => {
         if (sql.includes('FROM invoices')) return rows.invoices ?? [];
         if (sql.includes('FROM cancellations')) return rows.cancels ?? [];
+        if (sql.includes('FROM customer_risk_overrides')) return rows.overrides ?? [];
         return rows.users ?? [];
       }),
     };
   }
 
-  it('reads every customer in three queries (no N+1) and answers a boolean per customer', async () => {
+  it('reads every customer in four queries (no N+1) and answers a boolean per customer', async () => {
     const m = manager({
       invoices: [{ customerId: 'c1', issuedAt: hoursAgo(30).toISOString() }],
       cancels: acts(3, daysAgo(1), false).map(a => ({ ...a, customerId: 'c2' })),
       users: [{ id: 'c1', points: 100 }, { id: 'c2', points: 100 }, { id: 'c3', points: '69' }, { id: 'c4', points: 90 }],
     });
     const map = await customerHighRiskMap(m as never, ['c1', 'c2', 'c3', 'c4', 'c1'], NOW);
-    expect(m.query).toHaveBeenCalledTimes(3);
+    expect(m.query).toHaveBeenCalledTimes(4);
     expect([...map.entries()]).toEqual([['c1', true], ['c2', true], ['c3', true], ['c4', false]]);
     const cancelCall = m.query.mock.calls.find(([sql]) => String(sql).includes('FROM cancellations'))!;
     expect(cancelCall[1]).toEqual([['c1', 'c2', 'c3', 'c4'], 'customer', daysAgo(30), CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_EXCLUDED_FROM_STATUSES]);
