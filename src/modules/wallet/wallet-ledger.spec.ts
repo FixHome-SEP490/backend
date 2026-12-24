@@ -190,6 +190,9 @@ describe('L08 wallet ledger: list filters and order', () => {
     // Review L08 (M1): the subsidy reversal of a voucher refund belongs to the order too, so its net is not overstated.
     expect(sql).toContain("tx.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND')");
     expect(sql).toContain("tx.reference_type = 'VOUCHER_REFUND' AND lve.kind = 'SUBSIDY_REVERSAL'");
+    // What a guarantee paid or compensated is part of the order: by the invoice in its key, or by the case that kept it.
+    expect(sql).toContain("SELECT 'GUARANTEE_CASH_CREDIT:' || tx.reference_id || ':' || lgi.id::text FROM invoices lgi WHERE lgi.service_order_id = CAST($2 AS uuid)");
+    expect(sql).toContain('JOIN support_cases lgc ON lgc.id = lg.support_case_id WHERE lgc.service_order_id = CAST($2 AS uuid)');
     expect(sql).not.toMatch(/LIKE|description/i);
     expect(params).toContain(ORDER);
 
@@ -256,8 +259,8 @@ describe('L08 wallet ledger: list filters and order', () => {
 describe('L08 wallet ledger: links (F6, F7)', () => {
   const linkRow = { id: 'r', serviceOrderId: ORDER, serviceOrderCode: 'FH-9', warrantyClaimId: 'c', withdrawalRequestId: 'w', withdrawalStatus: 'PROCESSING', voucherEntryKind: 'CASH_TECH_CREDIT' };
 
-  it('links the order only for SERVICE_ORDER, WARRANTY_CLAIM, VOUCHER_FUNDING and VOUCHER_REFUND, and only with both codes', () => {
-    for (const source of ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'VOUCHER_FUNDING', 'VOUCHER_REFUND']) {
+  it('links the order only for SERVICE_ORDER, WARRANTY_CLAIM, VOUCHER_FUNDING, VOUCHER_REFUND and BOOKING_GUARANTEE, and only with both codes', () => {
+    for (const source of ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'VOUCHER_FUNDING', 'VOUCHER_REFUND', 'BOOKING_GUARANTEE']) {
       expect(ledgerLink(source, linkRow, LINK)).toMatchObject({ source, serviceOrderId: ORDER, serviceOrderCode: 'FH-9' });
       expect(ledgerLink(source, linkRow, NO_LINK)).toMatchObject({ source, serviceOrderId: null, serviceOrderCode: null, warrantyClaimId: null });
     }

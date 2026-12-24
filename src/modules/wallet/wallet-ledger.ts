@@ -10,7 +10,7 @@ import { WithdrawalStatus, WalletTransactionType } from '../../shared/enums';
 /** Every reference_type a ledger writer uses today. */
 export const LEDGER_REFERENCE_TYPES = [
   'SERVICE_ORDER', 'WARRANTY_CLAIM', 'WITHDRAWAL_REQUEST', 'TOP_UP', 'ADMIN_ADJUSTMENT',
-  'VOUCHER_FUNDING', 'VOUCHER_REFUND', 'UAT_FIXTURE',
+  'VOUCHER_FUNDING', 'VOUCHER_REFUND', 'BOOKING_GUARANTEE', 'UAT_FIXTURE',
 ] as const;
 export type LedgerReferenceType = (typeof LEDGER_REFERENCE_TYPES)[number];
 /** NONE = rows written with no reference. */
@@ -54,7 +54,7 @@ function ledgerInstant(value: string | undefined, field: 'dateFrom' | 'dateTo'):
   return instant.toISOString();
 }
 
-const UUID_KEYED_REFERENCES: ReadonlyArray<string> = ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'WITHDRAWAL_REQUEST'];
+const UUID_KEYED_REFERENCES: ReadonlyArray<string> = ['SERVICE_ORDER', 'WARRANTY_CLAIM', 'WITHDRAWAL_REQUEST', 'BOOKING_GUARANTEE'];
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -102,7 +102,9 @@ const VOUCHER_ENTRY_OF_ROW_SQL = (entry: string, tx: string) => `${entry}.wallet
 
 /**
  * F6: the rows of one order, by reference_type: SERVICE_ORDER directly, WARRANTY_CLAIM through the claim's order,
- * VOUCHER_FUNDING and VOUCHER_REFUND through their funding entry's invoice. Every other type belongs to no order.
+ * VOUCHER_FUNDING and VOUCHER_REFUND through their funding entry's invoice, BOOKING_GUARANTEE through the invoice named in
+ * its idempotency key (one guarantee can credit several invoices of a visit) or, when kept, the order of the case that
+ * decided it. Every other type belongs to no order.
  * `orderUuid` is a uuid condition (`= …` or `IN (…)`), `orderText` the same set as text for reference_id. Each branch
  * starts from the order side (review L08 M3), so no claim or entry is read for rows of other types.
  */
@@ -112,7 +114,11 @@ export const ORDER_ROWS_SQL = (alias: string, orderUuid: string, orderText: stri
       SELECT lwc.id::text FROM warranty_claims lwc WHERE lwc.service_order_id ${orderUuid}))
     OR (${alias}.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND') AND EXISTS (
       SELECT 1 FROM voucher_funding_entries lve JOIN invoices lvi ON lvi.id = lve.invoice_id
-      WHERE ${VOUCHER_ENTRY_OF_ROW_SQL('lve', alias)} AND lvi.service_order_id ${orderUuid})))`;
+      WHERE ${VOUCHER_ENTRY_OF_ROW_SQL('lve', alias)} AND lvi.service_order_id ${orderUuid}))
+    OR (${alias}.reference_type = 'BOOKING_GUARANTEE' AND (${alias}.idempotency_key IN (
+      SELECT 'GUARANTEE_CASH_CREDIT:' || ${alias}.reference_id || ':' || lgi.id::text FROM invoices lgi WHERE lgi.service_order_id ${orderUuid})
+      OR ${alias}.idempotency_key IN (SELECT 'GUARANTEE_COMPENSATION:' || lg.id::text FROM booking_guarantees lg
+        JOIN support_cases lgc ON lgc.id = lg.support_case_id WHERE lgc.service_order_id ${orderUuid}))))`;
 
 /** One filter for the list, its count and the summary subset, so the three always agree. Alias must be `tx`. */
 export function applyLedgerFilters<T extends object>(qb: SelectQueryBuilder<T>, walletId: string, f: LedgerFilters): SelectQueryBuilder<T> {
@@ -142,11 +148,16 @@ export const LEDGER_LINK_SQL = `SELECT tx.id::text AS id, so.id::text AS "servic
   LEFT JOIN voucher_funding_entries e ON tx.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND') AND ${VOUCHER_ENTRY_OF_ROW_SQL('e', 'tx')}
   LEFT JOIN invoices i ON i.id = e.invoice_id
   LEFT JOIN withdrawal_requests wr ON tx.reference_type = 'WITHDRAWAL_REQUEST' AND wr.id = ${referenceUuid('tx')} AND wr.wallet_id = tx.wallet_id
+  LEFT JOIN invoices gi ON gi.id = CASE WHEN tx.reference_type = 'BOOKING_GUARANTEE' AND tx.idempotency_key LIKE 'GUARANTEE_CASH_CREDIT:%'
+    THEN split_part(tx.idempotency_key, ':', 3)::uuid END
+  LEFT JOIN booking_guarantees g ON tx.idempotency_key LIKE 'GUARANTEE_COMPENSATION:%' AND tx.reference_type = 'BOOKING_GUARANTEE' AND g.id = ${referenceUuid('tx')}
+  LEFT JOIN support_cases gc ON gc.id = g.support_case_id
   LEFT JOIN service_orders so ON so.id = CASE tx.reference_type
     WHEN 'SERVICE_ORDER' THEN ${referenceUuid('tx')}
     WHEN 'WARRANTY_CLAIM' THEN wc.service_order_id
     WHEN 'VOUCHER_FUNDING' THEN i.service_order_id
-    WHEN 'VOUCHER_REFUND' THEN i.service_order_id END
+    WHEN 'VOUCHER_REFUND' THEN i.service_order_id
+    WHEN 'BOOKING_GUARANTEE' THEN COALESCE(gi.service_order_id, gc.service_order_id) END
   WHERE tx.wallet_id = $1 AND tx.id = ANY($2::uuid[])`;
 
 export type LedgerLinkRow = {
@@ -173,7 +184,7 @@ const WITHDRAWAL_STATUSES = Object.values(WithdrawalStatus) as string[];
 export function ledgerLink(referenceType: string | null | undefined, row: LedgerLinkRow | undefined, viewer: LedgerViewer): LedgerLink {
   const source = (LEDGER_REFERENCE_TYPES as readonly string[]).includes(String(referenceType)) ? referenceType as LedgerReferenceType : 'UNKNOWN';
   const voucher = source === 'VOUCHER_FUNDING' || source === 'VOUCHER_REFUND';
-  const orderSide = viewer.canLink && (source === 'SERVICE_ORDER' || source === 'WARRANTY_CLAIM' || voucher);
+  const orderSide = viewer.canLink && (source === 'SERVICE_ORDER' || source === 'WARRANTY_CLAIM' || source === 'BOOKING_GUARANTEE' || voucher);
   return {
     source,
     serviceOrderId: orderSide ? row?.serviceOrderId ?? null : null,

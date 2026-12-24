@@ -11,6 +11,7 @@ import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { BookingsService } from '../bookings/bookings.service';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingMedia } from '../bookings/entities/booking-media.entity';
+import { AdminCustomerWalletsService } from '../customer-wallet/admin-customer-wallets.service';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { CustomerWallet } from '../customer-wallet/entities/customer-wallet.entity';
 import { CustomerWalletTransaction } from '../customer-wallet/entities/customer-wallet-transaction.entity';
@@ -97,6 +98,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
   let seededConfig: Array<{ key: string; value: string }> = [];
   let audit: AuditLogService;
   let wallets: CustomerWalletService;
+  let technicianWallets: WalletService;
   let bookings: BookingsService;
   let visits: VisitGroupsService;
   let quotations: QuotationsService;
@@ -138,7 +140,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     const none = undefined as never;
     audit = new AuditLogService(repo(AuditLog));
     wallets = new CustomerWalletService(repo(CustomerWallet), repo(CustomerWalletTransaction), db);
-    const technicianWallets = new WalletService(repo(Wallet), repo(WalletTransaction), repo(WithdrawalRequest), repo(User), db, config as never, audit);
+    technicianWallets = new WalletService(repo(Wallet), repo(WalletTransaction), repo(WithdrawalRequest), repo(User), db, config as never, audit);
     const settlement = new SettlementService(technicianWallets, db);
     const cases = new SupportCasesService(repo(SupportCase), repo(Booking), repo(ServiceOrder), repo(Invoice), repo(CashSettlement), repo(TechnicianAssignment),
       audit, { get: () => undefined } as never, none, wallets);
@@ -298,6 +300,12 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
   const entries = async (userId: string, type: string): Promise<number[]> => (await db.query(`SELECT t.amount FROM customer_wallet_transactions t JOIN customer_wallets w ON w.id=t.wallet_id
       WHERE w.user_id=$1 AND t.type=$2 ORDER BY t.created_at`, [userId, type])).map((r: { amount: string }) => Number(r.amount));
   const earned = async (technicianId: string): Promise<number> => Number((await db.query('SELECT balance FROM wallets WHERE technician_id=$1', [technicianId]))[0]?.balance ?? 0);
+  /** The rows a manager finds in the technician's ledger for one order, as [type, reference, amount signed, order linked]. */
+  const ledgerOf = async (technician: Actor, serviceOrderId: string) => {
+    const [wallet] = await db.query('SELECT id FROM wallets WHERE technician_id=$1', [technician.id]);
+    const { data } = await technicianWallets.listTransactions(wallet.id, { serviceOrderId } as never, { canLink: true });
+    return data.map((row) => [row.type, row.referenceType, row.signedAmount, row.link.serviceOrderId]).sort((a, b) => Number(b[2]) - Number(a[2]));
+  };
   /** What the voucher link froze: due after the voucher, and how much of that the guarantee pays. */
   const linkOf = async (reservationId: string) => {
     const [row] = await db.query('SELECT customer_due_vnd AS due, guarantee_vnd AS guarantee FROM voucher_payment_links WHERE reservation_id=$1', [reservationId]);
@@ -418,6 +426,8 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect((booking as unknown as { guarantee: object }).guarantee).not.toHaveProperty('technicianShareVnd');
       expect(await wallets.summary(customer.id)).toMatchObject({ balance: 0, heldVnd: AMOUNT });
       expect(await entries(customer.id, 'guarantee_hold')).toEqual([AMOUNT]);
+      expect(await new AdminCustomerWalletsService(db, wallets, audit, {} as never).list({ search: `u-${customer.id}`, withBalance: true }))
+        .toMatchObject({ data: [{ userId: customer.id, balance: 0, heldVnd: AMOUNT }], meta: { total: 1, totalBalance: 0, totalHeldVnd: AMOUNT } });
       expect(await count(`audit_logs WHERE action='BOOKING_GUARANTEE_HELD' AND resource_id=$1`, [(await guarantee(booking))!.id])).toBe(1);
     });
 
@@ -509,6 +519,9 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect(await earned(held.technician.id)).toBe(38000);
       expect(await count(`commission_dues WHERE service_order_id=$1 AND status='paid' AND due_amount=12000`, [held.orderId])).toBe(1);
       expect(await finance.getInvoice(held.orderId, held.customer)).toMatchObject({ grandTotal: 120000, guaranteeAppliedVnd: AMOUNT });
+
+      // T39: both movements are found from the order.
+      expect(await ledgerOf(held.technician, held.orderId)).toEqual([['ADJUSTMENT', 'BOOKING_GUARANTEE', AMOUNT, held.orderId], ['PLATFORM_FEE', 'SERVICE_ORDER', -12000, held.orderId]]);
 
       const plain = await handedOver(120000, { consent: null });
       await finance.declareCashSettlement(plain.orderId, { declaredAmount: 120000 } as never, plain.technician);
@@ -638,6 +651,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       await decide(pending.caseId!, manager, 'REASONABLE', 'Báo giá đúng với thiết bị', requestId);
       expect(await guarantee(o.booking)).toMatchObject({ status: 'RETAINED', retained: AMOUNT, technicianShare: 45000, platformShare: 5000 });
       expect(await earned(o.technician.id)).toBe(45000);
+      expect(await ledgerOf(o.technician, o.orderId)).toEqual([['guarantee_compensation', 'BOOKING_GUARANTEE', 45000, o.orderId]]);
       expect(await count(`wallet_transactions t JOIN wallets w ON w.id=t.wallet_id WHERE w.technician_id=$1 AND t.type='guarantee_compensation'`, [o.technician.id])).toBe(1);
       expect(await invoicesOf(o.orderId)).toEqual([]);
       expect(await today() - before).toBe(5000);
@@ -877,6 +891,13 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       await finance.receiveCashIntent('VISIT_GROUP', v.visit.id, { intentId: intent.id, commandId: randomUUID(), receivedAmountVnd: 60000 }, v.technician);
       expect(await guarantee(v.one)).toMatchObject({ status: 'APPLIED', applied: AMOUNT, released: 0 });
       expect(await linkOf(reservation.id)).toEqual({ due: 110000, guarantee: AMOUNT });
+      // One guarantee over two invoices: each order finds its own part, and the parts add up.
+      const credits = [];
+      for (const { orderId } of [v.first, v.second]) {
+        for (const [, reference, amount, order] of await ledgerOf(v.technician, orderId)) if (reference === 'BOOKING_GUARANTEE') credits.push([amount, order === orderId]);
+      }
+      expect(credits.reduce((sum, [amount]) => sum + Number(amount), 0)).toBe(AMOUNT);
+      expect(credits.every(([, own]) => own)).toBe(true);
       expect([...await invoicesOf(v.first.orderId), ...await invoicesOf(v.second.orderId)].map((i) => i.paid)).toEqual(['paid', 'paid']);
       expect(60000 + await earned(v.technician.id)).toBe(108000);
     });
