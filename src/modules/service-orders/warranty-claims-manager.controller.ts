@@ -50,7 +50,7 @@ export class WarrantyClaimsManagerController {
   ) {}
 
   @Get()
-  @ApiOperation({ summary: 'Manager: warranty claim queue' })
+  @ApiOperation({ summary: 'Manager: warranty claim queue (views all, needs_action, following, closed; meta.counts per view in the same scope)' })
   @ApiOkResponse({ type: StaffWarrantyClaimDto, isArray: true })
   async list(@Query() query: QueryWarrantyClaimsDto) {
     const result = await this.service.list(query);
@@ -61,6 +61,8 @@ export class WarrantyClaimsManagerController {
         limit: query.limit,
         total: result.total,
         totalPages: Math.ceil(result.total / query.limit),
+        // L05: the four view counts in the same filter/search scope, so the cards always add up.
+        counts: result.counts,
       },
     };
   }
