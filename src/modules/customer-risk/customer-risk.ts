@@ -1,11 +1,19 @@
 import { Logger } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { CancelActor, CashSettlementStatus, InvoiceKind, PaymentStatus, Role } from '../../shared/enums';
+import { SUPPORT_CASE_FINAL_STATUSES } from '../../shared/enums/support-case-status.enum';
 import { CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_EXCLUDED_FROM_STATUSES, CUSTOMER_RISK_RULES, type CustomerRiskReason } from './customer-risk-rules';
 
 /** A technician's cash declaration still waiting for the customer, or confirmed: the fee is not owed as a debt. */
 export const DECLARED_CASH_STATUSES: readonly string[] = [CashSettlementStatus.PENDING_CONFIRMATION, CashSettlementStatus.CONFIRMED];
 export const DECLARED_VISIT_CASH_STATUSES: readonly string[] = ['pending_confirmation', 'verified'];
+
+/**
+ * A support case the customer opened on the invoice's service order and that is not final yet (open or in review):
+ * the fee is in dispute and is not counted as a debt. Once the case is resolved or rejected and the invoice is still
+ * unpaid it counts again, the 24 hours still running from the invoice's issued_at.
+ */
+export const DISPUTE_FINAL_CASE_STATUSES: readonly string[] = [...SUPPORT_CASE_FINAL_STATUSES];
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -88,8 +96,11 @@ async function loadSignals(manager: Pick<EntityManager, 'query'>, ids: string[],
                            WHERE cs.service_order_id = i.service_order_id AND cs.status::text = ANY($4::text[]))
           AND NOT EXISTS (SELECT 1 FROM visit_group_payments vp
                            WHERE vp.rail = 'cash' AND vp.status = ANY($5::text[])
-                             AND vp.allocations @> jsonb_build_array(jsonb_build_object('invoiceId', i.id::text)))`,
-      [ids, InvoiceKind.INSPECTION, PaymentStatus.UNPAID, DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES],
+                             AND vp.allocations @> jsonb_build_array(jsonb_build_object('invoiceId', i.id::text)))
+          AND NOT EXISTS (SELECT 1 FROM support_cases sc
+                           WHERE sc.service_order_id = i.service_order_id AND sc.created_by_user_id = b.customer_id
+                             AND NOT (sc.status::text = ANY($6::text[])))`,
+      [ids, InvoiceKind.INSPECTION, PaymentStatus.UNPAID, DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES, DISPUTE_FINAL_CASE_STATUSES],
     ) as Promise<Rows<{ customerId: string; issuedAt: Date | string; serviceOrderId?: string }>>,
     // After a technician took the job: cancellations rows by the customer. Before: the customer's own
     // booking or booking-only visit cancel, recorded in the audit log. The same visit counts once.

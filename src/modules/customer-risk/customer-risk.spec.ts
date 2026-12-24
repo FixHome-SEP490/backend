@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { customerHighRiskMap, evaluateCustomerRisk, isCustomerHighRisk, type CustomerCancelAct } from './customer-risk';
 import { CUSTOMER_RISK_EXCLUDED_CANCEL_REASONS, CUSTOMER_RISK_EXCLUDED_FROM_STATUSES, CUSTOMER_RISK_RULES } from './customer-risk-rules';
-import { DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES } from './customer-risk';
+import { DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES, DISPUTE_FINAL_CASE_STATUSES } from './customer-risk';
 
 const NOW = new Date('2026-12-24T12:00:00.000Z');
 const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3_600_000);
@@ -81,7 +81,7 @@ describe('customerHighRiskMap', () => {
     expect(String(sql)).toMatch(/NOT EXISTS \(SELECT 1 FROM cash_settlements cs\s+WHERE cs.service_order_id = i.service_order_id AND cs.status::text = ANY\(\$4::text\[\]\)\)/);
     expect(String(sql)).toMatch(/NOT EXISTS \(SELECT 1 FROM visit_group_payments vp\s+WHERE vp.rail = 'cash' AND vp.status = ANY\(\$5::text\[\]\)/);
     expect(String(sql)).toContain("jsonb_build_object('invoiceId', i.id::text)");
-    expect(params).toEqual([['c1'], 'INSPECTION', 'unpaid', DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES]);
+    expect(params).toEqual([['c1'], 'INSPECTION', 'unpaid', DECLARED_CASH_STATUSES, DECLARED_VISIT_CASH_STATUSES, DISPUTE_FINAL_CASE_STATUSES]);
     expect(DECLARED_CASH_STATUSES).toEqual(['pending_confirmation', 'confirmed']);
     expect(DECLARED_VISIT_CASH_STATUSES).toEqual(['pending_confirmation', 'verified']);
   });
