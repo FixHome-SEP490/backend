@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -14,11 +15,12 @@ import {
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
-import { Roles } from '../../common/decorators';
+import { CurrentUser, Roles } from '../../common/decorators';
 import { JwtAuthGuard, RolesGuard } from '../../common/guards';
 import { Role } from '../../shared/enums';
 import {
   QueryCustomerWithdrawalsDto,
+  QueryWalletLedgerSummaryDto,
   QueryWalletsDto,
   QueryWalletTransactionsDto,
   QueryWithdrawalsDto,
@@ -79,9 +81,11 @@ export class ServiceManagerWalletController {
   async getWalletTransactions(
     @Param('technicianId', ParseUUIDPipe) technicianId: string,
     @Query() query: QueryWalletTransactionsDto,
+    @CurrentUser() actor: { id: string },
   ) {
     const summary = await this.walletService.getTechnicianWalletSummary(technicianId);
-    const result = await this.walletService.listTransactions(summary.id, query);
+    const viewer = await this.walletService.ledgerViewer(actor.id);
+    const result = await this.walletService.listTransactions(summary.id, query, viewer);
     return {
       data: result.data,
       meta: {
@@ -89,8 +93,25 @@ export class ServiceManagerWalletController {
         limit: query.limit || 20,
         total: result.total,
         totalPages: Math.ceil(result.total / (query.limit || 20)),
+        linksAvailable: result.linksAvailable,
       },
     };
+  }
+
+  @Get('wallets/:technicianId/transactions/summary')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'SM/Admin (L08): Số dư đầu kỳ, tổng cộng, tổng trừ, cuối kỳ của ví một Kỹ thuật viên, kèm tổng theo bộ lọc',
+  })
+  async getWalletLedgerSummary(
+    @Param('technicianId', ParseUUIDPipe) technicianId: string,
+    @Query() query: QueryWalletLedgerSummaryDto,
+    @CurrentUser() actor: { id: string },
+  ) {
+    // Checks the id is a technician first, so a customer's id never gets a wallet created.
+    const summary = await this.walletService.getTechnicianWalletSummary(technicianId);
+    const viewer = await this.walletService.ledgerViewer(actor.id);
+    return { data: await this.walletService.getLedgerSummary(summary.id, technicianId, query, viewer) };
   }
 
   @Get('withdrawals')
