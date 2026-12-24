@@ -395,7 +395,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     const counted = await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(reviewer)).expect(200);
     expect(counted.headers['cache-control']).toBe('no-store');
     expect(counted.body.data).toMatchObject({ unit: 'dispatch_unit' });
-    expect(Object.keys(counted.body.data.counts).sort()).toEqual(['active_matching', 'all', 'closed_other', 'exhausted', 'overdue', 'waiting']);
+    expect(Object.keys(counted.body.data.counts).sort()).toEqual(['active_matching', 'all', 'closed_other', 'exhausted', 'high_risk', 'overdue', 'waiting']);
     const listed = await http().get('/api/v1/service-manager/matching/queue?bucket=all&pageSize=1').set('Authorization', bearer(reviewer)).expect(200);
     expect(listed.body.meta.total).toBe(counted.body.data.counts.all);
     await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(customer)).expect(403);
