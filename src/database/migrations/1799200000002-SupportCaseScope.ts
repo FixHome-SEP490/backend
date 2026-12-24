@@ -30,7 +30,7 @@ export class SupportCaseScope1799200000002 implements MigrationInterface {
       ALTER TABLE support_cases ADD CONSTRAINT ck_support_cases_general_shape CHECK (case_scope IS DISTINCT FROM 'general' OR (
         case_type = 'other' AND booking_id IS NULL AND service_order_id IS NULL AND num_nonnulls(customer_id, technician_id) <= 1
         AND request_id IS NOT NULL AND request_fingerprint IS NOT NULL AND request_intent IS NULL AND hold_completion = false
-        AND rebook_service_order_id IS NULL AND interruption_command_id IS NULL AND reason_class IS NULL AND parent_case_id IS NULL));
+        AND rebook_service_order_id IS NULL AND interruption_command_id IS NULL AND parent_case_id IS NULL));
       ALTER TABLE support_cases DROP CONSTRAINT IF EXISTS ck_support_cases_appeal_shape;
       ALTER TABLE support_cases ADD CONSTRAINT ck_support_cases_appeal_shape CHECK (case_scope IS DISTINCT FROM 'historical_appeal' OR (
         case_type = 'cancellation_review' AND customer_id IS NULL AND booking_id IS NULL AND service_order_id IS NOT NULL
