@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -22,6 +22,8 @@ import {
   ReviewWarrantyDeclineDto,
   StaffWarrantyClaimDto,
   TechnicianWarrantyStatDto,
+  type WarrantyQueueCounts,
+  type WarrantyQueueView,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
@@ -29,6 +31,7 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
 import { listEligibleWarrantyTechnicians, warrantyIneligibility, type WarrantyEligibilityContext } from './warranty-technician-eligibility';
 import type { OrderActor } from './order-access';
 
@@ -39,12 +42,8 @@ const OPEN_VISIT_STATUSES = [
   WarrantyVisitStatus.INSPECTED,
 ];
 
-export const NEEDS_ACTION_SQL = `(
-  claim.status IN ('inspected', 'disputed') OR claim.decline_review = 'pending'
-  OR (claim.status = 'in_progress' AND claim.unfixable_reported_at IS NOT NULL)
-  OR (claim.status = 'submitted' AND claim.technician_id IS NULL)
-  OR (claim.status IN ('submitted', 'accepted', 'in_progress') AND technician.id IS NOT NULL AND (technician.status <> 'active' OR NOT technician.is_active))
-)`;
+// The badge in support-inbox.service.ts imports the predicate from here: the badge and the queue count the same claims.
+export { NEEDS_ACTION_SQL };
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 const ratio = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null);
@@ -66,12 +65,56 @@ export class WarrantyClaimsManagerService {
     private readonly cost: WarrantyCostService,
   ) {}
 
-  async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number }> {
+  /**
+   * L05 queue. Filters and search set the scope; the view picks a part of it and its order; paging comes last. The four
+   * counts are read in the same scope (no view, no paging), so all = needs_action + following + closed.
+   */
+  async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number; counts: WarrantyQueueCounts }> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const qb = this.claimRepo
-      .createQueryBuilder('claim')
-      .leftJoinAndSelect('claim.technician', 'technician')
+    // Old clients ask for needsAction=true without a view.
+    const view: WarrantyQueueView = query.view ?? (query.needsAction ? 'needs_action' : 'all');
+    const qb = this.scoped(query, true);
+    if (view === 'needs_action') {
+      // Longest wait first. TypeORM's skip/take path can only order by a selected alias, not by a raw expression.
+      qb.andWhere(NEEDS_ACTION_SQL)
+        .addSelect(NEEDS_ACTION_SINCE_SQL, 'needs_action_since')
+        .orderBy('needs_action_since', 'ASC', 'NULLS LAST')
+        .addOrderBy('claim.submittedAt', 'ASC')
+        .addOrderBy('claim.id', 'ASC');
+    } else if (view === 'closed') {
+      qb.andWhere(CLOSED_SQL)
+        .orderBy('claim.resolvedAt', 'DESC', 'NULLS LAST')
+        .addOrderBy('claim.id', 'DESC');
+    } else {
+      if (view === 'following') qb.andWhere(FOLLOWING_SQL);
+      qb.orderBy('claim.submittedAt', 'DESC').addOrderBy('claim.id', 'DESC');
+    }
+    const [[claims, total], counts] = await Promise.all([
+      qb.skip((page - 1) * limit).take(limit).getManyAndCount(),
+      this.counts(query),
+    ]);
+    return { data: await this.reader.toStaffViews(claims), total, counts };
+  }
+
+  /** The four view counts in one statement, in the list's scope. */
+  private async counts(query: QueryWarrantyClaimsDto): Promise<WarrantyQueueCounts> {
+    const row = await this.scoped(query, false)
+      .select('COUNT(*)', 'count_all')
+      .addSelect(`COUNT(*) FILTER (WHERE ${NEEDS_ACTION_SQL})`, 'count_needs_action')
+      .addSelect(`COUNT(*) FILTER (WHERE ${FOLLOWING_SQL})`, 'count_following')
+      .addSelect(`COUNT(*) FILTER (WHERE ${CLOSED_SQL})`, 'count_closed')
+      .getRawOne<Record<string, string | number | null>>();
+    const n = (key: string) => Number(row?.[key] ?? 0);
+    return { all: n('count_all'), needs_action: n('count_needs_action'), following: n('count_following'), closed: n('count_closed') };
+  }
+
+  /** Joins, filters and search shared by the list and its counts. The technician join is needed by NEEDS_ACTION_SQL and search. */
+  private scoped(query: QueryWarrantyClaimsDto, selectTechnician: boolean): SelectQueryBuilder<WarrantyClaim> {
+    const qb = this.claimRepo.createQueryBuilder('claim');
+    if (selectTechnician) qb.leftJoinAndSelect('claim.technician', 'technician');
+    else qb.leftJoin('claim.technician', 'technician');
+    qb
       // These foreign-key relationships intentionally use LEFT JOINs: older claims may have lost
       // their display relationships, while the claim itself must remain readable/searchable.
       .leftJoin('service_orders', 'serviceOrder', 'serviceOrder.id = claim.service_order_id')
@@ -82,9 +125,6 @@ export class WarrantyClaimsManagerService {
     if (query.unassigned) qb.andWhere('claim.technician_id IS NULL');
     else if (query.technicianId) qb.andWhere('claim.technician_id = :technicianId', { technicianId: query.technicianId });
     if (query.declineReview) qb.andWhere('claim.decline_review = :declineReview', { declineReview: query.declineReview });
-    // What waits for a manager comes first (oldest first), then everything else, newest first.
-    qb.addSelect(`CASE WHEN ${NEEDS_ACTION_SQL} THEN 1 ELSE 0 END`, 'needs_action');
-    if (query.needsAction) qb.andWhere(NEEDS_ACTION_SQL);
 
     const search = query.search?.trim();
     if (search) {
@@ -101,14 +141,7 @@ export class WarrantyClaimsManagerService {
         { search },
       );
     }
-    const [claims, total] = await qb
-      .orderBy('needs_action', 'DESC')
-      .addOrderBy('claim.submittedAt', query.needsAction ? 'ASC' : 'DESC')
-      .addOrderBy('claim.id', 'DESC')
-      .skip((page - 1) * limit)
-      .take(limit)
-      .getManyAndCount();
-    return { data: await this.reader.toStaffViews(claims), total };
+    return qb;
   }
 
   /**

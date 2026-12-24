@@ -106,6 +106,43 @@ describe('WarrantyClaimReadService', () => {
     expect(views.map((v) => v.coverage?.itemDescription)).toEqual(['Board X', 'Ghi chú cũ', 'Bảo hành dịch vụ']);
   });
 
+  it('L05: says whether each claim waits for a manager, why, and since when (the queue rule)', async () => {
+    const find = (rows: unknown[]) => ({ find: vi.fn().mockResolvedValue(rows) });
+    const service = new WarrantyClaimReadService(
+      { ...find([{ id: 'order-1', code: 'SO-1', bookingId: 'booking-1' }]), manager: MANAGER() } as any,
+      find([{ id: 'booking-1', customerId: 'customer-1' }]) as any,
+      find([]) as any, find([]) as any,
+      // Newest first, as the service asks: the inspected claim's latest inspected visit is the one reported on 12-02.
+      find([
+        { id: 'visit-new', warrantyClaimId: 'inspected', status: 'inspected', updatedAt: new Date('2026-12-02T01:00:00.000Z') },
+        { id: 'visit-old', warrantyClaimId: 'inspected', status: 'inspected', updatedAt: new Date('2026-12-01T05:00:00.000Z') },
+      ]) as any,
+      find([]) as any,
+    );
+    const base = { serviceOrderId: 'order-1', warrantyCoverageId: null, submittedAt: new Date('2026-12-01T01:00:00.000Z'), updatedAt: new Date('2026-12-05T01:00:00.000Z') };
+    const views = await service.toStaffViews([
+      { ...base, id: 'refused', status: 'accepted', technicianId: 't-1', technician: { status: 'active', isActive: true },
+        declineReview: 'pending', declineReasonCode: 'busy', declinedAt: new Date('2026-12-03T01:00:00.000Z') },
+      { ...base, id: 'locked', status: 'in_progress', technicianId: 't-2', technician: { status: 'locked', isActive: true } },
+      // The unfixable report on 12-05 moved updated_at; the wait still starts at the inspection report.
+      { ...base, id: 'inspected', status: 'inspected', technicianId: 't-1', technician: { status: 'active', isActive: true }, unfixableReportedAt: new Date('2026-12-05T01:00:00.000Z') },
+      { ...base, id: 'inspected-legacy', status: 'inspected', technicianId: 't-1', technician: { status: 'active', isActive: true } },
+      { ...base, id: 'legacy', status: 'awaiting_customer', customerResponse: 'agreed', awaitingPrompt: null, technicianId: 't-1', technician: null },
+      { ...base, id: 'working', status: 'accepted', technicianId: 't-1', technician: { status: 'active', isActive: true } },
+      { ...base, id: 'closed', status: 'resolved', technicianId: null, technician: null, declineReview: 'pending', declineReasonCode: 'no_show' },
+    ] as any);
+
+    expect(views.map((v) => [v.id, v.needsAction, v.needsActionReason, v.needsActionSince])).toEqual([
+      ['refused', true, 'declined', '2026-12-03T01:00:00.000Z'],
+      ['locked', true, 'technician_locked', '2026-12-01T01:00:00.000Z'],
+      ['inspected', true, 'inspected', '2026-12-02T01:00:00.000Z'],
+      ['inspected-legacy', true, 'inspected', '2026-12-05T01:00:00.000Z'],
+      ['legacy', true, 'legacy_agreed', '2026-12-05T01:00:00.000Z'],
+      ['working', false, null, null],
+      ['closed', false, null, null],
+    ]);
+  });
+
   it('returns nothing without querying when there are no claims', async () => {
     const find = vi.fn();
     const service = new WarrantyClaimReadService({ find } as any, { find } as any, { find } as any, { find } as any, { find } as any, { find } as any);

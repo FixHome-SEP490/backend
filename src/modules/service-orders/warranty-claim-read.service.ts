@@ -2,7 +2,7 @@ import { AccountStatus } from '../../shared/enums';
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { CostItemType, PaymentStatus, WarrantyStatus } from '../../shared/enums';
+import { CostItemType, PaymentStatus, WarrantyStatus, WarrantyVisitStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
@@ -18,6 +18,7 @@ import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
 import { technicianShareOfRefund } from './warranty-cost.service';
+import { warrantyNeedsAction } from './warranty-needs-action';
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -83,8 +84,11 @@ export class WarrantyClaimReadService {
     const customerById = new Map(customers.map((u) => [u.id, u]));
     const coverageById = new Map(coverages.map((c) => [c.id, c]));
     const latestVisit = new Map<string, WarrantyVisit>();
+    // L05: when the latest inspected visit was reported, the steady start of an inspected claim's wait (newest first, as in SQL).
+    const inspectedAt = new Map<string, Date>();
     for (const visit of visits) {
       if (!latestVisit.has(visit.warrantyClaimId)) latestVisit.set(visit.warrantyClaimId, visit);
+      if (visit.status === WarrantyVisitStatus.INSPECTED && !inspectedAt.has(visit.warrantyClaimId)) inspectedAt.set(visit.warrantyClaimId, visit.updatedAt);
     }
     const visitMap = new Map([...latestVisit.values()].map((v) => [v.id, v]));
     const proofByVisit = this.proof && visitMap.size
@@ -116,6 +120,8 @@ export class WarrantyClaimReadService {
         expiresAt: c.expiresAt,
       });
       const visit = latestVisit.get(claim.id);
+      // L05: the same rule as the queue view and the inbox badge (callers load claim.technician for technician_locked).
+      const waiting = warrantyNeedsAction(claim, { inspectedAt: inspectedAt.get(claim.id) });
       return {
         ...toClaimView(claim),
         order: {
@@ -172,6 +178,9 @@ export class WarrantyClaimReadService {
         awaitingSince: claim.awaitingSince ?? null,
         noShowFlaggedAt: claim.noShowFlaggedAt ?? null,
         autoApproved: claim.finalResult === 'covered_workmanship' && !!claim.reviewedAt && !claim.reviewedByManagerId,
+        needsAction: waiting.needsAction,
+        needsActionReason: waiting.reason,
+        needsActionSince: waiting.since ? waiting.since.toISOString() : null,
       };
     });
     return options.hideFaceSimilarity

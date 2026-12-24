@@ -34,6 +34,7 @@ import {
   PartSealStatus,
 } from '../../../shared/enums';
 import type { PartCheck, PartDeclarationView } from '../part-records';
+import { WARRANTY_NEEDS_ACTION_REASONS, type WarrantyNeedsActionReason } from '../warranty-needs-action';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 import { HasLetterOrDigit, NoUnsafeText } from '../../../shared/validation/text.validators';
 
@@ -714,10 +715,26 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'A workmanship fault without parts, approved by the system instead of a manager' })
   autoApproved?: boolean;
 
+  @ApiProperty({ description: 'The claim waits for a service manager (the same rule as the needs_action view and the inbox badge)' })
+  needsAction: boolean;
+
+  @ApiProperty({ enum: WARRANTY_NEEDS_ACTION_REASONS, nullable: true, description: 'Why it waits for a manager (first matching rule); null when it does not' })
+  needsActionReason: WarrantyNeedsActionReason | null;
+
+  @ApiProperty({ type: String, format: 'date-time', nullable: true, description:
+      'When the wait for a manager began; null when it does not wait. For no_technician and technician_locked it is the claim\'s '
+      + 'submission (the lock time is not stored): label it "since submission", not "since the step began". For inspected it is the '
+      + 'latest inspection report. Only a claim from before these times were kept falls back to its last change.' })
+  needsActionSince: string | null;
 }
 
 const boolFromQuery = ({ value }: { value: unknown }): unknown =>
   value === 'true' || value === true ? true : value === 'false' || value === false ? false : value;
+
+export const WARRANTY_QUEUE_VIEWS = ['all', 'needs_action', 'following', 'closed'] as const;
+export type WarrantyQueueView = (typeof WARRANTY_QUEUE_VIEWS)[number];
+/** How many claims each view holds in the same filter and search scope: all = needs_action + following + closed. */
+export type WarrantyQueueCounts = Record<WarrantyQueueView, number>;
 
 export class QueryWarrantyClaimsDto extends PaginationDto {
   @ApiPropertyOptional({ maxLength: 100, description: 'Literal search across the order code, claim ID, customer, service snapshot, and assigned technician' })
@@ -743,11 +760,20 @@ export class QueryWarrantyClaimsDto extends PaginationDto {
   @IsCanonicalUuid()
   technicianId?: string;
 
-  @ApiPropertyOptional({ description: 'Only claims that wait for a manager: a conclusion to approve, a dispute, a decline to judge, an unfixable report, no technician or a locked one' })
+  @ApiPropertyOptional({ description: 'Old alias of view=needs_action, used only when view is not given' })
   @IsOptional()
   @Transform(boolFromQuery)
   @IsBoolean()
   needsAction?: boolean;
+
+  @ApiPropertyOptional({
+    enum: WARRANTY_QUEUE_VIEWS,
+    default: 'all',
+    description: 'all: newest first; needs_action: waits for a manager, longest wait first; following: open, waits for the technician or the customer, newest first; closed: resolved or rejected, most recently closed first',
+  })
+  @IsOptional()
+  @IsIn(WARRANTY_QUEUE_VIEWS)
+  view?: WarrantyQueueView;
 
   @ApiPropertyOptional({ enum: ['pending'], description: 'Only claims whose decline or missed response still waits for a manager' })
   @IsOptional()
