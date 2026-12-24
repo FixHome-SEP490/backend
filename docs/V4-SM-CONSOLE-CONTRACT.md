@@ -275,6 +275,16 @@ khách, chi tiết thợ) và `warrantyVisits[]` (lịch thợ) thêm `context`.
 - Lỗi: 400 (dữ liệu sai), 403, 429 (RiskLimit, cửa sổ > 1 phút nên không tính vào khóa bảo mật tạm), 503.
 - `GET …?search=` vẫn khớp một phần SĐT (B7) cho tới khi web chuyển sang POST. Phần khớp một phần bị gỡ trong cùng bản phát hành BE + web. Web không đưa SĐT/email vào URL.
 
+**D4 · xem đầy đủ một liên hệ (24/12/2026).** `POST /service-manager/customers/:id/contact-reveal` và
+`POST /service-manager/technicians/:id/contact-reveal`. Chỉ SERVICE_MANAGER. Migration `1799200000008-ContactRevealPermissions`.
+
+- Quyền, mặc định tắt, Admin bật cho từng tài khoản SM: `user:reveal_customer_contact` (khách), `user:reveal_technician_contact` (thợ). Tài khoản còn phải có `user:read_all`. Quyền đọc mới trong transaction nên vừa thu hồi là hết hiệu lực.
+- Body: `{ "requestId": "<uuid>", "field": "phone" | "email", "reason": "10–300 ký tự" }`. Mỗi lần một trường của một người, không có bản hàng loạt.
+- 200 `{ "data": { "field": "phone", "value": "0901112233", "revealedAt": "…" } }`, `Cache-Control: no-store`. `value: null` khi tài khoản chưa có trường đó.
+- Audit nghiêm ngặt `SM_CONTACT_REVEAL` lưu xong mới trả: ai, xem của ai, trường nào, lý do, `requestId`; không bao giờ có SĐT/email. `requestId` để đối chiếu, không phải khoá chống lặp: gửi lại vẫn trả giá trị và ghi thêm một dòng audit.
+- Lỗi: 400 (body sai), 403 (chưa bật quyền), 404 (không có, hoặc không đúng vai của route), 422 `VALIDATION_FAILED` (lý do chứa SĐT hoặc email), 429 (10 lần / 10 phút mỗi người, không tính vào khoá bảo mật tạm), 503 (chưa ghi được audit, không kèm dữ liệu).
+- Danh bạ, tra cứu và mọi danh sách khác vẫn che như cũ. Web xoá giá trị khi đóng ngăn, đổi người xem hoặc đăng xuất; không lưu vào cache hay URL.
+
 **L07(c) · số đếm theo ô của hàng chờ.** Query giống `GET /service-manager/matching/queue` nhưng bỏ `bucket`, `sort`,
 `page`, `pageSize` (gửi các tham số đó → 400).
 

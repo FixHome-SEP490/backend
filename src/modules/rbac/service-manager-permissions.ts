@@ -46,6 +46,8 @@ export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
   { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
   { code: 'booking:draft_assist', group: 'Đặt lịch', label: 'Soạn bản nháp đặt lịch gửi khách xác nhận' },
   { code: 'customer_risk:override', group: 'Người dùng', label: 'Tạm gỡ hoặc khôi phục nhãn khách rủi ro cao' },
+  { code: 'user:reveal_customer_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của khách (có lý do, ghi nhật ký)' },
+  { code: 'user:reveal_technician_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của thợ (có lý do, ghi nhật ký)' },
 ];
 
 export const SERVICE_MANAGER_ACCOUNT_ONLY_CODES = new Set(

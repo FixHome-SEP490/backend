@@ -255,7 +255,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'SupportCaseIntakeReceipts1797800000000', 'SupportCaseRebookProposals1797900000000', 'SupportCaseContactAttempts1798200000000', 'SupportCaseParent1798300000000', 'SupportCaseSafetyPauses1798400000000', 'SupportCaseAdminResponses1798500000000', 'SupportCaseChangeNotify1798600000000', 'WarrantyPartReplacement1798600000000', 'WarrantyFaultyParts1798700000000',
       'TechnicianCooperation1798800000000', 'TechnicianCooperationConfig1798800000001', 'TechnicianCooperationPermissions1798800000002', 'PartsInInvoice1798800000003', 'DeclineBanAndPartWarrantyDays1798800000004', 'SupportChatReadMessageId1798900000000',
       'TechnicianSecurityHolds1799000000000', 'WarrantyLineFindings1799000000001', 'WarrantyLineCompletions1799000000002', 'ReputationPenaltySteps1799100000000',
-      'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'CustomerRiskOverrides1799200000005', 'QuoteReportPermission1799200000006', 'RefundAdminApproval1799200000007', 'AdminFinanceInsights1799300000000',
+      'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'CustomerRiskOverrides1799200000005', 'QuoteReportPermission1799200000006', 'RefundAdminApproval1799200000007', 'ContactRevealPermissions1799200000008', 'AdminFinanceInsights1799300000000',
       // Its CHECK reads invoices.shipping_shipments, added by the excluded W3InvoicePaymentEnable;
       // covered on a full schema by src/modules/finance/inspection-fee.postgres.spec.ts.
       'InspectionFee1799400000000',
@@ -391,6 +391,29 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     expect(viaGet.body.data ?? null).toBeNull();
     expect(JSON.stringify(viaGet.body)).toMatch(/uuid/i);
     expect(JSON.stringify(viaGet.body)).not.toContain(phone.slice(1));
+
+    // D4: opening the full number is off until the account itself is given the code.
+    const revealPath = `/api/v1/service-manager/customers/${target.user.id}/contact-reveal`;
+    const revealBody = { requestId: randomUUID(), field: 'phone', reason: 'Khách nhờ gọi lại về lịch hẹn' };
+    const openContact = (path = revealPath, body: object = revealBody) => http().post(path).set('Authorization', bearer(reviewer)).send(body);
+    await openContact().expect(403);
+    const { RbacService } = createRequire(resolve('package.json'))('./dist/modules/rbac/rbac.service.js');
+    const [scope] = await db.query('SELECT permission_overrides FROM user_scopes WHERE user_id = $1', [reviewer.user.id]);
+    await db.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, $2::jsonb)
+      ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`,
+    [reviewer.user.id, JSON.stringify({ ...scope?.permission_overrides, 'user:reveal_customer_contact': true })]);
+    app.get(RbacService).invalidateCache();
+    const opened = await openContact().expect(200);
+    expect(opened.headers['cache-control']).toBe('no-store');
+    expect(opened.body.data).toEqual({ field: 'phone', value: phone, revealedAt: expect.any(String) });
+    await openContact(revealPath, { ...revealBody, field: 'all' }).expect(400);
+    await openContact(revealPath.replace('customers', 'technicians')).expect(403);
+    await openContact(`/api/v1/service-manager/customers/${reviewer.user.id}/contact-reveal`).expect(404);
+    const reveals = await db.query("SELECT * FROM audit_logs WHERE action = 'SM_CONTACT_REVEAL' AND resource_id = $1", [target.user.id]);
+    expect(reveals).toHaveLength(1);
+    expect(JSON.stringify(reveals)).not.toContain(phone);
+    await db.query('UPDATE user_scopes SET permission_overrides = $2::jsonb WHERE user_id = $1', [reviewer.user.id, scope?.permission_overrides ? JSON.stringify(scope.permission_overrides) : null]);
+    app.get(RbacService).invalidateCache();
 
     const counted = await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(reviewer)).expect(200);
     expect(counted.headers['cache-control']).toBe('no-store');

@@ -1,6 +1,8 @@
 // src/modules/technicians/technicians.module.ts
 import { AdminTechniciansController } from './admin-technicians.controller';
 import { AdminTechniciansService } from './admin-technicians.service';
+import { ContactRevealController } from './contact-reveal.controller';
+import { ContactRevealService } from './contact-reveal.service';
 import { ServiceManagerDirectoryController } from './service-manager-directory.controller';
 import { ServiceManagerDirectoryService } from './service-manager-directory.service';
 import { Module } from '@nestjs/common';
@@ -50,8 +52,8 @@ import { OfficeVisit } from '../technician-office-visits/entities/office-visit.e
       OfficeVisit,
     ]),
   ],
-  controllers: [TechniciansController, TechnicianOnboardingController, AdminTechniciansController, ServiceManagerDirectoryController],
-  providers: [TechniciansService, TechnicianOnboardingService, AdminTechniciansService, ServiceManagerDirectoryService],
+  controllers: [TechniciansController, TechnicianOnboardingController, AdminTechniciansController, ServiceManagerDirectoryController, ContactRevealController],
+  providers: [TechniciansService, TechnicianOnboardingService, AdminTechniciansService, ServiceManagerDirectoryService, ContactRevealService],
   exports: [TechniciansService, TechnicianOnboardingService, TypeOrmModule],
 })
 export class TechniciansModule {}
