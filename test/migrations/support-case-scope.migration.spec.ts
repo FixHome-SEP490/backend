@@ -21,6 +21,10 @@ describe('SupportCaseScope1799200000002', () => {
   it('allows only the two scopes, a category only on general cases, and the shape of each', async () => {
     const sql = await sqlOf('up');
     expect(sql).toContain("CHECK (case_scope IS NULL OR case_scope IN ('general', 'historical_appeal'))");
+    // CI 886: isolated suites skip TechnicianResponsibility1793293200001, so the CHECKs name only columns every chain has.
+    for (const column of ['reason_class', 'reason_code', 'responsibility', 'liable_party', 'voucher_gross_refund_vnd']) {
+      expect(sql).not.toMatch(new RegExp(`\\b${column}\\b`));
+    }
     expect(sql).toContain("(case_scope IS DISTINCT FROM 'general' AND support_category IS NULL)");
     expect(sql).toContain("support_category IN ('account_login', 'profile_kyc', 'app_issue', 'wallet_payment', 'booking_help', 'other')");
     // General: no booking, no order, at most one party, always a request id and fingerprint.
