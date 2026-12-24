@@ -31,6 +31,7 @@ import { technicianDistances } from './technician-distance';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
+import { notifyHighRiskUnmatched } from './high-risk-unmatched';
 
 type ManualNotice = Parameters<NotificationsService['createNotification']>[0];
 
@@ -94,6 +95,12 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     );
     for (const { bookingId } of waiting) await this.autoAcceptPending(bookingId);
     await this.closeUnsentPastWindow();
+    // "SM hỗ trợ khách có nhãn rủi ro": tell the dispatching managers once about a high-risk request left without a technician.
+    try {
+      await notifyHighRiskUnmatched(this.dataSource);
+    } catch (error) {
+      this.logger.warn(`high-risk unmatched notice skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**

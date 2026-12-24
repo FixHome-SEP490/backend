@@ -99,10 +99,12 @@ describe('ServiceManagerMatchingService', () => {
 });
 
 describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
-  const counted = { waiting: 7, active_matching: 3, exhausted: 1, closed_other: 2, overdue: 1, all: 25 };
+  const counted = { waiting: 7, active_matching: 3, exhausted: 1, closed_other: 2, overdue: 1, high_risk: 1, all: 25 };
+  /** Before the counts: the read of high-risk customers among the units over the refused/expired threshold (none here). */
+  const noHighRisk: unknown[] = [];
   /** The WHERE of the list statement for one bucket, as sent to the database. */
   const listWhere = async (bucket: string, filters: Record<string, unknown> = {}) => {
-    const { service, dataSource } = makeService([[granted], [], [{ total: 0 }], [granted]]);
+    const { service, dataSource } = makeService(bucket === 'high_risk' ? [[granted], noHighRisk, [], [{ total: 0 }], [granted]] : [[granted], [], [{ total: 0 }], [granted]]);
     await service.queue('staff-id', { page: 1, pageSize: 20, bucket, ...filters } as never);
     const calls = dataSource.query.mock.calls as unknown as Array<[string, unknown[]]>;
     const count = calls.find(([sql]) => sql.includes('COUNT(*)::int AS total'))!;
@@ -110,18 +112,18 @@ describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
   };
 
   it('counts every bucket in one statement over the same filtered units as the list, as integers', async () => {
-    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    const { service, dataSource } = makeService([[granted], noHighRisk, [counted], [granted]]);
     const result = await service.queueCounts('staff-id', {} as never);
     expect(result).toMatchObject({ unit: 'dispatch_unit', counts: counted });
     expect(Object.keys(result.counts)).toEqual([...MATCHING_BUCKETS]);
     expect(Number.isNaN(Date.parse(result.asOf))).toBe(false);
-    const statements = (dataSource.query.mock.calls as unknown as Array<[string]>).map(([sql]) => sql).filter((sql) => sql.includes('COUNT(*)'));
+    const statements = (dataSource.query.mock.calls as unknown as Array<[string]>).map(([sql]) => sql).filter((sql) => sql.includes('AS "all"'));
     expect(statements).toHaveLength(1);
     expect(statements[0]).toContain('COUNT(*)::int AS "all"');
   });
 
   it.each(MATCHING_BUCKETS.filter((b) => b !== 'all'))('F5: the %s count uses the very predicate the list filters by', async (bucket) => {
-    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    const { service, dataSource } = makeService([[granted], noHighRisk, [counted], [granted]]);
     await service.queueCounts('staff-id', {} as never);
     const countSql = (dataSource.query.mock.calls as unknown as Array<[string]>).map(([sql]) => sql).find((sql) => sql.includes('AS "all"'))!;
     const end = countSql.indexOf(`)::int AS "${bucket}"`);
@@ -134,11 +136,13 @@ describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
 
   it('F5: the queue filters reach the counts exactly as they reach the list, and the bucket, sort and page do not', async () => {
     const filters = { bookingMode: 'urgent', unitType: 'visit_group', status: 'matching', overdue: false, search: 'VG-1234abcd' };
-    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    const { service, dataSource } = makeService([[granted], noHighRisk, [counted], [granted]]);
     await service.queueCounts('staff-id', filters as never);
     const [countSql, countParams] = (dataSource.query.mock.calls as unknown as Array<[string, unknown[]]>).find(([sql]) => sql.includes('AS "all"'))!;
     const list = await listWhere('all', filters);
-    expect(countParams).toEqual(list.params);
+    // The last parameter is the high-risk customer list of the high_risk column; the filters come before it, as in the list.
+    expect(countParams.slice(0, -1)).toEqual(list.params);
+    expect(countParams.at(-1)).toEqual([]);
     const whereOf = (sql: string) => {
       const start = sql.indexOf('WHERE', sql.indexOf('cu.id=f.customer_id'));
       return sql.slice(start, sql.lastIndexOf(')', sql.indexOf('SELECT', start)));
@@ -148,7 +152,7 @@ describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
   });
 
   it('withholds the counts when booking:read_all is revoked while they are read', async () => {
-    const { service } = makeService([[granted], [counted], [revoked]]);
+    const { service } = makeService([[granted], noHighRisk, [counted], [revoked]]);
     await expect(service.queueCounts('staff-id', {} as never)).rejects.toThrow();
   });
 
@@ -162,7 +166,7 @@ describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
     const failing = makeService([[granted]]);
     failing.dataSource.query.mockImplementationOnce(async () => [granted]).mockImplementationOnce(async () => { throw new Error('db down'); });
     await expect(failing.service.queueCounts('staff-id', {} as never)).rejects.toBeInstanceOf(ServiceUnavailableException);
-    const empty = makeService([[granted], [], [granted]]);
+    const empty = makeService([[granted], noHighRisk, [], [granted]]);
     await expect(empty.service.queueCounts('staff-id', {} as never)).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 

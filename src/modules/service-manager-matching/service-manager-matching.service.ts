@@ -13,6 +13,7 @@ import { BookingInvitation } from '../bookings/entities/booking-invitation.entit
 import { Booking } from '../bookings/entities/booking.entity';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
 import { COOPERATION_EXITED_REASON, technicianEligibility } from '../bookings/technician-eligibility';
+import { HIGH_RISK_MISSES_SQL, queueCustomerHighRisk } from '../bookings/high-risk-unmatched';
 import { mirrorGroupStatus } from '../bookings/visit-group-guard';
 import { ensureBookingConversation } from '../messaging/ensure-conversation';
 import { MessagingService } from '../messaging/messaging.service';
@@ -48,6 +49,8 @@ const BUCKET_SQL: Record<MatchingBucket, string | null> = {
   exhausted: VERIFIED_EXHAUSTION_SQL,
   closed_other: `f.booking_status='closed' AND NOT (${VERIFIED_EXHAUSTION_SQL})`,
   overdue: `f.overdue`,
+  // Plus "the customer is labelled high risk", bound per request from highRiskCustomerIds (the label is not SQL).
+  high_risk: HIGH_RISK_MISSES_SQL,
   all: null,
 };
 type Access = { role: string; orders: boolean; support: boolean; canDispatch: boolean };
@@ -304,11 +307,31 @@ export class ServiceManagerMatchingService {
     return where;
   }
 
+  /**
+   * Customers of the units that reach the refused/expired threshold under the same filters, kept when labelled
+   * high risk (after any override). One read of the units and one batch read of the label, whatever the count.
+   */
+  private async highRiskCustomerIds(query: MatchingQueueCountsQueryDto): Promise<string[]> {
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const where = [HIGH_RISK_MISSES_SQL, ...this.unitFilters(query, bind)];
+    const rows = await this.query<{ customer_id: string }>(
+      `${this.unitCte()} SELECT DISTINCT f.customer_id FROM facts f JOIN users cu ON cu.id=f.customer_id WHERE ${where.join(' AND ')}`,
+      params,
+    );
+    const ids = rows.map((r) => String(r.customer_id));
+    if (!ids.length) return [];
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, ids);
+    return ids.filter((id) => risk.get(id) === true);
+  }
+
   private async pagedUnits(query: MatchingQueueQueryDto) {
     const params: unknown[] = [];
     const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
-    const bucketSql = BUCKET_SQL[query.bucket ?? 'waiting'];
+    const bucket = query.bucket ?? 'waiting';
+    const bucketSql = BUCKET_SQL[bucket];
     const where = [...(bucketSql ? [bucketSql] : []), ...this.unitFilters(query, bind)];
+    if (bucket === 'high_risk') where.push(`f.customer_id = ANY(${bind(await this.highRiskCustomerIds(query))}::uuid[])`);
     const verifiedExhaustion = VERIFIED_EXHAUSTION_SQL;
     const sort = query.sort ?? 'attention';
     const order = sort === 'appointment_asc' ? 'f.preferred_start_at ASC NULLS LAST, f.created_at DESC' : sort === 'created_desc' ? 'f.created_at DESC' :
@@ -325,7 +348,7 @@ export class ServiceManagerMatchingService {
     return { rows, total: num(counts[0]?.total) };
   }
 
-  private async mapUnit(r: Row, ordersAccess: boolean) {
+  private async mapUnit(r: Row, ordersAccess: boolean, customerHighRisk: boolean) {
     const facts = toDispatchFacts(r);
     const verifiedExhausted = isVerifiedExhaustedUnit(facts, new Date());
     const matchingState = r.booking_status === 'cancelled' ? 'cancelled' :
@@ -340,6 +363,8 @@ export class ServiceManagerMatchingService {
       bookingStatus: r.booking_status, effectiveStatus: r.effective_status ?? r.booking_status, isOverdueWindow: r.overdue === true, matchingState,
       invitationSummary: { totalInvites: num(r.invite_count), declinedCount: num(r.declined_count), expiredCount: num(r.expired_count), cancelledCount: num(r.cancelled_count), pendingCount: num(r.pending_count), standbyCount: num(r.standby_count), hasExpiredPending: r.has_expired_pending === true, currentPriorityOrder: r.current_priority == null ? null : num(r.current_priority), currentExpiresAt: iso(r.current_expires) },
       customer: { id: String(r.customer_id), code: displayCode('KH', String(r.customer_id)), fullName: String(r.customer_name ?? ''), maskedPhone: maskPhone(r.customer_phone) },
+      // "SM hỗ trợ khách có nhãn rủi ro": the label after any override, and the invitations technicians refused or let expire.
+      customerHighRisk, refusedCount: num(r.declined_count), expiredInviteCount: num(r.expired_count),
       area: { provinceName: r.province_name ?? null, districtName: r.district_name ?? null }, linkedOrder,
     };
   }
@@ -349,7 +374,8 @@ export class ServiceManagerMatchingService {
     const page = await this.pagedUnits(query);
     const final = await this.finalAccess(actorId, access);
     const total = page.total;
-    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders)));
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, page.rows.map((r) => String(r.customer_id)));
+    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders, risk.get(String(r.customer_id)) === true)));
     return { data, meta: { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) } };
   }
 
@@ -363,8 +389,9 @@ export class ServiceManagerMatchingService {
     const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
     const where = this.unitFilters(query, bind);
     const filterSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const highRiskIds = await this.highRiskCustomerIds(query);
     const columns = MATCHING_BUCKETS.map((bucket) => {
-      const predicate = BUCKET_SQL[bucket];
+      const predicate = bucket === 'high_risk' ? `${BUCKET_SQL.high_risk} AND f.customer_id = ANY(${bind(highRiskIds)}::uuid[])` : BUCKET_SQL[bucket];
       return predicate ? `COUNT(*) FILTER (WHERE ${predicate})::int AS "${bucket}"` : `COUNT(*)::int AS "${bucket}"`;
     });
     const rows = await this.query(
@@ -435,7 +462,8 @@ export class ServiceManagerMatchingService {
       groupId ? this.hasCanonicalGroupWindowInvalid(groupId) : Promise.resolve(false),
     ]);
     const final = await this.finalAccess(actorId, access);
-    const mapped = await this.mapUnit(base, final.orders);
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, [String(base.customer_id)]);
+    const mapped = await this.mapUnit(base, final.orders, risk.get(String(base.customer_id)) === true);
     const verified = mapped.matchingState === 'exhausted';
     const facts = toDispatchFacts(base);
     if (groupWindowInvalid) facts.hasGroupWindowInvalid = true;
