@@ -41,6 +41,7 @@ import { Service } from '../services/entities/service.entity';
 import { decideQuoteDispute, type QuoteDisputeDecision } from '../support-cases/quote-dispute-decision';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { SupportCasesService } from '../support-cases/support-cases.service';
+import { TechnicianReportService } from '../support-cases/technician-report.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { TechnicianSkill } from '../technicians/entities/technician-skill.entity';
 import { Address } from '../users/entities/address.entity';
@@ -102,6 +103,9 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
   let finance: FinanceService;
   let orders: ServiceOrdersService;
   let vouchers: VouchersService;
+  let reports: TechnicianReportService;
+  const environment: Record<string, string> = { VNPAY_TMN_CODE: 'TESTBG01', VNPAY_HASH_SECRET: VNPAY_SECRET,
+    VNPAY_PAYMENT_URL: 'https://pay.example.test/vpcpay.html', VNPAY_RETURN_URL: 'https://api.example.test/return' };
   const serviceId = randomUUID();
 
   /** What the services read; keys left out use each caller's own default. */
@@ -138,8 +142,6 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     const settlement = new SettlementService(technicianWallets, db);
     const cases = new SupportCasesService(repo(SupportCase), repo(Booking), repo(ServiceOrder), repo(Invoice), repo(CashSettlement), repo(TechnicianAssignment),
       audit, { get: () => undefined } as never, none, wallets);
-    const environment: Record<string, string> = { VNPAY_TMN_CODE: 'TESTBG01', VNPAY_HASH_SECRET: VNPAY_SECRET,
-      VNPAY_PAYMENT_URL: 'https://pay.example.test/vpcpay.html', VNPAY_RETURN_URL: 'https://api.example.test/return' };
     vouchers = new VouchersService(db, new RepairFailureVoucherEvidence(), { get: () => finance } as never);
     finance = new FinanceService(repo(Invoice), repo(ServiceOrder), repo(Booking), repo(TechnicianAssignment), repo(CashSettlement), repo(CommissionDue),
       repo(Payment), repo(PlatformDue), db, config as never, cases, audit, {} as never, { get: (key: string) => environment[key] } as never, {} as never,
@@ -152,6 +154,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     visits = new VisitGroupsService(db, repo(VisitGroup), repo(VisitGroupItem), bookings, config as never, cases, audit, {} as never, orders);
     quotations = new QuotationsService(repo(Quotation), repo(QuotationItem), repo(AdditionalCostRequest), repo(AdditionalCostItem), repo(ServiceOrder),
       repo(Booking), repo(TechnicianAssignment), db, config as never, audit);
+    reports = new TechnicianReportService(db, audit, {} as never);
 
     const categoryId = randomUUID();
     await db.query(`INSERT INTO service_categories(id,code,name,is_active) VALUES ($1,$2,'Danh mục thử',true)`, [categoryId, `C${categoryId.slice(0, 8)}`]);
@@ -161,6 +164,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
 
   beforeEach(async () => {
     for (const key of Object.keys(settings)) delete settings[key];
+    delete environment.CASH_FIRST_ENABLED;
     await setFlag(true);
     Object.assign(settings, { 'booking_guarantee.cohort': 'all', 'booking_guarantee.amount_vnd': String(AMOUNT), 'booking_guarantee.technician_share_bps': '9000',
       'visit_group.enabled': 'true' });
@@ -212,6 +216,18 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     await db.query(`INSERT INTO addresses(id,user_id,line1,district,province,lat,lng) VALUES ($1,$2,'1 Đường Thử','Huyện Thử','Tỉnh Thử',10.7,106.6)`, [addressId, customer.id]);
     if (balance > 0) await wallets.applyStandalone({ userId: customer.id, type: 'top_up', amount: balance, idempotencyKey: `T:${randomUUID()}` });
     return { ...customer, addressId };
+  }
+
+  /** A published 10.000đ voucher the customer has applied to this order or visit. */
+  async function voucherOn(customer: Customer, scopeId: string) {
+    const platformAdmin = await account(Role.ADMIN);
+    const campaign = await vouchers.createCampaign(platformAdmin, { code: `BG${randomUUID().slice(0, 8).toUpperCase()}`, name: 'Giảm 10.000đ', kind: 'GENERAL', discount: 'FIXED',
+      value: 10000, capVnd: null, minimumVnd: 0, categoryIds: [], serviceIds: [], quota: 10,
+      startsAt: new Date(Date.now() - 3600_000).toISOString(), endsAt: new Date(Date.now() + 86400_000).toISOString() } as never);
+    await vouchers.transitionCampaign(platformAdmin, campaign.id, { status: 'PUBLISHED', version: campaign.version, commandId: randomUUID() } as never);
+    const claim = await vouchers.claim(customer, campaign.code);
+    expect(await vouchers.checkoutPreview(customer, claim.id, scopeId)).toMatchObject({ customerDueVnd: 60000 });
+    return vouchers.apply(customer, { claimId: claim.id, scopeId, attemptId: randomUUID() });
   }
 
   const windowDto = () => ({ preferredStartAt: new Date(Date.now() + 2 * 3600_000).toISOString(), preferredEndAt: new Date(Date.now() + 5 * 3600_000).toISOString() });
@@ -282,11 +298,31 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
   const entries = async (userId: string, type: string): Promise<number[]> => (await db.query(`SELECT t.amount FROM customer_wallet_transactions t JOIN customer_wallets w ON w.id=t.wallet_id
       WHERE w.user_id=$1 AND t.type=$2 ORDER BY t.created_at`, [userId, type])).map((r: { amount: string }) => Number(r.amount));
   const earned = async (technicianId: string): Promise<number> => Number((await db.query('SELECT balance FROM wallets WHERE technician_id=$1', [technicianId]))[0]?.balance ?? 0);
+  /** What the voucher link froze: due after the voucher, and how much of that the guarantee pays. */
+  const linkOf = async (reservationId: string) => {
+    const [row] = await db.query('SELECT customer_due_vnd AS due, guarantee_vnd AS guarantee FROM voucher_payment_links WHERE reservation_id=$1', [reservationId]);
+    return { due: Number(row.due), guarantee: Number(row.guarantee) };
+  };
   const orderOf = async (orderId: string) => (await db.query('SELECT status::text AS status, lower(payment_status::text) AS paid FROM service_orders WHERE id=$1', [orderId]))[0] as { status: string; paid: string };
   const invoicesOf = async (orderId: string): Promise<Array<{ kind: string; paid: string }>> =>
     db.query('SELECT kind, lower(payment_status::text) AS paid FROM invoices WHERE service_order_id=$1', [orderId]);
   const casesOf = async (orderId: string): Promise<Array<{ id: string; type: string; status: string }>> =>
     db.query('SELECT id, case_type::text AS type, status::text AS status FROM support_cases WHERE service_order_id=$1 ORDER BY created_at', [orderId]);
+  /** The technician cannot continue at the customer's home; an absent customer first needs two calls, a notice and ten minutes. */
+  async function stopOnsite(orderId: string, technician: Actor, reasonCode: string) {
+    const absent = reasonCode === 'customer_absent';
+    await seed((q) => q(`UPDATE arrival_check_ins SET checked_in_at=now() - interval '20 minutes' WHERE service_order_id=$1`, [orderId]));
+    if (absent) {
+      await reports.contactAttempt(orderId, { commandId: randomUUID(), kind: 'CALL_ATTEMPT' } as never, technician);
+      await seed((q) => q(`UPDATE audit_logs SET created_at=now() - interval '12 minutes' WHERE action='SOLO_CONTACT_ATTEMPT' AND resource_id=$1`, [orderId]));
+      await reports.contactAttempt(orderId, { commandId: randomUUID(), kind: 'IN_APP_NOTIFICATION' } as never, technician);
+      await reports.contactAttempt(orderId, { commandId: randomUUID(), kind: 'CALL_ATTEMPT' } as never, technician);
+    }
+    const command = { commandId: randomUUID(), reasonClass: reasonCode === 'skill_gap' ? 'technician_skill_gap' : 'non_technician_exception', reasonCode,
+      reason: 'Không thể tiếp tục tại nhà khách', photoEvidenceIds: [] } as never;
+    await reports.cannotContinue(orderId, command, technician);
+    return () => reports.cannotContinue(orderId, command, technician);
+  }
   const count = async (sql: string, params: unknown[]): Promise<number> => (await db.query(`SELECT count(*)::int AS n FROM ${sql}`, params))[0].n;
 
   /** Waits until `sessions` sessions of this database are blocked on a lock, so an interleaving is proven rather than hoped for. */
@@ -322,6 +358,13 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect(Object.fromEntries(seededConfig.map((row) => [row.key, row.value]))).toEqual({
         'booking_guarantee.enabled': 'false', 'booking_guarantee.amount_vnd': '50000', 'booking_guarantee.cohort': 'high_risk',
         'booking_guarantee.technician_share_bps': '9000', 'invitation_contact.enabled': 'false', 'inspection_fee.enabled': 'false' });
+    });
+
+    it('extends the voucher links for real here, although it skips them where the table does not exist', async () => {
+      expect(await db.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_name='voucher_payment_links' AND column_name LIKE 'guarantee%' ORDER BY 1`))
+        .toEqual([{ name: 'guarantee_allocations' }, { name: 'guarantee_vnd' }]);
+      const [{ rule }] = await db.query(`SELECT pg_get_constraintdef(oid) AS rule FROM pg_constraint WHERE conname='ck_voucher_link_payment'`);
+      expect(rule).toContain('guarantee_vnd');
     });
 
     it('refuses a second guarantee, a sum that loses money, a changed term and any change after the end', async () => {
@@ -401,12 +444,31 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
 
     it('T07: two bookings at once with money for one: one is created with its hold, the other not at all', async () => {
       const customer = await customerWith(AMOUNT);
-      const results = await race('users', customer.id, () => [book(customer), book(customer)]);
+      const other = Object.assign({}, bookingDto(customer, POLICY) as object, { description: 'Máy khác kêu to' }) as never;
+      const results = await race('users', customer.id, () => [book(customer), bookings.create(other, customer)]);
       expect(won(results)).toBe(1);
       expect(failure(results)).toMatchObject(code('GUARANTEE_INSUFFICIENT_BALANCE'));
       expect(await count('bookings WHERE customer_id=$1', [customer.id])).toBe(1);
       expect(await entries(customer.id, 'guarantee_hold')).toEqual([AMOUNT]);
       expect(await balance(customer.id)).toBe(0);
+    });
+
+    it('T07: the same single booking sent twice at once, or again a moment later, is one booking and one hold', async () => {
+      const customer = await customerWith(3 * AMOUNT), dto = bookingDto(customer, POLICY);
+      const results = await race('users', customer.id, () => [bookings.create(dto, customer), bookings.create(dto, customer)]);
+      expect(won(results)).toBe(2);
+      const made = results.map((r) => (r as PromiseFulfilledResult<Booking & { guarantee: unknown }>).value);
+      expect(made[1].id).toBe(made[0].id);
+      for (const booking of [...made, await bookings.create(dto, customer)]) expect(booking).toMatchObject({ id: made[0].id, guarantee: { status: 'HELD', amountVnd: AMOUNT } });
+      expect(await count('bookings WHERE customer_id=$1', [customer.id])).toBe(1);
+      expect(await count(`audit_logs WHERE action='BOOKING_CREATE' AND resource_id=$1`, [made[0].id])).toBe(1);
+      expect(await entries(customer.id, 'guarantee_hold')).toEqual([AMOUNT]);
+      expect(await balance(customer.id)).toBe(2 * AMOUNT);
+      // Two minutes on it is a new request, and without a guarantee two are two, as before.
+      await db.query(`UPDATE booking_guarantees SET held_at=now() - interval '3 minutes' WHERE booking_id=$1`, [made[0].id]);
+      expect((await bookings.create(dto, customer)).id).not.toBe(made[0].id);
+      const plain = await customerWith(0), without = bookingDto(plain, null);
+      expect((await bookings.create(without, plain)).id).not.toBe((await bookings.create(without, plain)).id);
     });
 
     it('T08: a failure after the hold takes the booking, the hold and the ledger entry back together', async () => {
@@ -457,8 +519,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
 
     it('T15 cash: declaring the full invoice is a mismatch, and the guarantee stays held', async () => {
       const o = await handedOver(120000);
-      await finance.declareCashSettlement(o.orderId, { declaredAmount: 120000 } as never, o.technician);
-      await expect(finance.confirmCashSettlement(o.orderId, { agreed: true } as never, o.customer)).rejects.toMatchObject(code('CASH_SETTLEMENT_MISMATCH'));
+      await expect(finance.declareCashSettlement(o.orderId, { declaredAmount: 120000 } as never, o.technician)).rejects.toMatchObject(code('CASH_SETTLEMENT_MISMATCH'));
       expect(await guarantee(o.booking)).toMatchObject({ status: 'HELD' });
       expect(await invoicesOf(o.orderId)).toEqual([{ kind: 'REPAIR', paid: 'unpaid' }]);
       expect(await earned(o.technician.id)).toBe(0);
@@ -494,19 +555,26 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     });
 
     it('T15 voucher: the voucher first, then the guarantee, and the wallet pays the 60.000đ left', async () => {
-      const o = await handedOver(120000, { balance: 200000 }), platformAdmin = await account(Role.ADMIN);
-      const campaign = await vouchers.createCampaign(platformAdmin, { code: `BG${randomUUID().slice(0, 8).toUpperCase()}`, name: 'Giảm 10.000đ', kind: 'GENERAL', discount: 'FIXED',
-        value: 10000, capVnd: null, minimumVnd: 0, categoryIds: [], serviceIds: [], quota: 10,
-        startsAt: new Date(Date.now() - 3600_000).toISOString(), endsAt: new Date(Date.now() + 86400_000).toISOString() } as never);
-      await vouchers.transitionCampaign(platformAdmin, campaign.id, { status: 'PUBLISHED', version: campaign.version, commandId: randomUUID() } as never);
-      const claim = await vouchers.claim(o.customer, campaign.code);
-      expect(await vouchers.checkoutPreview(o.customer, claim.id, o.orderId)).toMatchObject({ customerDueVnd: 60000 });
-      const reservation = await vouchers.apply(o.customer, { claimId: claim.id, scopeId: o.orderId, attemptId: randomUUID() });
+      const o = await handedOver(120000, { balance: 200000 }), reservation = await voucherOn(o.customer, o.orderId);
       await finance.payInvoiceWithWallet(o.invoiceId, o.customer, reservation.id);
       expect(await entries(o.customer.id, 'invoice_payment')).toEqual([60000]);
       expect(await guarantee(o.booking)).toMatchObject({ status: 'APPLIED', applied: AMOUNT });
       expect(await earned(o.technician.id)).toBe(108000);
       expect(await finance.getInvoice(o.orderId, o.customer)).toMatchObject({ guaranteeAppliedVnd: AMOUNT, amountDueVnd: 60000 });
+    });
+
+    it('T15 voucher and cash chosen by the customer: the technician collects 60.000đ and ends with the same 108.000đ', async () => {
+      environment.CASH_FIRST_ENABLED = 'true';
+      const o = await handedOver(120000), reservation = await voucherOn(o.customer, o.orderId);
+      const intent = await finance.createCashIntent('SOLO', o.orderId, { commandId: randomUUID(), voucherReservationId: reservation.id }, o.customer);
+      expect(intent).toMatchObject({ grossVnd: 120000, customerDueVnd: 60000 });
+      const receipt = { intentId: intent.id, commandId: randomUUID(), receivedAmountVnd: 60000 };
+      expect(await finance.receiveCashIntent('SOLO', o.orderId, receipt, o.technician)).toMatchObject({ status: 'received' });
+      expect(await finance.receiveCashIntent('SOLO', o.orderId, receipt, o.technician)).toMatchObject({ status: 'received' });
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'APPLIED', applied: AMOUNT, released: 0 });
+      expect(await linkOf(reservation.id)).toEqual({ due: 110000, guarantee: AMOUNT });
+      expect(await orderOf(o.orderId)).toEqual({ status: 'completed', paid: 'paid' });
+      expect(60000 + await earned(o.technician.id)).toBe(108000);
     });
 
     it('T16: an invoice of 30.000đ closes by itself: 30.000đ applied, 20.000đ back, once', async () => {
@@ -725,6 +793,52 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     });
   });
 
+  describe('stopped at the customer\'s home', () => {
+    it('an absent customer: the hold waits for a manager in a case of its own, whose decision gives it back', async () => {
+      const customer = await customerWith(AMOUNT), booking = await book(customer), { orderId, technician } = await dispatch(booking);
+      const again = await stopOnsite(orderId, technician, 'customer_absent');
+      const held = (await guarantee(booking))!;
+      expect(held).toMatchObject({ status: 'REVIEW_PENDING', caseId: expect.any(String) });
+      expect((await casesOf(orderId)).map((c) => c.type).sort()).toEqual(['cancellation_review', 'technician_replacement']);
+      expect(await orderOf(orderId)).toMatchObject({ status: 'en_route' });
+      await again();
+      expect(await casesOf(orderId)).toHaveLength(2);
+      await decide(held.caseId!, await takeCase(held.caseId!), 'RELEASE');
+      expect(await guarantee(booking)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+      expect(await balance(customer.id)).toBe(AMOUNT);
+    });
+
+    it('a technician without the skill: it comes back in the same transaction, once', async () => {
+      const customer = await customerWith(AMOUNT), booking = await book(customer), { orderId, technician } = await dispatch(booking);
+      const again = await stopOnsite(orderId, technician, 'skill_gap');
+      expect(await guarantee(booking)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+      await again();
+      expect(await entries(customer.id, 'guarantee_release')).toEqual([AMOUNT]);
+      expect((await casesOf(orderId)).map((c) => c.type)).toEqual(['technician_replacement']);
+    });
+
+    it('with the quotation disputed, that case decides about the money and leaves the stopped order as it is', async () => {
+      const o = await quoted();
+      const { supportCaseId } = await quotations.reportQuotation(o.quotationId, { requestId: randomUUID(), reason: 'Giá gấp đôi nơi khác báo' }, o.customer);
+      await stopOnsite(o.orderId, o.technician, 'dispute_or_other');
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'REVIEW_PENDING', caseId: supportCaseId });
+      const manager = await takeCase(supportCaseId);
+      await expect(decide(supportCaseId, manager, 'REQUEST_REVISION')).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
+      await decide(supportCaseId, manager, 'UNREASONABLE');
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'RELEASED' });
+      // Still open, so the customer can book again from it and the old obligations are reconciled separately.
+      expect(await orderOf(o.orderId)).toMatchObject({ status: 'en_route' });
+    });
+
+    it('an order stopped before this rule existed is settled by the sweep', async () => {
+      const customer = await customerWith(0), booking = await book(customer, null), { orderId, technician } = await dispatch(booking);
+      await stopOnsite(orderId, technician, 'severe_damage');
+      await db.query('INSERT INTO booking_guarantees(customer_id,booking_id,policy_version,amount_vnd,technician_share_bps) VALUES ($1,$2,$3,50000,9000)', [customer.id, booking.id, POLICY]);
+      await orders.sweepBookingGuarantees();
+      expect(await guarantee(booking)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+    });
+  });
+
   describe('T30: one visit, one guarantee', () => {
     async function visitOfTwo() {
       const customer = await customerWith(AMOUNT);
@@ -750,6 +864,53 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect([...await invoicesOf(v.first.orderId), ...await invoicesOf(v.second.orderId)]).toEqual([{ kind: 'REPAIR', paid: 'paid' }]);
       expect([...await casesOf(v.first.orderId), ...await casesOf(v.second.orderId)]).toEqual([]);
       expect(await finance.visitCheckout(v.visit.id, v.customer)).toMatchObject({ paid: true, guaranteeAppliedVnd: AMOUNT, amountDueVnd: 0 });
+    });
+
+    it('voucher and cash chosen by the customer for the whole visit: 60.000đ collected, the guarantee applied, 108.000đ for the technician', async () => {
+      environment.CASH_FIRST_ENABLED = 'true';
+      const v = await visitOfTwo();
+      await repairAndHandOver(v.first.orderId, v.technician, v.customer, 80000);
+      await repairAndHandOver(v.second.orderId, v.technician, v.customer, 40000);
+      const reservation = await voucherOn(v.customer, v.visit.id);
+      const intent = await finance.createCashIntent('VISIT_GROUP', v.visit.id, { commandId: randomUUID(), voucherReservationId: reservation.id }, v.customer);
+      expect(intent).toMatchObject({ grossVnd: 120000, customerDueVnd: 60000 });
+      await finance.receiveCashIntent('VISIT_GROUP', v.visit.id, { intentId: intent.id, commandId: randomUUID(), receivedAmountVnd: 60000 }, v.technician);
+      expect(await guarantee(v.one)).toMatchObject({ status: 'APPLIED', applied: AMOUNT, released: 0 });
+      expect(await linkOf(reservation.id)).toEqual({ due: 110000, guarantee: AMOUNT });
+      expect([...await invoicesOf(v.first.orderId), ...await invoicesOf(v.second.orderId)].map((i) => i.paid)).toEqual(['paid', 'paid']);
+      expect(60000 + await earned(v.technician.id)).toBe(108000);
+    });
+
+    it('one device stopped by the technician and the other refused: the refusal is what a manager looks at', async () => {
+      const v = await visitOfTwo();
+      await stopOnsite(v.first.orderId, v.technician, 'skill_gap');
+      expect(await guarantee(v.one)).toMatchObject({ status: 'HELD' });
+      await reject((await quote(v.second.orderId, v.technician, 80000)).id, v.customer);
+      const held = (await guarantee(v.one))!;
+      expect(held.status).toBe('REVIEW_PENDING');
+      expect((await casesOf(v.second.orderId)).map((c) => c.id)).toEqual([held.caseId]);
+    });
+
+    it('two quotations reported in one visit: one found unreasonable gives the money back, whichever is concluded first', async () => {
+      for (const unreasonableFirst of [false, true]) {
+        const v = await visitOfTwo(), caseIds: string[] = [];
+        for (const { orderId } of [v.first, v.second]) {
+          const sent = await quote(orderId, v.technician, 80000);
+          caseIds.push((await quotations.reportQuotation(sent.id, { requestId: randomUUID(), reason: 'Giá gấp đôi nơi khác báo' }, v.customer)).supportCaseId);
+        }
+        await orders.cancelVisit(v.visit.id, { reason: 'Không muốn sửa nữa' }, v.customer);
+        const waiting = (await guarantee(v.one))!;
+        expect(waiting.status).toBe('REVIEW_PENDING');
+        const here = waiting.caseId!, there = caseIds.find((id) => id !== here)!;
+        if (unreasonableFirst) await decide(there, await takeCase(there), 'UNREASONABLE');
+        await decide(here, await takeCase(here), 'REASONABLE');
+        if (!unreasonableFirst) {
+          expect(await guarantee(v.one)).toMatchObject({ status: 'REVIEW_PENDING', caseId: there });
+          await decide(there, await takeCase(there), 'UNREASONABLE');
+        }
+        expect(await guarantee(v.one)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+        expect([await balance(v.customer.id), await earned(v.technician.id)]).toEqual([AMOUNT, 0]);
+      }
     });
 
     it('both devices refused: one case and one decision for the visit', async () => {
