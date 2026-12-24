@@ -267,11 +267,17 @@ export class TechnicianCooperationService {
       }
       // Every new request in an exit starts at version 0, so a version alone could match another request than the one
       // shown: the id the app showed is compared too when sent.
-      if (versionGuard !== null || requestGuard !== null) {
+      if (guarded) {
         const latest = await manager.findOne(TechnicianReturnRequest, {
           where: { episodeId: cooperation.currentEpisodeId! }, order: { createdAt: 'DESC', id: 'DESC' }, lock: { mode: 'pessimistic_write' } });
-        if (!latest || (requestGuard !== null && latest.id !== requestGuard) || (versionGuard !== null && latest.version !== versionGuard)) {
-          fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu quay lại vừa được FixHome cập nhật. Vui lòng tải lại trước khi gửi.');
+        if (versionGuard !== null || requestGuard !== null) {
+          if (!latest || (requestGuard !== null && latest.id !== requestGuard) || (versionGuard !== null && latest.version !== versionGuard)) {
+            fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu quay lại vừa được FixHome cập nhật. Vui lòng tải lại trước khi gửi.');
+          }
+        } else if (latest && (OPEN_RETURN as readonly string[]).includes(latest.status)) {
+          // Review L06-1: only episodeId means the app showed no request in this exit. An open one exists (sent from
+          // another device, or asked for more information meanwhile): never reopen or overwrite it from a stale screen.
+          fail('COOPERATION_VERSION_CHANGED', 'Yêu cầu quay lại vừa được cập nhật. Vui lòng tải lại trước khi gửi.');
         }
       }
       const open = await manager.findOne(TechnicianReturnRequest, {

@@ -157,6 +157,9 @@ Body:
   thợ đã rời đơn không khớp), `BOTH` (mặc định).
 - Các bộ lọc còn lại giống hệt `GET /service-orders/board` (lọc ngày theo lịch ICT). `search` bị từ chối (400).
 - Số sai: **400** `"Số điện thoại không hợp lệ. Nhập đủ một số điện thoại."`, không lặp lại số đã nhập.
+- Chuẩn hóa dùng chung với L07 contact-lookup (`canonicalLookupPhone`, từ 24/12/2026): nhận thêm `+84 0…` và `84 0…`
+  (số 0 trung kế viết sau mã nước bị bỏ, kể cả số bàn `8402838123456`). Số 0 đó chỉ bị bỏ khi đi sau `+84`/`84`;
+  `00…` đứng một mình (ví dụ `0090…`, `00 65…`) vẫn **400**.
 
 ```json
 {
@@ -219,3 +222,75 @@ Body **tùy chọn** (client cũ gửi rỗng vẫn chạy như trước):
   12 mục và `actionable=true` khớp từng ca (chờ khách/lịch/thợ/Admin không đếm, gọi lại mới nhất từng bên, đơn mới thật).
 - V4/V5 không có migration. V6 có một migration thêm cột nullable (CHAT-01), kèm dev-release và bước ci.yml.
 - PG V6 (CI): hai tin cùng micro giây, con trỏ không lùi, app cũ đọc cả thời điểm (`test/sm-console-v4.e2e-spec.ts`).
+
+## L07 · Danh bạ SM và hàng chờ ghép thợ (SM UAT closure 23/12, cập nhật 24/12/2026)
+
+Không migration, không quyền mới. Theo DECISIONS_R4 B2/B3/B5–B7, F4, F5.
+
+| Mã | Route | Vai | Quyền | Ghi |
+|---|---|---|---|---|
+| L07(a) | `GET /service-manager/customers/:id`, `GET /service-manager/technicians/:id`, `GET /service-manager/technicians/:id/schedule` | SERVICE_MANAGER, ADMIN | `user:read_all` (+ quyền của từng mục) | Thêm trường, không bỏ trường nào |
+| L07(b) | `POST /service-manager/customers/contact-lookup`, `POST /service-manager/technicians/contact-lookup` | SERVICE_MANAGER, ADMIN | `user:read_all` | HTTP 200, `no-store`, rate class `heavy`, RiskLimit `contact-lookup` 30 lần / 10 phút mỗi người |
+| L07(c) | `GET /service-manager/matching/queue/counts` | SERVICE_MANAGER, ADMIN | `booking:read_all` | `no-store`, rate class `heavy` |
+
+**L07(a) · ngữ cảnh của yêu cầu hỗ trợ và phiếu bảo hành.** Mỗi phần tử `supportCases[]`, `warrantyClaims[]` (chi tiết
+khách, chi tiết thợ) và `warrantyVisits[]` (lịch thợ) thêm `context`. Yêu cầu hỗ trợ thêm `reasonCode`, `resolutionCode`.
+`code` vẫn `null` (hai bảng không có cột mã): web hiện tiền tố id, không tự đặt mã. Lý do viết tay (`reason`) không bao giờ được đọc.
+
+```json
+{ "id": "…", "code": null, "status": "open", "type": "quality", "createdAt": "…", "reasonCode": null, "resolutionCode": null,
+  "context": { "kind": "order", "orderMissing": false, "bookingMissing": false,
+    "order": { "id": "…", "code": "FH-3012", "status": "cancelled", "serviceName": "Vệ sinh điều hòa", "createdAt": "…" },
+    "booking": { "id": "…", "status": "closed", "serviceName": "Vệ sinh điều hòa", "createdAt": "…" } } }
+```
+
+- `kind`:
+  - `order`: ca có `service_order_id`.
+  - `booking`: chỉ có `booking_id`.
+  - `general`: cả hai đều null.
+  - `restricted`: có cha nhưng người xem không có quyền đọc (`order:read_related` cho đơn, `booking:read_all` cho booking, lấy giao của hai lần kiểm quyền). Khi đó `order`, `booking` là null và không nêu gì về cha.
+- Với `kind: order`, `booking` chỉ có khi người xem cũng có `booking:read_all`; không kéo booking khác của cùng lượt.
+- Phiếu bảo hành luôn thuộc một đơn (`warranty_claims.service_order_id` NOT NULL), nên `kind` là `order` hoặc `restricted`.
+- `orderMissing` / `bookingMissing = true`: tham chiếu còn nhưng dòng đã mất. Khi đó các trường `code`, `status`… là null, không đoán.
+
+**L07(b) · tìm chính xác theo SĐT hoặc email.** Body (`forbidNonWhitelisted`):
+`{ "phone": "+84 90 111 2233" }` hoặc `{ "email": "An@Example.com" }`, kèm `page` (≤ 1000) và `pageSize` (≤ 50, mặc định 20).
+
+- Phải có đúng một trong hai, ngược lại 400. Trường gửi chuỗi rỗng hoặc toàn khoảng trắng được coi như không gửi.
+- `phone`: ≤ 32 ký tự, mọi cách viết của một số Việt Nam đầy đủ (`0…`, `+84…`, `84…`, cả `+84 0…`, có khoảng trắng, chấm, gạch). Chuẩn hóa này dùng chung với B2, nên B2 giờ cũng nhận `+84 0…`. So nguyên giá trị cột `users.phone_number` (có index) với cả ba dạng lưu `0…`, `+84…`, `84…`. Một đoạn số → 400.
+- `email`: ≤ 254 ký tự, được trim và đổi chữ thường, so bằng (email luôn lưu chữ thường).
+- Chỉ tìm đúng vai của route: số của khách không ra thợ, và ngược lại.
+- Phản hồi giống hệt một trang của `GET /service-manager/customers|technicians`: hàng đã che, đếm trước phân trang. `meta` thêm `match: "phone" | "email"`.
+
+```json
+{ "success": true, "data": [{ "id": "…", "code": "KH-1A2B3C4D", "fullName": "…", "maskedPhone": "090••••233", "maskedEmail": "a***@example.com" }],
+  "meta": { "page": 1, "pageSize": 20, "total": 1, "totalPages": 1, "match": "phone" } }
+```
+
+- Mỗi lần tra đã chạm DB đều ghi audit nghiêm ngặt `SM_DIRECTORY_CONTACT_LOOKUP` trong transaction riêng, trước khi trả:
+  - `after = { method, targetRole, resultCount, matchedIds }` (id của trang trả về);
+  - không lưu chuỗi đã tìm.
+- Không ghi được audit → **503**, không trả hàng nào.
+- Quyền được kiểm lại sau khi ghi audit; bị thu giữa chừng → 403, không trả hàng (audit vẫn còn).
+- Lỗi: 400 (dữ liệu sai), 403, 429 (RiskLimit, cửa sổ > 1 phút nên không tính vào khóa bảo mật tạm), 503.
+- `GET …?search=` vẫn khớp một phần SĐT (B7) cho tới khi web chuyển sang POST. Phần khớp một phần bị gỡ trong cùng bản phát hành BE + web. Web không đưa SĐT/email vào URL.
+
+**L07(c) · số đếm theo ô của hàng chờ.** Query giống `GET /service-manager/matching/queue` nhưng bỏ `bucket`, `sort`,
+`page`, `pageSize` (gửi các tham số đó → 400).
+
+```json
+{ "success": true, "data": { "asOf": "2026-12-24T02:00:00.000Z", "unit": "dispatch_unit",
+  "counts": { "waiting": 7, "active_matching": 3, "exhausted": 1, "closed_other": 2, "overdue": 1, "all": 25 } } }
+```
+
+- Đếm theo đơn vị điều phối: một booking lẻ, hoặc một lượt nhiều thiết bị (tính là 1).
+- Một câu SQL `COUNT(*) FILTER` trên cùng CTE và cùng bộ lọc với danh sách, nên `counts[x]` luôn bằng `meta.total` của `queue?bucket=x` cùng bộ lọc.
+- Đọc lỗi → **503**, không bao giờ trả số 0 giả; web hiện "không tải được", không hiện 0.
+- Quyền kiểm trước và sau khi đọc.
+
+Kiểm thử:
+- Unit: `src/modules/technicians/service-manager-directory.spec.ts`, `src/modules/service-manager-matching/service-manager-matching.spec.ts`.
+- PG (CI):
+  - `test/sm-console-v4.e2e-spec.ts`: dạng lưu 0/84/+84, email khác hoa thường, đoạn số, sai vai, audit, audit lỗi qua trigger, thu quyền giữa chừng, `context` order/booking/general/restricted;
+  - `test/sm-proactive-dispatch.e2e-spec.ts`: một lượt 2 thiết bị là 1 đơn vị, counts khớp từng bucket;
+  - `test/app.e2e-spec.ts`: HTTP 200/400/403, `no-store`, chỉ POST.

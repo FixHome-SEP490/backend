@@ -362,6 +362,42 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     await http().get(directory).set('Authorization', bearer(customer)).expect(403);
   });
 
+  it('L07: the exact contact lookup and the matching counts over HTTP: POST body only, uncached, staff only', async () => {
+    const lookup = '/api/v1/service-manager/customers/contact-lookup';
+    const asManager = (body: object) => http().post(lookup).set('Authorization', bearer(reviewer)).send(body);
+    const target = await register();
+    const phone = `09${String(Date.now()).slice(-8)}`;
+    await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', [phone, target.user.id]);
+    const found = await asManager({ phone: `+84 ${phone.slice(1)}` }).expect(200);
+    expect(found.headers['cache-control']).toBe('no-store');
+    expect(found.body.data.map((row: { id: string }) => row.id)).toEqual([target.user.id]);
+    expect(found.body.meta).toMatchObject({ page: 1, total: 1, match: 'phone' });
+    expect(JSON.stringify(found.body)).not.toContain(phone.slice(1));
+    // Exactly one whole phone number or one email, nothing else in the body.
+    for (const body of [{}, { phone, email: 'someone@example.test' }, { phone: phone.slice(0, 6) }, { email: 'not-an-email' }, { phone, search: phone }]) {
+      const refused = await asManager(body);
+      expect(refused.status, JSON.stringify(body)).toBe(400);
+      expect(refused.body.data ?? null).toBeNull();
+    }
+    // Staff only.
+    await http().post(lookup).set('Authorization', bearer(customer)).send({ phone }).expect(403);
+    await http().post('/api/v1/service-manager/technicians/contact-lookup').set('Authorization', bearer(technician)).send({ phone }).expect(403);
+    // There is no GET lookup: the path falls to GET customers/:id, whose UUID pipe refuses it, so no row comes back.
+    const viaGet = await http().get(`${lookup}?phone=${phone}`).set('Authorization', bearer(reviewer));
+    expect(viaGet.status).toBe(400);
+    expect(viaGet.body.data ?? null).toBeNull();
+    expect(JSON.stringify(viaGet.body)).toMatch(/uuid/i);
+    expect(JSON.stringify(viaGet.body)).not.toContain(phone.slice(1));
+
+    const counted = await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(reviewer)).expect(200);
+    expect(counted.headers['cache-control']).toBe('no-store');
+    expect(counted.body.data).toMatchObject({ unit: 'dispatch_unit' });
+    expect(Object.keys(counted.body.data.counts).sort()).toEqual(['active_matching', 'all', 'closed_other', 'exhausted', 'overdue', 'waiting']);
+    const listed = await http().get('/api/v1/service-manager/matching/queue?bucket=all&pageSize=1').set('Authorization', bearer(reviewer)).expect(200);
+    expect(listed.body.meta.total).toBe(counted.body.data.counts.all);
+    await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(customer)).expect(403);
+  });
+
   registerDev1Cases(() => ({ app, db, register, provisionTechnician }));
   registerSecurityCases(() => ({ app, db, register, admin, password }));
   registerBookingDraftCases(() => ({ app, db, register, technician, admin }));

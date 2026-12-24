@@ -1,13 +1,16 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RateClassOf } from '../../common/rate-limit/rate-class.decorator';
+import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import {
   CustomerDirectoryQueryDto,
+  DirectoryContactLookupDto,
   TechnicianDirectoryQueryDto,
   TechnicianScheduleQueryDto,
 } from './dto/service-manager-directory.dto';
@@ -32,6 +35,16 @@ export class ServiceManagerDirectoryController {
     return this.directory.listTechnicians(req.user.id, query);
   }
 
+  @Post('technicians/contact-lookup')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RateClassOf('heavy')
+  @RiskLimit('contact-lookup')
+  @ApiOperation({ summary: 'L07(b): exact technician lookup by one whole phone number or email; masked rows only, audited' })
+  technicianContactLookup(@Req() req: StaffRequest, @Body() dto: DirectoryContactLookupDto) {
+    return this.directory.contactLookup(req.user.id, 'technician', dto);
+  }
+
   @Get('technicians/:id/schedule')
   @ApiOperation({ summary: 'Read a technician schedule using Vietnam time' })
   technicianSchedule(
@@ -52,6 +65,16 @@ export class ServiceManagerDirectoryController {
   @ApiOperation({ summary: 'Read the paged operational customer directory' })
   listCustomers(@Req() req: StaffRequest, @Query() query: CustomerDirectoryQueryDto) {
     return this.directory.listCustomers(req.user.id, query);
+  }
+
+  @Post('customers/contact-lookup')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RateClassOf('heavy')
+  @RiskLimit('contact-lookup')
+  @ApiOperation({ summary: 'L07(b): exact customer lookup by one whole phone number or email; masked rows only, audited' })
+  customerContactLookup(@Req() req: StaffRequest, @Body() dto: DirectoryContactLookupDto) {
+    return this.directory.contactLookup(req.user.id, 'customer', dto);
   }
 
   @Get('customers/:id')

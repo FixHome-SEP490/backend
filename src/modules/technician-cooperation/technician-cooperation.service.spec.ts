@@ -343,6 +343,25 @@ describe('V3 C technician cooperation: return', () => {
     expect(h.tables.TechnicianReturnRequest[0]).toMatchObject({ status: 'APPROVED', version: 2 });
   });
 
+  it('review L06-1: episodeId alone means no request was shown, so an open request is never reopened or overwritten', async () => {
+    await exit(h);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    // Nothing yet: the first request of the exit goes through with episodeId only.
+    const first = await h.service.requestReturn(TECH, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID(), episodeId });
+    expect(first).toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+    // Another screen still showing "no request": refused while it is REQUESTED and while it is NEEDS_INFO.
+    const stale = () => h.service.requestReturn(TECH, { reason: 'Gửi từ màn hình cũ chưa thấy yêu cầu nào.', requestId: randomUUID(), episodeId });
+    await expect(stale()).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    await h.service.decide(first.request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    await expect(stale()).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest.find((r) => r.id === first.request.id)).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(1);
+    // Once it is rejected nothing is open: a new request with episodeId only is fine.
+    await h.service.decide(first.request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    await expect(h.service.requestReturn(TECH, { reason: 'Tôi gửi lại yêu cầu mới sau khi bị từ chối.', requestId: randomUUID(), episodeId }))
+      .resolves.toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+  });
+
   it('L06 (b) review: null guards count as not sent, so they never turn into a permanent 409', async () => {
     await exit(h);
     const requestId = randomUUID();

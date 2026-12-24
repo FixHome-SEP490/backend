@@ -97,6 +97,7 @@ Máy chủ kiểm dưới khóa (`User → technician_cooperations → return re
 - yêu cầu mới nhất của lần dừng không phải `returnRequestId`;
 - `version` của nó khác `expectedVersion`;
 - không còn yêu cầu nào mà app lại gửi `returnRequestId`/`expectedVersion`.
+- app chỉ gửi `episodeId` (tức là màn hình chưa thấy yêu cầu nào) mà lần dừng đã có yêu cầu đang mở (`REQUESTED` hoặc `NEEDS_INFO`), ví dụ gửi từ thiết bị khác: không mở lại, không ghi đè. Yêu cầu cũ đã `REJECTED` thì vẫn gửi yêu cầu mới được.
 
 App nhận 409 này thì đọc lại `GET me/cooperation` và cho KTV xem trạng thái mới trước khi gửi.
 
@@ -129,7 +130,7 @@ Khi hai SM xét cùng lúc, chỉ một người thành công. Người còn l�
 | `COOPERATION_PREVIEW_STALE` | Bản xem trước hết hạn, khác phiên bản điều khoản, hoặc ý nghĩa đã đổi |
 | `COOPERATION_ALREADY_EXITED` | KTV đã dừng hợp tác rồi |
 | `COOPERATION_RETURN_OPEN` | Đã có yêu cầu đang chờ, hoặc KTV đang hợp tác (lời gọi không kèm trường guard) |
-| `COOPERATION_VERSION_CHANGED` | SM: sai `expectedVersion`, yêu cầu đã được xét, hoặc lần dừng không còn. KTV (có gửi guard, mục 1.3): lần dừng đã kết thúc hoặc khác, yêu cầu mới nhất không phải `returnRequestId`, hoặc `version` đã đổi |
+| `COOPERATION_VERSION_CHANGED` | SM: sai `expectedVersion`, yêu cầu đã được xét, hoặc lần dừng không còn. KTV (có gửi guard, mục 1.3): lần dừng đã kết thúc hoặc khác, yêu cầu mới nhất không phải `returnRequestId`, `version` đã đổi, hoặc chỉ gửi `episodeId` mà đã có yêu cầu đang mở |
 | `COOPERATION_COMMAND_REUSED` | `requestId`/`commandId` đã dùng với nội dung khác |
 | `TECHNICIAN_COOPERATION_EXITED` | SM mời chủ động hoặc gán bảo hành cho KTV đã dừng |
 

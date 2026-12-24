@@ -1,7 +1,9 @@
+import { OmitType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
 export const MATCHING_BUCKETS = ['waiting', 'active_matching', 'exhausted', 'closed_other', 'overdue', 'all'] as const;
+export type MatchingBucket = (typeof MATCHING_BUCKETS)[number];
 export const MATCHING_SORTS = ['attention', 'appointment_asc', 'created_desc'] as const;
 
 export class MatchingQueueQueryDto {
@@ -15,3 +17,6 @@ export class MatchingQueueQueryDto {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(1_000_000) page = 1;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }
+
+/** L07(c) F5: the queue filters without bucket, sort or paging; the counts cover every bucket at once. */
+export class MatchingQueueCountsQueryDto extends OmitType(MatchingQueueQueryDto, ['bucket', 'sort', 'page', 'pageSize'] as const) {}

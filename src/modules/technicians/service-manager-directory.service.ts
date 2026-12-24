@@ -1,9 +1,11 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { AccountStatus, BookingStatus, OnboardingStatus, Role, ServiceOrderStatus, VerificationStatus } from '../../shared/enums';
 import { phoneSearchDigits } from '../../shared/utils/list-search';
+import { AuditLogService } from '../audit-log/audit-log.service';
+import { canonicalLookupPhone, rawStoredPhoneForms } from '../service-orders/order-phone-lookup';
 import { VN_FROM, VN_TO, foldVietnamese } from './admin-technicians.service';
 import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from './entities/technician-profile.entity';
@@ -14,10 +16,13 @@ import { deriveReviewStage } from '../technician-office-visits/office-visit-rule
 import { OfficeVisitStatus } from '../technician-office-visits/entities/office-visit.entity';
 import { displayRating } from './technician-earnings';
 import {
+  CustomerDirectorySort,
   CustomerDirectoryQueryDto,
   DirectoryAvailability,
+  DirectoryContactLookupDto,
   DirectoryIdentityStatus,
   TechnicianDirectoryQueryDto,
+  TechnicianDirectorySort,
   TechnicianScheduleQueryDto,
 } from './dto/service-manager-directory.dto';
 
@@ -182,16 +187,114 @@ export function vietnamDateBounds(fromDate: string | undefined, days: number | u
   };
 }
 
+export const SM_DIRECTORY_CONTACT_LOOKUP_ACTION = 'SM_DIRECTORY_CONTACT_LOOKUP';
+export type ContactLookupTarget = 'technician' | 'customer';
+export type ContactLookupMatch = { method: 'phone'; phones: string[] } | { method: 'email'; email: string };
+
+/**
+ * L07(b) B6: exactly one of phone or email, matched whole. A phone is any written form of one Vietnamese number and is
+ * compared with the raw values it may be stored as; an email is compared lower-cased and trimmed, as it is stored.
+ */
+export function contactLookupMatch(input: { phone?: unknown; email?: unknown }): ContactLookupMatch {
+  const hasPhone = typeof input.phone === 'string' && input.phone.trim() !== '';
+  const hasEmail = typeof input.email === 'string' && input.email.trim() !== '';
+  if (hasPhone === hasEmail) throw new BadRequestException('Nhập đúng một trong hai: số điện thoại hoặc email.');
+  if (hasPhone) {
+    const canonical = canonicalLookupPhone(input.phone);
+    if (!canonical) throw new BadRequestException('Nhập đủ một số điện thoại Việt Nam.');
+    return { method: 'phone', phones: rawStoredPhoneForms(canonical) };
+  }
+  return { method: 'email', email: String(input.email).trim().toLowerCase() };
+}
+
+/**
+ * L07(a): the order or booking a support case belongs to. The free-text reason is never read; the order and booking
+ * rows are joined so the mapper can tell a real parent from a dangling reference without guessing.
+ */
+const supportRefSql = (owner: 'technician_id' | 'customer_id') => `SELECT sc.id, sc.status::text AS status,
+    sc.case_type::text AS type, sc.created_at AS "createdAt", sc.reason_code AS "reasonCode", sc.resolution_code AS "resolutionCode",
+    sc.service_order_id AS "serviceOrderId", so.id AS "orderFound", so.code AS "orderCode", so.status::text AS "orderStatus",
+    so.created_at AS "orderCreatedAt", COALESCE(ob.service_name_snapshot, os.name) AS "orderServiceName",
+    sc.booking_id AS "bookingId", bb.id AS "bookingFound", bb.status::text AS "bookingStatus", bb.created_at AS "bookingCreatedAt",
+    COALESCE(bb.service_name_snapshot, bs.name) AS "bookingServiceName"
+  FROM support_cases sc
+  LEFT JOIN service_orders so ON so.id = sc.service_order_id
+  LEFT JOIN bookings ob ON ob.id = so.booking_id LEFT JOIN services os ON os.id = ob.service_id
+  LEFT JOIN bookings bb ON bb.id = sc.booking_id LEFT JOIN services bs ON bs.id = bb.service_id
+  WHERE sc.${owner} = $1 ORDER BY sc.created_at DESC, sc.id DESC LIMIT 10`;
+
+/** L07(a): a warranty claim always belongs to one order (warranty_claims.service_order_id is NOT NULL). */
+const WARRANTY_PARENT_SELECT = `wc.service_order_id AS "serviceOrderId", so.id AS "orderFound", so.code AS "orderCode",
+    so.status::text AS "orderStatus", so.created_at AS "orderCreatedAt", COALESCE(ob.service_name_snapshot, os.name) AS "orderServiceName"`;
+const WARRANTY_PARENT_JOINS = `LEFT JOIN service_orders so ON so.id = wc.service_order_id
+    LEFT JOIN bookings ob ON ob.id = so.booking_id LEFT JOIN services os ON os.id = ob.service_id`;
+
+export type ParentContextKind = 'order' | 'booking' | 'general' | 'restricted';
+export interface ParentContext {
+  kind: ParentContextKind;
+  order: { id: string; code: string | null; status: string | null; serviceName: string | null; createdAt: string | null } | null;
+  booking: { id: string; status: string | null; serviceName: string | null; createdAt: string | null } | null;
+  /** The reference is set but the row is gone: shown as such, never given an invented code. */
+  orderMissing: boolean;
+  bookingMissing: boolean;
+}
+
+/**
+ * F4 (DECISIONS_R4): the order is the parent when set, else the booking. 'general' only when both references are null;
+ * 'restricted' when there is a parent the viewer may not read, so nothing about it is returned.
+ */
+export function parentContext(row: DbRow, sections: Pick<DirectorySections, 'orders' | 'bookings'>): ParentContext {
+  const orderId = nullableString(row.serviceOrderId);
+  const bookingId = nullableString(row.bookingId);
+  const none = { order: null, booking: null, orderMissing: false, bookingMissing: false };
+  if (!orderId && !bookingId) return { kind: 'general', ...none };
+  const kind: ParentContextKind = orderId ? 'order' : 'booking';
+  if (kind === 'order' ? !sections.orders : !sections.bookings) return { kind: 'restricted', ...none };
+  const booking = bookingId && sections.bookings ? {
+    id: bookingId,
+    status: nullableString(row.bookingStatus),
+    serviceName: nullableString(row.bookingServiceName),
+    createdAt: iso(row.bookingCreatedAt),
+  } : null;
+  return {
+    kind,
+    order: orderId ? {
+      id: orderId,
+      code: nullableString(row.orderCode),
+      status: nullableString(row.orderStatus),
+      serviceName: nullableString(row.orderServiceName),
+      createdAt: iso(row.orderCreatedAt),
+    } : null,
+    booking,
+    orderMissing: !!orderId && !row.orderFound,
+    bookingMissing: !!booking && !row.bookingFound,
+  };
+}
+
 @Injectable()
 export class ServiceManagerDirectoryService {
   private readonly logger = new Logger(ServiceManagerDirectoryService.name);
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @Optional() private readonly auditLogService?: AuditLogService,
+  ) {}
 
   private async query<T extends DbRow = DbRow>(sql: string, params: unknown[] = []): Promise<T[]> {
     try {
       return (await this.dataSource.query(sql, params)) as T[];
     } catch {
+      this.logger.warn('Service Manager directory read failed');
+      throw new ServiceUnavailableException('Unable to read the operational directory');
+    }
+  }
+
+  /** L07 review 3: a query-builder read that fails is the same 503 as this.query(), never a bare 500. */
+  private async readOrUnavailable<T>(read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
       this.logger.warn('Service Manager directory read failed');
       throw new ServiceUnavailableException('Unable to read the operational directory');
     }
@@ -380,6 +483,17 @@ export class ServiceManagerDirectoryService {
     }
     if (query.availability) this.addTechnicianAvailabilityFilter(qb, query.availability, now);
 
+    const { data, total } = await this.technicianPage(qb, access, now, query.sort ?? 'name_asc', page, pageSize);
+    const sections = await this.finalAccess(actorId, access);
+    if (query.sort === 'orders_desc') this.requireOrdersPermission(sections);
+    const safeData = data.map((row) => this.restrictTechnicianSectionFields(row as unknown as DbRow, sections));
+    return { data: safeData, meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } };
+  }
+
+  /** Count before paging, then one page of mapped rows; shared by the list and the exact contact lookup. */
+  private async technicianPage(
+    qb: SelectQueryBuilder<User>, access: DirectoryAccess, now: Date, sort: TechnicianDirectorySort, page: number, pageSize: number,
+  ) {
     const count = await qb.clone().select('COUNT(DISTINCT u.id)', 'total').getRawOne<{ total: string | number }>();
     qb.select('u.id', 'id')
       .addSelect('tp.id', 'profileId')
@@ -406,7 +520,7 @@ export class ServiceManagerDirectoryService {
       .addSelect('tp.serviceRadiusKm', 'serviceRadiusKm')
       .addSelect('tp.priorityBoostUntil', 'priorityBoostUntil');
 
-    switch (query.sort ?? 'name_asc') {
+    switch (sort) {
       case 'rating_desc': qb.orderBy('CASE WHEN COALESCE(tp.ratingCount, 0) > 0 THEN tp.averageRating END', 'DESC', 'NULLS LAST'); break;
       case 'orders_desc': qb.orderBy(`(SELECT COUNT(DISTINCT so.id) FROM service_orders so JOIN technician_assignments ta ON ta.service_order_id = so.id WHERE ta.technician_id = u.id AND so.status::text = 'completed')`, 'DESC'); break;
       case 'created_desc': qb.orderBy('u.createdAt', 'DESC'); break;
@@ -415,11 +529,7 @@ export class ServiceManagerDirectoryService {
     qb.addOrderBy('u.id', 'ASC').limit(pageSize).offset((page - 1) * pageSize);
     const rows = (await qb.getRawMany()) as TechListRow[];
     const data = await this.mapTechnicianRows(rows, access, now);
-    const sections = await this.finalAccess(actorId, access);
-    if (query.sort === 'orders_desc') this.requireOrdersPermission(sections);
-    const safeData = data.map((row) => this.restrictTechnicianSectionFields(row as unknown as DbRow, sections));
-    const total = numberOr(count?.total);
-    return { data: safeData, meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } };
+    return { data, total: numberOr(count?.total) };
   }
 
   async listCustomers(actorId: string, query: CustomerDirectoryQueryDto) {
@@ -435,6 +545,17 @@ export class ServiceManagerDirectoryService {
       const latest = `(SELECT cv.status FROM customer_verifications cv WHERE cv.customer_id = u.id ORDER BY cv.submitted_at DESC, cv.created_at DESC, cv.id DESC LIMIT 1)`;
       qb.andWhere(`COALESCE(${latest}, 'none') = :customerIdentityStatus`, { customerIdentityStatus: query.identityStatus });
     }
+    const { data, total } = await this.customerPage(qb, access, query.sort ?? 'created_desc', page, pageSize);
+    const sections = await this.finalAccess(actorId, access);
+    if (query.identityStatus && !sections.kyc) {
+      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn không có quyền lọc theo trạng thái định danh.');
+    }
+    return { data: this.restrictCustomerSectionFields(data, sections), meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } };
+  }
+
+  private async customerPage(
+    qb: SelectQueryBuilder<User>, access: DirectoryAccess, sort: CustomerDirectorySort, page: number, pageSize: number,
+  ) {
     const count = await qb.clone().select('COUNT(DISTINCT u.id)', 'total').getRawOne<{ total: string | number }>();
     qb.select('u.id', 'id')
       .addSelect('u.fullName', 'fullName')
@@ -444,24 +565,74 @@ export class ServiceManagerDirectoryService {
       .addSelect('u.bookingSuspendedUntil', 'bookingSuspendedUntil')
       .addSelect('u.reputationPoints', 'reputationPoints')
       .addSelect('u.createdAt', 'createdAt')
-      .orderBy(query.sort === 'name_asc' ? 'u.fullName' : 'u.createdAt', query.sort === 'name_asc' ? 'ASC' : 'DESC')
+      .orderBy(sort === 'name_asc' ? 'u.fullName' : 'u.createdAt', sort === 'name_asc' ? 'ASC' : 'DESC')
       .addOrderBy('u.id', 'ASC')
       .limit(pageSize)
       .offset((page - 1) * pageSize);
     const rows = (await qb.getRawMany()) as CustomerListRow[];
     const data = await this.mapCustomerRows(rows, access);
-    const sections = await this.finalAccess(actorId, access);
-    if (query.identityStatus && !sections.kyc) {
-      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn không có quyền lọc theo trạng thái định danh.');
-    }
-    const safeData = data.map((row) => ({
+    return { data, total: numberOr(count?.total) };
+  }
+
+  private restrictCustomerSectionFields<T extends { activeBookingsCount: number | null; activeOrdersCount: number | null; latestOrderAt: string | null }>(
+    rows: T[], sections: DirectorySections,
+  ): T[] {
+    return rows.map((row) => ({
       ...row,
       activeBookingsCount: sections.bookings ? row.activeBookingsCount : null,
       activeOrdersCount: sections.orders ? row.activeOrdersCount : null,
       latestOrderAt: sections.orders ? row.latestOrderAt : null,
     }));
-    const total = numberOr(count?.total);
-    return { data: safeData, meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } };
+  }
+
+  /**
+   * L07(b) B2/B6: exact lookup by one whole phone number or email. Only the masked list rows come back. Every lookup
+   * that reached the database is audited (who, how, which ids and how many, never the text searched) before anything is
+   * returned; when that record cannot be written the caller gets 503 and no rows.
+   */
+  async contactLookup(actorId: string, target: ContactLookupTarget, dto: DirectoryContactLookupDto) {
+    const access = await this.currentAccess(actorId);
+    const match = contactLookupMatch(dto);
+    const page = dto.page ?? 1;
+    const pageSize = dto.pageSize ?? 20;
+    const qb = target === 'technician' ? this.technicianQuery() : this.customerQuery();
+    if (match.method === 'phone') qb.andWhere('u.phone_number IN (:...contactLookupPhones)', { contactLookupPhones: match.phones });
+    else qb.andWhere('u.email = :contactLookupEmail', { contactLookupEmail: match.email });
+    const meta = (total: number) => ({ page, pageSize, total, totalPages: Math.ceil(total / pageSize), match: match.method });
+
+    if (target === 'technician') {
+      const { data, total } = await this.readOrUnavailable(() => this.technicianPage(qb, access, new Date(), 'name_asc', page, pageSize));
+      await this.recordContactLookup(actorId, access.role, target, match.method, total, data.map((row) => row.id));
+      const sections = await this.finalAccess(actorId, access);
+      return { data: data.map((row) => this.restrictTechnicianSectionFields(row as unknown as DbRow, sections)), meta: meta(total) };
+    }
+    const { data, total } = await this.readOrUnavailable(() => this.customerPage(qb, access, 'name_asc', page, pageSize));
+    await this.recordContactLookup(actorId, access.role, target, match.method, total, data.map((row) => row.id));
+    const sections = await this.finalAccess(actorId, access);
+    return { data: this.restrictCustomerSectionFields(data, sections), meta: meta(total) };
+  }
+
+  private async recordContactLookup(
+    actorId: string, actorRole: string, targetRole: ContactLookupTarget, method: ContactLookupMatch['method'], total: number, ids: string[],
+  ): Promise<void> {
+    try {
+      const audit = this.auditLogService;
+      if (!audit) throw new Error('audit service unavailable');
+      await this.dataSource.transaction(async (manager) => {
+        await audit.logWithManagerStrict(manager, {
+          actorUserId: actorId,
+          actorRole,
+          action: SM_DIRECTORY_CONTACT_LOOKUP_ACTION,
+          resourceType: 'user_directory',
+          resourceId: null,
+          before: null,
+          after: { method, targetRole, resultCount: total, matchedIds: ids },
+        });
+      });
+    } catch {
+      this.logger.warn('Service Manager contact lookup could not be audited');
+      throw new ServiceUnavailableException('Unable to record the contact lookup');
+    }
   }
 
   private async mapTechnicianRows(rows: TechListRow[], access: DirectoryAccess, now: Date, detail = false) {
@@ -756,12 +927,13 @@ export class ServiceManagerDirectoryService {
           JOIN bookings b ON b.id = so.booking_id LEFT JOIN services s ON s.id = b.service_id
           WHERE ta.technician_id = $1) assigned_orders
         WHERE assignment_rank = 1 ORDER BY "createdAt" DESC, id DESC LIMIT 10`, [id]) : Promise.resolve([]),
-      access.support ? this.query(`SELECT id, status::text AS status, case_type::text AS type, created_at AS "createdAt"
-        FROM support_cases WHERE technician_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10`, [id]) : Promise.resolve([]),
-      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt"
+      access.support ? this.query(supportRefSql('technician_id'), [id]) : Promise.resolve([]),
+      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt",
+          ${WARRANTY_PARENT_SELECT}
         FROM warranty_claims wc LEFT JOIN LATERAL (
           SELECT scheduled_at FROM warranty_visits WHERE warranty_claim_id = wc.id ORDER BY created_at DESC, id DESC LIMIT 1
         ) wv ON TRUE
+        ${WARRANTY_PARENT_JOINS}
         WHERE wc.technician_id = $1 ORDER BY wc.created_at DESC, wc.id DESC LIMIT 10`, [id]) : Promise.resolve([]),
       access.reputation ? this.query(`SELECT kind::text AS kind, delta, points_after AS "pointsAfter", reason, created_at AS "createdAt"
         FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10`, [id]) : Promise.resolve([]),
@@ -781,8 +953,8 @@ export class ServiceManagerDirectoryService {
       upcomingTimeOff: timeOff.map((row) => ({ id: String(row.id), startAt: iso(row.startAt) ?? '', endAt: iso(row.endAt) ?? '' })),
       orderCounts: sections.orders ? orderCountsMap : null,
       recentOrders: sections.orders ? recentOrders.map((row) => this.orderRef(row)) : null,
-      supportCases: sections.support ? supportCases.map((row) => this.supportRef(row)) : null,
-      warrantyClaims: sections.warranty ? warrantyClaims.map((row) => this.warrantyRef(row)) : null,
+      supportCases: sections.support ? supportCases.map((row) => this.supportRef(row, sections)) : null,
+      warrantyClaims: sections.warranty ? warrantyClaims.map((row) => this.warrantyRef(row, sections)) : null,
       reputationEvents: sections.reputation ? reputationEvents.map((row) => ({
         kind: String(row.kind), delta: numberOr(row.delta), pointsAfter: nullableNumber(row.pointsAfter) ?? undefined,
         reason: String(row.reason ?? ''), createdAt: iso(row.createdAt) ?? '',
@@ -810,12 +982,13 @@ export class ServiceManagerDirectoryService {
           COALESCE(b.service_name_snapshot, s.name) AS "serviceName", so.scheduled_at AS "scheduledAt", so.created_at AS "createdAt"
         FROM service_orders so JOIN bookings b ON b.id = so.booking_id LEFT JOIN services s ON s.id = b.service_id
         WHERE b.customer_id = $1 ORDER BY so.created_at DESC, so.id DESC LIMIT 10`, [id]) : Promise.resolve([]),
-      access.support ? this.query(`SELECT id, status::text AS status, case_type::text AS type, created_at AS "createdAt"
-        FROM support_cases WHERE customer_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10`, [id]) : Promise.resolve([]),
-      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt"
+      access.support ? this.query(supportRefSql('customer_id'), [id]) : Promise.resolve([]),
+      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt",
+          ${WARRANTY_PARENT_SELECT}
         FROM warranty_claims wc LEFT JOIN LATERAL (
           SELECT scheduled_at FROM warranty_visits WHERE warranty_claim_id = wc.id ORDER BY created_at DESC, id DESC LIMIT 1
         ) wv ON TRUE
+        ${WARRANTY_PARENT_JOINS}
         WHERE wc.customer_id = $1 ORDER BY wc.created_at DESC, wc.id DESC LIMIT 10`, [id]) : Promise.resolve([]),
     ]);
     const sections = await this.finalAccess(actorId, access);
@@ -827,8 +1000,8 @@ export class ServiceManagerDirectoryService {
       identityReviewedAt: sections.kyc ? iso(latestKyc[0]?.identityReviewedAt) : null,
       recentBookings: sections.bookings ? recentBookings.map((item) => this.orderRef(item)) : null,
       recentOrders: sections.orders ? recentOrders.map((item) => this.orderRef(item)) : null,
-      supportCases: sections.support ? supportCases.map((item) => this.supportRef(item)) : null,
-      warrantyClaims: sections.warranty ? warrantyClaims.map((item) => this.warrantyRef(item)) : null,
+      supportCases: sections.support ? supportCases.map((item) => this.supportRef(item, sections)) : null,
+      warrantyClaims: sections.warranty ? warrantyClaims.map((item) => this.warrantyRef(item, sections)) : null,
       availableSections: sections,
     };
   }
@@ -844,12 +1017,28 @@ export class ServiceManagerDirectoryService {
     };
   }
 
-  private supportRef(row: DbRow) {
-    return { id: String(row.id), code: nullableString(row.code), status: String(row.status), type: nullableString(row.type), createdAt: iso(row.createdAt) };
+  private supportRef(row: DbRow, sections: DirectorySections) {
+    return {
+      id: String(row.id),
+      code: nullableString(row.code),
+      status: String(row.status),
+      type: nullableString(row.type),
+      createdAt: iso(row.createdAt),
+      reasonCode: nullableString(row.reasonCode),
+      resolutionCode: nullableString(row.resolutionCode),
+      context: parentContext(row, sections),
+    };
   }
 
-  private warrantyRef(row: DbRow) {
-    return { id: String(row.id), code: nullableString(row.code), status: String(row.status), scheduledAt: iso(row.scheduledAt), createdAt: iso(row.createdAt) };
+  private warrantyRef(row: DbRow, sections: DirectorySections) {
+    return {
+      id: String(row.id),
+      code: nullableString(row.code),
+      status: String(row.status),
+      scheduledAt: iso(row.scheduledAt),
+      createdAt: iso(row.createdAt),
+      context: parentContext(row, sections),
+    };
   }
 
   async technicianSchedule(actorId: string, technicianId: string, query: TechnicianScheduleQueryDto) {
@@ -880,8 +1069,10 @@ export class ServiceManagerDirectoryService {
         WHERE ta.technician_id = $1 AND ta.is_active IS TRUE AND so.status::text = ANY($4::text[])
           AND so.scheduled_at >= $2::timestamptz AND so.scheduled_at < $3::timestamptz
         ORDER BY so.scheduled_at, so.id LIMIT 50`, [technicianId, bounds.from, bounds.toExclusive, ACTIVE_ORDER_STATUSES]) : Promise.resolve(null),
-      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt"
+      access.warranty ? this.query(`SELECT wc.id, wc.status::text AS status, wv.scheduled_at AS "scheduledAt", wc.created_at AS "createdAt",
+          ${WARRANTY_PARENT_SELECT}
         FROM warranty_visits wv JOIN warranty_claims wc ON wc.id = wv.warranty_claim_id
+        ${WARRANTY_PARENT_JOINS}
         WHERE wv.technician_id = $1 AND wv.scheduled_at >= $2::timestamptz AND wv.scheduled_at < $3::timestamptz
         ORDER BY wv.scheduled_at, wv.id LIMIT 20`, [technicianId, bounds.from, bounds.toExclusive]) : Promise.resolve(null),
     ]);
@@ -930,7 +1121,7 @@ export class ServiceManagerDirectoryService {
       timeOffs: timeOffRows.map((row) => ({ id: row.id, startAt: iso(row.startAt) ?? '', endAt: iso(row.endAt) ?? '' })),
       officeVisits: sections.kyc ? officeVisitRefs : null,
       scheduledOrders: sections.orders ? (orderRows ?? []).map((row) => this.orderRef(row)) : null,
-      warrantyVisits: sections.warranty ? (warrantyRows ?? []).map((row) => this.warrantyRef(row)) : null,
+      warrantyVisits: sections.warranty ? (warrantyRows ?? []).map((row) => this.warrantyRef(row, sections)) : null,
       availableSections: sections,
     };
   }

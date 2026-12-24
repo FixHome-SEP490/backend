@@ -652,4 +652,31 @@ describe('R4.42 native two-connection PostgreSQL concurrency & VisitGroup races'
     expect(await dbA!.getRepository(Entities.BookingInvitation).countBy({ bookingId: f.booking.id })).toBe(1);
     expect((await dbA!.getRepository(Entities.BookingInvitation).findOneByOrFail({ id: requestId })).manualAcceptOnly).toBe(true);
   }, 30000);
+
+  it('L07(c): a visit group of several devices is one dispatch unit in the counts and in the queue total, bucket by bucket', async () => {
+    const group = await seedScenario({ withVisitGroup: true });
+    const solo = await seedScenario();
+    const buckets = ['waiting', 'active_matching', 'exhausted', 'closed_other', 'overdue', 'all'] as const;
+    const agree = async (search: string) => {
+      const counted = await matchingA.queueCounts(group.sm1.id, { search } as never);
+      expect(counted.unit).toBe('dispatch_unit');
+      for (const bucket of buckets) {
+        const listed = await matchingA.queue(group.sm1.id, { search, bucket, page: 1, pageSize: 20 } as never);
+        expect(listed.meta.total, bucket).toBe(counted.counts[bucket]);
+      }
+      return counted.counts;
+    };
+    // Two devices, one unit: found by the group id and by the lead booking id, waiting to be matched.
+    expect(await agree(group.visitGroup!.id)).toMatchObject({ all: 1, waiting: 1, active_matching: 0, exhausted: 0, closed_other: 0 });
+    expect(await agree(group.booking.id)).toMatchObject({ all: 1, waiting: 1 });
+    expect((await agree(group.sibling!.id)).all).toBe(0);
+    expect(await agree(solo.booking.id)).toMatchObject({ all: 1, waiting: 1 });
+    // Once matching starts the devices move from submitted to matching (the group status is read from them): still one unit.
+    await dbA!.query(`UPDATE bookings SET status = 'matching' WHERE visit_group_id = $1`, [group.visitGroup!.id]);
+    expect(await agree(group.visitGroup!.id)).toMatchObject({ all: 1, waiting: 1, active_matching: 1 });
+    // Without booking:read_all the counts are refused, like the queue.
+    await dbA!.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"booking:read_all": false}'::jsonb)
+      ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`, [solo.sm2.id]);
+    await expect(matchingA.queueCounts(solo.sm2.id, {} as never)).rejects.toMatchObject({ response: { code: ErrorCodes.RBAC_FORBIDDEN } });
+  }, 30000);
 });

@@ -4,6 +4,7 @@ import request from 'supertest';
 import { randomUUID } from 'crypto';
 import { createRequire } from 'module';
 import { resolve } from 'path';
+import { getStorageToken, ThrottlerStorageService } from '@nestjs/throttler';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { NO_DEPARTURE_CANCEL_REASON } from '../src/modules/service-orders/no-departure';
 import { kycBucket } from './kyc-bucket';
@@ -39,7 +40,17 @@ export function registerDev1Cases(context: () => Context) {
     const patch = (path: string, session: Session, body: object = {}) => request(context().app.getHttpServer()).patch(`/api/v1${path}`).set('Authorization', `Bearer ${session.accessToken}`).send(body);
     const save = (entity: string, data: object) => context().db.getRepository(entity).save(data);
     const denied = (response: request.Response) => expect(response.status, JSON.stringify(response.body)).toBeGreaterThanOrEqual(400);
+    // CI 882: /auth/register allows 5 a minute and the spec only clears the throttle before each it(), so a case that
+    // builds several fixtures ran into 429. Each fixture starts from clear counters, as a fresh it() would.
+    const clearThrottles = () => {
+      const throttles = context().app.get<ThrottlerStorageService>(getStorageToken());
+      throttles.onApplicationShutdown();
+      throttles.storage.clear();
+      runtimeRequire('./dist/modules/security/security-monitor.js').securityMonitor.reset();
+      runtimeRequire('./dist/modules/security/login-attempts.js').loginAttempts.reset();
+    };
     async function fixture(pricingMode = 'fixed_price') {
+      clearThrottles();
       const { db, register, provisionTechnician } = context();
       const owner = await register(), outsider = await register();
       const tech = await provisionTechnician(), spare = await provisionTechnician();
@@ -442,7 +453,7 @@ export function registerDev1Cases(context: () => Context) {
       denied(await get('/cancellations?actor=nobody', manager));
     });
 
-    it('L02 review: the preview allows exactly what the real cancel then does, per actor and status, and a refusal writes nothing', async () => {
+    it('L02 review: per actor and status the real cancel does what the preview allowed, a refusal writes nothing, and a token never confirms a refused preview', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
@@ -508,6 +519,27 @@ export function registerDev1Cases(context: () => Context) {
       await db.query(`UPDATE service_orders SET payment_status = 'unpaid' WHERE id = $1`, [paid.id]);
       expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: true, penalty: { rule: 'TECHNICIAN_WITHDRAWAL' } });
       expect((await state(paid.id)).order.status).toBe('cancelled');
+
+      // Review L02-1: with a replacement waiting, the bare command would still withdraw from a paid order (the rematch
+      // decides); the preview cannot know that, so it sends the technician to a manager, and a confirm carrying its
+      // token is refused (409) with nothing written: no withdrawal, no points.
+      const h = await fixture();
+      const rematch = await accept(h);
+      await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [rematch.order.id]);
+      const refusedView = await preview(rematch.order.id, h.tech);
+      expect(refusedView).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false } });
+      const untouched = await state(rematch.order.id);
+      const confirm = await post(`/service-orders/${rematch.order.id}/cancel`, h.tech, { reason: 'Kẹt việc đột xuất', previewToken: refusedView.previewToken });
+      expect(confirm.status, JSON.stringify(confirm.body)).toBe(409);
+      expect(confirm.body.error.code).toBe('CANCEL_PREVIEW_STALE');
+      expect(await state(rematch.order.id)).toEqual(untouched);
+      expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(0);
+      // Only the token path is stricter: the same command without a token still withdraws (the rematch decides).
+      const bare = await post(`/service-orders/${rematch.order.id}/cancel`, h.tech, { reason: 'Kẹt việc đột xuất' });
+      expect(bare.status < 300, JSON.stringify(bare.body)).toBe(true);
+      expect((await state(rematch.order.id)).active).not.toContain(untouched.active[0]);
+      expect((await db.query(`SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'TECHNICIAN_WITHDRAWAL_REMATCH' AND resource_id = $1`, [rematch.order.id]))[0].n).toBe(1);
+      expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(1);
     });
 
     it('L02 review: a rejected quotation records the assignment it ends, and stays outside the Priority Boost', async () => {
