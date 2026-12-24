@@ -10,6 +10,11 @@
  *  5. V4b "Đến lượt bạn": the counter, its items and GET /support/cases?actionable=true agree case by case; cases only
  *     waiting on a customer decision, a new schedule/technician or an admin never count; a callback counts from the
  *     latest call per side and only for the manager who asked for it; REBOOKED needs a real new order.
+ *  6. L07 (SM UAT closure 23/12): the directory's exact contact lookup finds a number stored as 0 / 84 / +84 from any
+ *     written form and an email whatever its case, never a partial number or another role; every lookup is audited
+ *     without the text searched, an audit failure is a 503 with no rows, and a permission revoked before the reply
+ *     withholds it. Support and warranty refs name their order or booking, 'general' only with neither, 'restricted'
+ *     when the viewer may not read the parent.
  * Written for CI; never connects to a shared or remote database.
  */
 import 'reflect-metadata';
@@ -19,6 +24,7 @@ import { resolve } from 'node:path';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ErrorCodes } from '../src/shared/constants';
 import { AccountStatus, BookingStatus, DocumentType, EvidenceType, PaymentStatus, Role, ServiceOrderStatus, ServicePricingMode, SupportCaseStatus,
   SupportCaseType, VerificationStatus } from '../src/shared/enums';
 
@@ -423,5 +429,119 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     const early = await review(mine.id, late.id, await evidence(mine.id, late.id));
     expect(await faces.detail(early)).toMatchObject({ canApprove: false, missing: ['registered_photo_missing'], registeredPhotoUrl: null });
     await refused(early);
+  });
+
+  it('L07: exact contact lookup, its audit, and the parent of support and warranty refs on real SQL', async () => {
+    const { seedRbac } = load('database/seeds/seed-rbac.js');
+    await seedRbac(dbA);
+    const { ServiceManagerDirectoryService, SM_DIRECTORY_CONTACT_LOOKUP_ACTION } = load('modules/technicians/service-manager-directory.service.js');
+    const { AuditLogService } = load('modules/audit-log/audit-log.service.js');
+    const audit = new AuditLogService(dbA.getRepository(E.AuditLog));
+    const directory = new ServiceManagerDirectoryService(dbA, audit);
+    const digits = () => String(Math.floor(Math.random() * 1e8)).padStart(8, '0');
+    const [a, b, c, t] = [digits(), digits(), digits(), digits()];
+    const sm = await user(Role.SERVICE_MANAGER, 'l07-sm');
+    const stored0 = await user(Role.CUSTOMER, 'l07-zero', `09${a}`);
+    const stored84 = await user(Role.CUSTOMER, 'l07-84', `849${b}`);
+    const storedPlus = await user(Role.CUSTOMER, 'l07-plus', `+849${c}`);
+    const tech = await user(Role.TECHNICIAN, 'l07-tech', `09${t}`);
+    await dbA.query('INSERT INTO technician_profiles (user_id) VALUES ($1)', [tech.id]); // the schedule needs a profile
+    const auditRows = async (actorId: string) => (await dbA.query(
+      'SELECT after FROM audit_logs WHERE action = $1 AND actor_user_id = $2 ORDER BY created_at, id', [SM_DIRECTORY_CONTACT_LOOKUP_ACTION, actorId])) as Any[];
+    const ids = (result: Any) => result.data.map((row: Any) => row.id);
+
+    // ---------------------------------------------------------------- exact phone, every stored form
+    for (const phone of [`09${a}`, `+84 9${a.slice(0, 2)} ${a.slice(2, 5)} ${a.slice(5)}`, `849${a}`, `09${a.slice(0, 2)}.${a.slice(2, 5)}.${a.slice(5)}`]) {
+      const found = await directory.contactLookup(sm.id, 'customer', { phone });
+      expect(ids(found)).toEqual([stored0.id]);
+      expect(found.meta).toMatchObject({ total: 1, match: 'phone' });
+      expect(JSON.stringify(found)).not.toContain(`9${a}`);
+    }
+    expect(ids(await directory.contactLookup(sm.id, 'customer', { phone: `09${b}` }))).toEqual([stored84.id]);
+    expect(ids(await directory.contactLookup(sm.id, 'customer', { phone: `+84 9${c}` }))).toEqual([storedPlus.id]);
+    // The role is part of the lookup: a customer's number finds no technician, and the other way round.
+    expect((await directory.contactLookup(sm.id, 'technician', { phone: `09${a}` })).meta.total).toBe(0);
+    expect(ids(await directory.contactLookup(sm.id, 'technician', { phone: `09${t}` }))).toEqual([tech.id]);
+    expect((await directory.contactLookup(sm.id, 'customer', { phone: `09${t}` })).meta.total).toBe(0);
+    // A partial number is refused before anything is read or audited.
+    const auditedSoFar = (await auditRows(sm.id)).length;
+    for (const phone of [`09${a.slice(0, 4)}`, a.slice(-6), '0']) {
+      await expect(directory.contactLookup(sm.id, 'customer', { phone })).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(directory.contactLookup(sm.id, 'customer', { phone: `09${a}`, email: stored0.email })).rejects.toMatchObject({ status: 400 });
+    expect((await auditRows(sm.id)).length).toBe(auditedSoFar);
+
+    // ---------------------------------------------------------------- exact email, any case
+    const byEmail = await directory.contactLookup(sm.id, 'customer', { email: `  ${String(stored0.email).toUpperCase()} ` });
+    expect(ids(byEmail)).toEqual([stored0.id]);
+    expect(byEmail.meta.match).toBe('email');
+    expect(JSON.stringify(byEmail)).not.toContain(stored0.email);
+    expect((await directory.contactLookup(sm.id, 'customer', { email: `x${stored0.email}` })).meta.total).toBe(0);
+
+    // ---------------------------------------------------------------- audit: who, how, which, never the text searched
+    const rows = await auditRows(sm.id);
+    expect(rows.length).toBe(auditedSoFar + 2);
+    expect(rows.at(-2).after).toEqual({ method: 'email', targetRole: 'customer', resultCount: 1, matchedIds: [stored0.id] });
+    expect(rows.at(-1).after).toEqual({ method: 'email', targetRole: 'customer', resultCount: 0, matchedIds: [] });
+    const auditText = JSON.stringify(rows);
+    for (const secret of [a, b, c, t, String(stored0.email), String(stored0.email).split('@')[0]]) expect(auditText).not.toContain(secret);
+
+    // ---------------------------------------------------------------- audit failure: 503, no rows, no audit row
+    await dbA.query(`CREATE FUNCTION l07_fail_lookup_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.action = 'SM_DIRECTORY_CONTACT_LOOKUP' THEN RAISE EXCEPTION 'synthetic audit failure'; END IF; RETURN NEW; END $$`);
+    await dbA.query('CREATE TRIGGER l07_fail_lookup_audit BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION l07_fail_lookup_audit()');
+    try {
+      await expect(directory.contactLookup(sm.id, 'customer', { phone: `09${a}` })).rejects.toMatchObject({ status: 503 });
+      expect((await auditRows(sm.id)).length).toBe(auditedSoFar + 2);
+    } finally {
+      await dbA.query('DROP TRIGGER IF EXISTS l07_fail_lookup_audit ON audit_logs');
+      await dbA.query('DROP FUNCTION IF EXISTS l07_fail_lookup_audit()');
+    }
+
+    // ---------------------------------------------------------------- revoked while the lookup is recorded: withheld
+    const late = await user(Role.SERVICE_MANAGER, 'l07-late');
+    const revoking = {
+      logWithManagerStrict: async (manager: Any, entry: Any) => {
+        await audit.logWithManagerStrict(manager, entry);
+        await dbB.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"user:read_all": false}'::jsonb)
+          ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`, [late.id]);
+      },
+    };
+    await expect(new ServiceManagerDirectoryService(dbA, revoking).contactLookup(late.id, 'customer', { phone: `09${a}` }))
+      .rejects.toMatchObject({ response: { code: ErrorCodes.RBAC_FORBIDDEN } });
+    expect((await auditRows(late.id)).map((row: Any) => row.after.resultCount)).toEqual([1]);
+    await expect(directory.contactLookup(late.id, 'customer', { phone: `09${a}` })).rejects.toMatchObject({ response: { code: ErrorCodes.RBAC_FORBIDDEN } });
+    expect((await auditRows(late.id)).length).toBe(1);
+
+    // ---------------------------------------------------------------- parent context of support and warranty refs
+    const held = await order(stored0, new Date('2026-12-22T01:00:00Z'));
+    const bookingOnly = await order(stored0, new Date('2026-12-22T02:00:00Z'));
+    const reasonText = `Synthetic L07 free text ${randomUUID()}`;
+    const orderCase = await supportCase({ customerId: stored0.id, serviceOrderId: held.id, bookingId: held.booking.id, reason: reasonText });
+    const bookingCase = await supportCase({ customerId: stored0.id, bookingId: bookingOnly.booking.id, reason: reasonText });
+    const generalCase = await supportCase({ customerId: stored0.id, reason: reasonText });
+    const detail = await directory.customerDetail(sm.id, stored0.id);
+    const refOf = (view: Any, id: string) => view.supportCases.find((ref: Any) => ref.id === id);
+    expect(refOf(detail, orderCase.id)).toMatchObject({ code: null, reasonCode: null, context: {
+      kind: 'order', orderMissing: false, bookingMissing: false,
+      order: { id: held.id, code: held.code, status: 'accepted', serviceName: 'Synthetic repair' },
+      booking: { id: held.booking.id, status: 'matched', serviceName: 'Synthetic repair' } } });
+    expect(refOf(detail, bookingCase.id).context).toMatchObject({ kind: 'booking', order: null, booking: { id: bookingOnly.booking.id } });
+    expect(refOf(detail, generalCase.id).context).toEqual({ kind: 'general', order: null, booking: null, orderMissing: false, bookingMissing: false });
+    expect(JSON.stringify(detail)).not.toContain(reasonText);
+    expect(detail.warrantyClaims).toEqual([]);
+    // Without booking:read_all the booking parent is restricted and named nowhere; the order parent stays.
+    const narrow = await user(Role.SERVICE_MANAGER, 'l07-narrow');
+    await dbA.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"booking:read_all": false}'::jsonb)`, [narrow.id]);
+    const narrowed = await directory.customerDetail(narrow.id, stored0.id);
+    expect(refOf(narrowed, bookingCase.id).context).toEqual({ kind: 'restricted', order: null, booking: null, orderMissing: false, bookingMissing: false });
+    expect(refOf(narrowed, orderCase.id).context).toMatchObject({ kind: 'order', order: { id: held.id }, booking: null });
+    expect(refOf(narrowed, generalCase.id).context.kind).toBe('general');
+    expect(JSON.stringify(narrowed.supportCases)).not.toContain(bookingOnly.booking.id);
+    // The technician views read their warranty refs through the same parent joins.
+    const techView = await directory.technicianDetail(sm.id, tech.id);
+    expect(techView.warrantyClaims).toEqual([]);
+    const schedule = await directory.technicianSchedule(sm.id, tech.id, { fromDate: '2026-12-21', days: 7 });
+    expect(schedule.warrantyVisits).toEqual([]);
   });
 });

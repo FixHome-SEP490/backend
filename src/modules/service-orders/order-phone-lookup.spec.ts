@@ -25,6 +25,9 @@ describe('V4 B2: phone number normalising', () => {
     ['090.123.4567', '0901234567'],
     ['(090) 123-4567', '0901234567'],
     ['02838123456', '02838123456'],
+    // L07 review: the trunk 0 some people keep after the country code.
+    ['+84 090 123 4567', '0901234567'],
+    ['840901234567', '0901234567'],
   ])('%s is the whole number %s', (input, expected) => {
     expect(canonicalLookupPhone(input)).toBe(expected);
   });

@@ -26,7 +26,7 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { visitGroupStatusSql } from '../visit-groups/visit-group-read';
 import { CreateProactiveInvitationDto } from './dto/create-proactive-invitation.dto';
-import { MatchingQueueQueryDto } from './dto/matching-queue.dto';
+import { MATCHING_BUCKETS, MatchingQueueCountsQueryDto, MatchingQueueQueryDto, type MatchingBucket } from './dto/matching-queue.dto';
 import {
   evaluateDispatchCapability,
   isCanonicalVisitGroupWindowInvalid,
@@ -36,6 +36,20 @@ import {
 } from './matching-dispatch-policy';
 
 type Row = Record<string, any>;
+type Bind = (value: unknown) => string;
+
+/** The verified-exhaustion test shared by the queue bucket, its sort order and the bucket counts. */
+const VERIFIED_EXHAUSTION_SQL = `f.booking_status='closed' AND f.latest_group_exhausted_at IS NOT NULL AND f.latest_invite_group_id IS NOT NULL AND f.latest_group_invite_count>0 AND f.latest_group_invite_count=f.latest_group_terminal_customer_count AND f.pending_count=0 AND f.standby_count=0 AND f.accepted_count=0 AND f.order_id IS NULL AND NOT f.has_group_order AND f.preferred_end_at IS NOT NULL AND NOT f.overdue`;
+
+/** F5 (DECISIONS_R4): one predicate per bucket, used by the list and by the counts, so the two can never disagree. */
+const BUCKET_SQL: Record<MatchingBucket, string | null> = {
+  waiting: `f.booking_status IN ('submitted','matching')`,
+  active_matching: `f.booking_status='matching'`,
+  exhausted: VERIFIED_EXHAUSTION_SQL,
+  closed_other: `f.booking_status='closed' AND NOT (${VERIFIED_EXHAUSTION_SQL})`,
+  overdue: `f.overdue`,
+  all: null,
+};
 type Access = { role: string; orders: boolean; support: boolean; canDispatch: boolean };
 const UUID_PREFIX = /^[0-9a-f-]{6,36}$/i;
 export const SM_PROACTIVE_INVITATION_ACTION = 'SM_PROACTIVE_INVITATION_SEND';
@@ -270,17 +284,9 @@ export class ServiceManagerMatchingService {
     )`;
   }
 
-  private async pagedUnits(query: MatchingQueueQueryDto) {
-    const params: unknown[] = [];
+  /** The queue filters other than the bucket: status, mode, unit type, overdue and the text search. */
+  private unitFilters(query: MatchingQueueCountsQueryDto, bind: Bind): string[] {
     const where: string[] = [];
-    const bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
-    const bucket = query.bucket ?? 'waiting';
-    if (bucket === 'waiting') where.push(`f.booking_status IN ('submitted','matching')`);
-    if (bucket === 'active_matching') where.push(`f.booking_status='matching'`);
-    const verifiedExhaustion = `f.booking_status='closed' AND f.latest_group_exhausted_at IS NOT NULL AND f.latest_invite_group_id IS NOT NULL AND f.latest_group_invite_count>0 AND f.latest_group_invite_count=f.latest_group_terminal_customer_count AND f.pending_count=0 AND f.standby_count=0 AND f.accepted_count=0 AND f.order_id IS NULL AND NOT f.has_group_order AND f.preferred_end_at IS NOT NULL AND NOT f.overdue`;
-    if (bucket === 'exhausted') where.push(verifiedExhaustion);
-    if (bucket === 'closed_other') where.push(`f.booking_status='closed' AND NOT (${verifiedExhaustion})`);
-    if (bucket === 'overdue') where.push(`f.overdue`);
     if (query.status) where.push(`f.booking_status=${bind(query.status)}`);
     if (query.bookingMode) where.push(`f.booking_mode=${bind(query.bookingMode)}`);
     if (query.unitType) where.push(`f.unit_type=${bind(query.unitType)}`);
@@ -295,6 +301,15 @@ export class ServiceManagerMatchingService {
       if (code) terms.push(`replace(f.unit_id::text,'-','') ILIKE ${bind(code[2].toLowerCase() + '%')}`);
       where.push(`(${terms.join(' OR ')})`);
     }
+    return where;
+  }
+
+  private async pagedUnits(query: MatchingQueueQueryDto) {
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const bucketSql = BUCKET_SQL[query.bucket ?? 'waiting'];
+    const where = [...(bucketSql ? [bucketSql] : []), ...this.unitFilters(query, bind)];
+    const verifiedExhaustion = VERIFIED_EXHAUSTION_SQL;
     const sort = query.sort ?? 'attention';
     const order = sort === 'appointment_asc' ? 'f.preferred_start_at ASC NULLS LAST, f.created_at DESC' : sort === 'created_desc' ? 'f.created_at DESC' :
       `CASE WHEN (${verifiedExhaustion}) THEN 0 WHEN f.overdue AND f.booking_status IN ('submitted','matching') THEN 1 WHEN f.booking_mode='urgent' AND f.booking_status='matching' THEN 2 WHEN f.booking_status='matching' THEN 3 WHEN f.booking_status='submitted' THEN 4 ELSE 5 END, f.preferred_start_at ASC NULLS LAST, f.created_at DESC`;
@@ -336,6 +351,31 @@ export class ServiceManagerMatchingService {
     const total = page.total;
     const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders)));
     return { data, meta: { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) } };
+  }
+
+  /**
+   * L07(c) F5: dispatch units per bucket under the same filters as the queue, counted in one statement on the same CTE.
+   * A failed read is a 503, never a row of zeros.
+   */
+  async queueCounts(actorId: string, query: MatchingQueueCountsQueryDto) {
+    const access = await this.currentAccess(actorId);
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const where = this.unitFilters(query, bind);
+    const filterSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const columns = MATCHING_BUCKETS.map((bucket) => {
+      const predicate = BUCKET_SQL[bucket];
+      return predicate ? `COUNT(*) FILTER (WHERE ${predicate})::int AS "${bucket}"` : `COUNT(*)::int AS "${bucket}"`;
+    });
+    const rows = await this.query(
+      `${this.unitCte()}, filtered AS (SELECT f.* FROM facts f JOIN users cu ON cu.id=f.customer_id ${filterSql})
+      SELECT ${columns.join(', ')} FROM filtered f`,
+      params,
+    );
+    if (!rows[0]) throw new ServiceUnavailableException('Unable to read the matching queue');
+    await this.finalAccess(actorId, access);
+    const counts = Object.fromEntries(MATCHING_BUCKETS.map((bucket) => [bucket, num(rows[0][bucket])])) as Record<MatchingBucket, number>;
+    return { asOf: new Date().toISOString(), unit: 'dispatch_unit' as const, counts };
   }
 
   private async resolveUnit(unitId: string): Promise<Row> {

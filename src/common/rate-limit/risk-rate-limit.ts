@@ -27,6 +27,9 @@ export const RISK_RATE_LIMITS = {
   'message-attachment': { limit: 12, windowMs: MINUTE_MS },
   'socket-typing': { limit: 60, windowMs: 10_000 },
   'socket-call-invite': { limit: 10, windowMs: MINUTE_MS },
+  // L07(b) B3: exact phone/email lookups in the SM directory. Rows come back masked; the window is longer than a
+  // minute so a busy shift is refused (429) without counting towards a temporary security block.
+  'contact-lookup': { limit: 30, windowMs: 10 * MINUTE_MS },
 } as const;
 
 export type RiskRateLimitBucket = keyof typeof RISK_RATE_LIMITS;

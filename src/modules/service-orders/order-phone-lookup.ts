@@ -15,12 +15,23 @@ export function canonicalLookupPhone(input: unknown): string | null {
   } else if (digits.startsWith('84') && (digits.length === 11 || digits.length === 12)) {
     digits = '0' + digits.slice(2);
   }
+  // "+84 090…" / "84090…": the national trunk 0 written after the country code is dropped, never kept as "00…".
+  if (digits.startsWith('00')) digits = digits.slice(1);
   return /^0\d{9,10}$/.test(digits) ? digits : null;
 }
 
 /** Both ways the same number may sit in users.phone_number once non-digits are stripped: 0xxx and 84xxx. */
 export function storedPhoneForms(canonical: string): string[] {
   return [canonical, '84' + canonical.slice(1)];
+}
+
+/**
+ * L07(b) B6: the raw values the same number may be stored as (0xxx, +84xxx, 84xxx), so users.phone_number is matched
+ * whole on its unique index instead of stripping every row.
+ */
+export function rawStoredPhoneForms(canonical: string): string[] {
+  const national = canonical.slice(1);
+  return [canonical, `+84${national}`, `84${national}`];
 }
 
 /** 090•••4567: enough to tell two numbers apart on screen, never the whole number. */

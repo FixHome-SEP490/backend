@@ -1,6 +1,13 @@
 import 'reflect-metadata';
+import { ServiceUnavailableException } from '@nestjs/common';
+import { HEADERS_METADATA, METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
+import { RequestMethod } from '@nestjs/common/enums/request-method.enum';
 import { describe, expect, it, vi } from 'vitest';
+import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
+import { RATE_CLASS_KEY } from '../../common/rate-limit/rate-class.decorator';
 import { Role } from '../../shared/enums';
+import { MATCHING_BUCKETS } from './dto/matching-queue.dto';
+import { ServiceManagerMatchingController } from './service-manager-matching.controller';
 import { ServiceManagerMatchingService } from './service-manager-matching.service';
 
 const granted = {
@@ -88,5 +95,84 @@ describe('ServiceManagerMatchingService', () => {
     expect(result.candidates[0]).toHaveProperty('distanceBand', { minKm: 1, maxKm: 3 });
     expect(result.candidates[0]).not.toHaveProperty('bio');
     expect(result.candidates[0]).not.toHaveProperty('listedLaborPrice');
+  });
+});
+
+describe('L07(c) matching queue counts (SM UAT closure 23/12)', () => {
+  const counted = { waiting: 7, active_matching: 3, exhausted: 1, closed_other: 2, overdue: 1, all: 25 };
+  /** The WHERE of the list statement for one bucket, as sent to the database. */
+  const listWhere = async (bucket: string, filters: Record<string, unknown> = {}) => {
+    const { service, dataSource } = makeService([[granted], [], [{ total: 0 }], [granted]]);
+    await service.queue('staff-id', { page: 1, pageSize: 20, bucket, ...filters } as never);
+    const calls = dataSource.query.mock.calls as unknown as Array<[string, unknown[]]>;
+    const count = calls.find(([sql]) => sql.includes('COUNT(*)::int AS total'))!;
+    return { sql: count[0].slice(count[0].indexOf('filtered AS')), params: count[1] };
+  };
+
+  it('counts every bucket in one statement over the same filtered units as the list, as integers', async () => {
+    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    const result = await service.queueCounts('staff-id', {} as never);
+    expect(result).toMatchObject({ unit: 'dispatch_unit', counts: counted });
+    expect(Object.keys(result.counts)).toEqual([...MATCHING_BUCKETS]);
+    expect(Number.isNaN(Date.parse(result.asOf))).toBe(false);
+    const statements = (dataSource.query.mock.calls as unknown as Array<[string]>).map(([sql]) => sql).filter((sql) => sql.includes('COUNT(*)'));
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toContain('COUNT(*)::int AS "all"');
+  });
+
+  it.each(MATCHING_BUCKETS.filter((b) => b !== 'all'))('F5: the %s count uses the very predicate the list filters by', async (bucket) => {
+    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    await service.queueCounts('staff-id', {} as never);
+    const countSql = (dataSource.query.mock.calls as unknown as Array<[string]>).map(([sql]) => sql).find((sql) => sql.includes('AS "all"'))!;
+    const end = countSql.indexOf(`)::int AS "${bucket}"`);
+    const opener = 'COUNT(*) FILTER (WHERE ';
+    const start = countSql.lastIndexOf(opener, end) + opener.length;
+    const predicate = end > 0 ? countSql.slice(start, end) : '';
+    expect(predicate).toBeTruthy();
+    expect((await listWhere(bucket)).sql).toContain(`WHERE ${predicate}`);
+  });
+
+  it('F5: the queue filters reach the counts exactly as they reach the list, and the bucket, sort and page do not', async () => {
+    const filters = { bookingMode: 'urgent', unitType: 'visit_group', status: 'matching', overdue: false, search: 'VG-1234abcd' };
+    const { service, dataSource } = makeService([[granted], [counted], [granted]]);
+    await service.queueCounts('staff-id', filters as never);
+    const [countSql, countParams] = (dataSource.query.mock.calls as unknown as Array<[string, unknown[]]>).find(([sql]) => sql.includes('AS "all"'))!;
+    const list = await listWhere('all', filters);
+    expect(countParams).toEqual(list.params);
+    const whereOf = (sql: string) => {
+      const start = sql.indexOf('WHERE', sql.indexOf('cu.id=f.customer_id'));
+      return sql.slice(start, sql.lastIndexOf(')', sql.indexOf('SELECT', start)));
+    };
+    expect(whereOf(list.sql)).toContain('f.booking_mode=');
+    expect(whereOf(countSql)).toBe(whereOf(list.sql));
+  });
+
+  it('withholds the counts when booking:read_all is revoked while they are read', async () => {
+    const { service } = makeService([[granted], [counted], [revoked]]);
+    await expect(service.queueCounts('staff-id', {} as never)).rejects.toThrow();
+  });
+
+  it('refuses without booking:read_all before any count is read', async () => {
+    const { service, dataSource } = makeService([[revoked]]);
+    await expect(service.queueCounts('staff-id', {} as never)).rejects.toThrow();
+    expect(dataSource.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 503, never a row of zeros, when the counts cannot be read', async () => {
+    const failing = makeService([[granted]]);
+    failing.dataSource.query.mockImplementationOnce(async () => [granted]).mockImplementationOnce(async () => { throw new Error('db down'); });
+    await expect(failing.service.queueCounts('staff-id', {} as never)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    const empty = makeService([[granted], [], [granted]]);
+    await expect(empty.service.queueCounts('staff-id', {} as never)).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('serves GET queue/counts uncached, in the heavy rate class, under the controller booking:read_all guard', () => {
+    const handler = ServiceManagerMatchingController.prototype.queueCounts;
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe('queue/counts');
+    expect(Reflect.getMetadata(METHOD_METADATA, handler)).toBe(RequestMethod.GET);
+    expect(Reflect.getMetadata(HEADERS_METADATA, handler)).toEqual([{ name: 'Cache-Control', value: 'no-store' }]);
+    expect(Reflect.getMetadata(RATE_CLASS_KEY, handler)).toBe('heavy');
+    expect(Reflect.getMetadata(PERMISSION_KEY, handler)).toBeUndefined();
+    expect(Reflect.getMetadata(PERMISSION_KEY, ServiceManagerMatchingController)).toEqual(['booking:read_all']);
   });
 });
