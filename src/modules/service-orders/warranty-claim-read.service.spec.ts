@@ -137,7 +137,7 @@ describe('WarrantyClaimReadService', () => {
       ['locked', true, 'technician_locked', '2026-12-01T01:00:00.000Z'],
       ['inspected', true, 'inspected', '2026-12-02T01:00:00.000Z'],
       ['inspected-legacy', true, 'inspected', '2026-12-05T01:00:00.000Z'],
-      ['legacy', true, 'legacy_agreed', '2026-12-05T01:00:00.000Z'],
+      ['legacy', true, 'customer_agreed', '2026-12-05T01:00:00.000Z'],
       ['working', false, null, null],
       ['closed', false, null, null],
     ]);
@@ -255,5 +255,16 @@ describe('WarrantyClaimReadService face match', () => {
     expect(manager.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: 82 });
     const [technician] = await build().toStaffViews([claim], { hideFaceSimilarity: true });
     expect(technician.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: null });
+  });
+
+  it('keeps the manager-queue fields out of technician reads', async () => {
+    const [manager] = await build().toStaffViews([claim]);
+    expect(manager).toHaveProperty('needsAction');
+    expect(manager).toHaveProperty('needsActionReason');
+    expect(manager).toHaveProperty('needsActionSince');
+    const [technician] = await build().toStaffViews([claim], { hideFaceSimilarity: true });
+    expect(technician).not.toHaveProperty('needsAction');
+    expect(technician).not.toHaveProperty('needsActionReason');
+    expect(technician).not.toHaveProperty('needsActionSince');
   });
 });

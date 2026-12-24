@@ -15,7 +15,7 @@ import type { WarrantyClaim } from './entities/warranty-claim.entity';
  * WARRANTY_NEEDS_ACTION_SINCE_SUBMISSION: the web labels those "since submission", not "since the step began").
  */
 export const WARRANTY_NEEDS_ACTION_REASONS = [
-  'disputed', 'inspected', 'no_show', 'no_response', 'declined', 'unfixable', 'no_technician', 'technician_locked', 'legacy_agreed',
+  'disputed', 'inspected', 'no_show', 'no_response', 'declined', 'unfixable', 'no_technician', 'technician_locked', 'customer_agreed',
 ] as const;
 export type WarrantyNeedsActionReason = (typeof WARRANTY_NEEDS_ACTION_REASONS)[number];
 
@@ -118,8 +118,10 @@ export const WARRANTY_NEEDS_ACTION_RULES: ReadonlyArray<NeedsActionRule> = [
     sinceOf: (c) => at(c.submittedAt),
   },
   {
-    // Claims from before the customer prompt existed: the customer agreed and no prompt is left, so no sweep will close them.
-    reason: 'legacy_agreed',
+    // The customer agreed but the claim is still open and no prompt is left: older claims, and an answer recorded without a
+    // prompt (warranty-claims.service.ts, the plain "agreed" update). sweepCustomerSilent closes it after
+    // warranty.customer_response_hours (warranty-sweep.service.ts); until then a manager may close it.
+    reason: 'customer_agreed',
     where: `(claim.status = 'awaiting_customer' AND claim.customer_response = 'agreed' AND claim.awaiting_prompt IS NULL)`,
     since: 'COALESCE(claim.customer_responded_at, claim.updated_at)',
     matches: (c) => c.status === WarrantyClaimStatus.AWAITING_CUSTOMER && c.customerResponse === 'agreed' && !c.awaitingPrompt,

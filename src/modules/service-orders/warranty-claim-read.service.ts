@@ -183,8 +183,10 @@ export class WarrantyClaimReadService {
         needsActionSince: waiting.since ? waiting.since.toISOString() : null,
       };
     });
+    // Technician reads: no face match score, and no manager-queue fields (why the claim waits for a manager).
     return options.hideFaceSimilarity
-      ? views.map((view) => (view.visit?.proof ? { ...view, visit: { ...view.visit, proof: { ...view.visit.proof, faceSimilarity: null } } } : view))
+      ? views.map(({ needsAction: _needsAction, needsActionReason: _reason, needsActionSince: _since, ...view }) =>
+        (view.visit?.proof ? { ...view, visit: { ...view.visit, proof: { ...view.visit.proof, faceSimilarity: null } } } : view))
       : views;
   }
 }
