@@ -116,6 +116,7 @@ function makeBookingsHarness(
     findOne: vi.fn(async (entity: unknown, _query?: unknown) =>
       entity === Booking ? booking : entity === ServiceOrder ? options.order ?? null : entity === AiDiagnosis ? diagnosis : null),
     find: vi.fn(async (entity: unknown) => entity === BookingInvitation ? booking.invitations : []),
+    query: vi.fn(async () => []),
   };
   const dataSource = { manager, query: async () => [], transaction: vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager)) };
   const service = new BookingsService(
@@ -148,6 +149,7 @@ function makeInvitationsHarness(invitation: Record<string, unknown>, booking: Re
   };
   const dataSource = {
     query: vi.fn(async () => []),
+    manager: { query: vi.fn(async () => []) },
     transaction: vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager)),
   };
   const service = new InvitationsService(

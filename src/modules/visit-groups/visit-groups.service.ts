@@ -8,6 +8,8 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { InvitationsService } from '../bookings/invitations.service';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
+import { guaranteeOf, guaranteeView, holdGuarantee, lockGuaranteeCustomer, settleEndedGuarantee, visitScope } from '../booking-guarantee/booking-guarantee';
+import { readGuaranteePolicy } from '../booking-guarantee/guarantee-policy';
 import { ScheduleBookingDto } from '../bookings/booking.dto';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
 import { Booking } from '../bookings/entities/booking.entity';
@@ -73,7 +75,9 @@ export class VisitGroupsService {
     }
 
     // Public requests (direct or a submitted draft) freeze fee terms; internal rebooks never do.
-    const inspectionPolicy = externalManager && !options?.applyInspectionFee ? null : await readInspectionFeePolicy(this.config);
+    // A guarantee for the visit replaces the inspection fee.
+    const guaranteePolicy = dto.guaranteeConsent ? await readGuaranteePolicy(this.config) : null;
+    const inspectionPolicy = guaranteePolicy || (externalManager && !options?.applyInspectionFee) ? null : await readInspectionFeePolicy(this.config);
     let groupId: string;
     try {
       const createInManager = async (manager: EntityManager) => {
@@ -155,6 +159,8 @@ export class VisitGroupsService {
           resourceId: group.id,
           after: { devices: children.length, bookingIds: children.map((child) => child.id) },
         });
+        // Once for the whole visit; money that cannot be held takes every device back.
+        if (guaranteePolicy) await holdGuarantee(manager, { customerId: customer.id, policy: guaranteePolicy, consent: dto.guaranteeConsent!, visitGroupId: group.id });
         return group.id;
       };
       groupId = externalManager ? await createInManager(externalManager) : await this.dataSource.transaction(createInManager);
@@ -179,6 +185,7 @@ export class VisitGroupsService {
     const byId = new Map(bookings.map((booking) => [booking.id, booking]));
     return {
       ...group,
+      guarantee: guaranteeView(await guaranteeOf(manager ?? this.dataSource.manager, visitScope(group.id)), false),
       // Matching (candidates, shortlist, the invitations) runs on this booking for the whole visit.
       leadBookingId: items[0]?.bookingId ?? null,
       items: items.map((item) => ({
@@ -462,6 +469,7 @@ export class VisitGroupsService {
     }
     const deps = previewToken === undefined ? null : await this.serviceOrders.cancelPreviewDeps();
     await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       // The lead booking's row is the visit's lock, taken first as Accept and the matching sweep do.
       const lead = await manager.findOne(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } });
       if (lead) await manager.findOne(Booking, { where: { id: lead.bookingId }, lock: { mode: 'pessimistic_write' } });
@@ -503,6 +511,7 @@ export class VisitGroupsService {
         // fromStatus 'closed': every open device was already closed for want of a technician (customer-risk leaves it out).
         after: { reason, bookingIds: ids, fromStatus: visitFromStatus },
       });
+      await settleEndedGuarantee(manager, visitScope(groupId), customer);
     });
     return this.detail(groupId, customer);
   }

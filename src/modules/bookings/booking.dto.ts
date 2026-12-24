@@ -3,6 +3,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsEnum, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import type { CatalogV2DeviceAttributes } from '../../database/catalog-v2/catalog-v2-device-attributes';
 import { UrgencyLevel } from '../../shared/enums';
+import { GuaranteeConsentDto } from '../booking-guarantee/guarantee-policy';
 
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -68,6 +69,10 @@ export class CreateBookingDto extends ScheduleBookingDto {
   @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Bắt buộc khi phí kiểm tra đang bật và thiết bị cần kiểm tra báo giá (422 INSPECTION_FEE_CONSENT_REQUIRED).' })
   @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto)
   inspectionFeeConsent?: InspectionFeeConsentDto;
+
+  @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc. Có: giữ khoản đảm bảo từ ví cùng lúc tạo yêu cầu (GUARANTEE_NOT_OFFERED, GUARANTEE_POLICY_CHANGED, GUARANTEE_INSUFFICIENT_BALANCE thì không tạo gì). Không có: đặt lịch bình thường.' })
+  @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto)
+  guaranteeConsent?: GuaranteeConsentDto;
 
   @ApiPropertyOptional({ description: 'Approved Catalog V2 variant code. Selecting it confirms its named work scope; AC/WM still require sufficient device facts.' })
   @IsOptional() @Matches(/^[A-Z]{2}-\d{2}-\d{2}$/)

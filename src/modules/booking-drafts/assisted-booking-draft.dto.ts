@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDefined, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsDefined, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { GuaranteeConsentDto } from '../booking-guarantee/guarantee-policy';
 import { ASSISTED_DRAFT_STATUSES, type AssistedDraftStatus } from './entities/assisted-booking-draft.entity';
 
 const FINGERPRINT = /^[0-9a-f]{64}$/;
@@ -38,6 +39,8 @@ export class AcceptAssistedDraftDto {
   @ApiProperty({ format: 'uuid', description: 'UUID v4; resending it returns the same booking.' }) @IsUUID('4') operationKey: string;
   @ApiProperty() @IsInt() @Min(1) @Max(2147483646) expectedVersion: number;
   @ApiProperty({ description: 'currentQuote.fingerprint the customer is accepting.' }) @Matches(FINGERPRINT) quoteFingerprint: string;
+  @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc; chỉ khách tự chọn, nhân viên soạn bản nháp không gửi được.' })
+  @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto) guaranteeConsent?: GuaranteeConsentDto;
 }
 
 export class DeclineAssistedDraftDto {

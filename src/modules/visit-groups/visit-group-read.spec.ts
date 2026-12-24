@@ -107,7 +107,7 @@ describe('VisitGroupsService parent paging', () => {
   it('keeps customer detail ownership and does not add the assigned-page summary', async () => {
     const groupRepo = { findOneBy: vi.fn(async ({ id, customerId }) => id === parent.id && customerId === parent.customerId ? parent : null) };
     const itemRepo = { find: vi.fn(async () => []) };
-    const service = Object.assign(Object.create(VisitGroupsService.prototype), { groupRepo, itemRepo }) as VisitGroupsService;
+    const service = Object.assign(Object.create(VisitGroupsService.prototype), { groupRepo, itemRepo, dataSource: { manager: { findOne: async () => null } } }) as VisitGroupsService;
     await expect(service.detail(parent.id, { id: 'other-customer' })).rejects.toThrow();
     await expect(service.detail(parent.id, { id: 'former-technician' })).rejects.toThrow();
     await expect(service.detail('foreign-group', { id: parent.customerId })).rejects.toThrow();
@@ -122,7 +122,7 @@ describe('VisitGroupsService parent paging', () => {
     const service = Object.assign(Object.create(VisitGroupsService.prototype), {
       groupRepo: { findOneBy: async () => parent },
       itemRepo: { find: async () => [{ bookingId: booking.id, sequence: 1 }] },
-      dataSource: { getRepository: () => ({ find: async () => [booking] }) },
+      dataSource: { getRepository: () => ({ find: async () => [booking] }), manager: { findOne: async () => null } },
     }) as VisitGroupsService;
     const result = await service.detail(parent.id, { id: parent.customerId });
     expect(result.leadBookingId).toBe(booking.id);
@@ -136,7 +136,7 @@ describe('VisitGroupsService parent paging', () => {
     const service = Object.assign(Object.create(VisitGroupsService.prototype), {
       groupRepo: { findOneBy: async () => parent },
       itemRepo: { find: async () => [{ bookingId: 'foreign-booking', sequence: 1 }] },
-      dataSource: { getRepository: () => ({ find }) },
+      dataSource: { getRepository: () => ({ find }), manager: { findOne: async () => null } },
     }) as VisitGroupsService;
     const result = await service.detail(parent.id, { id: parent.customerId });
     expect(find).toHaveBeenCalledWith({

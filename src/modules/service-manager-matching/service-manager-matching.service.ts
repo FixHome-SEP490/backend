@@ -12,6 +12,7 @@ import { BookingInvitationGroup } from '../bookings/entities/booking-invitation-
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
+import { type TechnicianGuarantee, technicianGuarantees, UNKNOWN_GUARANTEE } from '../booking-guarantee/booking-guarantee';
 import { COOPERATION_EXITED_REASON, technicianEligibility } from '../bookings/technician-eligibility';
 import { HIGH_RISK_MISSES_SQL, queueCustomerHighRisk } from '../bookings/high-risk-unmatched';
 import { mirrorGroupStatus } from '../bookings/visit-group-guard';
@@ -37,6 +38,8 @@ import {
 } from './matching-dispatch-policy';
 
 type Row = Record<string, any>;
+/** A unit is a visit of several devices or one booking; its guarantee is found by the same id. */
+const unitScope = (r: Row) => ({ id: String(r.unit_id), visitGroupId: r.unit_type === 'visit_group' ? String(r.unit_id) : null });
 type Bind = (value: unknown) => string;
 
 /** The verified-exhaustion test shared by the queue bucket, its sort order and the bucket counts. */
@@ -352,7 +355,7 @@ export class ServiceManagerMatchingService {
     return { rows, total: num(counts[0]?.total) };
   }
 
-  private async mapUnit(r: Row, ordersAccess: boolean, customerHighRisk: boolean) {
+  private async mapUnit(r: Row, ordersAccess: boolean, customerHighRisk: boolean, guarantee: TechnicianGuarantee | undefined) {
     const facts = toDispatchFacts(r);
     const verifiedExhausted = isVerifiedExhaustedUnit(facts, new Date());
     const matchingState = r.booking_status === 'cancelled' ? 'cancelled' :
@@ -368,7 +371,7 @@ export class ServiceManagerMatchingService {
       invitationSummary: { totalInvites: num(r.invite_count), declinedCount: num(r.declined_count), expiredCount: num(r.expired_count), cancelledCount: num(r.cancelled_count), pendingCount: num(r.pending_count), standbyCount: num(r.standby_count), hasExpiredPending: r.has_expired_pending === true, currentPriorityOrder: r.current_priority == null ? null : num(r.current_priority), currentExpiresAt: iso(r.current_expires) },
       customer: { id: String(r.customer_id), code: displayCode('KH', String(r.customer_id)), fullName: String(r.customer_name ?? ''), maskedPhone: maskPhone(r.customer_phone) },
       // "SM hỗ trợ khách có nhãn rủi ro": the label after any override, and the invitations technicians refused or let expire.
-      customerHighRisk, refusedCount: num(r.declined_count), expiredInviteCount: num(r.expired_count),
+      customerHighRisk, ...(guarantee ?? UNKNOWN_GUARANTEE), refusedCount: num(r.declined_count), expiredInviteCount: num(r.expired_count),
       area: { provinceName: r.province_name ?? null, districtName: r.district_name ?? null }, linkedOrder,
     };
   }
@@ -379,7 +382,8 @@ export class ServiceManagerMatchingService {
     const final = await this.finalAccess(actorId, access);
     const total = page.total;
     const risk = await queueCustomerHighRisk(this.dataSource.manager, page.rows.map((r) => String(r.customer_id)));
-    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders, risk.get(String(r.customer_id)) === true)));
+    const guarantees = await technicianGuarantees(this.dataSource.manager, page.rows.map(unitScope));
+    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders, risk.get(String(r.customer_id)) === true, guarantees.get(String(r.unit_id)))));
     return { data, meta: { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) } };
   }
 
@@ -467,7 +471,8 @@ export class ServiceManagerMatchingService {
     ]);
     const final = await this.finalAccess(actorId, access);
     const risk = await queueCustomerHighRisk(this.dataSource.manager, [String(base.customer_id)]);
-    const mapped = await this.mapUnit(base, final.orders, risk.get(String(base.customer_id)) === true);
+    const guarantees = await technicianGuarantees(this.dataSource.manager, [unitScope(base)]);
+    const mapped = await this.mapUnit(base, final.orders, risk.get(String(base.customer_id)) === true, guarantees.get(String(base.unit_id)));
     const verified = mapped.matchingState === 'exhausted';
     const facts = toDispatchFacts(base);
     if (groupWindowInvalid) facts.hasGroupWindowInvalid = true;

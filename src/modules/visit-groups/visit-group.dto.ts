@@ -18,6 +18,7 @@ import {
 } from 'class-validator';
 
 import { UrgencyLevel } from '../../shared/enums';
+import { GuaranteeConsentDto } from '../booking-guarantee/guarantee-policy';
 import { BookingDeviceAttributesDto, InspectionFeeConsentDto, UUID_REGEX } from '../bookings/booking.dto';
 
 /** The self-service limit (PO 04/11/2026); the database caps `sequence` at 5. */
@@ -90,6 +91,10 @@ export class CreateVisitGroupDto {
   @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Một lần đồng ý cho cả lượt; áp cho mọi thiết bị cần kiểm tra báo giá.' })
   @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto)
   inspectionFeeConsent?: InspectionFeeConsentDto;
+
+  @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc. Một khoản đảm bảo cho cả lượt sửa, giữ từ ví cùng lúc tạo lượt.' })
+  @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto)
+  guaranteeConsent?: GuaranteeConsentDto;
 
   @ApiProperty({ type: [VisitGroupItemDto], minItems: 1, maxItems: VISIT_GROUP_DEVICE_LIMIT, description: `One entry per physical device. More than ${VISIT_GROUP_DEVICE_LIMIT} is refused with VISIT_GROUP_DEVICE_LIMIT (422); GET /visit-groups/contact gives the hotline.` })
   // Keep the domain cap in the service so oversized requests retain its typed 422 response.

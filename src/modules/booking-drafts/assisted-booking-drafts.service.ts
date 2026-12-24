@@ -230,7 +230,8 @@ export class AssistedBookingDraftsService {
 
   async accept(draftId: string, dto: AcceptAssistedDraftDto, customer: Actor) {
     this.assertCustomer(customer);
-    const fingerprint = sha({ action: 'accept', draftId, version: dto.expectedVersion, quote: dto.quoteFingerprint });
+    const fingerprint = sha({ action: 'accept', draftId, version: dto.expectedVersion, quote: dto.quoteFingerprint,
+      ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}) });
     const outcome = await this.run(async (tx) => {
       await lockPendingVisitCustomer(tx, customer.id);
       const replay = await this.decisionReplay(tx, dto.operationKey, fingerprint, customer.id, 'ASSISTED_DRAFT_ACCEPTED');
@@ -244,12 +245,13 @@ export class AssistedBookingDraftsService {
       let bookingId: string | null = null;
       let visitGroupId: string | null = null;
       let created: Booking[];
+      const guarantee = dto.guaranteeConsent ? { guaranteeConsent: dto.guaranteeConsent } : {};
       if (request.kind === 'booking') {
-        const booking = await this.bookings.create(request.data, customer, { manager: tx, visitGroupId: null });
+        const booking = await this.bookings.create({ ...request.data, ...guarantee }, customer, { manager: tx, visitGroupId: null });
         bookingId = booking.id;
         created = [booking];
       } else {
-        const group = await this.visitGroups.create(request.data, customer, tx);
+        const group = await this.visitGroups.create({ ...request.data, ...guarantee }, customer, tx);
         visitGroupId = group.id;
         created = await tx.find(Booking, { where: { visitGroupId: group.id } });
       }
