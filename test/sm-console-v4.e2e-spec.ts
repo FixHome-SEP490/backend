@@ -176,7 +176,10 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     const both = await supportCase({ customerId: customer.id, technicianId: newTech.id, serviceOrderId: first.id, bookingId: first.booking.id,
       assignedManagerId: smA.id, status: SupportCaseStatus.IN_REVIEW });
     const customerOnly = await supportCase({ customerId: customer.id, serviceOrderId: second.id, bookingId: second.booking.id });
-    const empty = await supportCase({ customerId: customer.id });
+    // FH-02: cases nobody has written on: opened by the customer (new), and by the technician (taken).
+    const empty = await supportCase({ customerId: customer.id, technicianId: newTech.id, createdByUserId: customer.id });
+    const emptyTech = await supportCase({ customerId: customer.id, technicianId: newTech.id, createdByUserId: newTech.id,
+      assignedManagerId: smB.id, status: SupportCaseStatus.IN_REVIEW });
     const delay = await supportCase({ customerId: customer.id, technicianId: newTech.id, caseType: SupportCaseType.TECHNICIAN_DELAY });
     const tie = new Date('2026-12-21T07:00:00Z');
     await message(both.id, 'customer', customer.id, 'customer', new Date('2026-12-21T06:00:00Z'));
@@ -185,18 +188,21 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     await message(customerOnly.id, 'customer', customer.id, 'customer', tie);
     await message(delay.id, 'customer', customer.id, 'customer', tie);
     const all = await S.inbox.inbox({ page: 1, limit: 50 }, { id: smA.id, role: Role.SERVICE_MANAGER });
-    expect(all.meta.total).toBe(3);
+    expect(all.meta.total).toBe(5);
     const keys = all.data.map((row: Any) => `${row.caseId}:${row.channel}`);
-    expect(new Set(keys)).toEqual(new Set([`${both.id}:customer`, `${both.id}:technician`, `${customerOnly.id}:customer`]));
-    expect(keys.some((key: string) => key.startsWith(empty.id) || key.startsWith(delay.id))).toBe(false);
+    expect(new Set(keys)).toEqual(new Set([`${both.id}:customer`, `${both.id}:technician`, `${customerOnly.id}:customer`,
+      `${empty.id}:customer`, `${emptyTech.id}:technician`]));
+    expect(keys.some((key: string) => key.startsWith(delay.id))).toBe(false);
     const byKey = new Map(all.data.map((row: Any) => [`${row.caseId}:${row.channel}`, row]));
+    expect(byKey.get(`${empty.id}:customer`)).toMatchObject({ lastMessage: null, isNew: true, unreadCount: 0, openedAt: expect.any(String) });
+    expect(byKey.get(`${emptyTech.id}:technician`)).toMatchObject({ lastMessage: null, isNew: false, unreadCount: 0 });
     // The manager's own reply is newer than the customer's message, but only the other side counts as unread.
     expect((byKey.get(`${both.id}:customer`) as Any).unreadCount).toBe(1);
     expect((byKey.get(`${both.id}:customer`) as Any).lastMessage.senderRole).toBe('manager');
     expect((byKey.get(`${both.id}:customer`) as Any).assignment).toEqual({ isMine: true, displayName: 'Synthetic sm-a' });
     // Three threads share one timestamp: paging one at a time returns each exactly once, in the same order.
     const paged: string[] = [];
-    for (let page = 1; page <= 3; page++) {
+    for (let page = 1; page <= 5; page++) {
       const one = await S.inbox.inbox({ page, limit: 1 }, { id: smA.id, role: Role.SERVICE_MANAGER });
       paged.push(...one.data.map((row: Any) => `${row.caseId}:${row.channel}`));
     }
@@ -204,19 +210,19 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     // Listing never marks anything read.
     expect(Number((await dbA.query('SELECT count(*)::int AS n FROM support_case_chat_reads'))[0].n)).toBe(0);
     expect((await S.inbox.inbox({ page: 1, limit: 50, assignee: 'MINE' }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(2);
-    expect((await S.inbox.inbox({ page: 1, limit: 50, channel: 'TECHNICIAN' }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(1);
+    expect((await S.inbox.inbox({ page: 1, limit: 50, channel: 'TECHNICIAN' }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(2);
     expect((await S.inbox.inbox({ page: 1, limit: 50, q: first.code }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(2);
 
     // ---------------------------------------------------------------- summary
     let summary = await S.inbox.workSummary({ id: smA.id, role: Role.SERVICE_MANAGER });
-    expect(summary.counters.unreadThreads).toEqual({ state: 'ok', count: 3 });
+    expect(summary.counters.unreadThreads).toEqual({ state: 'ok', count: 4 }); // three unread threads and the new case
     await dbA.query(`INSERT INTO support_case_chat_reads (case_id, channel, user_id, last_read_at) VALUES ($1, 'customer', $2, now())`,
       [both.id, smA.id]);
     summary = await S.inbox.workSummary({ id: smA.id, role: Role.SERVICE_MANAGER });
-    expect(summary.counters.unreadThreads).toEqual({ state: 'ok', count: 2 });
-    expect((await S.inbox.inbox({ page: 1, limit: 50, unreadOnly: true }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(2);
+    expect(summary.counters.unreadThreads).toEqual({ state: 'ok', count: 3 });
+    expect((await S.inbox.inbox({ page: 1, limit: 50, unreadOnly: true }, { id: smA.id, role: Role.SERVICE_MANAGER })).meta.total).toBe(3);
     // Another manager's cursor is theirs alone.
-    expect((await S.inbox.workSummary({ id: smB.id, role: Role.SERVICE_MANAGER })).counters.unreadThreads).toEqual({ state: 'ok', count: 3 });
+    expect((await S.inbox.workSummary({ id: smB.id, role: Role.SERVICE_MANAGER })).counters.unreadThreads).toEqual({ state: 'ok', count: 4 });
     await supportCase({ customerId: customer.id, assignedManagerId: smB.id, status: SupportCaseStatus.IN_REVIEW });
     // A closed case carries its resolution time (chk_support_cases_terminal_resolution).
     await supportCase({ customerId: customer.id, status: SupportCaseStatus.RESOLVED, resolvedAt: new Date('2026-12-21T05:00:00Z'),

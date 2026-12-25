@@ -29,7 +29,12 @@ export interface SupportInboxRow {
   counterpart: { displayName: string | null; role: SupportChatChannel };
   /** N01/L03: what the thread is about; a general case or an appeal has no order flow. */
   subject: { scope: SupportCaseScopeView; category: string | null; caseType: string };
-  lastMessage: { id: string; preview: string; createdAt: string; senderRole: SupportChatSenderRole };
+  /** Null while nobody has written on this thread yet; a message is never made up for it. */
+  lastMessage: { id: string; preview: string; createdAt: string; senderRole: SupportChatSenderRole } | null;
+  /** When the case was opened. */
+  openedAt: string;
+  /** No message yet, open and nobody has taken it. */
+  isNew: boolean;
   unreadCount: number;
 }
 
@@ -48,6 +53,11 @@ type ProfileReviewRowLike = { technicianId: string; fullName: string; identityVe
 /** V6 WEB-02: the whole queue page by page (null past the scan limit), the same stage the web cards and filters use. */
 interface ProfileReviewLike { scanAll(): Promise<ProfileReviewRowLike[] | null> }
 
+/** A thread nobody has written on, of a case still open that no manager has taken. */
+const NEW_CASE_SQL = `(lm.id IS NULL AND c.assigned_manager_id IS NULL AND c.status::text IN ('${SupportCaseStatus.OPEN}', '${SupportCaseStatus.IN_REVIEW}'))`;
+/** Where a case without messages shows: the side that opened it, else the customer, else the technician. */
+const OPENER_CHANNEL_SQL = `CASE WHEN c.technician_id IS NOT NULL AND (c.customer_id IS NULL OR c.created_by_user_id = c.technician_id) THEN 'technician' ELSE 'customer' END`;
+
 const iso = (value: unknown): string | null => {
   if (value === null || value === undefined) return null;
   const date = value instanceof Date ? value : new Date(String(value));
@@ -56,7 +66,8 @@ const iso = (value: unknown): string | null => {
 
 /**
  * V4 B1/B1b (SM Console 21/12/2026): read models only. The inbox lists support chat threads a service manager may
- * read, one row per (case, channel) with at least one message; the work summary counts what is waiting on them.
+ * read: one row per (case, channel) with a message, and one for the side that opened a case nobody has written on yet
+ * (PO 25/12/2026: a quote report must show at once). The work summary counts what is waiting on them.
  * Nothing here marks a thread read, takes a case or changes anything.
  */
 @Injectable()
@@ -87,14 +98,15 @@ export class SupportInboxService {
 
   /**
    * FROM/WHERE shared by the page and its total. Scope first (threads that exist: a party on that side, not a
-   * technician-delay case, at least one message), then the filters. Unread counts only the other side's messages
-   * newer than this manager's own cursor on that thread.
+   * technician-delay case, a message or the side that opened the case), then the filters. Unread counts only the other side's messages
+   * newer than this manager's own cursor on that thread; the unread filter also keeps the new cases.
    */
   private threadSql(actor: SupportInboxActor, query: Partial<SupportInboxQueryDto>, rights: { names: boolean; orders: boolean }) {
     const params: unknown[] = [actor.id];
     const add = (value: unknown) => { params.push(value); return `$${params.length}`; };
-    const where = [`ch.party_id IS NOT NULL`, `c.case_type::text <> 'technician_delay'`];
-    if (query.unreadOnly) where.push('un.n > 0');
+    const where = [`ch.party_id IS NOT NULL`, `c.case_type::text <> 'technician_delay'`,
+      `(lm.id IS NOT NULL OR ch.channel = ${OPENER_CHANNEL_SQL})`];
+    if (query.unreadOnly) where.push(`(un.n > 0 OR ${NEW_CASE_SQL})`);
     if (query.assignee === 'MINE') where.push('c.assigned_manager_id = $1');
     if (query.assignee === 'UNASSIGNED') where.push('c.assigned_manager_id IS NULL');
     if (query.channel) where.push(`ch.channel = ${add(query.channel.toLowerCase())}`);
@@ -116,7 +128,7 @@ export class SupportInboxService {
     const from = `
       FROM support_cases c
       CROSS JOIN LATERAL (VALUES ('customer'::text, c.customer_id), ('technician'::text, c.technician_id)) AS ch(channel, party_id)
-      JOIN LATERAL (
+      LEFT JOIN LATERAL (
         SELECT m.id, left(m.content, ${SUPPORT_CHAT_PREVIEW_LENGTH}) AS preview, m.created_at, m.sender_role
           FROM support_case_messages m
          WHERE m.case_id = c.id AND m.channel = ch.channel
@@ -149,9 +161,10 @@ export class SupportInboxService {
       `SELECT c.id AS case_id, ch.channel, c.status::text AS case_status, c.assigned_manager_id, am.full_name AS manager_name,
               c.service_order_id, c.booking_id, o.code AS order_code, o.status::text AS order_status, p.full_name AS party_name,
               c.case_type::text AS case_type, c.case_scope, c.support_category,
-              lm.id AS message_id, lm.preview, lm.created_at AS message_at, lm.sender_role, un.n AS unread
+              lm.id AS message_id, lm.preview, lm.created_at AS message_at, lm.sender_role, un.n AS unread,
+              c.created_at AS opened_at, ${NEW_CASE_SQL} AS is_new
        ${from}
-       ORDER BY lm.created_at DESC, lm.id DESC, c.id ASC, ch.channel ASC
+       ORDER BY COALESCE(lm.created_at, c.created_at) DESC, lm.id DESC NULLS LAST, c.id ASC, ch.channel ASC
        LIMIT ${limitParam} OFFSET ${offsetParam}`, params) : [];
     const data: SupportInboxRow[] = rows.map((row) => ({
       caseId: String(row.case_id),
@@ -169,12 +182,14 @@ export class SupportInboxService {
       counterpart: { displayName: names ? (row.party_name as string | null) ?? null : null, role: row.channel as SupportChatChannel },
       subject: { scope: scopeView(row.case_scope as string | null), category: (row.support_category as string | null) ?? null,
         caseType: String(row.case_type) },
-      lastMessage: {
+      lastMessage: row.message_id ? {
         id: String(row.message_id),
         preview: String(row.preview ?? ''),
         createdAt: iso(row.message_at) ?? '',
         senderRole: row.sender_role as SupportChatSenderRole,
-      },
+      } : null,
+      openedAt: iso(row.opened_at) ?? '',
+      isNew: row.is_new === true,
       unreadCount: Number(row.unread ?? 0),
     }));
     return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
@@ -225,7 +240,7 @@ export class SupportInboxService {
     };
   }
 
-  /** Threads (not messages) with at least one unread message from the other side, across every page. */
+  /** Threads (not messages) with an unread message from the other side, or new and not taken, across every page. */
   private async unreadThreads(actor: SupportInboxActor): Promise<{ count: number }> {
     const { from, params } = this.threadSql(actor, { unreadOnly: true }, { names: false, orders: false });
     const rows: Array<{ total: number }> = await this.dataSource.query(`SELECT count(*)::int AS total ${from}`, params);

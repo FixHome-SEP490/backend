@@ -131,7 +131,7 @@ const row = (over: Record<string, unknown> = {}) => ({
   case_id: 'case-1', channel: 'customer', case_status: 'in_review', assigned_manager_id: 'sm-1', manager_name: 'SM Một',
   service_order_id: 'order-1', booking_id: 'booking-1', order_code: 'FH-3012', order_status: 'en_route', party_name: 'Nguyễn An', case_type: 'quality', case_scope: null, support_category: null,
   message_id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', message_at: new Date('2026-12-21T07:02:00Z'), sender_role: 'customer',
-  unread: 2, ...over,
+  opened_at: new Date('2026-12-21T07:00:00Z'), is_new: false, unread: 2, ...over,
 });
 
 describe('V4 B1: GET /support/cases/inbox', () => {
@@ -166,17 +166,19 @@ describe('V4 B1: GET /support/cases/inbox', () => {
       counterpart: { displayName: 'Nguyễn An', role: 'customer' },
       subject: { scope: 'ORDER', category: null, caseType: 'quality' },
       lastMessage: { id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', createdAt: '2026-12-21T07:02:00.000Z', senderRole: 'customer' },
+      openedAt: '2026-12-21T07:00:00.000Z', isNew: false,
       unreadCount: 2,
     });
     expect(result.data[1]).toMatchObject({ caseId: 'case-1', channel: 'technician', counterpart: { role: 'technician' }, unreadCount: 1 });
     const page = queries.find(q => /SELECT c\.id AS case_id/.test(q.sql))!;
     // Tie-break makes paging stable: newest message, then message id, then case and channel.
-    expect(page.sql).toMatch(/ORDER BY lm\.created_at DESC, lm\.id DESC, c\.id ASC, ch\.channel ASC/);
+    expect(page.sql).toMatch(/ORDER BY COALESCE\(lm\.created_at, c\.created_at\) DESC, lm\.id DESC NULLS LAST, c\.id ASC, ch\.channel ASC/);
     expect(page.sql).toMatch(/LIMIT \$\d+ OFFSET \$\d+/);
-    // Scope before filters: real party on that side, no technician-delay case, threads with a message only.
+    // Scope before filters: real party on that side, no technician-delay case, a message or the side that opened the case.
     expect(page.sql).toMatch(/ch\.party_id IS NOT NULL/);
     expect(page.sql).toMatch(/c\.case_type::text <> 'technician_delay'/);
-    expect(page.sql).toMatch(/JOIN LATERAL \(\s*SELECT m\.id/);
+    expect(page.sql).toMatch(/LEFT JOIN LATERAL \(\s*SELECT m\.id/);
+    expect(page.sql).toMatch(/lm\.id IS NOT NULL OR ch\.channel = CASE WHEN/);
     // Unread: the other side's messages newer than this manager's own cursor; listing never writes a cursor.
     expect(page.sql).toMatch(/u\.sender_role <> 'manager'/);
     expect(page.sql).toMatch(/r\.user_id = \$1/);
@@ -184,6 +186,13 @@ describe('V4 B1: GET /support/cases/inbox', () => {
     expect(queries.every(q => !/\b(INSERT|UPDATE|DELETE)\b/i.test(q.sql))).toBe(true);
     // No raw phone, address or KYC in the select list.
     expect(page.sql).not.toMatch(/phone|address|identity|evidence/i);
+  });
+
+  it('FH-02: a case nobody has written on is a new row without a made-up message', async () => {
+    const { service } = inboxService({ total: 1, rows: [row({ case_type: 'quote_dispute', assigned_manager_id: null, case_status: 'open', message_id: null,
+      preview: null, message_at: null, sender_role: null, unread: 0, is_new: true })] });
+    const [item] = (await service.inbox(query(), SM)).data;
+    expect(item).toMatchObject({ caseId: 'case-1', channel: 'customer', lastMessage: null, openedAt: '2026-12-21T07:00:00.000Z', isNew: true, unreadCount: 0, assignment: null });
   });
 
   it('applies the filters with parameters, never string-built', async () => {
