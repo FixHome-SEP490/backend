@@ -871,7 +871,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
 
     const [data, total] = await qb.getManyAndCount();
     // Only a customer gets here: staff read the board.
-    if (role !== Role.TECHNICIAN) return { data: await this.withGuarantees(await this.presentOrders(data, false), false), total };
+    if (role !== Role.TECHNICIAN) {
+      const rows = await this.withGuarantees(await this.presentOrders(data, false), false);
+      const byId = new Map(data.map(o => [o.id, o]));
+      // FH-03: a row reads as its detail does; only cancelled orders cost a read.
+      const reasons = await Promise.all(rows.map(row => this.cancellationOf(byId.get(row.id)!, { id: userId, role }, false)));
+      return { data: rows.map((row, i) => Object.assign(row, { cancellation: reasons[i] })), total };
+    }
     // A technician sees the full order only while holding it; one they stepped off is a short summary.
     const mine = data.length
       ? await this.dataSource.manager.find(TechnicianAssignment, { where: { serviceOrderId: In(data.map(o => o.id)), technicianId: userId } })
