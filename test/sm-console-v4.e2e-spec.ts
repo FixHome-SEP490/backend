@@ -438,6 +438,48 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     await refused(early);
   });
 
+  it('FH-12: account help reads the right person, sends one code per request and corrects an unverified name on real SQL', async () => {
+    const { seedRbac } = load('database/seeds/seed-rbac.js');
+    await seedRbac(dbA);
+    const { AccountHelpService } = load('modules/support-cases/account-help.service.js');
+    const { AuditLogService } = load('modules/audit-log/audit-log.service.js');
+    const sent: string[] = [];
+    const auth = { forgotPassword: async ({ email }: { email: string }) => { sent.push(email); return { message: 'ok' }; } };
+    const help = new AccountHelpService(dbA, auth, new AuditLogService(dbA.getRepository(E.AuditLog)));
+    const sm = await user(Role.SERVICE_MANAGER, 'fh12-sm');
+    const otherSm = await user(Role.SERVICE_MANAGER, 'fh12-other');
+    const phone = `09${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+    const customer = await user(Role.CUSTOMER, 'fh12-customer', phone);
+    const tech = await user(Role.TECHNICIAN, 'fh12-tech');
+    const actor = { id: sm.id, role: Role.SERVICE_MANAGER };
+    const mine = await supportCase({ caseType: SupportCaseType.OTHER, caseScope: 'general', supportCategory: 'account_login', customerId: customer.id,
+      createdByUserId: customer.id, assignedManagerId: sm.id, status: SupportCaseStatus.IN_REVIEW, requestId: randomUUID(), requestFingerprint: 'a'.repeat(64) });
+    const view = await help.read(mine.id, actor);
+    expect(view).toMatchObject({ person: { userId: customer.id, role: 'customer', signInMethods: ['password'], phoneVerified: false },
+      actions: { passwordReset: { available: true, lastRequestedAt: null }, profileUpdate: { available: true, fields: ['fullName'] } }, history: [] });
+    expect(JSON.stringify(view)).not.toContain(phone);
+    expect(JSON.stringify(view)).not.toContain(customer.email);
+    await expect(help.read(mine.id, { id: otherSm.id, role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_CASE_NOT_OWNER } });
+
+    // Two retries at once: the case row makes the second wait and answer with the first result.
+    const requestId = randomUUID();
+    const [first, second] = await Promise.all([1, 2].map(() => help.sendPasswordReset(mine.id, { requestId }, actor, '10.12.0.1')));
+    expect(second).toEqual(first);
+    expect(sent).toEqual([customer.email]);
+    const dto = { requestId: randomUUID(), fullName: 'Nguyễn Văn An', reason: 'Khách báo gõ sai tên khi đăng ký' };
+    const updated = await help.updateProfile(mine.id, dto, actor);
+    expect(updated.person.fullName).toBe('Nguyễn Văn An');
+    expect(updated.history.map((item: Any) => item.action)).toEqual(['PROFILE_UPDATED', 'PASSWORD_RESET_SENT']);
+    expect(await help.updateProfile(mine.id, dto, actor)).toEqual(updated);
+    expect(Number((await dbA.query(`SELECT count(*) AS n FROM notifications WHERE user_id = $1 AND reference_id::text = $2`, [customer.id, mine.id]))[0].n)).toBe(1);
+
+    await dbA.query(`INSERT INTO technician_verifications (technician_id, status) VALUES ($1, 'verified')`, [tech.id]);
+    const techCase = await supportCase({ caseType: SupportCaseType.OTHER, caseScope: 'general', supportCategory: 'profile_kyc', technicianId: tech.id,
+      createdByUserId: tech.id, assignedManagerId: sm.id, status: SupportCaseStatus.IN_REVIEW, requestId: randomUUID(), requestFingerprint: 'b'.repeat(64) });
+    expect((await help.read(techCase.id, actor)).actions.profileUpdate).toMatchObject({ available: false, reason: expect.any(String), fields: [] });
+    await expect(help.updateProfile(techCase.id, { ...dto, requestId: randomUUID() }, actor)).rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_ACTION_UNAVAILABLE } });
+  }, 120000);
+
   it('L07: exact contact lookup, its audit, and the parent of support and warranty refs on real SQL', async () => {
     const { seedRbac } = load('database/seeds/seed-rbac.js');
     await seedRbac(dbA);

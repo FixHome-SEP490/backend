@@ -584,3 +584,14 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
 - Bấm thẻ "Đã đóng": gọi danh sách với `statusGroup=closed` và cùng bộ lọc; `meta.total` bằng `closed`. Gửi cả `status` lẫn `statusGroup` thì 400 (cả hai route).
 - `scope`: `ORDER` (gắn đơn), `GENERAL` (hỗ trợ chung), `HISTORICAL_APPEAL` (khiếu nại sau hủy). `category`: chủ đề của hồ sơ `GENERAL` (`account_login`, `profile_kyc`, `app_issue`, `wallet_payment`, `booking_help`, `other`); ghép với scope khác thì rỗng.
 - Số 0 ở đây là số thật. Khi gọi lỗi, web hiện "Chưa tải được".
+
+## UAT 25/12/2026 (FH-02, 03, 08, 10, 12)
+
+- `GET /support/cases/inbox`: thêm `lastMessage: {...} | null`, `openedAt: ISO`, `isNew: boolean`. Ca chưa có tin nằm ở kênh của người mở; `unreadOnly` và `counters.unreadThreads` tính cả ca mới.
+- `GET /service-orders/:id` (và lịch sử của thợ khi đơn đã huỷ): `cancellation: { by: 'customer'|'technician'|'service_manager'|'system'|null, reason, at, quoteDispute: { decision: 'REASONABLE'|'UNREASONABLE'|'REVISION_REQUESTED', decidedAt, caseId } | null } | null`. `caseId` chỉ có với nhân viên có `support:read_all`.
+- `invitations[].technician: { id, fullName, avatarUrl, ratingAverage, ratingCount, trades[] } | null` cho khách ở `GET /bookings/:id`, `GET /visit-groups/:id` (`items[].booking.invitations`) và kết quả hai `POST .../shortlist`.
+- Số thẻ: `GET /service-manager/technicians/counts` `{availability, verificationStatus}`, `GET /service-manager/customers/counts` `{status, identityStatus|null}`, `GET /service-manager/technician-cooperation/counts` `{state, returnStatus}`, `GET /service-manager/checkin-face-reviews` `meta.counts {pending, approved, rejected}`. Mỗi nhóm theo các bộ lọc khác, bỏ qua bộ lọc của chính nó.
+- Hỗ trợ tài khoản, SM chủ ca, `support:resolve` + `support:read_all` + `user:read_all`:
+  - `GET /support/cases/:id/account-help` -> `{ person, actions: { passwordReset: {available, reason, lastRequestedAt}, profileUpdate: {available, reason, fields} }, history: [{at, action: 'PASSWORD_RESET_SENT'|'PROFILE_UPDATED', byName, summary}] }`; `person.identityStatus` null khi thiếu `technician:verify`.
+  - `POST .../password-reset {requestId}` -> `{ sentTo, requestedAt }`; mã chỉ tới email của người đó, cùng giới hạn với quên mật khẩu công khai.
+  - `PATCH .../profile {requestId, fullName 2-200, reason 10-300}` -> như GET. Danh tính đã xác minh thì không sửa được. Gửi lại cùng `requestId` không gửi mã hay sửa lần hai.

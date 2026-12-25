@@ -1,5 +1,8 @@
 import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { Module } from '@nestjs/common';
+import { AuthModule } from '../auth/auth.module';
+import { AccountHelpController } from './account-help.controller';
+import { AccountHelpService } from './account-help.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLogModule } from '../audit-log/audit-log.module';
 import { MediaModule } from '../media/media.module';
@@ -37,6 +40,7 @@ import { QuoteDisputeDecisionController } from './quote-dispute-decision.control
 @Module({
   imports: [
     AuditLogModule,
+    AuthModule,
     MediaModule,
     CustomerWalletModule,
     NotificationsModule,
@@ -55,9 +59,10 @@ import { QuoteDisputeDecisionController } from './quote-dispute-decision.control
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
     SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController, RefundProposalController,
-    QuoteDisputeDecisionController],
+    QuoteDisputeDecisionController, AccountHelpController],
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
-    ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService, ScopedSupportCasesService, RefundProposalService],
+    ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService, ScopedSupportCasesService, RefundProposalService,
+    AccountHelpService],
   exports: [SupportCasesService],
 })
 export class SupportCasesModule {}
