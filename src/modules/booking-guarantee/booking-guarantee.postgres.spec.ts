@@ -664,6 +664,10 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       const report = () => quotations.reportQuotation(o.quotationId, { requestId, reason: 'Giá gấp đôi nơi khác báo' }, o.customer);
       const first = await report();
       expect(await report()).toMatchObject({ supportCaseId: first.supportCaseId });
+      // FH-02: one case however often it is sent, and the managers' notice opens that case.
+      expect(await count(`support_cases WHERE service_order_id=$1`, [o.orderId])).toBe(1);
+      expect(await count(`notifications WHERE type='QUOTE_DISPUTE_OPENED' AND reference_type='SUPPORT_CASE' AND reference_id<>$1
+        AND message LIKE '%' || (SELECT code FROM service_orders WHERE id=$2::uuid) || '%'`, [first.supportCaseId, o.orderId])).toBe(0);
       expect(await orderOf(o.orderId)).toMatchObject({ status: 'en_route' });
       expect(await guarantee(o.booking)).toMatchObject({ status: 'HELD' });
       await expect(quotations.decideQuotation(o.quotationId, 'APPROVE', o.customer)).rejects.toMatchObject(code('QUOTATION_UNDER_REVIEW'));
@@ -675,6 +679,12 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect(await earned(o.technician.id)).toBe(0);
       expect(await count(`audit_logs WHERE action='BOOKING_GUARANTEE_RELEASED' AND resource_id=$1`, [(await guarantee(o.booking))!.id])).toBe(1);
       for (const user of [o.customer, o.technician]) expect(await count(`notifications WHERE user_id=$1 AND type='QUOTE_DISPUTE_DECIDED' AND reference_type='SERVICE_ORDER'`, [user.id])).toBe(1);
+      // FH-03: both sides read who ended the order, the standard reason, when, and the conclusion with the case they may open.
+      for (const reader of [o.customer, o.technician]) {
+        expect((await orders.findById(o.orderId, reader) as { cancellation?: unknown }).cancellation).toEqual({
+          by: 'service_manager', reason: 'Quản lý dịch vụ kết luận báo giá không hợp lý', at: expect.any(String),
+          quoteDispute: { decision: 'UNREASONABLE', decidedAt: expect.any(String), caseId: first.supportCaseId } });
+      }
     });
 
     it('T22: refused first and found unreasonable afterwards, the money also comes back', async () => {

@@ -112,6 +112,8 @@ import { isSafetyPaused, SAFETY_PAUSE_SQL } from '../support-cases/safety-pause'
 import { VouchersService } from '../vouchers/vouchers.service';
 import { VoucherReservation } from '../vouchers/entities/voucher.entity';
 import { ReservationState } from '../vouchers/voucher.types';
+import { cancellationView } from './cancellation-view';
+import { RbacService } from '../rbac/rbac.service';
 import { historicalOrderSummary, type HistoricalOrderSummary } from './historical-order-summary';
 import { repairHistoryStatuses } from './repair-history-filter';
 import { checkOverrunRelease, OVERRUN_RELEASE_WINDOW_DEFAULT_MINUTES, OVERRUN_RELEASE_WINDOW_KEY, type OverrunReleaseCheck } from './overrun-release';
@@ -325,6 +327,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly reputationService?: ReputationService,
     @Optional() private readonly vouchersService?: VouchersService,
     @Optional() private readonly routingService?: RoutingService,
+    @Optional() private readonly rbacService?: RbacService,
   ) {}
 
   private async notifyCustomerForOrder(orderId: string, title: string, message: string, type: string): Promise<void> {
@@ -886,7 +889,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const guarantees = await technicianGuarantees(this.dataSource.manager, owners);
     const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, {
       ...o, technicianNetPreview: previews.get(o.id), customerHighRisk: risk.get(customerOf.get(o.bookingId) ?? '') === true,
-      ...(guarantees.get(o.bookingId) ?? UNKNOWN_GUARANTEE), quoteDeclined: null,
+      ...(guarantees.get(o.bookingId) ?? UNKNOWN_GUARANTEE), quoteDeclined: null, cancellation: null,
     } as ServiceOrder]));
     return {
       data: await Promise.all(data.map(order => full.get(order.id)
@@ -938,7 +941,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true, visitGroupId: true } }).catch(() => null);
         const customerHighRisk = owner ? await isCustomerHighRisk(this.dataSource.manager, owner.customerId) : false;
         const guarantee = (owner && (await technicianGuarantees(this.dataSource.manager, [owner])).get(owner.id)) || UNKNOWN_GUARANTEE;
-        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null } as ServiceOrder;
+        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null, cancellation: null } as ServiceOrder;
       }
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
@@ -950,7 +953,16 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
     const presented = await this.presentOrder(order, staff);
     const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
-    return Object.assign(presented, { guarantee: guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff) });
+    return Object.assign(presented, { guarantee: guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff),
+      cancellation: await this.cancellationOf(order, actor, staff) });
+  }
+
+  /** FH-03: why the order ended, on the customer's and staff detail. */
+  private async cancellationOf(order: ServiceOrder, actor: { id: string; role: string }, staff: boolean) {
+    if (order.status !== ServiceOrderStatus.CANCELLED) return null;
+    const cancellation = await this.cancellationRepo.findOne({ where: { serviceOrderId: order.id }, order: { createdAt: 'DESC' } });
+    const readsCases = staff && !!await this.rbacService?.hasPermission(actor.role, 'support:read_all', actor.id);
+    return cancellationView(this.dataSource.manager, order, cancellation, actor, readsCases);
   }
 
   async getStoppedWorkFinance(id: string, actor: { id: string; role: string }) {
@@ -1157,6 +1169,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (cancellation?.reason === NO_DEPARTURE_CANCEL_REASON) { summary.cancelledBy = 'system'; summary.cancelReason = cancellation.reason; }
       else if (cancellation?.actor === CancelActor.TECHNICIAN) { summary.cancelledBy = own ? 'technician' : null; summary.cancelReason = own ? cancellation.reason : null; }
       else if (cancellation) summary.cancelledBy = cancellation.actor;
+      if (assignment) summary.cancellation = await cancellationView(this.dataSource.manager, order, cancellation, { id: assignment.technicianId, role: Role.TECHNICIAN });
       // The quoting technician of a visit with a due inspection fee needs the visit to collect it.
       // A failed fee lookup only leaves the hint out: the summary itself must still be readable.
       if (booking?.visitGroupId && booking.inspectionFeeTerms && assignment) {

@@ -1,4 +1,5 @@
 import type { QuoteDeclined } from '../booking-guarantee/quote-dispute';
+import type { CancellationView } from './cancellation-view';
 import type { ServiceOrder } from './entities/service-order.entity';
 
 // Deliberately narrow: old assignees may retain a work-history entry,
@@ -15,6 +16,8 @@ export interface HistoricalOrderSummary {
   cancelledBy?: 'customer' | 'system' | 'technician' | 'service_manager' | 'admin' | null;
   /** Only a system sentence or this technician's own words; never what a customer typed. */
   cancelReason?: string | null;
+  /** FH-03: who, why, when, and the manager's conclusion about this technician's quotation. */
+  cancellation?: CancellationView | null;
   serviceName?: string | null;
   /** Only for the technician who quoted a visit whose inspection fee is due: where to collect it. */
   inspectionVisitGroupId?: string;

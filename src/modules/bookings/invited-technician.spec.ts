@@ -10,7 +10,7 @@ describe('FH-08 invited technician in the customer booking', () => {
     const manager = { query: vi.fn(async (_sql: string, _params: unknown[]) => [
       { id: 't1', fullName: 'Thợ Một', avatarUrl: null, averageRating: '4.5', ratingCount: 2, trades: ['Điện lạnh'] },
       { id: 't2', fullName: 'Thợ Hai', avatarUrl: 'https://x/a.png', averageRating: '0', ratingCount: 0, trades: null },
-    ]) };
+    ] as any) };
     const rows = (await withInvitedTechnicians(manager, [invitation('t1'), invitation('t2', InvitationStatus.STANDBY), invitation('gone')])).map(toBookingInvitationResponse);
     expect(manager.query).toHaveBeenCalledTimes(1);
     expect(manager.query.mock.calls[0][0]).not.toMatch(/phone|email|address/i);
