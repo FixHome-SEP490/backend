@@ -74,7 +74,7 @@ export class ServiceManagerTechnicianCooperationController {
 
   @Get('holds/:holdId/ledger')
   @Roles(Role.ADMIN)
-  @ApiOperation({ summary: 'Admin: sandbox ledger lines of one security hold (fake money, read only)' })
+  @ApiOperation({ summary: 'Admin: hold and release of one security hold, live or sandbox (read only)' })
   holdLedger(@Param('holdId', ParseUUIDPipe) holdId: string) {
     return this.cooperation.holdLedger(holdId);
   }

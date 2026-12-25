@@ -7,8 +7,8 @@ export type HoldPendingReason = 'ACTIVE_ORDERS' | 'ACTIVE_WARRANTIES' | 'OPEN_CL
 
 /**
  * FINAL F11: the one security hold of a technician, shared by every exit that needs it (reserves.hold_id). Released
- * once, when none of the orders of those exits is still in progress, under warranty or with an open claim. Only the
- * SANDBOX ledger is written in this release; LIVE exists in the enum only.
+ * once, when none of the orders of those exits is still in progress, under warranty or with an open claim. LIVE (FH-13)
+ * lowers what can be withdrawn; SANDBOX is fake money. At most one HELD row per technician and ledger.
  */
 @Entity('technician_security_holds')
 export class TechnicianSecurityHold {

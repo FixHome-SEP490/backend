@@ -44,6 +44,7 @@ import {
   WithdrawalResponseDto,
 } from './dto';
 import { BankAccountService } from './bank-account.service';
+import { ledgerLinkMeta } from './wallet-ledger';
 import { WalletService } from './wallet.service';
 import { payoutMessage, toWithdrawalResponse } from './withdrawal.mapper';
 import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
@@ -96,7 +97,7 @@ export class TechnicianWalletController {
         limit: query.limit || 20,
         total: result.total,
         totalPages: Math.ceil(result.total / (query.limit || 20)),
-        linksAvailable: result.linksAvailable,
+        ...ledgerLinkMeta(viewer),
       },
     };
   }

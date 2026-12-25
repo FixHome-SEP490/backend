@@ -576,12 +576,14 @@ async function upsertService(m: EntityManager, categoryId: string, alias: string
  * exit switch and the sandbox ledger on only for this run; the previous config values are put back afterwards.
  */
 async function seedExits(db: DataSource, catalog: UatCatalog, reserveVnd: number | null): Promise<void> {
-  const keys = ['technician.cooperation_exit_enabled', 'technician.cooperation_reserve_sandbox', 'wallet.technician_cooperation_security_reserve_vnd'];
+  const keys = ['technician.cooperation_exit_enabled', 'technician.cooperation_reserve_live', 'technician.cooperation_reserve_sandbox', 'wallet.technician_cooperation_security_reserve_vnd'];
   const before = await db.query('SELECT key, value FROM system_configs WHERE key = ANY($1)', [keys]) as Array<{ key: string; value: string }>;
   const previousEnv = process.env.COOPERATION_RESERVE_SANDBOX;
   const set = (key: string, value: string) => db.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
   try {
     await set('technician.cooperation_exit_enabled', 'on');
+    // The fixtures only ever hold fake money, also on a database where live holds are on.
+    await set('technician.cooperation_reserve_live', 'off');
     if (reserveVnd) {
       process.env.COOPERATION_RESERVE_SANDBOX = '1';
       await set('technician.cooperation_reserve_sandbox', 'on');

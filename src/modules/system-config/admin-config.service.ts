@@ -120,11 +120,11 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
   'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
   'auth.require_phone_verified':        { type: 'int', min: 0, max: 1 },
-  // V3 C (decisions 21/12/2026): exit can be switched on; the reserve is display only. Real money stays off until
-  // D01–D03 are settled, so the live flag accepts only 'off' for now.
+  // V3 C exit; FH-13 (PO 25/12/2026): live holds the amount below from what the technician can withdraw (one hold shared
+  // by every exit). Turning it off stops new holds only; an amount of 0 holds nothing.
   'technician.cooperation_exit_enabled': { type: 'enum', enumValues: ['off', 'on'] },
   'wallet.technician_cooperation_security_reserve_vnd': { type: 'bigint', min: 0, max: 100000000 },
-  'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off'] },
+  'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off', 'on'] },
   // FINAL F11: fake-money ledger for UAT; has no effect unless the server also sets COOPERATION_RESERVE_SANDBOX=1.
   'technician.cooperation_reserve_sandbox': { type: 'enum', enumValues: ['off', 'on'] },
   // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
@@ -161,10 +161,7 @@ export const KEY_EFFECT: Record<
   'auth.require_phone_verified': { status: 'ACTIVE', evidence: null },
   'technician.cooperation_exit_enabled': { status: 'ACTIVE', evidence: null },
   'wallet.technician_cooperation_security_reserve_vnd': { status: 'ACTIVE', evidence: null },
-  'technician.cooperation_reserve_live': {
-    status: 'NOT_IMPLEMENTED',
-    evidence: 'Real holding is coded behind this flag but locked to off until D01–D03 are settled; the reserve is display only.',
-  },
+  'technician.cooperation_reserve_live': { status: 'ACTIVE', evidence: null },
   'technician.cooperation_reserve_sandbox': {
     status: 'ACTIVE',
     evidence: 'Sandbox ledger only (fake money, no wallet row); ignored unless the server env sets COOPERATION_RESERVE_SANDBOX=1.',

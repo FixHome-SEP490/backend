@@ -32,6 +32,9 @@ export class WalletSummaryResponseDto {
   @ApiProperty({ description: 'Khoản bảo đảm đang giữ khi dừng hợp tác (V3 C03). Chỉ giảm số tiền rút được; không tính vào mức tối thiểu nhận việc (D03). 0 khi chưa áp dụng.', example: 0 })
   securityReserveHeld: number;
 
+  @ApiProperty({ description: 'FH-13: khoản bảo đảm thật đang giữ và số còn rút được; null khi không giữ gì. Không đổi số dư.', nullable: true, example: { heldVnd: 100000, withdrawableVnd: 550000 } })
+  securityHold: { heldVnd: number; withdrawableVnd: number } | null;
+
   @ApiProperty({ description: 'Số tiền có thể rút = MAX(availableBalance - minimumBalance - securityReserveHeld, 0) (VND)', example: 650000 })
   withdrawableBalance: number;
 

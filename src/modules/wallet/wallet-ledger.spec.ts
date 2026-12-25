@@ -14,6 +14,7 @@ import {
   LEDGER_LINK_SQL,
   LEDGER_PERIOD_SQL,
   ledgerLink,
+  ledgerLinkMeta,
   ledgerMovement,
   ledgerPeriod,
   ledgerVnd,
@@ -198,9 +199,13 @@ describe('L08 wallet ledger: list filters and order', () => {
 
     const byCode = harness();
     await byCode.service.listTransactions(WALLET, { orderCode: '  FH-20261220-AB ' }, LINK);
-    expect(byCode.captured[0].sql).toContain('IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code = $2)');
-    expect(byCode.captured[0].sql).toContain('lwc.service_order_id IN (SELECT lso.id FROM service_orders lso WHERE lso.code = $2)');
+    expect(byCode.captured[0].sql).toContain('IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code IN ($2, $3))');
+    expect(byCode.captured[0].sql).toContain('lwc.service_order_id IN (SELECT lso.id FROM service_orders lso WHERE lso.code IN ($2, $3))');
     expect(byCode.captured[0].params).toContain('FH-20261220-AB');
+    // FH-06: typed in small letters it is still that order.
+    const small = harness();
+    await small.service.listTransactions(WALLET, { orderCode: 'fh-20261220-ab' }, LINK);
+    expect(small.captured[0].params).toContain('FH-20261220-AB');
   });
 
   it('F7: refuses the order filter (403) to an account without both codes, before reading any row', async () => {
@@ -347,9 +352,9 @@ describe('L08 wallet ledger: summary', () => {
 describe('L08 wallet ledger: who may link (F7, read fresh)', () => {
   it('needs both codes from the role, with a service manager\'s own overrides applied', async () => {
     const both = harness({ viewerRows: [{ role: 'service_manager', permissions: ['order:read_related', 'invoice:read_related'], permissionOverrides: null }] });
-    expect(await both.service.ledgerViewer(ACTOR)).toEqual({ canLink: true });
+    expect(await both.service.ledgerViewer(ACTOR)).toEqual({ canLink: true, missing: [] });
     const one = harness({ viewerRows: [{ role: 'admin', permissions: ['order:read_related'], permissionOverrides: null }] });
-    expect(await one.service.ledgerViewer(ACTOR)).toEqual({ canLink: false });
+    expect(await one.service.ledgerViewer(ACTOR)).toEqual({ canLink: false, missing: ['invoice:read_related'] });
     const gone = harness({ viewerRows: [] });
     expect(await gone.service.ledgerViewer(ACTOR)).toEqual({ canLink: false });
     const failing = harness({ viewerFails: true });
@@ -416,7 +421,12 @@ describe('L08 wallet ledger: endpoints', () => {
     const controller = new ServiceManagerWalletController(walletService as never, {} as never, {} as never);
     const result = await controller.getWalletTransactions(TECH, { page: 1, limit: 20 }, { id: ACTOR });
     expect(walletService.listTransactions).toHaveBeenCalledWith(WALLET, { page: 1, limit: 20 }, NO_LINK);
-    expect(result.meta).toEqual({ page: 1, limit: 20, total: 57, totalPages: 3, linksAvailable: false });
+    expect(result.meta).toEqual({ page: 1, limit: 20, total: 57, totalPages: 3, linksAvailable: false,
+      linksMissingPermissions: ['order:read_related', 'invoice:read_related'], linksUnavailableReason: expect.stringContaining('xem đơn và xem hoá đơn') });
+    // FH-06: only what this account lacks is named; nothing is said when links work.
+    expect(ledgerLinkMeta({ canLink: false, missing: ['invoice:read_related'] })).toMatchObject({ linksMissingPermissions: ['invoice:read_related'],
+      linksUnavailableReason: expect.not.stringContaining('xem đơn và') });
+    expect(ledgerLinkMeta({ canLink: true })).toEqual({ linksAvailable: true, linksUnavailableReason: null, linksMissingPermissions: [] });
   });
 
   it('a technician only ever reads the wallet of the signed-in account', async () => {

@@ -324,7 +324,7 @@ Theo DECISIONS_R4 F6–F9.
   Cần cả `order:read_related` và `invoice:read_related` (đọc mới từ DB mỗi request). Thiếu một trong hai → **403** `RBAC_FORBIDDEN`.
 - `referenceType`: `SERVICE_ORDER | WARRANTY_CLAIM | WITHDRAWAL_REQUEST | TOP_UP | ADMIN_ADJUSTMENT | VOUCHER_FUNDING | VOUCHER_REFUND | UAT_FIXTURE | NONE`
   (`NONE` = không có tham chiếu). `referenceId` (khớp nguyên, ≤ 128) bắt buộc phải có `referenceType` khác `NONE`, nếu không → 400.
-- Thứ tự: `createdAt DESC, id DESC`. `meta.total` là tổng thật theo bộ lọc. `meta.linksAvailable`: người xem có đủ hai quyền hay không.
+- Thứ tự: `createdAt DESC, id DESC`. `meta.total` là tổng thật theo bộ lọc. `meta.linksAvailable`: người xem có đủ hai quyền hay không; thiếu thì `meta.linksMissingPermissions` (mã quyền) và `meta.linksUnavailableReason` (câu tiếng Việt để hiện, null khi đủ).
 - Trường mới trên mỗi dòng:
 
 ```json

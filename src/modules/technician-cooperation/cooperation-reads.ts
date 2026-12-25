@@ -103,12 +103,14 @@ export async function quoteReserve(manager: EntityManager, technicianId: string,
 }
 
 /**
- * Held reserves lower what a technician can withdraw (never the balance, never the job minimum: D03). FINAL F11: a reserve
- * on a sandbox hold (hold_id) is fake money and never counts here.
+ * Held money lowers what a technician can withdraw (never the balance, never the job minimum: D03). FH-13: each LIVE hold
+ * counts once from its own row, however many exits share it, and whatever the live switch says now. A reserve row counts
+ * only without a hold (V3 shape); a sandbox hold is fake money and never counts.
  */
 export async function heldReserveTotal(manager: EntityManager, technicianId: string): Promise<number> {
   const [row] = await manager.query(
-    `SELECT COALESCE(sum(amount_vnd), 0)::bigint AS total FROM technician_security_reserves WHERE technician_id = $1 AND state = 'HELD' AND hold_id IS NULL`,
+    `SELECT ((SELECT COALESCE(sum(amount_vnd), 0) FROM technician_security_holds WHERE technician_id = $1 AND state = 'HELD' AND ledger = 'LIVE')
+       + (SELECT COALESCE(sum(amount_vnd), 0) FROM technician_security_reserves WHERE technician_id = $1 AND state = 'HELD' AND hold_id IS NULL))::bigint AS total`,
     [technicianId],
   ) as Array<{ total: string | number }> | undefined ?? [];
   const total = Number(row?.total ?? 0);

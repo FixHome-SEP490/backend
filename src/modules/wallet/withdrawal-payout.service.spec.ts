@@ -57,6 +57,7 @@ describe('WithdrawalPayoutService', () => {
   let ledger: any[];
   let withdrawals: any[];
   let heldReserve: number;
+  let lockOrder: string[];
   let bankAccount: typeof ACCOUNT | null;
   let provider: {
     name: 'mock';
@@ -78,6 +79,7 @@ describe('WithdrawalPayoutService', () => {
 
   beforeEach(() => {
     heldReserve = 0;
+    lockOrder = [];
     wallet = { id: WALLET_ID, technicianId: TECH_ID, balance: START_BALANCE };
     ledger = [];
     withdrawals = [];
@@ -184,9 +186,9 @@ describe('WithdrawalPayoutService', () => {
 
     const manager = {
       // V3 C03: the held security reserve read under the wallet lock (none unless a test sets it).
-      query: vi.fn(async (sql: string) => (/technician_security_reserves/.test(sql) ? [{ total: heldReserve }] : [])),
+      query: vi.fn(async (sql: string) => { if (/FROM users .* FOR KEY SHARE/.test(sql)) lockOrder.push('user'); return (/technician_security_reserves/.test(sql) ? [{ total: heldReserve }] : []); }),
       getRepository: (entity: { name?: string }) => {
-        if (entity?.name === 'Wallet') return walletRepo;
+        if (entity?.name === 'Wallet') { lockOrder.push('wallet'); return walletRepo; }
         if (entity?.name === 'WalletTransaction') return txRepo;
         if (entity?.name === 'WithdrawalRequest') return withdrawalRepo;
         throw new Error(`unexpected repository ${entity?.name}`);
@@ -549,6 +551,8 @@ describe('WithdrawalPayoutService', () => {
       nothingMoved();
       const result = await service.withdraw(TECH_ID, 500_000);
       expect(result.status).toBe(WithdrawalStatus.SUCCESS);
+      // FH-13: the technician's row is locked before the wallet, in the order an exit confirmation uses.
+      expect(lockOrder.slice(0, 2)).toEqual(['user', 'wallet']);
     });
 
     it('holds the 10.000 ₫ minimum even when the DTO is bypassed', async () => {

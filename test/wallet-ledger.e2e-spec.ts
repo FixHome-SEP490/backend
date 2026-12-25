@@ -116,7 +116,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
       serviceNameSnapshot: 'Synthetic repair', description: 'Synthetic', status: BookingStatus.MATCHED, bookingMode: 'scheduled', slot: 'morning',
       latitudeSnapshot: 21.03, longitudeSnapshot: 105.85, preferredStartAt: new Date('2030-10-15T01:00:00Z'),
       preferredEndAt: new Date('2030-10-15T05:00:00Z'), pricingModeSnapshot: ServicePricingMode.FIXED_PRICE, fixedUnitPriceSnapshot: 0 });
-    return dbA.getRepository(E.ServiceOrder).save({ bookingId: booking.id, code: `L08-${randomUUID().slice(0, 8)}`,
+    return dbA.getRepository(E.ServiceOrder).save({ bookingId: booking.id, code: `L08-${randomUUID().slice(0, 8).toUpperCase()}`,
       status: ServiceOrderStatus.COMPLETED, paymentStatus: PaymentStatus.PAID });
   }
 
@@ -222,7 +222,7 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     const lost = await move(w.id, WalletTransactionType.ADJUSTMENT, 5000, { referenceType: 'WARRANTY_CLAIM', referenceId: randomUUID() });
     await move(w.id, WalletTransactionType.ADJUSTMENT, 1000, { referenceType: 'WARRANTY_CLAIM', referenceId: 'not-a-uuid' });
 
-    for (const filter of [{ serviceOrderId: mine.id }, { orderCode: ` ${mine.code} ` }]) {
+    for (const filter of [{ serviceOrderId: mine.id }, { orderCode: ` ${mine.code} ` }, { orderCode: mine.code.toLowerCase() }]) {
       const listed = await S.walletA.listTransactions(w.id, filter, LINK);
       expect(new Set(listed.data.map((row: Any) => row.id))).toEqual(new Set([fee.transaction.id, handover.transaction.id]));
       expect(listed.total).toBe(2);
@@ -247,8 +247,11 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
   it('reads the F7 codes fresh from the database for each role', async () => {
     const sm = await user(Role.SERVICE_MANAGER, 'sm');
     const technician = await user(Role.TECHNICIAN, 'tech-viewer');
-    expect(await S.walletA.ledgerViewer(sm.id)).toEqual(LINK);
-    expect(await S.walletA.ledgerViewer(technician.id)).toEqual(LINK);
+    expect(await S.walletA.ledgerViewer(sm.id)).toMatchObject(LINK);
+    expect(await S.walletA.ledgerViewer(technician.id)).toMatchObject(LINK);
+    // FH-06: one code switched off for this manager is named, so the screen can say why links are missing.
+    await dbA.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"invoice:read_related": false}'::jsonb)`, [sm.id]);
+    expect(await S.walletA.ledgerViewer(sm.id)).toEqual({ canLink: false, missing: ['invoice:read_related'] });
     await dbA.query('UPDATE users SET is_active = false WHERE id = $1', [sm.id]);
     expect(await S.walletA.ledgerViewer(sm.id)).toEqual(NO_LINK);
   }, 60000);
