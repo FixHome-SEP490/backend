@@ -39,11 +39,12 @@ const matches = (row: Row, where: Row = {}) => Object.entries(where).every(([key
   return row[key] === value;
 });
 
-function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string } = {}) {
+function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string; category?: string | null } = {}) {
   const store = new Map<unknown, Row[]>();
   const rows = (entity: unknown) => { if (!store.has(entity)) store.set(entity, []); return store.get(entity)!; };
   rows(SupportCase).push({ id: CASE_ID, status: options.caseStatus ?? SupportCaseStatus.IN_REVIEW, customerId: CUSTOMER.id,
-    assignedManagerId: options.assigned === undefined ? SM.id : options.assigned, caseScope: null, workflowVersion: 3 });
+    assignedManagerId: options.assigned === undefined ? SM.id : options.assigned, caseScope: options.category === null ? null : 'general',
+    supportCategory: options.category === undefined ? 'booking_help' : options.category, workflowVersion: 3 });
   rows(User).push({ id: CUSTOMER.id, role: Role.CUSTOMER, isActive: true, status: 'active', bookingSuspendedUntil: null, fullName: 'Khách' },
     { id: SM.id, role: Role.SERVICE_MANAGER, isActive: true, status: 'active', fullName: 'Quản lý dịch vụ' });
   rows(Address).push({ id: ADDRESS_ID, userId: CUSTOMER.id, label: 'Nhà', line1: 'Số 1', ward: 'P', district: 'Q', province: 'T', isDefault: true });
@@ -153,6 +154,11 @@ describe('D2 service manager prepares a draft', () => {
     const draft = h.rows(AssistedBookingDraft)[0];
     expect(draft.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + 48 * 3600_000 + 1000);
     expect(draft.quote.lines[0]).toMatchObject({ unitPriceVnd: 199000, quantity: 2, pricingMode: ServicePricingMode.FIXED_PRICE });
+  });
+
+  it.each([null, 'other', 'account_login'])('FH-04: a case of category %s cannot prepare a draft, even for its owner with all four codes', async (category) => {
+    const h = harness({ category });
+    await expect(h.svc.context(CASE_ID, SM)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
   });
 
   it('replays the same command and refuses the same command with another payload', async () => {

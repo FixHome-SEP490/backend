@@ -318,7 +318,7 @@ export class AssistedBookingDraftsService {
     if (!customer || customer.role !== Role.CUSTOMER) throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Chỉ khách hàng xác nhận bản nháp.');
   }
 
-  /** D10: only an open order-flow or general case with a customer, owned by this service manager. */
+  /** D10, FH-04: only an open booking_help case with a customer, owned by this service manager. */
   private async ownedCase(tx: EntityManager, caseId: string, actor: Actor, lock: boolean): Promise<SupportCase> {
     const supportCase = await tx.findOne(SupportCase, { where: { id: caseId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
@@ -328,6 +328,10 @@ export class AssistedBookingDraftsService {
     if (!OPEN_CASE.includes(supportCase.status)) throw unavailable('Hồ sơ đã kết thúc.');
     if (!supportCase.customerId || supportCase.caseScope === 'historical_appeal') {
       throw unavailable('Hồ sơ này không có khách hàng để gửi bản nháp đặt lịch.');
+    }
+    // PO 25/12/2026 (FH-04): the same rule as the console, only a case the customer opened to book a service.
+    if (supportCase.supportCategory !== 'booking_help') {
+      throw unavailable('Hồ sơ này không thuộc loại đặt dịch vụ nên không soạn được bản nháp đặt lịch.');
     }
     return supportCase;
   }
