@@ -235,7 +235,8 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
       isWinner ? InvitationStatus.ACCEPTED : InvitationStatus.PENDING,
       isWinner ? BookingStatus.MATCHED : BookingStatus.MATCHING,
     ));
-    const expected = booking.invitations.filter(item => !isWinner || item.technicianId === id).map(expectedInvitation);
+    const expected = booking.invitations.filter(item => !isWinner || item.technicianId === id)
+      .map(item => ({ ...expectedInvitation(item), ...(role === Role.CUSTOMER ? { technician: null } : {}) }));
     const order = { id: 'synthetic-order-1', bookingId };
     const { service } = makeBookingsHarness(booking, {
       order, assignment: { serviceOrderId: order.id, technicianId, isActive: true },

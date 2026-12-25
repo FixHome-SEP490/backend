@@ -2,6 +2,7 @@ import type { Booking } from './entities/booking.entity';
 import type { BookingMedia } from './entities/booking-media.entity';
 import type { BookingInvitation } from './entities/booking-invitation.entity';
 import type { TechnicianGuarantee } from '../booking-guarantee/booking-guarantee';
+import type { InvitedTechnicianView } from './invited-technician';
 import { toDistanceBand, type DistanceBand } from './technician-distance';
 
 export interface BookingMediaResponseDto {
@@ -50,7 +51,9 @@ export function toBookingMediaResponse(media: BookingMedia | BookingMediaRespons
 }
 
 // Preserve the existing shortlist contract; never serialize entity relations or group state.
-export function toBookingInvitationResponse(invitation: BookingInvitation) {
+// `technician` is present only on the customer's own booking (invited-technician.ts); the relation of that name never leaves.
+export function toBookingInvitationResponse(invitation: BookingInvitation & { invitedTechnician?: InvitedTechnicianView | null }) {
+  const technician: { technician?: InvitedTechnicianView | null } = invitation.invitedTechnician === undefined ? {} : { technician: invitation.invitedTechnician };
   return {
     id: invitation.id,
     createdAt: invitation.createdAt,
@@ -62,6 +65,7 @@ export function toBookingInvitationResponse(invitation: BookingInvitation) {
     invitedAt: invitation.invitedAt,
     respondedAt: invitation.respondedAt ?? null,
     expiresAt: invitation.expiresAt ?? null,
+    ...technician,
   };
 }
 

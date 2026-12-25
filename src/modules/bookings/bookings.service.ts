@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { firstEligible } from './first-eligible';
 import { explainEmptyCandidates, type CandidateEmptyReason } from './candidate-empty-reason';
 import { displayRating } from '../technicians/technician-earnings';
+import { withInvitedTechnicians } from './invited-technician';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   Injectable,
@@ -702,6 +703,8 @@ export class BookingsService {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
     }
     const guarantee = guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff);
+    // FH-08: the customer sees whom they are waiting for, also after a reload or when a manager sent the invitation.
+    if (!staff && booking.invitations?.length) booking.invitations = await withInvitedTechnicians(this.dataSource.manager, booking.invitations);
     return Object.assign(booking, { serviceOrderId: order?.id, diagnosis, guarantee });
   }
 
