@@ -25,6 +25,7 @@ import { startBackgroundJob } from '../../common/background-job';
 import { REPAIR_FAILURE_ACTION } from '../service-orders/repair-failure-incident';
 import { VoucherEvidence } from './voucher.ports';
 import { loadVoucherPreviewInvoices } from './voucher-checkout-preview';
+import { closeAbandonedVoucherVnpay } from './voucher-provider-ledger';
 import { calculateVoucherFundedPrice } from './voucher-funded-price';
 import { assertVoucherFundingSchemaReady } from './voucher-funding-readiness';
 import { isFixHomeUserId } from './voucher-user-id';
@@ -863,6 +864,8 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
         )
       )
         return customerReservation(reservation);
+      if (reservation.state === ReservationState.RESERVED)
+        await this.closeAbandonedVnpay(manager, reservation.id, await this.now(manager));
       if (
         reservation.state !== ReservationState.RESERVED ||
         (await this.evidence.canRelease(manager, reservation.id)) !== true
@@ -979,7 +982,9 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       where: { scopeId, state: ReservationState.RESERVED },
       lock: { mode: 'pessimistic_write' },
     });
-    if (!reservation || +reservation.expiresAt > +(await this.now(manager))) return;
+    const now = await this.now(manager);
+    if (!reservation || +reservation.expiresAt > +now) return;
+    await this.closeAbandonedVnpay(manager, reservation.id, now);
     if ((await this.evidence.canRelease(manager, reservation.id)) !== true) return;
     reservation.state = ReservationState.EXPIRED;
     await manager.save(VoucherReservation, reservation);
@@ -1156,6 +1161,16 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       'Ưu đãi chưa thể áp dụng. Vui lòng kiểm tra lại trạng thái thanh toán.',
     );
   }
+  /** FIN-03: a VNPay link left unpaid past its expiry and grace no longer keeps the hold. */
+  private async closeAbandonedVnpay(manager: EntityManager, reservationId: string, now: Date): Promise<void> {
+    const closed = await closeAbandonedVoucherVnpay(manager, reservationId, now);
+    if (closed) {
+      await this.audit(manager, null, 'VNPAY_URL_EXPIRED', reservationId, {
+        attemptKind: closed.attemptKind, attemptId: closed.attemptId, expiresAt: closed.expiresAt.toISOString(),
+      });
+    }
+  }
+
   private async audit(
     manager: EntityManager,
     actorId: string | null,
