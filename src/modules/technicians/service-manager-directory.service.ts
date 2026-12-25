@@ -18,11 +18,13 @@ import { displayRating } from './technician-earnings';
 import { customerHighRiskAfterOverride } from '../customer-risk/customer-risk';
 import { technicianQuoteStats } from '../quote-report/quote-report.service';
 import {
+  CustomerDirectoryCountsQueryDto,
   CustomerDirectorySort,
   CustomerDirectoryQueryDto,
   DirectoryAvailability,
   DirectoryContactLookupDto,
   DirectoryIdentityStatus,
+  TechnicianDirectoryCountsQueryDto,
   TechnicianDirectoryQueryDto,
   TechnicianDirectorySort,
   TechnicianScheduleQueryDto,
@@ -40,6 +42,10 @@ const FRESH_PERMISSION_CODES = [
 ] as const;
 const ACTIVE_ORDER_STATUSES = [ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR];
 const ACTIVE_BOOKING_STATUSES = [BookingStatus.SUBMITTED, BookingStatus.MATCHING];
+const AVAILABILITY_STATES: DirectoryAvailability[] = ['receiving', 'paused', 'off_hours', 'time_off', 'no_schedule'];
+const IDENTITY_STATUSES: DirectoryIdentityStatus[] = ['verified', 'pending', 'rejected', 'none'];
+/** The customer's latest identity check; none when there never was one. */
+const CUSTOMER_IDENTITY_SQL = `COALESCE((SELECT cv.status FROM customer_verifications cv WHERE cv.customer_id = u.id ORDER BY cv.submitted_at DESC, cv.created_at DESC, cv.id DESC LIMIT 1), 'none')`;
 const UUID_PREFIX = /^[0-9a-f-]{6,36}$/i;
 const VN_OFFSET_MS = 7 * 60 * 60_000;
 
@@ -448,7 +454,8 @@ export class ServiceManagerDirectoryService {
     qb.andWhere(`(${clauses.join(' OR ')})`, params);
   }
 
-  private addTechnicianAvailabilityFilter(qb: SelectQueryBuilder<User>, availability: DirectoryAvailability, now: Date): void {
+  /** One condition per state, for the filter and the cards alike; the values are bound by availabilityParams. */
+  private availabilitySql(availability: DirectoryAvailability): string {
     const localNow = `(CAST(:directoryNow AS timestamptz) AT TIME ZONE 'Asia/Ho_Chi_Minh')`;
     const state = `CASE
       WHEN EXISTS (SELECT 1 FROM technician_time_off tto WHERE tto.technician_id = tp.id AND tto.start_at <= CAST(:directoryNow AS timestamptz) AND tto.end_at > CAST(:directoryNow AS timestamptz)) THEN 'time_off'
@@ -459,29 +466,19 @@ export class ServiceManagerDirectoryService {
         AND ts.day_of_week = EXTRACT(DOW FROM ${localNow})::int
         AND ts.start_time::time <= ${localNow}::time AND ts.end_time::time > ${localNow}::time) THEN 'receiving'
       ELSE 'off_hours' END`;
-    qb.andWhere(`${state} = :directoryAvailability`, {
-      directoryNow: now,
-      directoryAvailability: availability,
-      availabilityOnboardingApproval: OnboardingStatus.APPROVED,
-    });
-    if (availability === 'receiving') {
-      qb.andWhere(`u.status::text = :availabilityAccountStatus
+    if (availability !== 'receiving') return `${state} = '${availability}'`;
+    return `${state} = 'receiving' AND u.status::text = :availabilityAccountStatus
         AND u.is_active IS TRUE
         AND tp.verification_status::text = :availabilityVerificationStatus
-        AND (tp.work_suspended_until IS NULL OR tp.work_suspended_until <= CAST(:directoryNow AS timestamptz))`, {
-        availabilityAccountStatus: AccountStatus.ACTIVE,
-        availabilityVerificationStatus: VerificationStatus.VERIFIED,
-      });
-    }
+        AND (tp.work_suspended_until IS NULL OR tp.work_suspended_until <= CAST(:directoryNow AS timestamptz))`;
   }
 
-  async listTechnicians(actorId: string, query: TechnicianDirectoryQueryDto) {
-    const access = await this.currentAccess(actorId);
-    if (query.sort === 'orders_desc') this.requireOrdersPermission(access);
-    const now = new Date();
-    const page = query.page ?? 1;
-    const pageSize = query.pageSize ?? 20;
-    const qb = this.technicianQuery(query.search);
+  private availabilityParams(now: Date): Record<string, unknown> {
+    return { directoryNow: now, availabilityOnboardingApproval: OnboardingStatus.APPROVED,
+      availabilityAccountStatus: AccountStatus.ACTIVE, availabilityVerificationStatus: VerificationStatus.VERIFIED };
+  }
+
+  private addTechnicianFilters(qb: SelectQueryBuilder<User>, query: TechnicianDirectoryCountsQueryDto, now: Date): SelectQueryBuilder<User> {
     if (query.verificationStatus) qb.andWhere('tp.verification_status::text = :verificationStatus', { verificationStatus: query.verificationStatus });
     if (query.serviceCode) {
       qb.andWhere(`EXISTS (SELECT 1 FROM technician_skills ts JOIN services s ON s.id = ts.service_id
@@ -490,8 +487,67 @@ export class ServiceManagerDirectoryService {
     if (query.provinceCode) {
       qb.andWhere('EXISTS (SELECT 1 FROM technician_service_areas tsa WHERE tsa.technician_id = tp.id AND tsa.province_code = :provinceCode)', { provinceCode: query.provinceCode });
     }
-    if (query.availability) this.addTechnicianAvailabilityFilter(qb, query.availability, now);
+    if (query.availability) qb.andWhere(`(${this.availabilitySql(query.availability)})`, this.availabilityParams(now));
+    return qb;
+  }
 
+  private addCustomerFilters(qb: SelectQueryBuilder<User>, query: CustomerDirectoryCountsQueryDto): SelectQueryBuilder<User> {
+    if (query.status) qb.andWhere('u.status = :customerStatus', { customerStatus: query.status });
+    if (query.identityStatus) qb.andWhere(`${CUSTOMER_IDENTITY_SQL} = :customerIdentityStatus`, { customerIdentityStatus: query.identityStatus });
+    return qb;
+  }
+
+  /** `all` and one number per card, over the whole filtered set. */
+  private async cardCounts<K extends string>(qb: SelectQueryBuilder<User>, cards: ReadonlyArray<readonly [K, string]>, params: Record<string, unknown> = {}):
+  Promise<Record<'all' | K, number>> {
+    qb.select('COUNT(DISTINCT u.id)', 'all');
+    for (const [key, condition] of cards) qb.addSelect(`COUNT(DISTINCT u.id) FILTER (WHERE ${condition})`, key);
+    const row = await this.readOrUnavailable(() => qb.setParameters(params).getRawOne<Record<string, string | number>>());
+    return Object.fromEntries(['all', ...cards.map(([key]) => key)].map((key) => [key, numberOr(row?.[key])])) as Record<'all' | K, number>;
+  }
+
+  /**
+   * FH-10: the cards above the technician list, over every page. A group follows the search and the other filters but not
+   * its own, so each card says how many rows clicking it shows.
+   */
+  async technicianCounts(actorId: string, query: TechnicianDirectoryCountsQueryDto) {
+    const access = await this.currentAccess(actorId);
+    const now = new Date();
+    const group = (without: 'availability' | 'verificationStatus') =>
+      this.addTechnicianFilters(this.technicianQuery(query.search), { ...query, [without]: undefined }, now);
+    const [availability, verificationStatus] = await Promise.all([
+      this.cardCounts(group('availability'), AVAILABILITY_STATES.map((state) => [state, this.availabilitySql(state)] as const), this.availabilityParams(now)),
+      this.cardCounts(group('verificationStatus'), Object.values(VerificationStatus).map((status) => [status, `tp.verification_status::text = '${status}'`] as const)),
+    ]);
+    await this.finalAccess(actorId, access);
+    return { data: { availability, verificationStatus } };
+  }
+
+  /** The same for customers; `identityStatus` is null for an account that may not filter by it. */
+  async customerCounts(actorId: string, query: CustomerDirectoryCountsQueryDto) {
+    const access = await this.currentAccess(actorId);
+    if (query.identityStatus) this.requireKycPermission(access);
+    const group = (without: 'status' | 'identityStatus') => this.addCustomerFilters(this.customerQuery(query.search), { ...query, [without]: undefined });
+    const [status, identity] = await Promise.all([
+      this.cardCounts(group('status'), Object.values(AccountStatus).map((value) => [value, `u.status::text = '${value}'`] as const)),
+      access.kyc ? this.cardCounts(group('identityStatus'), IDENTITY_STATUSES.map((value) => [value, `${CUSTOMER_IDENTITY_SQL} = '${value}'`] as const)) : null,
+    ]);
+    const sections = await this.finalAccess(actorId, access);
+    if (query.identityStatus) this.requireKycPermission(sections);
+    return { data: { status, identityStatus: sections.kyc ? identity : null } };
+  }
+
+  private requireKycPermission(access: DirectorySections): void {
+    if (!access.kyc) throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn không có quyền lọc theo trạng thái định danh.');
+  }
+
+  async listTechnicians(actorId: string, query: TechnicianDirectoryQueryDto) {
+    const access = await this.currentAccess(actorId);
+    if (query.sort === 'orders_desc') this.requireOrdersPermission(access);
+    const now = new Date();
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const qb = this.addTechnicianFilters(this.technicianQuery(query.search), query, now);
     const { data, total } = await this.technicianPage(qb, access, now, query.sort ?? 'name_asc', page, pageSize);
     const sections = await this.finalAccess(actorId, access);
     if (query.sort === 'orders_desc') this.requireOrdersPermission(sections);
@@ -545,20 +601,11 @@ export class ServiceManagerDirectoryService {
     const access = await this.currentAccess(actorId);
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
-    if (query.identityStatus && !access.kyc) {
-      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn không có quyền lọc theo trạng thái định danh.');
-    }
-    const qb = this.customerQuery(query.search);
-    if (query.status) qb.andWhere('u.status = :customerStatus', { customerStatus: query.status });
-    if (query.identityStatus) {
-      const latest = `(SELECT cv.status FROM customer_verifications cv WHERE cv.customer_id = u.id ORDER BY cv.submitted_at DESC, cv.created_at DESC, cv.id DESC LIMIT 1)`;
-      qb.andWhere(`COALESCE(${latest}, 'none') = :customerIdentityStatus`, { customerIdentityStatus: query.identityStatus });
-    }
+    if (query.identityStatus) this.requireKycPermission(access);
+    const qb = this.addCustomerFilters(this.customerQuery(query.search), query);
     const { data, total } = await this.customerPage(qb, access, query.sort ?? 'created_desc', page, pageSize);
     const sections = await this.finalAccess(actorId, access);
-    if (query.identityStatus && !sections.kyc) {
-      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn không có quyền lọc theo trạng thái định danh.');
-    }
+    if (query.identityStatus) this.requireKycPermission(sections);
     return { data: this.restrictCustomerSectionFields(data, sections), meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } };
   }
 

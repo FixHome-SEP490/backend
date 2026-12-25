@@ -1,3 +1,4 @@
+import { PickType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import { IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { AccountStatus, VerificationStatus } from '../../../shared/enums';
@@ -57,6 +58,10 @@ export class TechnicianDirectoryQueryDto {
   pageSize = 20;
 }
 
+/** FH-10: the list's filters without sort and paging. */
+export class TechnicianDirectoryCountsQueryDto extends PickType(TechnicianDirectoryQueryDto,
+  ['search', 'verificationStatus', 'availability', 'serviceCode', 'provinceCode'] as const) {}
+
 export class CustomerDirectoryQueryDto {
   @IsOptional()
   @Transform(({ value }) => trimQuery(value))
@@ -90,6 +95,8 @@ export class CustomerDirectoryQueryDto {
   @Max(100)
   pageSize = 20;
 }
+
+export class CustomerDirectoryCountsQueryDto extends PickType(CustomerDirectoryQueryDto, ['search', 'status', 'identityStatus'] as const) {}
 
 export class TechnicianScheduleQueryDto {
   @IsOptional()

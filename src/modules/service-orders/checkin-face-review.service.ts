@@ -167,9 +167,10 @@ export class CheckinFaceReviewService implements OnModuleInit, OnModuleDestroy {
       JOIN users u ON u.id = r.technician_id
       WHERE r.status = $1
       ORDER BY r.group_id, o.code`;
-    const [rows, total] = await Promise.all([
+    // FH-10: every card in one read, over all pages; the filtered total is one of them.
+    const [rows, perStatus] = await Promise.all([
       this.dataSource.query(`SELECT * FROM (${inner}) t ORDER BY t.created_at DESC LIMIT $2 OFFSET $3`, [status, query.limit, (query.page - 1) * query.limit]),
-      this.dataSource.query('SELECT COUNT(DISTINCT group_id)::int AS n FROM checkin_face_reviews WHERE status = $1', [status]),
+      this.dataSource.query('SELECT status, COUNT(DISTINCT group_id)::int AS n FROM checkin_face_reviews GROUP BY status') as Promise<Array<{ status: string; n: number }>>,
     ]);
     const data: CheckinFaceReviewListItem[] = rows.map((r: Record<string, unknown>) => ({
       id: r.id as string,
@@ -185,7 +186,9 @@ export class CheckinFaceReviewService implements OnModuleInit, OnModuleDestroy {
       technicianId: r.technician_id as string,
       technicianName: r.technician_name as string,
     }));
-    return { data, total: Number(total[0]?.n ?? 0) };
+    const count = (value: string) => Number(perStatus.find((row) => row.status === value)?.n ?? 0);
+    const counts = { pending: count('pending'), approved: count('approved'), rejected: count('rejected') };
+    return { data, total: counts[status], counts };
   }
 
   /** The two photos to compare, as short-lived signed URLs; a photo that cannot be read comes back null. */

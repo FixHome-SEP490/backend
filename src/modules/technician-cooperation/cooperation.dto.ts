@@ -1,4 +1,4 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { PickType, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { EXIT_REASON_CODES, type ExitReasonCode } from './cooperation.types';
@@ -50,3 +50,6 @@ export class CooperationListQueryDto {
   @ApiPropertyOptional({ minimum: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) page?: number;
   @ApiPropertyOptional({ minimum: 1, maximum: 100 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit?: number;
 }
+
+/** FH-10: the list's filters without paging. */
+export class CooperationCountsQueryDto extends PickType(CooperationListQueryDto, ['state', 'returnStatus', 'search'] as const) {}

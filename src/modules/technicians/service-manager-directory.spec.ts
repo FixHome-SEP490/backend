@@ -43,6 +43,7 @@ class FakeQueryBuilder {
   addOrderBy() { return this; }
   limit(value: number) { this.limitValue = value; return this; }
   offset(value: number) { this.offsetValue = value; return this; }
+  setParameters() { return this; }
   async getRawOne<T>() {
     this.calls.countConditions.push([...this.countSnapshot]);
     return (this.selects.some((select) => select.includes('COUNT('))
@@ -144,7 +145,7 @@ describe('ServiceManagerDirectoryService', () => {
     expect(result.data).toHaveLength(20);
     expect(qb.limitValue).toBe(20);
     expect(qb.offsetValue).toBe(20);
-    expect(calls.countConditions[0].some((condition) => condition.includes("'time_off'") && condition.includes('directoryAvailability'))).toBe(true);
+    expect(calls.countConditions[0].some((condition) => condition.includes("'time_off'") && condition.includes("= 'receiving'"))).toBe(true);
     const scheduleState = qb.conditions.find((condition) => condition.sql.includes('tp.is_available IS NOT TRUE'));
     expect(scheduleState?.sql).toContain('tp.onboarding_status::text IS DISTINCT FROM :availabilityOnboardingApproval');
     expect(scheduleState?.params?.availabilityOnboardingApproval).toBe('approved');
@@ -153,6 +154,21 @@ describe('ServiceManagerDirectoryService', () => {
     expect(receivingCondition?.sql).toContain('u.is_active IS TRUE');
     expect(receivingCondition?.sql).toContain('tp.verification_status::text');
     expect(receivingCondition?.sql).toContain('tp.work_suspended_until');
+  });
+
+  it('FH-10: each card group follows the other filters, not its own; identity counts need the identity permission', async () => {
+    const { service, calls, qb } = fixture({ rows: [technicianRow(uuid(1))] });
+    const { data } = await service.technicianCounts(ACTOR, { availability: 'paused', verificationStatus: 'verified', provinceCode: '01' } as never);
+    expect(Object.keys(data.availability)).toEqual(['all', 'receiving', 'paused', 'off_hours', 'time_off', 'no_schedule']);
+    expect(Object.keys(data.verificationStatus)).toEqual(['all', 'pending', 'verified', 'rejected']);
+    expect(calls.countConditions).toHaveLength(2);
+    expect(qb.conditions.filter((condition) => condition.sql.includes('tsa.province_code'))).toHaveLength(2);
+    // Each filter is applied once: to the other group.
+    expect(qb.conditions.filter((condition) => condition.sql.includes("= 'paused'"))).toHaveLength(1);
+    expect(qb.conditions.filter((condition) => condition.sql.includes(':verificationStatus'))).toHaveLength(1);
+
+    expect((await service.customerCounts(ACTOR, {} as never)).data).toMatchObject({ status: { all: 0 }, identityStatus: null });
+    await expect(service.customerCounts(ACTOR, { identityStatus: 'pending' } as never)).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
   });
 
   it('keeps a verified identity out of receiving state before final profile approval', async () => {

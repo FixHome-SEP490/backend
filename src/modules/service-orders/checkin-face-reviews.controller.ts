@@ -24,7 +24,7 @@ export class CheckinFaceReviewsController {
     const result = await this.service.list(query);
     return {
       data: result.data,
-      meta: { page: query.page, limit: query.limit, total: result.total, totalPages: Math.ceil(result.total / query.limit) },
+      meta: { page: query.page, limit: query.limit, total: result.total, totalPages: Math.ceil(result.total / query.limit), counts: result.counts },
     };
   }
 

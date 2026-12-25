@@ -469,6 +469,17 @@ describe('V3 C manager list', () => {
     expect(params).toEqual(['REQUESTED', '%50\\%\\_a%', 20, 20]);
   });
 
+  it('FH-10: the cards use the list\'s own source; a group leaves out only its own filter', async () => {
+    const h = harness();
+    h.manager.query.mockImplementationOnce(async () => [{ all: 3, EXITED: 2, RETURNED: 1 }]).mockImplementationOnce(async () => [{ all: 2, NONE: 1, REQUESTED: 1 }]);
+    expect(await h.service.counts({ state: 'EXITED', returnStatus: 'REQUESTED' })).toEqual({ data: { state: { all: 3, EXITED: 2, RETURNED: 1 },
+      returnStatus: { all: 2, NONE: 1, REQUESTED: 1, NEEDS_INFO: 0, APPROVED: 0, REJECTED: 0 } } });
+    const [states, returns] = h.manager.query.mock.calls;
+    expect(states[0]).toMatch(/WHERE r\.status = \$1$/);
+    expect(states[1]).toEqual(['REQUESTED']);
+    expect(returns[0]).toMatch(/WHERE e\.ended_at IS NULL$/);
+  });
+
   it('D4: the search matches the name only; phone and email are for an admin', async () => {
     const sqlFor = async (options?: { contactSearch?: boolean }) => {
       const h = harness();

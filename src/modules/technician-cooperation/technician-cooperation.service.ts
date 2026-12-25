@@ -8,7 +8,8 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { User } from '../users/entities/user.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
-import type { CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
+import { RETURN_STATUSES } from './cooperation.dto';
+import type { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
 import { obligationsClear, quoteReserve, readCooperationConfig, readObligations } from './cooperation-reads';
 import { COOPERATION_POLICY_VERSION, COOPERATION_TERMS, EXIT_PREVIEW_TTL_MS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
 import { TechnicianCooperation } from './entities/technician-cooperation.entity';
@@ -304,13 +305,7 @@ export class TechnicianCooperationService {
 
   // ── Service manager ───────────────────────────────────────────────────────
 
-  /**
-   * One row per technician (latest exit), newest first; filters by exit state and return request status. The search matches
-   * the name only; `contactSearch` (admins) adds phone and email, which a manager must not be able to guess here (D4).
-   */
-  async list(query: CooperationListQueryDto, options: { contactSearch?: boolean } = {}) {
-    const page = query.page ?? 1;
-    const limit = query.limit ?? 20;
+  private listSource(query: CooperationCountsQueryDto, options: { contactSearch?: boolean }): { base: string; params: unknown[] } {
     const params: unknown[] = [];
     const where: string[] = [];
     if (query.state === 'EXITED') where.push('e.ended_at IS NULL');
@@ -328,6 +323,17 @@ export class TechnicianCooperationService {
       LEFT JOIN LATERAL (SELECT * FROM technician_return_requests rr WHERE rr.episode_id = e.id ORDER BY rr.created_at DESC LIMIT 1) r ON true
       LEFT JOIN technician_security_reserves s ON s.episode_id = e.id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+    return { base, params };
+  }
+
+  /**
+   * One row per technician (latest exit), newest first; filters by exit state and return request status. The search matches
+   * the name only; `contactSearch` (admins) adds phone and email, which a manager must not be able to guess here (D4).
+   */
+  async list(query: CooperationListQueryDto, options: { contactSearch?: boolean } = {}) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const { base, params } = this.listSource(query, options);
     const [{ total }] = await this.dataSource.query(`SELECT count(*)::int AS total ${base}`, params) as Array<{ total: number }>;
     const rows = await this.dataSource.query(
       `SELECT e.technician_id AS "technicianId", u.full_name AS "fullName", e.id AS "episodeId", e.receipt_no AS "receiptNo",
@@ -343,6 +349,24 @@ export class TechnicianCooperationService {
       // The response interceptor keeps only data and meta of an envelope, so paging goes in meta (like the other lists).
       meta: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) },
     };
+  }
+
+  /**
+   * FH-10: the cards above that list, over every page and with the same filters. A group follows the search and the other
+   * group's filter but not its own, so each card says how many rows clicking it shows.
+   */
+  async counts(query: CooperationCountsQueryDto, options: { contactSearch?: boolean } = {}) {
+    const read = async (without: 'state' | 'returnStatus', cards: ReadonlyArray<readonly [string, string]>) => {
+      const { base, params } = this.listSource({ ...query, [without]: undefined }, options);
+      const columns = cards.map(([key, condition]) => `, count(*) FILTER (WHERE ${condition})::int AS "${key}"`).join('');
+      const [row] = await this.dataSource.query(`SELECT count(*)::int AS "all"${columns} ${base}`, params) as Array<Record<string, number>>;
+      return Object.fromEntries(['all', ...cards.map(([key]) => key)].map((key) => [key, Number(row?.[key] ?? 0)]));
+    };
+    const [state, returnStatus] = await Promise.all([
+      read('state', [['EXITED', 'e.ended_at IS NULL'], ['RETURNED', 'e.ended_at IS NOT NULL']]),
+      read('returnStatus', RETURN_STATUSES.map((status) => [status, status === 'NONE' ? 'r.id IS NULL' : `r.status = '${status}'`] as const)),
+    ]);
+    return { data: { state, returnStatus } };
   }
 
   /** Everything about one technician's exits, read only: episodes, reserves, return requests (with internal notes), live obligations. */

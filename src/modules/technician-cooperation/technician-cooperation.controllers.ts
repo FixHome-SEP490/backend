@@ -6,7 +6,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
+import { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 
 type Req = { user: { id: string; role: string } };
@@ -70,6 +70,12 @@ export class ServiceManagerTechnicianCooperationController {
   @ApiOperation({ summary: 'Staff: technicians who stopped, with their latest return request (paged)' })
   list(@Query() query: CooperationListQueryDto, @Req() req: Req) {
     return this.cooperation.list(query, { contactSearch: req.user.role === Role.ADMIN });
+  }
+
+  @Get('counts')
+  @ApiOperation({ summary: 'FH-10: cards of the list counted over every page; each group follows the other filters, not its own' })
+  counts(@Query() query: CooperationCountsQueryDto, @Req() req: Req) {
+    return this.cooperation.counts(query, { contactSearch: req.user.role === Role.ADMIN });
   }
 
   @Get('holds/:holdId/ledger')

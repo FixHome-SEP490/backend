@@ -419,6 +419,7 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     await registered(tech.id, new Date(Date.now() - 60_000));
     // Complete: approved.
     const ok = await review(mine.id, tech.id, await evidence(mine.id, tech.id));
+    expect(await faces.list({ page: 1, limit: 20 })).toMatchObject({ total: 1, counts: { pending: 1, approved: 0, rejected: 0 } });
     expect(await faces.detail(ok)).toMatchObject({ canApprove: true, missing: [], checkinPhotoState: 'ready', registeredPhotoState: 'ready' });
     await faces.review(ok, manager.id, { approve: true });
     expect(await statusOf(ok)).toBe('approved');

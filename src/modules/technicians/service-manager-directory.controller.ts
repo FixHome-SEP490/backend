@@ -9,8 +9,10 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import {
+  CustomerDirectoryCountsQueryDto,
   CustomerDirectoryQueryDto,
   DirectoryContactLookupDto,
+  TechnicianDirectoryCountsQueryDto,
   TechnicianDirectoryQueryDto,
   TechnicianScheduleQueryDto,
 } from './dto/service-manager-directory.dto';
@@ -33,6 +35,12 @@ export class ServiceManagerDirectoryController {
   @ApiOperation({ summary: 'Read the paged operational technician directory' })
   listTechnicians(@Req() req: StaffRequest, @Query() query: TechnicianDirectoryQueryDto) {
     return this.directory.listTechnicians(req.user.id, query);
+  }
+
+  @Get('technicians/counts')
+  @ApiOperation({ summary: 'FH-10: directory cards counted over every page; each group follows the other filters, not its own' })
+  technicianCounts(@Req() req: StaffRequest, @Query() query: TechnicianDirectoryCountsQueryDto) {
+    return this.directory.technicianCounts(req.user.id, query);
   }
 
   @Post('technicians/contact-lookup')
@@ -65,6 +73,12 @@ export class ServiceManagerDirectoryController {
   @ApiOperation({ summary: 'Read the paged operational customer directory' })
   listCustomers(@Req() req: StaffRequest, @Query() query: CustomerDirectoryQueryDto) {
     return this.directory.listCustomers(req.user.id, query);
+  }
+
+  @Get('customers/counts')
+  @ApiOperation({ summary: 'FH-10: directory cards counted over every page; each group follows the other filters, not its own' })
+  customerCounts(@Req() req: StaffRequest, @Query() query: CustomerDirectoryCountsQueryDto) {
+    return this.directory.customerCounts(req.user.id, query);
   }
 
   @Post('customers/contact-lookup')

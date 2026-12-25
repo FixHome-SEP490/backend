@@ -365,6 +365,17 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     const schedule = await getAsAdmin(`${directory}/${id}/schedule?fromDate=2026-12-13&days=7`).expect(200);
     expect(schedule.body.data).toMatchObject({ technicianId: id, timeZone: 'Asia/Ho_Chi_Minh' });
     await http().get(directory).set('Authorization', bearer(customer)).expect(403);
+    // FH-10: every card says how many rows the list shows for it, over all pages.
+    const customers = '/api/v1/service-manager/customers', cooperation = '/api/v1/service-manager/technician-cooperation';
+    for (const [path, group] of [[directory, 'availability'], [directory, 'verificationStatus'], [customers, 'status'], [customers, 'identityStatus'],
+      [cooperation, 'state'], [cooperation, 'returnStatus']] as const) {
+      const { all, ...cards } = (await getAsAdmin(`${path}/counts`).expect(200)).body.data[group] as Record<string, number>;
+      expect((await getAsAdmin(path).expect(200)).body.meta.total, `${path} ${group}`).toBe(all);
+      for (const [value, count] of Object.entries(cards)) {
+        expect((await getAsAdmin(`${path}?${group}=${value}`).expect(200)).body.meta.total, `${path} ${group}=${value}`).toBe(count);
+      }
+      await http().get(`${path}/counts`).set('Authorization', bearer(customer)).expect(403);
+    }
   });
 
   it('L07: the exact contact lookup and the matching counts over HTTP: POST body only, uncached, staff only', async () => {
