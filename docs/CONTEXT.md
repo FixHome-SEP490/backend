@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-25 18:32 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/payment-auth-admin-2512
+> Cập nhật lần cuối: 2026-12-25 21:59 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/fin-03-04
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-25 21:59 (UTC+7) | ToanAltF4 | fix/fin-03-04 | FIN-03: link VNPay có voucher bỏ dở quá hạn + 15 phút chờ thì tự đóng (VNPAY_URL_EXPIRED), ghi PROVIDER_FAILED để nhả giữ voucher; tiền về sau đó bị giữ + mở ca. FIN-04: tiền VNPay của lượt nhiều máy khi phân bổ đổi thì giữ lại + mở ca + audit thay vì chỉ log.
 - 2026-12-25 18:32 (UTC+7) | ToanAltF4 | fix/payment-auth-admin-2512 | Sửa FIN-01/02 (chặn ví và tiền mặt khi còn link VNPay chưa hết hạn, dùng lại link cũ thay vì tạo link thứ hai, tiền VNPay báo về cho link đã đóng thì giữ lại và mở ca), SEC-01 (liên kết Google vào tài khoản tự đăng ký chưa xác minh email thì thu hồi mật khẩu cũ và mọi phiên; đặt lại mật khẩu qua email đánh dấu email đã xác minh), ADM-02 (additional_cost.approval_ttl_minutes hiện trên trang Cấu hình, thêm spec đối chiếu key đang đọc với registry), ADM-03 (POST /notifications chỉ nhận ADMIN_MESSAGE, bỏ reference, ghi audit NOTIFICATION_SENT)
 - 2026-12-25 00:20 (UTC+7) | hoangtruong01 | hoang_booking_guarantee | Đảm bảo đặt thợ (cờ tắt) và báo cáo báo giá, xem mục 7: bảng, sổ ví, hoá đơn, huỷ/đổi thợ, hồ sơ SM, `quoteDeclined`, `GET /booking-guarantee/policy`; migration kèm hàng `invitation_contact.enabled`=`false`. Gate tĩnh/unit; PG/e2e NOT RUN, chờ CI.
 - 2026-12-24 22:52 (UTC+7) | hoangtruong01 | hoang_invitation_contact | S5: thợ được mời xem SĐT và nhắn khách trước khi nhận (cờ tắt), chat trước đơn khoá khi lời mời hết hiệu lực. C01: che SĐT/email khách ở lệnh rút với SM. Không migration. Gate tĩnh/unit; PG/e2e NOT RUN, chờ CI.

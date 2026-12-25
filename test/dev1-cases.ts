@@ -1407,6 +1407,45 @@ export function registerDev1Cases(context: () => Context) {
       }
     });
 
+    it('FIN-04: VNPay money for a visit whose split changed is held with one support case, nothing paid (25/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const { createHmac } = runtimeRequire('crypto');
+      const { ConfigService } = runtimeRequire('@nestjs/config');
+      const { FinanceService } = runtimeRequire('./dist/modules/finance/finance.service.js');
+      process.env.VNPAY_HASH_SECRET ||= 'e2e-visit-secret';
+      const secret = context().app.get(ConfigService).get('VNPAY_HASH_SECRET') as string;
+      const signed = (params: Record<string, string>) => {
+        const query = Object.keys(params).sort().map((key) => `${key}=${encodeURIComponent(params[key]).replace(/%20/g, '+')}`).join('&');
+        return { ...params, vnp_SecureHash: createHmac('sha512', secret).update(Buffer.from(query, 'utf-8')).digest('hex') };
+      };
+      try {
+        await setVisitGroups(true);
+        const visit = await visitUnderRepair(f, 2);
+        for (const order of visit.orders) {
+          await evidence(order.id, f.tech, 'after').expect(201);
+          await post(`/service-orders/${order.id}/request-completion`, f.tech).expect(200);
+        }
+        const due = unwrap((await get(`/visit-groups/${visit.group.id}/checkout`, f.owner).expect(200)).body);
+        // The link froze a split that no longer matches the bills (same total, shifted by 1.000đ).
+        const split = due.devices.map((d: any, i: number) => ({ invoiceId: d.invoiceId, serviceOrderId: d.serviceOrderId, amount: d.amount + (i === 0 ? 1000 : -1000) }));
+        await db.query("INSERT INTO visit_group_payments (visit_group_id, rail, status, amount, allocations, idempotency_key, requested_by_user_id) VALUES ($1, 'vnpay', 'pending', $2, $3, 'e2efin04', $4)", [visit.group.id, due.total, JSON.stringify(split), f.owner.user.id]);
+        const finance = context().app.get(FinanceService);
+        const ipn = signed({ vnp_TxnRef: 'e2efin04', vnp_Amount: String(due.total * 100), vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '25120404' });
+        expect((await finance.handleVnpayIpn(ipn)).RspCode).toBe('02');
+        expect((await db.query("SELECT status, failure_code, provider_reference FROM visit_group_payments WHERE idempotency_key = 'e2efin04'"))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE', provider_reference: '25120404' });
+        const orderIds = visit.orders.map((o: any) => o.id);
+        expect((await db.query("SELECT COUNT(*)::int n FROM support_cases WHERE service_order_id = ANY($1) AND description LIKE '%ALLOCATION_CHANGED%'", [orderIds]))[0].n).toBe(1);
+        expect((await db.query("SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'VNPAY_PAID_AFTER_CLOSE' AND resource_type = 'visit_group_payment'"))[0].n).toBeGreaterThanOrEqual(1);
+        expect((await db.query("SELECT COUNT(*)::int n FROM invoices WHERE id = ANY($1) AND payment_status = 'paid'", [split.map((s: any) => s.invoiceId)]))[0].n).toBe(0);
+        // VNPay retries the IPN: no second case.
+        expect((await finance.handleVnpayIpn(ipn)).RspCode).toBe('02');
+        expect((await db.query("SELECT COUNT(*)::int n FROM support_cases WHERE service_order_id = ANY($1) AND description LIKE '%ALLOCATION_CHANGED%'", [orderIds]))[0].n).toBe(1);
+      } finally {
+        await setVisitGroups(false);
+      }
+    });
+
     it('lets cash through once an abandoned VNPay link is past expiry plus grace, and holds a late success for staff (bug 39, PO 01/11/2026)', async () => {
       const f = await fixture('inspection_required'), db = context().db;
       const { createHmac } = runtimeRequire('crypto');
