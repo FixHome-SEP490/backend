@@ -230,6 +230,9 @@ export class WithdrawalPayoutService implements OnModuleInit, OnModuleDestroy {
     const minimumBalance = await this.walletService.getMinimumBalance();
 
     await this.dataSource.transaction(async (manager) => {
+      // FH-13: the technician's row first, then the wallet, as an exit confirmation locks them. The insert below takes this
+      // same lock for its foreign key; taken only then, the two could wait on each other.
+      await manager.query('SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE', [technicianId]);
       const locked = await manager.getRepository(Wallet).findOne({
         where: { id: wallet.id },
         lock: { mode: 'pessimistic_write' },

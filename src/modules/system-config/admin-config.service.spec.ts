@@ -2,6 +2,8 @@
 import 'reflect-metadata';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { guaranteeOffered, readGuaranteePolicy } from '../booking-guarantee/guarantee-policy';
+import { invitationContactEnabled } from '../bookings/invitation-contact.service';
 import { AdminConfigService } from './admin-config.service';
 import { SystemConfig } from './entities/system-config.entity';
 
@@ -46,6 +48,12 @@ describe('AdminConfigService', () => {
     makeConfig('reputation.penalty_3_at_most_points', '20', 'int'),
     makeConfig('reputation.penalty_3_hours', '720', 'int'),
     makeConfig('inspection_fee.enabled', 'false', 'boolean'),
+    makeConfig('technician.cooperation_reserve_live', 'off', 'enum'),
+    makeConfig('booking_guarantee.enabled', 'false', 'boolean'),
+    makeConfig('booking_guarantee.cohort', 'high_risk', 'enum'),
+    makeConfig('booking_guarantee.amount_vnd', '50000', 'int'),
+    makeConfig('booking_guarantee.technician_share_bps', '9000', 'int'),
+    makeConfig('invitation_contact.enabled', 'false', 'boolean'),
     makeConfig('inspection_fee.amount_vnd', '50000', 'int'),
   ];
 
@@ -183,6 +191,34 @@ describe('AdminConfigService', () => {
   });
 
   describe('findOne', () => {
+    it('FH-13: the live hold can be switched on and off and is ACTIVE; nothing else is accepted', async () => {
+      for (const value of ['on', 'off']) {
+        await expect(adminConfigService.update('technician.cooperation_reserve_live', value, 'user-uuid', 'admin'))
+          .resolves.toMatchObject({ value, effectStatus: 'ACTIVE', consumerEvidence: null });
+      }
+      await expect(adminConfigService.update('technician.cooperation_reserve_live', 'true', 'user-uuid', 'admin')).rejects.toThrow('must be one of [off, on]');
+    });
+
+    it('FH-01: what the admin page may save is exactly what the guarantee and invitation contact readers accept', async () => {
+      const saved: Record<string, string> = {};
+      const save = async (key: string, value: string) => { saved[key] = (await adminConfigService.update(key, value, 'user-uuid', 'admin')).value; };
+      const reader = { getString: async (key: string, fallback: string) => saved[key] ?? fallback, getInt: async (key: string, fallback: number) => Number(saved[key] ?? fallback) };
+      await save('booking_guarantee.cohort', 'all');
+      await save('booking_guarantee.amount_vnd', '50000');
+      await save('booking_guarantee.technician_share_bps', '9000');
+      // "All customers" alone offers nothing: the switch is a key of its own.
+      expect(await readGuaranteePolicy(reader)).toMatchObject({ enabled: false, cohort: 'all' });
+      await save('booking_guarantee.enabled', 'true');
+      await save('invitation_contact.enabled', 'true');
+      const policy = await readGuaranteePolicy(reader);
+      expect(policy).toMatchObject({ enabled: true, cohort: 'all', amountVnd: 50000 });
+      expect(await guaranteeOffered({ query: vi.fn() } as never, policy, 'any-customer')).toBe(true);
+      expect(await invitationContactEnabled(reader as never)).toBe(true);
+      for (const key of ['booking_guarantee.enabled', 'invitation_contact.enabled']) {
+        await expect(adminConfigService.update(key, 'on', 'user-uuid', 'admin')).rejects.toThrow('"true" or "false"');
+      }
+    });
+
     it('returns a single config key', async () => {
       const result = await adminConfigService.findOne('commission.rate_bps');
       expect(result.key).toBe('commission.rate_bps');

@@ -420,7 +420,7 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       expect(await S.coopA.getMine(technician.id)).toMatchObject({ state: 'EXITED', jobMinimumBalanceVnd: expect.any(Number),
         securityHold: { id: holdId, ledger: 'SANDBOX', state: 'HELD', amountVnd: FAKE_AMOUNT } });
       expect((await S.coopA.getMine(other.id)).securityHold).toBeNull();
-      // The partial unique index allows a single HELD hold per technician.
+      // The partial unique index allows a single HELD hold per technician and ledger.
       await expect(dbA.query(`INSERT INTO technician_security_holds (technician_id, ledger, state, amount_vnd, hold_key, held_at)
         VALUES ($1, 'SANDBOX', 'HELD', 1, $2, now())`, [technician.id, randomUUID()])).rejects.toMatchObject({ code: '23505' });
 
@@ -431,7 +431,7 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [second.id, technician.id]);
       await dbA.query(`UPDATE system_configs SET value = '400000' WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`);
       // L06: the preview shows the hold the exit will share (its own amount, not the new policy amount).
-      expect((await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' })).reserve.sharedHold).toEqual({ id: holdId, amountVnd: FAKE_AMOUNT });
+      expect((await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' })).reserve.sharedHold).toEqual({ id: holdId, amountVnd: FAKE_AMOUNT, ledger: 'SANDBOX' });
       const two = await exitNow(technician.id);
       expect(two.receipt.reserve).toMatchObject({ state: 'HELD', holdId, amountVnd: FAKE_AMOUNT });
       const holdRow = async () => (await dbA.query(`SELECT state, pending_reason, last_checked_at, review_required, review_reason
@@ -473,6 +473,143 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
       if (previousEnv === undefined) delete process.env.COOPERATION_RESERVE_SANDBOX; else process.env.COOPERATION_RESERVE_SANDBOX = previousEnv;
       await dbA.query(`UPDATE system_configs SET value = 'off' WHERE key = 'technician.cooperation_reserve_sandbox'`);
       await dbA.query(`UPDATE system_configs SET value = '0' WHERE key = 'wallet.technician_cooperation_security_reserve_vnd'`);
+    }
+  }, 60000);
+
+  describe('FH-13 live hold (real money, PO 25/12/2026)', () => {
+    const AMOUNT = 100000;
+    const setConfig = (key: string, value: string) => dbA.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
+    const holdsFor = (id: string) => dbA.query(`SELECT id, ledger, state, amount_vnd::int AS amount FROM technician_security_holds WHERE technician_id = $1 ORDER BY held_at`, [id]);
+    const held = (id: string) => load('modules/technician-cooperation/cooperation-reads.js').heldReserveTotal(dbA.manager, id);
+    const comeBack = async (technicianId: string, sm: Any) => {
+      const { request } = await S.coopA.requestReturn(technicianId, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+      await S.coopA.decide(request.id, { decision: 'APPROVE', expectedVersion: request.version, commandId: randomUUID() }, { id: sm.id, role: Role.SERVICE_MANAGER });
+    };
+    /** Real wallet and withdrawal services on pool B; only the bank transfer itself is a stub. */
+    const money = () => {
+      const { WalletService } = load('modules/wallet/wallet.service.js');
+      const { WithdrawalPayoutService } = load('modules/wallet/withdrawal-payout.service.js');
+      const { AuditLogService } = load('modules/audit-log/audit-log.service.js');
+      const W = load('modules/wallet/entities/index.js');
+      const audit = new AuditLogService(dbB.getRepository(E.AuditLog));
+      const wallets = new WalletService(dbB.getRepository(W.Wallet), dbB.getRepository(W.WalletTransaction), dbB.getRepository(W.WithdrawalRequest),
+        dbB.getRepository(E.User), dbB, { getBigInt: async (_key: string, fallback: bigint) => fallback }, audit);
+      const provider = { name: 'payos', estimateCredit: async (i: Any) => i.amount, getSourceBalance: async () => null,
+        createPayout: async () => ({ outcome: 'SUCCEEDED', payoutId: randomUUID(), providerState: 'SUCCEEDED', bankReference: null, failureReason: null }) };
+      const payouts = new WithdrawalPayoutService(dbB.getRepository(W.WithdrawalRequest), dbB.getRepository(W.TechnicianBankAccount), dbB, wallets, audit,
+        { get: () => undefined }, provider);
+      return { W, wallets, payouts };
+    };
+    beforeAll(async () => {
+      await setConfig('technician.cooperation_reserve_live', 'on');
+      await setConfig('wallet.technician_cooperation_security_reserve_vnd', String(AMOUNT));
+    });
+    afterAll(async () => {
+      await setConfig('technician.cooperation_reserve_live', 'off');
+      await setConfig('wallet.technician_cooperation_security_reserve_vnd', '0');
+    });
+
+    it('holds once across exits, counts once, never moves the balance, and is released once even after live is turned off', async () => {
+      const technician = await user(Role.TECHNICIAN, 'tech-live');
+      const sm = await user(Role.SERVICE_MANAGER, 'sm-live');
+      const wallet = await dbA.getRepository(E.Wallet).save({ technicianId: technician.id, balance: 900000 });
+      const job = await order();
+      await dbA.query('INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, true)', [job.id, technician.id]);
+      // Fake money still held from an earlier sandbox exit neither blocks nor replaces the real hold.
+      await dbA.query(`INSERT INTO technician_security_holds (technician_id, ledger, state, amount_vnd, hold_key, held_at) VALUES ($1, 'SANDBOX', 'HELD', 5, $2, now() - interval '1 day')`,
+        [technician.id, randomUUID()]);
+      const requestId = randomUUID();
+      const first = await exitNow(technician.id, S.coopA, requestId);
+      expect(first.receipt.reserve).toMatchObject({ state: 'HELD', live: true, sandbox: false, amountVnd: AMOUNT });
+      const holdId = first.receipt.reserve.holdId;
+      const [{ preview_id: previewId }] = await dbA.query('SELECT preview_id FROM technician_exit_episodes WHERE request_id = $1', [requestId]);
+      const again = await S.coopB.confirm(technician.id, { previewId, acceptedPolicyVersion: first.receipt.policyVersion, requestId });
+      expect(again).toMatchObject({ replayed: true, receipt: { episodeId: first.receipt.episodeId } });
+      await comeBack(technician.id, sm);
+      const preview = await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' });
+      expect(preview.reserve).toMatchObject({ live: true, sharedHold: { id: holdId, amountVnd: AMOUNT, ledger: 'LIVE' } });
+      const second = await exitNow(technician.id);
+      expect(second.receipt.reserve).toMatchObject({ state: 'HELD', holdId });
+      expect(await holdsFor(technician.id)).toMatchObject([{ ledger: 'SANDBOX' }, { id: holdId, ledger: 'LIVE', state: 'HELD', amount: AMOUNT }]);
+      await expect(dbA.query(`INSERT INTO technician_security_holds (technician_id, ledger, state, amount_vnd, hold_key, held_at)
+        VALUES ($1, 'LIVE', 'HELD', 1, $2, now())`, [technician.id, randomUUID()])).rejects.toMatchObject({ code: '23505' });
+      expect(await held(technician.id)).toBe(AMOUNT);
+      expect(await money().wallets.getWalletSummary(technician.id)).toMatchObject({ balance: 900000, securityHold: { heldVnd: AMOUNT, withdrawableVnd: 600000 } });
+
+      await setConfig('technician.cooperation_reserve_live', 'off');
+      try {
+        await S.coopA.reconcile(50);
+        expect(await held(technician.id)).toBe(AMOUNT); // still an open order, still counted with the switch off
+        await dbA.getRepository(E.ServiceOrder).update({ id: job.id }, { status: ServiceOrderStatus.COMPLETED });
+        await Promise.all([S.coopA.reconcile(50), S.coopB.reconcile(50)]);
+        await S.coopA.reconcile(50);
+      } finally {
+        await setConfig('technician.cooperation_reserve_live', 'on');
+      }
+      expect((await holdsFor(technician.id)).find((h: Any) => h.id === holdId)).toMatchObject({ state: 'RELEASED' });
+      expect(await held(technician.id)).toBe(0);
+      expect((await dbA.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action = 'TECHNICIAN_SECURITY_HOLD_RELEASED' AND resource_id = $1`, [holdId]))[0].n).toBe(1);
+      expect((await dbA.query('SELECT balance::int AS b FROM wallets WHERE id = $1', [wallet.id]))[0].b).toBe(900000);
+      expect((await dbA.query('SELECT count(*)::int AS n FROM wallet_transactions WHERE wallet_id = $1', [wallet.id]))[0].n).toBe(0);
+      expect((await dbA.query('SELECT count(*)::int AS n FROM technician_sandbox_ledger_entries WHERE hold_id = $1', [holdId]))[0].n).toBe(0);
+    }, 60000);
+
+    it('an exit and a withdrawal at the same moment never use the same money and never deadlock', async () => {
+      const { W, payouts } = money();
+      for (const withdrawFirst of [true, false]) {
+        const technician = await user(Role.TECHNICIAN, 'tech-race');
+        // 200000 job minimum + 100000: enough for the hold or for the withdrawal, not both.
+        const wallet = await dbA.getRepository(E.Wallet).save({ technicianId: technician.id, balance: 300000 });
+        await dbB.getRepository(W.TechnicianBankAccount).save({ technicianId: technician.id, bankBin: '970000', bankCode: 'TEST', bankName: 'Synthetic',
+          accountNumber: '0000000000', accountName: 'SYNTHETIC' });
+        const preview = await S.coopA.preview(technician.id, { reasonCode: 'TEMPORARY_BREAK' });
+        const exit = () => S.coopA.confirm(technician.id, { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId: randomUUID() });
+        const withdraw = () => payouts.withdraw(technician.id, 100000);
+        // Its own connection: the probe reads pg_stat_activity, which a transaction would freeze.
+        const holder = dbA.createQueryRunner();
+        await holder.startTransaction();
+        await holder.query('SELECT id FROM wallets WHERE id = $1 FOR UPDATE', [wallet.id]);
+        const firstCall = (withdrawFirst ? withdraw() : exit()).then((v: Any) => ({ ok: v }), (error: Any) => ({ error }));
+        await lockWaiters(1);
+        const secondCall = (withdrawFirst ? exit() : withdraw()).then((v: Any) => ({ ok: v }), (error: Any) => ({ error }));
+        await lockWaiters(2);
+        await holder.commitTransaction();
+        await holder.release();
+        const [a, b]: Any[] = await Promise.all([firstCall, secondCall]);
+        const [exited, withdrawn] = withdrawFirst ? [b, a] : [a, b];
+        if (withdrawFirst) {
+          expect(withdrawn.ok).toMatchObject({ status: 'SUCCESS' });
+          expect(exited.error).toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE' } });
+        } else {
+          expect(exited.ok.receipt.reserve).toMatchObject({ state: 'HELD', live: true });
+          expect(withdrawn.error).toMatchObject({ response: { code: 'VALIDATION_FAILED' } });
+        }
+        const [{ b: balance }] = await dbA.query('SELECT balance::int AS b FROM wallets WHERE id = $1', [wallet.id]);
+        expect(balance - await held(technician.id)).toBe(200000);
+      }
+    }, 60000);
+  });
+
+  it('UAT25 activation: sets every value once with a readback, keeps later admin edits, refuses a missing key and touches nothing else', async () => {
+    const { applyUat25Activation } = load('database/uat25-activation-dev-gate.js');
+    const all = async () => Object.fromEntries((await dbA.query('SELECT key, value FROM system_configs')).map((r: Any) => [r.key, r.value]));
+    const before = await all();
+    try {
+      await expect(dbA.transaction(async (m: Any) => {
+        await m.query(`DELETE FROM system_configs WHERE key = 'invitation_contact.enabled'`);
+        return applyUat25Activation(m);
+      })).rejects.toThrow('missing config keys invitation_contact.enabled');
+      expect(await all()).toEqual(before);
+
+      expect(await dbA.transaction((m: Any) => applyUat25Activation(m))).toMatchObject({ applied: true });
+      const expected = { 'booking_guarantee.enabled': 'true', 'booking_guarantee.cohort': 'all', 'booking_guarantee.amount_vnd': '50000', 'invitation_contact.enabled': 'true',
+        'technician.cooperation_exit_enabled': 'on', 'technician.cooperation_reserve_live': 'on', 'technician.cooperation_reserve_sandbox': 'off',
+        'wallet.technician_cooperation_security_reserve_vnd': '100000' };
+      expect(await all()).toEqual({ ...before, ...expected });
+      await dbA.query(`UPDATE system_configs SET value = 'false' WHERE key = 'booking_guarantee.enabled'`);
+      expect(await dbB.transaction((m: Any) => applyUat25Activation(m))).toMatchObject({ applied: false, values: { 'booking_guarantee.enabled': 'false' } });
+    } finally {
+      for (const [key, value] of Object.entries(before)) await dbA.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
     }
   }, 60000);
 

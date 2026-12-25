@@ -18,7 +18,7 @@ export class TechnicianSecurityReserve {
   @Column({ name: 'technician_id', type: 'uuid' })
   technicianId: string;
 
-  /** FINAL F11: the shared hold this exit uses (sandbox); null for the live/display-only reserve of V3. */
+  /** The shared hold this exit uses (LIVE or SANDBOX); null when nothing is held (or a V3 reserve held on its own). */
   @Column({ name: 'hold_id', type: 'uuid', nullable: true })
   holdId: string | null;
 

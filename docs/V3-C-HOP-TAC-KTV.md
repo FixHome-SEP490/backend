@@ -13,8 +13,8 @@ Cập nhật 21/12/2026, nhánh `hoang_sm_r2`. Hướng đi do người phụ tr
 | Khóa cấu hình | Mặc định | Ý nghĩa |
 |---|---|---|
 | `technician.cooperation_exit_enabled` | `off` | `off` = không tạo được lần dừng mới. Đọc trạng thái, xem biên nhận, xin quay lại và màn SM vẫn chạy với dữ liệu đã có. |
-| `wallet.technician_cooperation_security_reserve_vnd` | `0` | Mức khoản bảo đảm (VND), từ 0 đến 100.000.000. Chỉ để hiển thị (D01 chưa có mức thật). |
-| `technician.cooperation_reserve_live` | `off` | Giữ tiền thật. Admin hiện chỉ chọn được `off`, cho tới khi D01–D03 được chốt. |
+| `wallet.technician_cooperation_security_reserve_vnd` | `0` | Mức khoản bảo đảm (VND), từ 0 đến 100.000.000. 0 = không giữ gì. |
+| `technician.cooperation_reserve_live` | `off` | Giữ tiền thật (FH-13, PO 25/12/2026): `on`/`off`. Tắt chỉ chặn khoản giữ mới; khoản đang giữ vẫn được tính và trả đúng một lần. |
 
 Admin sửa các khóa này qua `PATCH /admin/config/:key` có sẵn.
 
@@ -181,6 +181,7 @@ Các đường giao việc khác vẫn trả lý do "không đủ điều kiện
 ## 7. Bật trên DEV (V5)
 
 - Chỉ người có quyền Admin bật, ở màn Cấu hình hệ thống (`PATCH /admin/config/technician.cooperation_exit_enabled`), khóa `technician.cooperation_exit_enabled` = `on`. Không sửa DB tay. Tắt lại = `off`; tắt không đảo các lần dừng đã có.
-- Khoản bảo đảm dùng khóa riêng `wallet.technician_cooperation_security_reserve_vnd` (không phải ngưỡng số dư tối thiểu, không hardcode). Vòng này giữ `0`.
-- `technician.cooperation_reserve_live` chỉ chọn được `off`. HOLD: giữ tiền thật, ledger thật chờ owner chốt D02, D04, D05.
+- Khoản bảo đảm dùng khóa riêng `wallet.technician_cooperation_security_reserve_vnd` (không phải ngưỡng số dư tối thiểu, không hardcode). DEV đặt 100.000 nếu Admin chưa đặt.
+- FH-13 (PO 25/12/2026): `technician.cooperation_reserve_live` chọn được `on`. Mỗi thợ một khoản `technician_security_holds` ledger `LIVE` dùng chung cho mọi lần dừng; chỉ giảm số rút được (`securityHold {heldVnd, withdrawableVnd}` trong ví), không đổi số dư, không ghi `wallet_transactions`. Thiếu tiền: `OWNER_REVIEW`, vẫn dừng được, không ghi nợ. Khoản sandbox không thay cho khoản thật. Thứ tự khóa: User → cooperation → Wallet → hold; lệnh rút khóa User (KEY SHARE) → Wallet rồi đọc khoản giữ.
+- Deploy DEV chạy một lần `uat25-activation-dev-release.js` (`UAT25_DEV_ACTIVATION=1`) sau khi container mới chạy: bật các cờ UAT 25/12, ghi audit `UAT25_DEV_ACTIVATION` làm dấu; lần sau không ghi đè giá trị Admin đã sửa.
 - SM duyệt quay lại chỉ trên đúng lần dừng hiện tại (`currentEpisodeId` = `episodeId` của yêu cầu). Duyệt không động KYC, trạng thái tài khoản, khoản bảo đảm; thợ dùng hồ sơ cũ.

@@ -168,6 +168,7 @@ export class WalletService {
       minimumWithdrawal: MIN_WITHDRAWAL_AMOUNT,
       availableBalance,
       securityReserveHeld,
+      securityHold: securityReserveHeld > 0 ? { heldVnd: securityReserveHeld, withdrawableVnd: withdrawableBalance } : null,
       withdrawableBalance,
       eligibleForJobs,
     };
@@ -401,7 +402,8 @@ export class WalletService {
       new Set(Array.isArray(row.permissions) ? row.permissions.map(String) : []),
       overrides as Record<string, boolean> | null,
     );
-    return { canLink: LEDGER_LINK_PERMISSIONS.every((code) => granted.has(code)) };
+    const missing = LEDGER_LINK_PERMISSIONS.filter((code) => !granted.has(code));
+    return { canLink: missing.length === 0, missing };
   }
 
   private ledgerFilters(query: LedgerFilters, viewer: LedgerViewer): LedgerFilters {

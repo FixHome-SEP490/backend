@@ -26,6 +26,7 @@ import {
   QueryWithdrawalsDto,
 } from './dto';
 import { CustomerWithdrawalPayoutService } from './customer-withdrawal-payout.service';
+import { ledgerLinkMeta } from './wallet-ledger';
 import { WalletService } from './wallet.service';
 import { payoutMessage, toStaffWithdrawalResponse } from './withdrawal.mapper';
 import { WithdrawalPayoutService } from './withdrawal-payout.service';
@@ -93,7 +94,7 @@ export class ServiceManagerWalletController {
         limit: query.limit || 20,
         total: result.total,
         totalPages: Math.ceil(result.total / (query.limit || 20)),
-        linksAvailable: result.linksAvailable,
+        ...ledgerLinkMeta(viewer),
       },
     };
   }

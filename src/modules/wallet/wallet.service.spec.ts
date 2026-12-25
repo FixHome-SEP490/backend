@@ -193,6 +193,7 @@ describe('WalletService', () => {
       expect(summary.minimumBalance).toBe(200000);
       expect(summary.availableBalance).toBe(850000);
       expect(summary.withdrawableBalance).toBe(650000); // 850k - 200k
+      expect(summary.securityHold).toBeNull();
       expect(summary.eligibleForJobs).toBe(true);
     });
 
@@ -200,6 +201,7 @@ describe('WalletService', () => {
       mockWalletRepo.manager.query.mockResolvedValueOnce([{ total: '150000' }]);
       const summary = await service.getWalletSummary('tech-uuid-1');
       expect(summary.securityReserveHeld).toBe(150000);
+      expect(summary.securityHold).toEqual({ heldVnd: 150000, withdrawableVnd: 500000 });
       expect(summary.withdrawableBalance).toBe(500000); // 850k - 200k - 150k
       expect(summary.balance).toBe(850000);
       expect(summary.eligibleForJobs).toBe(true);

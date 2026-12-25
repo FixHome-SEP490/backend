@@ -19,8 +19,19 @@ export type LedgerReferenceFilter = (typeof LEDGER_REFERENCE_FILTERS)[number];
 
 /** F7: order links, order codes and the order filter need both codes, checked fresh on every request. */
 export const LEDGER_LINK_PERMISSIONS = ['order:read_related', 'invoice:read_related'] as const;
-export type LedgerViewer = { canLink: boolean };
+/** `missing`: the codes of LEDGER_LINK_PERMISSIONS this account does not have. */
+export type LedgerViewer = { canLink: boolean; missing?: string[] };
 export const NO_LINK_VIEWER: LedgerViewer = { canLink: false };
+
+const LINK_PERMISSION_NAMES: Record<string, string> = { 'order:read_related': 'xem đơn', 'invoice:read_related': 'xem hoá đơn' };
+
+/** FH-06: what the list's meta says about links: available, or which permissions are missing and why, ready to show. */
+export function ledgerLinkMeta(viewer: LedgerViewer): { linksAvailable: boolean; linksUnavailableReason: string | null; linksMissingPermissions: string[] } {
+  if (viewer.canLink) return { linksAvailable: true, linksUnavailableReason: null, linksMissingPermissions: [] };
+  const missing = viewer.missing?.length ? viewer.missing : [...LEDGER_LINK_PERMISSIONS];
+  return { linksAvailable: false, linksMissingPermissions: missing,
+    linksUnavailableReason: `Tài khoản chưa có quyền ${missing.map((code) => LINK_PERMISSION_NAMES[code] ?? code).join(' và ')}, nên chưa xem được mã đơn, chưa mở đơn và chưa lọc theo đơn. Nhờ quản trị viên cấp quyền.` };
+}
 
 export interface LedgerFilters {
   type?: WalletTransactionType;
@@ -133,8 +144,10 @@ export function applyLedgerFilters<T extends object>(qb: SelectQueryBuilder<T>, 
     qb.andWhere(ORDER_ROWS_SQL('tx', '= CAST(:ledgerOrderId AS uuid)', '= :ledgerOrderId'), { ledgerOrderId: f.serviceOrderId });
   }
   if (f.orderCode) {
-    qb.andWhere(ORDER_ROWS_SQL('tx', 'IN (SELECT lso.id FROM service_orders lso WHERE lso.code = :ledgerOrderCode)',
-      'IN (SELECT lso.id::text FROM service_orders lso WHERE lso.code = :ledgerOrderCode)'), { ledgerOrderCode: f.orderCode });
+    // FH-06: codes are written in capitals; one typed in small letters is the same order (still the whole code).
+    const codes = 'lso.code IN (:ledgerOrderCode, :ledgerOrderCodeUpper)';
+    qb.andWhere(ORDER_ROWS_SQL('tx', `IN (SELECT lso.id FROM service_orders lso WHERE ${codes})`,
+      `IN (SELECT lso.id::text FROM service_orders lso WHERE ${codes})`), { ledgerOrderCode: f.orderCode, ledgerOrderCodeUpper: f.orderCode.toUpperCase() });
   }
   return qb;
 }

@@ -1436,6 +1436,17 @@ export class FinanceService implements GuaranteeSettler {
       }
       return decision;
     });
+    if (outcome.decision === 'QUARANTINE' && query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
+      // FIN-03: a success for a link already closed as abandoned keeps the evidence and goes to staff with a case.
+      const link = await this.dataSource.getRepository(VoucherPaymentLink).findOneBy({ reservationId });
+      if (link?.paymentId) {
+        const attempt = await this.dataSource.getRepository(Payment).findOneBy({ id: link.paymentId });
+        if (attempt?.status === PaymentAttemptStatus.CANCELLED) return this.holdLateVnpayPayment('payment', attempt.id, query);
+      } else if (link?.visitGroupPaymentId) {
+        const attempt = await this.dataSource.getRepository(VisitGroupPayment).findOneBy({ id: link.visitGroupPaymentId });
+        if (attempt?.status === 'cancelled') return this.holdLateVnpayPayment('visit_group_payment', attempt.id, query);
+      }
+    }
     if (outcome.decision !== 'SETTLE' || !outcome.providerPaidAt || !outcome.providerReference) {
       return { RspCode: '00', Message: 'Evidence retained' };
     }
@@ -3615,7 +3626,10 @@ export class FinanceService implements GuaranteeSettler {
     const vnpAmount = Number(query.vnp_Amount) / 100;
     if (!Number.isSafeInteger(vnpAmount) || vnpAmount !== Number(payment.amount)) return { RspCode: '04', Message: 'Invalid amount' };
     if (query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
-      await this.applyVisitVnpay(payment.id, query.vnp_TransactionNo || query.vnp_TxnRef);
+      // FIN-04: money arrived for a split that no longer matches: hold it with a case, never drop it.
+      if (await this.applyVisitVnpay(payment.id, query.vnp_TransactionNo || query.vnp_TxnRef) === 'held') {
+        return this.holdLateVnpayPayment('visit_group_payment', payment.id, query);
+      }
     } else {
       await this.dataSource.getRepository(VisitGroupPayment).update({ id: payment.id, status: 'pending' }, { status: 'failed', failureCode: `VNPAY_${query.vnp_ResponseCode ?? 'UNKNOWN'}` });
     }
@@ -3625,26 +3639,27 @@ export class FinanceService implements GuaranteeSettler {
   /**
    * A verified VNPay visit payment pays every invoice it froze, in one
    * transaction. When the split no longer matches (an invoice was paid some
-   * other way meanwhile) nothing is applied and the payment is held as failed
-   * with ALLOCATION_CHANGED for the managers to reconcile; never a double payment.
+   * other way meanwhile) nothing is applied: the attempt is closed as cancelled
+   * with ALLOCATION_CHANGED and 'held' is returned, so the caller opens a support
+   * case through holdLateVnpayPayment (FIN-04); never a double payment.
    */
-  private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<void> {
-    await this.dataSource.transaction(async (manager) => {
+  private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<'applied' | 'held' | 'skipped'> {
+    return this.dataSource.transaction(async (manager): Promise<'applied' | 'held' | 'skipped'> => {
       // The visit row first, as every visit payment takes it, then the attempt.
       const ref = await manager.findOneBy(VisitGroupPayment, { id: paymentId });
-      if (!ref) return;
+      if (!ref) return 'skipped';
       await lockGuaranteeCustomer(manager, { visitGroupId: ref.visitGroupId });
       await manager.findOne(VisitGroup, { where: { id: ref.visitGroupId }, lock: { mode: 'pessimistic_write' } });
       const payment = await manager.findOne(VisitGroupPayment, { where: { id: paymentId }, lock: { mode: 'pessimistic_write' } });
-      if (!payment || payment.status !== 'pending') return;
+      if (!payment || payment.status !== 'pending') return 'skipped';
       const due = await this.dueForVisit(manager, payment.visitGroupId, await loadVisitCharge(manager, payment.visitGroupId, true));
       if (!sameAllocations(payment.allocations, due.allocations)) {
-        payment.status = 'failed';
+        payment.status = 'cancelled';
         payment.failureCode = 'ALLOCATION_CHANGED';
         payment.providerReference = providerReference.slice(0, 255);
         await manager.save(payment);
         this.logger.warn(`VNPay visit payment ${payment.id} verified but its invoices changed; held for reconciliation`);
-        return;
+        return 'held';
       }
       const now = new Date();
       await applyGuarantee(manager, due.held);
@@ -3664,6 +3679,7 @@ export class FinanceService implements GuaranteeSettler {
       payment.providerReference = providerReference.slice(0, 255);
       await manager.save(payment);
       await this.auditLogService.logWithManager(manager, { actorUserId: payment.requestedByUserId, actorRole: Role.CUSTOMER, action: 'VISIT_PAYMENT_VERIFIED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { rail: 'vnpay', amount: Number(payment.amount), invoices: payment.allocations.length } });
+      return 'applied';
     });
   }
 
@@ -3701,7 +3717,9 @@ export class FinanceService implements GuaranteeSettler {
         await this.handleVnpayIpn(data);
         return;
       }
-      await this.applyVisitVnpay(payment.id, data.vnp_TransactionNo || payment.idempotencyKey);
+      if (await this.applyVisitVnpay(payment.id, data.vnp_TransactionNo || payment.idempotencyKey) === 'held') {
+        await this.holdLateVnpayPayment('visit_group_payment', payment.id, { ...data, vnp_TxnRef: payment.idempotencyKey });
+      }
     }
   }
 

@@ -111,7 +111,7 @@ describe('E0 one parent payment uses child invoice snapshots', () => {
     if (changed) s.list(Invoice)[1].grandTotal = 205001;
     await (s.service as any).applyVisitVnpay('attempt', 'verified-provider-reference');
     await (s.service as any).applyVisitVnpay('attempt', 'verified-provider-reference');
-    expect(payment).toMatchObject(changed ? { status: 'failed', failureCode: 'ALLOCATION_CHANGED' } : { status: 'verified' });
+    expect(payment).toMatchObject(changed ? { status: 'cancelled', failureCode: 'ALLOCATION_CHANGED' } : { status: 'verified' });
     expect(s.list(Payment).map(row => [row.invoiceId, row.amount])).toEqual(changed ? [] : [['i1', 105000], ['i2', 205000]]);
     expect(s.list(Invoice)[2].paymentStatus).toBe('unpaid');
   });

@@ -29,13 +29,12 @@ async function main(): Promise<void> {
       (SELECT count(*)::int FROM information_schema.columns WHERE table_schema='public'
          AND table_name='technician_security_reserves' AND column_name='hold_id' AND is_nullable='YES') AS hold_column,
       (SELECT count(*)::int FROM system_configs WHERE key='technician.cooperation_reserve_sandbox') AS configs,
-      (SELECT count(*)::int FROM system_configs WHERE key='technician.cooperation_reserve_live' AND value <> 'off') AS live_on,
       (SELECT count(*)::int FROM pg_roles r, unnest($1::text[]) t
          WHERE r.rolname IN ('anon', 'authenticated')
            AND (has_table_privilege(r.oid, 'public.' || t, 'SELECT') OR has_table_privilege(r.oid, 'public.' || t, 'INSERT'))) AS api_grants`,
       [tables]);
     if (verified?.rls_tables !== 2 || verified?.indexes !== 2 || verified?.hold_column !== 1 || verified?.configs !== 1
-      || verified?.live_on !== 0 || verified?.api_grants !== 0)
+      || verified?.api_grants !== 0)
       throw new Error('Technician security holds schema verification failed');
     await runner.commitTransaction();
     console.info('Technician security holds DEV migration applied/verified');
