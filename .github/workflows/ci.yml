@@ -264,6 +264,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CONTACT_REVEAL_PERMISSIONS_DEV_RELEASE=1 backend node dist/database/contact-reveal-permissions-dev-release.js
             # Booking guarantee + quote disputes (PO 24/12/2026): two tables, two quotation columns, enum/ledger types, five config rows seeded OFF (additive).
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e BOOKING_GUARANTEE_DEV_RELEASE=1 backend node dist/database/booking-guarantee-dev-release.js
+            # FH-13 live security hold (PO 25/12/2026): the one-HELD-hold unique index becomes per technician and ledger (no row changed); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_LIVE_SECURITY_HOLD_DEV_RELEASE=1 backend node dist/database/technician-live-security-hold-dev-release.js
             # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
             # Inspection fee: invoices.kind + bookings.inspection_fee_terms + guard triggers + two config keys seeded OFF; applied here because the KYC/cash gates refuse any other pending migration.
@@ -299,4 +301,6 @@ jobs:
             fi
             printf '%s\n' "$runtime_flags" | grep -Fxq 'TECHNICIAN_ONLINE_REVIEW_ENABLED=false'
             echo "DEV cash-first overlay verified; finance custody remains disabled"
+            # PO 25/12/2026: switch the finished features on for DEV, once (audit row = marker; later admin edits stay). After "up" on purpose: the previous image must never run with live holds on.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e UAT25_DEV_ACTIVATION=1 backend node dist/database/uat25-activation-dev-release.js
             docker image prune -f
