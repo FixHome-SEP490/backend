@@ -303,6 +303,8 @@ export function registerDev1Cases(context: () => Context) {
     it('declines without strikes, expires sequential invitations and permits fresh reselection of whoever did not decline', async () => {
       const f = await fixture(), b = await f.create(), repo = context().db.getRepository('BookingInvitation');
       await post(`/bookings/${b.id}/shortlist`, f.owner, { technicianIds: [f.tech.user.id, f.spare.user.id] }).expect(201);
+      const waiting = unwrap((await get(`/bookings/${b.id}`, f.owner).expect(200)).body).invitations;
+      expect(waiting.map((item: any) => item.technician.id).sort()).toEqual([f.tech.user.id, f.spare.user.id].sort());
       const first = await repo.findOneByOrFail({ bookingId: b.id, status: 'pending' });
       denied(await post(`/invitations/${first.id}/respond`, f.spare, { action: 'ACCEPT' }));
       await post(`/invitations/${first.id}/respond`, f.tech, { action: 'DECLINE' }).expect(200);
@@ -1065,6 +1067,11 @@ export function registerDev1Cases(context: () => Context) {
         expect((await get(`/visit-groups/${group.id}/technician-candidates`, f.outsider)).status).toBe(404);
 
         await post(`/visit-groups/${group.id}/shortlist`, f.owner, { technicianIds: [f.spare.user.id] }).expect(201);
+        const visit = unwrap((await get(`/visit-groups/${group.id}`, f.owner).expect(200)).body);
+        const invitedTo = (bookingId: string) => visit.items.find((item: any) => item.booking.id === bookingId).booking.invitations;
+        expect(invitedTo(lead)).toMatchObject([{ technicianId: f.spare.user.id, technician: { id: f.spare.user.id, fullName: expect.any(String), ratingCount: expect.any(Number), trades: expect.any(Array) } }]);
+        expect(Object.keys(invitedTo(lead)[0].technician).sort()).toEqual(['avatarUrl', 'fullName', 'id', 'ratingAverage', 'ratingCount', 'trades']);
+        expect(invitedTo(second)).toEqual([]);
         const statuses = async () => (await db.query('SELECT id, status FROM bookings WHERE visit_group_id = $1', [group.id])).reduce((all: any, row: any) => ({ ...all, [row.id]: row.status }), {});
         expect(await statuses()).toEqual({ [lead]: 'matching', [second]: 'matching' });
         expect(await db.getRepository('BookingInvitation').count({ where: { bookingId: second } })).toBe(0);

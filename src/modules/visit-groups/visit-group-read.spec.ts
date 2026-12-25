@@ -131,6 +131,22 @@ describe('VisitGroupsService parent paging', () => {
     expect(booking.addressTextSnapshot).toBe('SYNTHETIC_PRIVATE_DETAIL');
   });
 
+  it('FH-08: reads the technicians invited for the visit once and shows them without contact details', async () => {
+    const booking = (id: string, invitations: object[]) => ({ id, customerId: parent.customerId, visitGroupId: parent.id, status: 'matching', invitations });
+    const invited = (technicianId: string) => ({ id: `i-${technicianId}`, bookingId: 'b1', technicianId, status: 'pending' });
+    const query = vi.fn(async () => [{ id: 't1', fullName: 'Thợ Một', avatarUrl: null, averageRating: '4.5', ratingCount: 2, trades: ['Điện lạnh'] }]);
+    const service = Object.assign(Object.create(VisitGroupsService.prototype), {
+      groupRepo: { findOneBy: async () => parent },
+      itemRepo: { find: async () => [{ bookingId: 'b1', sequence: 1 }, { bookingId: 'b2', sequence: 2 }] },
+      dataSource: { getRepository: () => ({ find: async () => [booking('b1', [invited('t1'), invited('gone')]), booking('b2', [])] }), manager: { findOne: async () => null, query } },
+    }) as VisitGroupsService;
+    const { items } = await service.detail(parent.id, { id: parent.customerId });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(items[0].booking!.invitations!.map((item) => item.technician)).toEqual([
+      { id: 't1', fullName: 'Thợ Một', avatarUrl: null, ratingAverage: 4.5, ratingCount: 2, trades: ['Điện lạnh'] }, null]);
+    expect(items[1].booking!.invitations).toEqual([]);
+  });
+
   it('constrains detail booking reads to the owner and group even with an unrelated item reference', async () => {
     const find = vi.fn(async () => []);
     const service = Object.assign(Object.create(VisitGroupsService.prototype), {
@@ -141,7 +157,8 @@ describe('VisitGroupsService parent paging', () => {
     const result = await service.detail(parent.id, { id: parent.customerId });
     expect(find).toHaveBeenCalledWith({
       where: { id: expect.anything(), customerId: parent.customerId, visitGroupId: parent.id },
-      relations: ['media'],
+      relations: ['media', 'invitations'],
+      relationLoadStrategy: 'query',
     });
     expect(result.items[0].booking).toBeNull();
   });

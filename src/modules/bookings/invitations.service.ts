@@ -4,6 +4,7 @@ import { customerHighRiskMap } from '../customer-risk/customer-risk';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
+import { withInvitedTechnicians } from './invited-technician';
 import { BookingInvitation } from './entities/booking-invitation.entity';
 import { BookingInvitationGroup } from './entities/booking-invitation-group.entity';
 import { Booking } from './entities/booking.entity';
@@ -177,8 +178,10 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
    */
   async createShortlist(bookingId: string, technicianIds: string[], customer: { id: string; role: string }, opts: { asVisit?: boolean } = {}): Promise<BookingInvitation[]> {
     const invitations = await this.openShortlist(bookingId, technicianIds, customer, opts);
-    if (!(await this.autoAcceptPending(bookingId))) return invitations;
-    return this.invitationRepo.find({ where: { bookingId }, order: { priorityOrder: 'ASC' } });
+    const current = await this.autoAcceptPending(bookingId)
+      ? await this.invitationRepo.find({ where: { bookingId }, order: { priorityOrder: 'ASC' } }) : invitations;
+    // FH-08: the customer reads back whom they invited, for one booking and for a visit.
+    return withInvitedTechnicians(this.dataSource.manager, current);
   }
 
   private async openShortlist(bookingId: string, technicianIds: string[], customer: { id: string; role: string }, opts: { asVisit?: boolean } = {}): Promise<BookingInvitation[]> {

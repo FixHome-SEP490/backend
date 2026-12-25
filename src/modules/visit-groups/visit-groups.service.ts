@@ -16,6 +16,7 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { CreateBookingDto } from '../bookings/booking.dto';
 import { toBookingResponse } from '../bookings/booking-privacy.dto';
+import { withInvitedTechnicians } from '../bookings/invited-technician';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
@@ -180,8 +181,11 @@ export class VisitGroupsService {
     if (!group) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
     const items = await (manager ? manager.find(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } }) : this.itemRepo.find({ where: { groupId }, order: { sequence: 'ASC' } }));
     const bookings = items.length
-      ? await (manager ?? this.dataSource).getRepository(Booking).find({ where: { id: In(items.map((item) => item.bookingId)), customerId: customer.id, visitGroupId: group.id }, relations: ['media'] })
+      ? await (manager ?? this.dataSource).getRepository(Booking).find({ where: { id: In(items.map((item) => item.bookingId)), customerId: customer.id, visitGroupId: group.id }, relations: ['media', 'invitations'],
+        relationLoadStrategy: 'query' })
       : [];
+    // FH-08: one read for the technicians invited anywhere in the visit.
+    await withInvitedTechnicians(manager ?? this.dataSource.manager, bookings.flatMap((booking) => booking.invitations ?? []));
     const byId = new Map(bookings.map((booking) => [booking.id, booking]));
     return {
       ...group,
