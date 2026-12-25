@@ -1380,6 +1380,9 @@ export function registerDev1Cases(context: () => Context) {
         const finance = context().app.get(FinanceService);
         const late = await finance.handleVnpayIpn(signed({ vnp_TxnRef: 'e2evisitstale', vnp_Amount: '40000000', vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '1' }));
         expect(late.RspCode).toBe('02');
+        // FIN-01: that link was closed by the wallet; its money is held for staff, not dropped.
+        expect((await db.query("SELECT status, failure_code FROM visit_group_payments WHERE idempotency_key = 'e2evisitstale'"))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE' });
         expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 600000 });
 
         // VNPay: one transaction; its IPN pays every invoice it froze, once.
@@ -1500,6 +1503,113 @@ export function registerDev1Cases(context: () => Context) {
         cashFirst.mockRestore();
         // Leave the schema as the migrations made it, so the later revert and reapply case still owns it.
         await db.query('DROP TABLE IF EXISTS cash_payment_intents');
+      }
+    });
+
+    it('FIN-01/02: one live VNPay link per bill, no wallet while it is live, and a success on a closed link is held (25/12/2026)', async () => {
+      const f = await fixture('inspection_required'), db = context().db;
+      const { createHmac } = runtimeRequire('crypto');
+      const { ConfigService } = runtimeRequire('@nestjs/config');
+      const { FinanceService } = runtimeRequire('./dist/modules/finance/finance.service.js');
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const finance = context().app.get(FinanceService);
+      process.env.VNPAY_HASH_SECRET ||= 'e2e-visit-secret';
+      process.env.VNPAY_TMN_CODE ||= 'E2ETMN01';
+      process.env.VNPAY_PAYMENT_URL ||= 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
+      process.env.VNPAY_RETURN_URL ||= 'https://api.example.test/api/v1/payments/vnpay/return';
+      const secret = context().app.get(ConfigService).get('VNPAY_HASH_SECRET') as string;
+      const signed = (params: Record<string, string>) => {
+        const query = Object.keys(params).sort().map((key) => `${key}=${encodeURIComponent(params[key]).replace(/%20/g, '+')}`).join('&');
+        return { ...params, vnp_SecureHash: createHmac('sha512', secret).update(Buffer.from(query, 'utf-8')).digest('hex') };
+      };
+      const mode = (await db.query(`SELECT value FROM system_configs WHERE key = 'payment.mode'`))[0]?.value;
+      const setMode = async (value: string | undefined) => {
+        if (value === undefined) return;
+        await db.query(`UPDATE system_configs SET value = $1 WHERE key = 'payment.mode'`, [value]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      try {
+        await setMode('LIVE');
+        const { order } = await accept(f), path = `/service-orders/${order.id}`;
+        await arrived(order.id, f.tech);
+        const quote = unwrap((await post(path + '/quotations', f.tech, { items: [{ type: 'labor', description: 'Repair labor', quantity: 1, unitPrice: 100000 }] }).expect(201)).body);
+        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
+        await post(path + '/start-repair', f.tech).expect(200);
+        await evidence(order.id, f.tech, 'after').expect(201);
+        await post(path + '/request-completion', f.tech).expect(200);
+        const invoice = unwrap((await get(path + '/invoice', f.owner).expect(200)).body);
+        const amount = Number(invoice.grandTotal);
+        const customer = { id: f.owner.user.id, role: 'customer' };
+        const txnRef = (url: string) => new URL(url).searchParams.get('vnp_TxnRef');
+        const openLinks = async () => (await db.query(`SELECT COUNT(*)::int n FROM payments WHERE invoice_id = $1 AND provider = 'vnpay' AND status = 'pending'`, [invoice.id]))[0].n;
+
+        // FIN-02: asking again (another tab, the app) gives back the same live link, not a second attempt.
+        const first = await finance.createVnpayPaymentUrl(invoice.id, customer, '127.0.0.1');
+        const again = await finance.createVnpayPaymentUrl(invoice.id, customer, '10.0.0.2', 'mobile');
+        expect(txnRef(again.paymentUrl)).toBe(txnRef(first.paymentUrl));
+        expect(await openLinks()).toBe(1);
+
+        // FIN-01: the wallet may not pay while that link can still take the money.
+        await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
+        const refused = await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner);
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(JSON.stringify(refused.body)).toContain('link thanh toán VNPay chưa hết hạn');
+        expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 1000000 });
+        expect(await openLinks()).toBe(1);
+
+        // Past its expiry plus the grace the link is closed as expired and the wallet pays.
+        await db.query(`UPDATE payments SET expires_at = now() - interval '16 minutes' WHERE idempotency_key = $1`, [txnRef(first.paymentUrl)]);
+        const paid = await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner);
+        expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+        expect((await db.query('SELECT status, failure_code FROM payments WHERE idempotency_key = $1', [txnRef(first.paymentUrl)]))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_URL_EXPIRED' });
+
+        // A link closed because the bill was paid another way, then charged anyway: held with a case, never dropped.
+        await db.query(`INSERT INTO payments (invoice_id, purpose, amount, currency, mode, provider, status, failure_code, idempotency_key, requested_by_user_id, requested_at, expires_at)
+          VALUES ($1, 'invoice', $2, 'VND', 'LIVE', 'vnpay', 'cancelled', 'PAID_FROM_WALLET', 'e2efin01wallet', $3, now() - interval '5 minutes', now() + interval '10 minutes')`,
+          [invoice.id, amount, f.owner.user.id]);
+        const late = signed({ vnp_TxnRef: 'e2efin01wallet', vnp_Amount: String(amount * 100), vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '25120001' });
+        expect((await finance.handleVnpayIpn(late)).RspCode).toBe('02');
+        expect((await finance.handleVnpayIpn(late)).RspCode).toBe('02');
+        expect((await db.query('SELECT status, failure_code, provider_reference FROM payments WHERE idempotency_key = $1', ['e2efin01wallet']))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE', provider_reference: '25120001' });
+        const cases = await db.query(`SELECT description FROM support_cases WHERE service_order_id = $1 AND case_type = 'other'`, [order.id]);
+        expect(cases).toHaveLength(1);
+        expect(cases[0].description).toContain('PAID_FROM_WALLET');
+        expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 1000000 - amount });
+        expect((await db.query(`SELECT COUNT(*)::int n FROM payments WHERE invoice_id = $1 AND status = 'verified'`, [invoice.id]))[0].n).toBe(1);
+      } finally {
+        await setMode(mode);
+      }
+    });
+
+    it('ADM-02/03: the additional cost deadline shows on the config page, and a staff message is fixed in type and audited (25/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const admin = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      // The key comes from the config seed (already on the shared DB); a clean migrated test DB may not have it.
+      const seeded = (await db.query(`INSERT INTO system_configs (key, value, value_type, description)
+        VALUES ('additional_cost.approval_ttl_minutes', '60', 'int', 'Additional cost approval timeout (minutes)')
+        ON CONFLICT (key) DO NOTHING RETURNING key`)).length > 0;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      context().app.get(BusinessConfigService).invalidateCache();
+      try {
+      const rows = unwrap((await get('/admin/config', admin).expect(200)).body);
+      const ttl = (Array.isArray(rows) ? rows : rows.items ?? rows.data).find((row: any) => row.key === 'additional_cost.approval_ttl_minutes');
+      expect(ttl).toMatchObject({ effectStatus: 'ACTIVE' });
+
+      const body = { userId: f.owner.user.id, title: 'Lịch hẹn thay đổi', message: 'Kỹ thuật viên đến lúc 9 giờ.' };
+      expect((await post('/notifications', admin, { ...body, type: 'PAYMENT_RECEIVED' })).status).toBe(400);
+      expect((await post('/notifications', admin, { ...body, referenceType: 'SERVICE_ORDER', referenceId: randomUUID() })).status).toBe(400);
+      denied(await post('/notifications', f.owner, body));
+      const sent = unwrap((await post('/notifications', admin, body).expect(201)).body);
+      expect((await db.query('SELECT type, reference_id, reference_type FROM notifications WHERE id = $1', [sent.id]))[0])
+        .toEqual({ type: 'ADMIN_MESSAGE', reference_id: null, reference_type: null });
+      const audit = await db.query(`SELECT actor_user_id, after FROM audit_logs WHERE action = 'NOTIFICATION_SENT' AND resource_id = $1`, [sent.id]);
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ actor_user_id: admin.user.id, after: { userId: f.owner.user.id, title: body.title } });
+      } finally {
+        if (seeded) await db.query(`DELETE FROM system_configs WHERE key = 'additional_cost.approval_ttl_minutes'`);
       }
     });
 

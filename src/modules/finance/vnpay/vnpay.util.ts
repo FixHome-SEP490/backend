@@ -33,6 +33,45 @@ export const VNPAY_URL_EXPIRED = 'VNPAY_URL_EXPIRED';
 /** failure_code once a signed success IPN arrived for an attempt already closed as expired. */
 export const VNPAY_PAID_AFTER_EXPIRY = 'VNPAY_PAID_AFTER_EXPIRY';
 
+/**
+ * failure_code once a signed success IPN arrived for an attempt closed for any other reason (paid
+ * by wallet, cash, another link, the order cancelled...). The money is held for staff (FIN-01).
+ */
+export const VNPAY_PAID_AFTER_CLOSE = 'VNPAY_PAID_AFTER_CLOSE';
+
+/** Shown when another rail or a second link is refused because a VNPay link can still take money. */
+export const VNPAY_LINK_OPEN_MESSAGE =
+  'Đơn đang có link thanh toán VNPay chưa hết hạn. Vui lòng hoàn tất trên VNPay, hoặc chờ link hết hạn (khoảng 15 phút) rồi chọn cách khác.';
+
+/** A link handed out again must leave the customer time to pay; VNPay refuses it after vnp_ExpireDate. */
+export const VNPAY_REUSE_MIN_LEFT_MS = 2 * 60 * 1000;
+
+export function isHeldVnpayCode(code: string | null | undefined): boolean {
+  return code === VNPAY_PAID_AFTER_EXPIRY || code === VNPAY_PAID_AFTER_CLOSE;
+}
+
+/**
+ * True while VNPay may still take payment on the link (before vnp_ExpireDate). An attempt with no
+ * stored expiry predates vnp_ExpireDate (before 01/11/2026) and is long dead.
+ */
+export function vnpayLinkStillPayable(expiresAt: Date | string | null | undefined, now = new Date()): boolean {
+  if (!expiresAt) return false;
+  const expiry = new Date(expiresAt).getTime();
+  return Number.isFinite(expiry) && now.getTime() < expiry;
+}
+
+/**
+ * FIN-02: the open attempt the same customer can be sent back to instead of a second attempt on the
+ * same bill: same amount, and enough time left on the link to finish paying.
+ */
+export function reusableVnpayAttempt(
+  row: { requestedByUserId?: string | null; amount: number | string; expiresAt?: Date | string | null },
+  customerId: string, dueVnd: number, now = new Date(),
+): boolean {
+  if (row.requestedByUserId !== customerId || Number(row.amount) !== dueVnd || !row.expiresAt) return false;
+  return new Date(row.expiresAt).getTime() - now.getTime() >= VNPAY_REUSE_MIN_LEFT_MS;
+}
+
 export function vnpayExpiry(createdAt: Date): Date {
   return new Date(createdAt.getTime() + VNPAY_URL_TTL_MS);
 }

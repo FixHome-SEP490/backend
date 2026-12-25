@@ -37,6 +37,7 @@ function setup(amount = 0) {
     create: (value: any) => value,
   });
   const manager: any = {
+    exists: async () => false,
     findOne: vi.fn(async (entity, options) => {
       if (entity === Invoice) return invoice;
       if (entity === ServiceOrder) return order;

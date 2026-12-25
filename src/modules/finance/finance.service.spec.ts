@@ -93,6 +93,8 @@ const makeFinanceService = (options: {
   ]);
 
   const manager = {
+    exists: vi.fn(async () => false),
+    find: vi.fn(async () => []),
     getRepository: vi.fn((entity: unknown) => repositories.get(entity)),
     findOne: vi.fn(async (entity: unknown) => {
       if (entity === Booking) return booking;
