@@ -249,9 +249,9 @@ describe.skipIf(!enabled)('L08 wallet ledger isolated PostgreSQL gate', () => {
     const technician = await user(Role.TECHNICIAN, 'tech-viewer');
     expect(await S.walletA.ledgerViewer(sm.id)).toMatchObject(LINK);
     expect(await S.walletA.ledgerViewer(technician.id)).toMatchObject(LINK);
-    // FH-06: one code switched off for this manager is named, so the screen can say why links are missing.
+    // Both codes are basic access of the role: an account setting never takes them away.
     await dbA.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"invoice:read_related": false}'::jsonb)`, [sm.id]);
-    expect(await S.walletA.ledgerViewer(sm.id)).toEqual({ canLink: false, missing: ['invoice:read_related'] });
+    expect(await S.walletA.ledgerViewer(sm.id)).toMatchObject(LINK);
     await dbA.query('UPDATE users SET is_active = false WHERE id = $1', [sm.id]);
     expect(await S.walletA.ledgerViewer(sm.id)).toEqual(NO_LINK);
   }, 60000);
