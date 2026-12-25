@@ -7,7 +7,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
 import { firstValueFrom, timeout } from 'rxjs';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
@@ -62,7 +62,8 @@ import { PaymentVerificationPort, PAYMENT_VERIFICATION_PORT } from './payment-ve
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import {
   buildPaymentUrl, buildQueryDrRequest, isAbandonedVnpayAttempt, verifyQueryDrResponse, verifySignature, vnpayExpiry, withWebOrigin,
-  VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED,
+  VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED, VNPAY_PAID_AFTER_CLOSE, VNPAY_LINK_OPEN_MESSAGE,
+  isHeldVnpayCode, reusableVnpayAttempt, vnpayLinkStillPayable,
 } from './vnpay/vnpay.util';
 import { loadVisitCharge, sameAllocations, type VisitCharge } from './visit-charge';
 import { inspectionInvoiceBasis, isPayableInspectionInvoice } from './inspection-invoice-guard';
@@ -198,6 +199,32 @@ export class FinanceService implements GuaranteeSettler {
     if (await manager.findOne(CashPaymentIntent, { where: { scopeKind, scopeId, status: 'pending' } })) {
       throw new BusinessException(ErrorCodes.CONFLICT, 'Khách đã chọn tiền mặt. Vui lòng hủy lựa chọn đó trước khi đổi phương thức.');
     }
+  }
+
+  /**
+   * FIN-01: a VNPay link still inside its time (or its IPN grace) can still take the customer's
+   * money. While one is open no other rail may pay the same invoices, otherwise the customer could
+   * be charged twice. Links past expiry + grace are closed first, exactly as cash intents do.
+   */
+  private async assertNoLiveVnpayAttempt(manager: EntityManager, invoiceIds: string[], visitGroupId: string | null,
+    actor: FinanceActor): Promise<void> {
+    // An attempt with no stored expiry predates vnp_ExpireDate (before 01/11/2026) and can no longer be paid.
+    const anyOpen = async () => (invoiceIds.length > 0 && await manager.exists(Payment, { where: {
+      invoiceId: In(invoiceIds), purpose: PaymentPurpose.INVOICE, provider: 'vnpay', status: PaymentAttemptStatus.PENDING,
+      expiresAt: Not(IsNull()),
+    } })) || (!!visitGroupId && await manager.exists(VisitGroupPayment, { where: {
+      visitGroupId, rail: 'vnpay', status: 'pending', expiresAt: Not(IsNull()),
+    } }));
+    // One cheap read in the usual case; the expiry sweep only runs when a link is actually open.
+    if (!await anyOpen()) return;
+    await this.closeAbandonedVnpayAttempts(manager, invoiceIds, actor);
+    if (visitGroupId) await this.closeAbandonedVisitVnpayAttempts(manager, visitGroupId, actor);
+    if (await anyOpen()) throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+  }
+
+  /** Invoice ids of one order, for the VNPay guard of a cash declaration. */
+  private async orderInvoiceIds(manager: EntityManager, orderId: string): Promise<string[]> {
+    return (await manager.find(Invoice, { where: { serviceOrderId: orderId }, select: { id: true } })).map(row => row.id);
   }
 
   /** A customer selection is durable, but it never proves that physical cash changed hands. */
@@ -1169,6 +1196,15 @@ export class FinanceService implements GuaranteeSettler {
       }
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
+      await this.closeAbandonedVnpayAttempts(manager, [invoice.id], actor);
+      const open = await manager.find(Payment, { where: {
+        invoiceId: invoice.id, purpose: PaymentPurpose.INVOICE, provider: 'vnpay', status: PaymentAttemptStatus.PENDING,
+      }, order: { requestedAt: 'DESC' } });
+      const live = open.find(row => reusableVnpayAttempt(row, actor.id, due.dueVnd));
+      if (live) return live;
+      if (open.some(row => vnpayLinkStillPayable(row.expiresAt))) {
+        throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+      }
       const txnRef = randomUUID().replace(/-/g, '');
       const requestedAt = new Date();
       const created = paymentRepository.create({
@@ -1332,7 +1368,7 @@ export class FinanceService implements GuaranteeSettler {
     }
     const fundedLink = await this.findOptionalVoucherPaymentLink({ paymentId: payment.id });
     if (fundedLink) return this.handleVoucherVnpayIpn(fundedLink.reservationId, query);
-    if (payment.status !== PaymentAttemptStatus.PENDING && this.closedAsExpired(payment.failureCode)) {
+    if (payment.status === PaymentAttemptStatus.CANCELLED) {
       return this.holdLateVnpayPayment('payment', payment.id, query);
     }
     if (payment.status !== PaymentAttemptStatus.PENDING) {
@@ -1344,7 +1380,7 @@ export class FinanceService implements GuaranteeSettler {
     }
 
     if (query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
-      await this.applyVerification(
+      const applied = await this.applyVerification(
         payment,
         {
           outcome: 'verified',
@@ -1354,6 +1390,9 @@ export class FinanceService implements GuaranteeSettler {
         },
         PaymentMode.LIVE,
       );
+      if (applied?.status === PaymentAttemptStatus.CANCELLED && applied.failureCode === 'INVOICE_ALREADY_PAID') {
+        await this.holdLateVnpayPayment('payment', payment.id, query);
+      }
     } else {
       await this.dataSource.transaction(async (manager) => {
         const repository = manager.getRepository(Payment);
@@ -1606,6 +1645,7 @@ export class FinanceService implements GuaranteeSettler {
       }
       await this.assertNoStoppedCollection(manager, orderId);
       await this.assertLegacyCashCompatibility(manager, 'SOLO', orderId);
+      await this.assertNoLiveVnpayAttempt(manager, await this.orderInvoiceIds(manager, orderId), null, actor);
       const existing = await manager.findOne(CashSettlement, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
       if (existing) {
         if (existing.status !== CashSettlementStatus.PENDING_CONFIRMATION ||
@@ -1640,6 +1680,7 @@ export class FinanceService implements GuaranteeSettler {
       const funded = allocateFundedVisitCharge(await this.readyVisitCharge(manager, groupId), quote);
       await this.assertNoStoppedCollection(manager, groupId, 'VISIT_GROUP');
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       if (this.requireWholeVnd(dto.declaredAmount, 'Declared amount') !== funded.customerDue) {
         throw new BusinessException(ErrorCodes.CASH_SETTLEMENT_MISMATCH, 'Số tiền mặt không khớp với số tiền khách cần trả.');
       }
@@ -1735,6 +1776,7 @@ export class FinanceService implements GuaranteeSettler {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Invoice is already paid');
       }
       await this.assertLegacyCashCompatibility(manager, 'SOLO', orderId);
+      await this.assertNoLiveVnpayAttempt(manager, await this.orderInvoiceIds(manager, orderId), null, actor);
 
       if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được khách hàng xác nhận miễn phí.');
@@ -2937,6 +2979,7 @@ export class FinanceService implements GuaranteeSettler {
       }
       await this.assertNoStoppedCollection(manager, order.id);
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
+      await this.assertNoLiveVnpayAttempt(manager, [invoiceId], null, actor);
       const amount = quote.total.customerDueVnd;
       const now = new Date();
       const debit = await this.customerWalletService!.apply(manager, { userId: actor.id,
@@ -2975,6 +3018,7 @@ export class FinanceService implements GuaranteeSettler {
       const funded = allocateFundedVisitCharge(charge, quote);
       await this.assertNoStoppedCollection(manager, groupId, 'VISIT_GROUP');
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       const amount = funded.customerDue;
       const now = new Date();
       const debit = await this.customerWalletService!.apply(manager, { userId: actor.id,
@@ -3045,6 +3089,7 @@ export class FinanceService implements GuaranteeSettler {
       if (amount <= 0) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hoá đơn không có số tiền cần thanh toán');
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
+      await this.assertNoLiveVnpayAttempt(manager, [invoice.id], null, actor);
       const now = new Date();
       const tx = await wallet.apply(manager, {
         userId: actor.id,
@@ -3356,6 +3401,7 @@ export class FinanceService implements GuaranteeSettler {
       this.assertSomethingToPay(due);
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       const now = new Date();
       const tx = await wallet.apply(manager, {
         userId: actor.id,
@@ -3405,6 +3451,14 @@ export class FinanceService implements GuaranteeSettler {
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
       if (due.dueVnd < 5000) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'VNPay chỉ áp dụng từ 5.000 ₫. Vui lòng chọn ví hoặc tiền mặt.');
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
+      await this.closeAbandonedVisitVnpayAttempts(manager, groupId, actor);
+      const open = await manager.find(VisitGroupPayment, { where: { visitGroupId: groupId, rail: 'vnpay', status: 'pending' },
+        order: { requestedAt: 'DESC' } });
+      const live = open.find(row => reusableVnpayAttempt(row, actor.id, due.dueVnd) && sameAllocations(row.allocations, due.allocations));
+      if (live) return live;
+      if (open.some(row => vnpayLinkStillPayable(row.expiresAt))) {
+        throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+      }
       const requestedAt = new Date();
       return manager.save(VisitGroupPayment, manager.create(VisitGroupPayment, {
         visitGroupId: groupId, rail: 'vnpay', status: 'pending', amount: due.dueVnd, allocations: due.allocations,
@@ -3441,6 +3495,7 @@ export class FinanceService implements GuaranteeSettler {
       const due = await this.dueForVisit(manager, groupId, await this.readyVisitCharge(manager, groupId));
       this.assertSomethingToPay(due);
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
       if (this.requireWholeVnd(dto.declaredAmount, 'Declared amount') !== due.dueVnd) {
         throw new BusinessException(ErrorCodes.CASH_SETTLEMENT_MISMATCH, `Tiền mặt của cả lượt là ${due.dueVnd.toLocaleString('vi-VN')}đ, vui lòng kiểm lại số tiền đã nhận.`);
@@ -3553,7 +3608,7 @@ export class FinanceService implements GuaranteeSettler {
     if (!payment) return { RspCode: '01', Message: 'Order not found' };
     const fundedLink = await this.findOptionalVoucherPaymentLink({ visitGroupPaymentId: payment.id });
     if (fundedLink) return this.handleVoucherVnpayIpn(fundedLink.reservationId, query);
-    if (payment.status !== 'pending' && this.closedAsExpired(payment.failureCode)) {
+    if (payment.status === 'cancelled') {
       return this.holdLateVnpayPayment('visit_group_payment', payment.id, query);
     }
     if (payment.status !== 'pending') return { RspCode: '02', Message: 'Order already confirmed' };
@@ -3688,10 +3743,6 @@ export class FinanceService implements GuaranteeSettler {
     return charge;
   }
 
-  private closedAsExpired(code: string | null | undefined): boolean {
-    return code === VNPAY_URL_EXPIRED || code === VNPAY_PAID_AFTER_EXPIRY;
-  }
-
   /**
    * Bug 39 (PO 01/11/2026): a VNPay attempt whose URL expired more than VNPAY_EXPIRY_GRACE_MS ago
    * can no longer be paid, so it stops blocking another rail. Runs inside the caller's transaction:
@@ -3759,7 +3810,9 @@ export class FinanceService implements GuaranteeSettler {
       const current = kind === 'payment'
         ? await manager.findOne(Payment, { where: { id: attemptId }, lock: { mode: 'pessimistic_write' } })
         : await manager.findOne(VisitGroupPayment, { where: { id: attemptId }, lock: { mode: 'pessimistic_write' } });
-      if (!current || current.failureCode !== VNPAY_URL_EXPIRED) return already;
+      const closedAs = current?.failureCode ?? null;
+      if (!current || String(current.status).toLowerCase() !== 'cancelled' || isHeldVnpayCode(closedAs)) return already;
+      const heldCode = closedAs === VNPAY_URL_EXPIRED ? VNPAY_PAID_AFTER_EXPIRY : VNPAY_PAID_AFTER_CLOSE;
       if (!Number.isSafeInteger(vnpAmount) || vnpAmount !== Number(current.amount)) {
         return { RspCode: '04', Message: 'Invalid amount' };
       }
@@ -3768,23 +3821,25 @@ export class FinanceService implements GuaranteeSettler {
       if (kind === 'visit_group_payment') {
         const visit = current as VisitGroupPayment;
         serviceOrderId = visit.allocations?.[0]?.serviceOrderId ?? null;
-        await manager.update(VisitGroupPayment, { id: visit.id }, { failureCode: VNPAY_PAID_AFTER_EXPIRY, providerReference });
+        await manager.update(VisitGroupPayment, { id: visit.id }, { failureCode: heldCode, providerReference });
       } else {
         const payment = current as Payment;
         const invoice = payment.invoiceId ? await manager.findOne(Invoice, { where: { id: payment.invoiceId } }) : null;
         serviceOrderId = invoice?.serviceOrderId ?? null;
         invoicePaid = invoice?.paymentStatus ?? null;
-        await manager.update(Payment, { id: payment.id }, { failureCode: VNPAY_PAID_AFTER_EXPIRY, providerReference });
+        await manager.update(Payment, { id: payment.id }, { failureCode: heldCode, providerReference });
       }
       const order = serviceOrderId ? await manager.findOne(ServiceOrder, { where: { id: serviceOrderId } }) : null;
       const booking = order ? await manager.findOne(Booking, { where: { id: order.bookingId } }) : null;
       const assignment = order ? await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true } }) : null;
       await this.supportCasesService.openCase({
         caseType: SupportCaseType.OTHER,
-        reason: 'VNPay reported a successful payment for a payment link that had already expired and was closed',
+        reason: closedAs === VNPAY_URL_EXPIRED
+          ? 'VNPay reported a successful payment for a payment link that had already expired and was closed'
+          : 'VNPay reported a successful payment for a payment link that was closed because the order was paid or changed another way',
         description: [
           `VNPay transaction ${providerReference}, reference ${query.vnp_TxnRef}, amount ${vnpAmount} VND`,
-          `attempt ${kind} ${current.id} closed as ${VNPAY_URL_EXPIRED} after its link expired`,
+          `attempt ${kind} ${current.id} closed as ${closedAs}`,
           invoicePaid ? `invoice payment status at callback: ${invoicePaid}` : null,
           'The invoice was not marked paid by this callback. Check the order and refund or apply the money.',
         ].filter(Boolean).join('. '),
@@ -3795,9 +3850,9 @@ export class FinanceService implements GuaranteeSettler {
         createdByUserId: null,
       }, manager);
       await this.auditLogService.logWithManager(manager, { actorUserId: current.requestedByUserId, actorRole: Role.CUSTOMER,
-        action: 'VNPAY_PAID_AFTER_EXPIRY', resourceType: kind, resourceId: current.id,
-        after: { amount: vnpAmount, providerReference, serviceOrderId: order?.id ?? null } });
-      this.logger.warn(`VNPay success for expired ${kind} ${current.id}; held for staff reconciliation`);
+        action: heldCode, resourceType: kind, resourceId: current.id,
+        after: { amount: vnpAmount, providerReference, closedAs, serviceOrderId: order?.id ?? null } });
+      this.logger.warn(`VNPay success for closed ${kind} ${current.id} (${closedAs}); held for staff reconciliation`);
       return already;
     });
   }

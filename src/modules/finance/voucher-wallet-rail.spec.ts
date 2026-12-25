@@ -41,6 +41,7 @@ function serviceFor(scope: 'SOLO' | 'VISIT_GROUP') {
       ? [{ id: 'item-1', groupId: 'group-1', bookingId: booking.id, sequence: 1, outcome: 'succeeded' }]
       : entity === Invoice ? [invoice] : []),
     findBy: vi.fn(async (entity: unknown) => entity === Booking ? [booking] : entity === ServiceOrder ? [order] : []),
+    exists: vi.fn(async () => false),
     findOne: vi.fn(async (entity: unknown) => entity === Invoice ? invoice
       : entity === ServiceOrder ? order
         : entity === TechnicianAssignment ? { technicianId: 'technician-1' }

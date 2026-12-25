@@ -36,7 +36,7 @@ function harness(options: { held?: boolean; declared?: number } = {}) {
   });
   const manager: any = {
     queryRunner: { isTransactionActive: true }, getRepository: repository, query: async () => [],
-    findOne: async (entity: unknown) => rows.get(entity) ?? null, exists: async () => false, count: async () => 0,
+    findOne: async (entity: unknown) => rows.get(entity) ?? null, exists: async () => false, find: async () => [], count: async () => 0,
     create: (_entity: unknown, value: any) => ({ ...value }), save, insert: async () => undefined,
     update: async (entity: unknown, _where: unknown, value: any) => { if (rows.get(entity)) Object.assign(rows.get(entity), value); return { affected: 1 }; },
   };

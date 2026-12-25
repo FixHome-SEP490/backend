@@ -18,7 +18,7 @@ describe('legacy collection versus a reserved voucher', () => {
     const cash = { id: 'cash-1', serviceOrderId: 'order-1', status: 'pending_confirmation',
       declaredAmount: 50000, amount: 50000,
       allocations: [{ invoiceId: 'invoice-1', serviceOrderId: 'order-1', amount: 50000 }] };
-    const manager = { findOne: async (entity: unknown) => entity === VoucherReservation ? { state: 'RESERVED' }
+    const manager = { exists: async () => false, findOne: async (entity: unknown) => entity === VoucherReservation ? { state: 'RESERVED' }
       : entity === ServiceOrder ? { id: 'order-1', bookingId: 'booking-1' }
         : entity === Booking ? { customerId: customer.id } : cash,
       getRepository: (entity: unknown) => ({ findOne: async () => entity === Invoice
@@ -57,7 +57,7 @@ describe('legacy collection versus a reserved voucher', () => {
           ? { id: 'order-1', bookingId: 'booking-1', status: 'under_repair' }
           : entity === Booking ? { id: 'booking-1', customerId: customer.id }
             : entity === TechnicianAssignment ? { technicianId: technician.id } : null;
-      const manager = { findOne: one, save, update: vi.fn(), insert: vi.fn(), create: (_entity: unknown, value: unknown) => value,
+      const manager = { exists: async () => false, findOne: one, save, update: vi.fn(), insert: vi.fn(), create: (_entity: unknown, value: unknown) => value,
         find: async (entity: unknown) => entity === VisitGroupItem && stopped ? [{ groupId: 'group-1', bookingId: 'booking-1', outcome: 'interrupted' }]
           : entity === Invoice && stopped ? [invoice] : [],
         findBy: async (entity: unknown) => entity === Booking ? [{ id: 'booking-1', status: 'matched' }]

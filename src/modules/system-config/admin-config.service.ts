@@ -150,7 +150,7 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
  * Dev1-owned flows (Booking/Matching/ServiceOrder) are marked TO_WIRE rather
  * than rewriting their logic in this branch.
  */
-const KEY_EFFECT: Record<
+export const KEY_EFFECT: Record<
   string,
   { status: ConfigEffectStatus; evidence: string | null }
 > = {
@@ -300,13 +300,11 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: null,
   },
-  // STALE_REVIEW (key mismatch): seed uses key \'additional_cost.approval_ttl_minutes\'
-  // but quotations.service.ts reads \'additional_cost.ttl_minutes\' (different key) with fallback 120.
-  // The seed key is never consumed; the code key is not seeded. Both must be unified.
+  // ACTIVE (ADM-02): quotations.service.ts reads this exact key (default 60) for how long the
+  // customer has to approve an additional cost; the old key mismatch was fixed there.
   'additional_cost.approval_ttl_minutes': {
-    status: 'STALE_REVIEW',
-    evidence:
-      'KEY MISMATCH: seed registers key \'additional_cost.approval_ttl_minutes\' but src/modules/quotations/quotations.service.ts reads \'additional_cost.ttl_minutes\' (with fallback 120). The seeded key is never consumed by any code path. To fix: rename seed key to \'additional_cost.ttl_minutes\' OR update quotations.service.ts to read the seeded key; coordinate with Dev1 before changing.',
+    status: 'ACTIVE',
+    evidence: 'src/modules/quotations/quotations.service.ts: getInt(\'additional_cost.approval_ttl_minutes\', 60) sets the approval deadline of an additional cost.',
   },
   'warranty.default_days': {
     status: 'ACTIVE',
