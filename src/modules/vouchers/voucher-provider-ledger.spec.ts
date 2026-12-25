@@ -6,7 +6,7 @@ import { Payment } from '../finance/entities/payment.entity';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
 import { VoucherCampaign, VoucherReservation } from './entities/voucher.entity';
-import { canReleaseVoucherReservation, recordSignedVoucherVnpayOutcome } from './voucher-provider-ledger';
+import { canReleaseVoucherReservation, closeAbandonedVoucherVnpay, recordSignedVoucherVnpayOutcome } from './voucher-provider-ledger';
 
 const secret = 'isolated-test-secret';
 const reservedAt = new Date('2026-10-26T15:00:00Z');
@@ -165,5 +165,73 @@ describe('durable funded VNPay callback evidence', () => {
     expect(await canReleaseVoucherReservation(manager, reservation.id)).toBe(true);
     groupPayment.amount = 500;
     expect(await canReleaseVoucherReservation(manager, reservation.id)).toBe(false);
+  });
+  describe('FIN-03: a voucher VNPay link left unpaid stops holding the order', () => {
+    const minutes = (n: number) => new Date(now.getTime() + n * 60_000);
+    beforeEach(() => {
+      vi.mocked(manager.save).mockImplementation(async (entity: unknown, value: any) => {
+        if (entity !== VoucherFundingEntry) return value;
+        const saved = { id: `entry-${entries.length}`, ...value }; entries.push(saved); return saved;
+      });
+    });
+
+    it('keeps a link still inside its time plus grace, or one with no stored expiry', async () => {
+      payment.expiresAt = minutes(-14);
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      payment.expiresAt = null;
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      expect(payment.status).toBe(PaymentAttemptStatus.PENDING);
+      expect(entries.map(entry => entry.kind)).toEqual(['PROVIDER_PENDING']);
+    });
+
+    it('closes a link past expiry plus grace, records the failure once and lets the hold go', async () => {
+      payment.expiresAt = minutes(-16);
+      expect(await canReleaseVoucherReservation(manager, reservation.id)).toBe(false);
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now))
+        .toEqual({ attemptKind: 'payment', attemptId: payment.id, expiresAt: payment.expiresAt });
+      expect(payment).toMatchObject({ status: PaymentAttemptStatus.CANCELLED, failureCode: 'VNPAY_URL_EXPIRED' });
+      const failed = entries.filter(entry => entry.kind === 'PROVIDER_FAILED');
+      expect(failed).toHaveLength(1);
+      expect(failed[0]).toMatchObject({ amountVnd: 0, invoiceId: null, providerPaidAt: null,
+        idempotencyKey: `VOUCHER_VNPAY_EXPIRED:${link.id}` });
+      expect(failed[0].evidenceSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(await canReleaseVoucherReservation(manager, reservation.id)).toBe(true);
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      expect(entries.filter(entry => entry.kind === 'PROVIDER_FAILED')).toHaveLength(1);
+    });
+
+    it('a signed success that still arrives after the close is quarantined, never settled', async () => {
+      payment.expiresAt = minutes(-16);
+      await closeAbandonedVoucherVnpay(manager, reservation.id, now);
+      reservation.state = 'EXPIRED';
+      expect((await recordSignedVoucherVnpayOutcome(manager, reservation.id, signed(), 'TMNCODE01', secret)).decision)
+        .toBe('QUARANTINE');
+      expect(entries.map(entry => entry.kind)).toEqual(['PROVIDER_PENDING', 'PROVIDER_FAILED', 'QUARANTINED']);
+    });
+
+    it('leaves a link with provider evidence, a reservation no longer held or a paid attempt alone', async () => {
+      payment.expiresAt = minutes(-16);
+      entries.push({ linkId: link.id, kind: 'QUARANTINED' });
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      entries.pop();
+      reservation.state = 'RELEASED';
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      reservation.state = 'RESERVED';
+      payment.status = PaymentAttemptStatus.VERIFIED;
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now)).toBeNull();
+      expect(entries.map(entry => entry.kind)).toEqual(['PROVIDER_PENDING']);
+    });
+
+    it('closes an abandoned visit link the same way', async () => {
+      link.paymentId = null;
+      link.visitGroupPaymentId = 'group-payment-1';
+      groupPayment = { id: 'group-payment-1', status: 'pending', rail: 'vnpay', amount: 50,
+        visitGroupId: reservation.scopeId, requestedByUserId: reservation.customerId,
+        idempotencyKey: link.providerTxnRef, expiresAt: minutes(-16) };
+      expect(await closeAbandonedVoucherVnpay(manager, reservation.id, now))
+        .toMatchObject({ attemptKind: 'visit_group_payment', attemptId: 'group-payment-1' });
+      expect(groupPayment).toMatchObject({ status: 'cancelled', failureCode: 'VNPAY_URL_EXPIRED' });
+      expect(await canReleaseVoucherReservation(manager, reservation.id)).toBe(true);
+    });
   });
 });
