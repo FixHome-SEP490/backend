@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-26 17:52 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/wallet-minimum-coop-exit
+> Cập nhật lần cuối: 2026-12-26 20:19 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/money-estimate-revenue
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-26 20:19 (UTC+7) | ToanAltF4 | fix/money-estimate-revenue | Sửa lỗi tiền 26/12: lịch sử tiến độ tiếng Việt (378), ước tính thu nhập dùng giá cố định và số chốt trên hoá đơn (422, 423), doanh thu admin trừ voucher sàn chịu và tách phí chưa thu, lọc đơn chưa thu (425, 430), thu nhập thợ tách phí dịch vụ/phí linh kiện (429), công nợ nền tảng có thợ và phí linh kiện (431), che khách ở lời mời bảo hành chưa nhận (441), hoá đơn ghi đúng số lượng linh kiện khai (389, 424, 443)
 - 2026-12-26 17:52 (UTC+7) | ToanAltF4 | fix/wallet-minimum-coop-exit | Ví thợ khi dừng hợp tác (bug 432, 433, 449, PO 26/12): bỏ khoản bảo đảm và cờ giữ tiền thật/sandbox (3 mục cấu hình ẩn khỏi admin, không còn được đọc); migration thêm dòng wallet.minimum_balance để admin chỉnh; thợ đã xác nhận dừng không đủ điều kiện nhận việc, chỉ giữ số dư tối thiểu, phần trên vẫn rút được; dừng có hiệu lực thì rút được cả số dư.
 - 2026-12-26 16:50 (UTC+7) | ToanAltF4 | fix/voucher-parts-fee-evidence | Voucher: 3 chỗ kiểm lúc thanh toán ví/tiền mặt và hoàn voucher cộng thêm phí vận hành bảo hành linh kiện vào phần FixHome đã chốt (frozenInvoicePlatformDue), hoá đơn có linh kiện thợ khai dùng được voucher (bug 420). Tiền mặt: thợ nhận thông báo khi khách huỷ lựa chọn tiền mặt, cả hai thông báo ghi mã đơn (bug 448). Ngày nghỉ: chặn khai trùng đơn đã nhận hoặc trùng khoảng nghỉ đã khai (bug 444). Lý do huỷ đơn, lý do và mô tả dòng báo giá/phát sinh, lý do dừng hợp tác, nội dung hỗ trợ phải có chữ hoặc số (HasLetterOrDigit, bug 379)
 - 2026-12-25 22:44 (UTC+7) | hoangtruong01 | hoang_uat25_support | UAT 25/12: FH-02, 03, 04, 08, 10, 12 phía BE (mục 5 dòng UAT 25/12/2026). Test PG và e2e chờ CI.
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-24 09:00 (UTC+7) | hoangtruong01 | hoang_sm_r4 | L08 sổ ví thợ: lọc theo kỳ/đơn/tham chiếu trên danh sách giao dịch (SM/Admin và thợ), link theo FK (đơn chỉ khi đủ order:read_related + invoice:read_related), `GET …/transactions/summary` (opening/credits/debits/closing từ snapshot, integrity theo từng dòng), finance trace thêm `walletId`; PG gate mới `test/wallet-ledger.e2e-spec.ts` + bước CI. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 08:49 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Sửa CI 882 (429 ở /auth/register trong e2e DEV1: mỗi fixture xoá bộ đếm throttle, không nới throttle ở src) và review L07: số 0 trung kế chỉ bỏ sau +84/84 (`00…` đứng một mình → 400), nhận `84 0` + 10 số; lỗi DB khi contact-lookup đọc hàng → 503; ghi nợ B7 vào §8, hợp đồng V4 B2 ghi chuẩn hoá dùng chung; PG case L02-1 thêm lệnh không token vẫn rút đơn. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 08:43 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L02-1/L06-1/DOC-1: confirm huỷ kèm token của preview bị chặn → 409 `CANCEL_PREVIEW_STALE` (trừ đơn/lượt đã huỷ); return-request chỉ gửi `episodeId` mà đã có yêu cầu REQUESTED/NEEDS_INFO → 409 `COOPERATION_VERSION_CHANGED`; viết lại mục hợp đồng L02/L06 ở trên
-- 2026-12-24 08:33 (UTC+7) | hoangtruong01 | hoang_sm_r4 | L07: `context` (order/booking/general/restricted) cho ref hỗ trợ/bảo hành ở danh bạ SM; POST contact-lookup khách/thợ (nguyên số 0/+84/84 hoặc email, hàng đã che, audit nghiêm ngặt, 503 khi audit lỗi, RiskLimit 30/10 phút); `GET /service-manager/matching/queue/counts` (đếm theo đơn vị điều phối, cùng bộ lọc với hàng chờ, 503 khi đọc lỗi). Không migration

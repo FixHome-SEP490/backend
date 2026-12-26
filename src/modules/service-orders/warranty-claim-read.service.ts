@@ -2,7 +2,7 @@ import { AccountStatus } from '../../shared/enums';
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
-import { CostItemType, PaymentStatus, WarrantyStatus, WarrantyVisitStatus } from '../../shared/enums';
+import { CostItemType, PaymentStatus, WarrantyClaimStatus, WarrantyStatus, WarrantyVisitStatus } from '../../shared/enums';
 import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { StaffWarrantyClaimDto } from './dto/warranty-claim.dto';
@@ -19,6 +19,12 @@ import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
 import { technicianShareOfRefund } from './warranty-cost.service';
 import { warrantyNeedsAction } from './warranty-needs-action';
+
+/** Bug 441: before a technician accepts a warranty invitation they see the area, not the street address (same as an order invitation). */
+export function invitationArea(address: string | null | undefined): string {
+  const parts = String(address ?? '').split(',').map((p) => p.trim()).filter(Boolean);
+  return parts.slice(-2).join(', ');
+}
 
 /** Builds the technician/manager view of claims (order, customer, coverage and latest visit). */
 @Injectable()
@@ -122,6 +128,8 @@ export class WarrantyClaimReadService {
       const visit = latestVisit.get(claim.id);
       // L05: the same rule as the queue view and the inbox badge (callers load claim.technician for technician_locked).
       const waiting = warrantyNeedsAction(claim, { inspectedAt: inspectedAt.get(claim.id) });
+      // Bug 441: the technician's view of an invitation not accepted yet hides who and exactly where.
+      const masked = options.hideFaceSimilarity === true && claim.status === WarrantyClaimStatus.SUBMITTED;
       return {
         ...toClaimView(claim),
         order: {
@@ -147,9 +155,9 @@ export class WarrantyClaimReadService {
           code: order?.code ?? '',
           bookingId: order?.bookingId ?? '',
           serviceName: booking?.serviceNameSnapshot ?? '',
-          addressSummary: booking?.addressTextSnapshot ?? '',
-          customerName: customer?.fullName ?? '',
-          customerPhone: customer?.phoneNumber ?? '',
+          addressSummary: masked ? invitationArea(booking?.addressTextSnapshot) : booking?.addressTextSnapshot ?? '',
+          customerName: masked ? 'Khách hàng' : customer?.fullName ?? '',
+          customerPhone: masked ? '' : customer?.phoneNumber ?? '',
           partLines: partLines
             .filter((line) => orderOfInvoice.get(line.invoiceId) === claim.serviceOrderId)
             // the id the technician picks as faulty is the part declaration the line was made from

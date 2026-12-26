@@ -2975,26 +2975,43 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /** The billed parts that were installed; `not_used` ones and warranty replacements are left out. */
   /** What the technician would receive if the invoice were issued now: labour and billed parts, less commission (labour only) and the warranty-operations fee (parts). */
   private async technicianNetPreview(order: ServiceOrder) {
-    const parts = (await this.billedParts(this.dataSource.manager, order.id)).reduce((v, d) => v + Number(d.referencePriceVnd), 0);
-    const labor = Number(order.laborTotal);
-    const commission = Math.round(labor * (await this.configService.getInt('commission.rate_bps', 1000)) / 10000);
-    const opsFeeBps = await this.configService.getInt('parts.warranty_ops_fee_bps', 150);
-    const opsFee = Math.round(parts * opsFeeBps / 10000);
-    return { laborTotal: labor, partsTotal: parts, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + parts - commission - opsFee };
+    return (await this.technicianNetPreviews([order])).get(order.id)!;
   }
 
   /** technicianNetPreview() for a page of orders: the billed parts and the two rates are read once. */
   private async technicianNetPreviews(orders: ServiceOrder[]) {
     const out = new Map<string, Awaited<ReturnType<ServiceOrdersService['technicianNetPreview']>>>();
     if (!orders.length) return out;
-    const parts = await this.dataSource.manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(orders.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
+    const manager = this.dataSource.manager;
+    const ids = orders.map(o => o.id);
+    // Bug 423: once the invoice is issued its frozen figures are what the wallet is credited with, whatever the config says now.
+    const invoices = await manager.find(Invoice, { where: { serviceOrderId: In(ids) } });
+    const invoiceOf = new Map(invoices.map(i => [i.serviceOrderId, i]));
+    const open = orders.filter(o => !invoiceOf.has(o.id));
     const partsByOrder = new Map<string, number>();
-    for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
-    const commissionBps = await this.configService.getInt('commission.rate_bps', 1000);
-    const opsFeeBps = await this.configService.getInt('parts.warranty_ops_fee_bps', 150);
+    const fixedLabor = new Map<string, number>();
+    if (open.length) {
+      const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(open.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
+      for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
+      // Bug 422: a fixed-price order carries no labor_total until its invoice; the package price is its labour.
+      const noLabor = open.filter(o => !Number(o.laborTotal));
+      if (noLabor.length) {
+        const bookings = await manager.find(Booking, { where: { id: In(noLabor.map(o => o.bookingId)) }, select: { id: true, pricingModeSnapshot: true, fixedUnitPriceSnapshot: true, quantity: true } });
+        const byId = new Map(bookings.map(b => [b.id, b]));
+        for (const o of noLabor) {
+          const b = byId.get(o.bookingId);
+          const fixed = fixedPackageLabor(b);
+          if (fixed > 0) fixedLabor.set(o.id, fixed);
+        }
+      }
+    }
+    const commissionBps = open.length ? await this.configService.getInt('commission.rate_bps', 1000) : 0;
+    const opsFeeBps = open.length ? await this.configService.getInt('parts.warranty_ops_fee_bps', 150) : 0;
     for (const order of orders) {
+      const inv = invoiceOf.get(order.id);
+      if (inv) { out.set(order.id, invoiceNetPreview(inv)); continue; }
       const partsTotal = partsByOrder.get(order.id) ?? 0;
-      const labor = Number(order.laborTotal);
+      const labor = fixedLabor.get(order.id) ?? Number(order.laborTotal);
       const commission = Math.round(labor * commissionBps / 10000);
       const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
       out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + partsTotal - commission - opsFee });
@@ -3138,7 +3155,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     for (const d of billedParts) {
       invoiceItems.push({
         sourceType: 'PART_DECLARATION', sourceItemId: d.id, type: CostItemType.PARTS_EQUIPMENT,
-        description: d.name, quantity: 1, unitPrice: Number(d.referencePriceVnd), lineTotal: Number(d.referencePriceVnd),
+        ...declaredPartLine(d.name, d.quantity, Number(d.referencePriceVnd)),
         warrantyDaysSnapshot: 0, partSource: PartSource.TECHNICIAN, partWarrantyOption: null, warrantyFee: null,
       });
     }
@@ -3248,11 +3265,59 @@ interface OrderViewParts {
  * time (a technician withdraws, then the order is cancelled), and the database returns ties in any
  * order: the step that led to the order's current status goes last, the others keep their order.
  */
+/** Bug 378: history rows written with internal English notes; the apps show the title to customers. Old rows keep their text, the view says it in Vietnamese. */
+const HISTORY_TITLE_VI: Record<string, string> = {
+  'Technician accepted invitation': 'Kỹ thuật viên đã nhận đơn',
+  'Replacement technician accepted invitation': 'Kỹ thuật viên thay thế đã nhận đơn',
+  'Replacement technician has not set out yet': 'Kỹ thuật viên thay thế chưa xuất phát',
+  'Technician en route': 'Kỹ thuật viên đang di chuyển',
+  'Repair started': 'Bắt đầu sửa chữa',
+  'Work completed by the technician and payment verified': 'Đã hoàn thành và xác nhận thanh toán',
+  'Official quotation rejected; no agreement': 'Khách không đồng ý báo giá',
+  'Customer confirmed NO_CHARGE invoice': 'Khách xác nhận hoá đơn 0 đồng',
+};
+
+/** The title shown for one history row: known internal notes in Vietnamese, with any Vietnamese suffix kept. */
+export function historyTitle(reason: string | null | undefined): string | null {
+  if (reason == null) return null;
+  if (!reason) return reason;
+  const known = Object.keys(HISTORY_TITLE_VI).sort((a, b) => b.length - a.length).find(k => reason === k || reason.startsWith(`${k} (`));
+  if (!known) return reason;
+  const rest = reason.slice(known.length);
+  // An English data-fix note in brackets is internal; a Vietnamese one, like "(tự nhận việc)", is kept.
+  return HISTORY_TITLE_VI[known] + (/[À-ỹđĐ]/.test(rest) ? rest : '');
+}
+
 export function orderTimeline(order: Pick<ServiceOrder, 'status'>, history: OrderStatusHistory[]) {
   return [...history]
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()
       || Number(a.toStatus === order.status) - Number(b.toStatus === order.status))
-    .map(h => ({ status: h.toStatus, title: h.reason, timestamp: h.createdAt.toISOString(), actor: h.actorRole }));
+    .map(h => ({ status: h.toStatus, title: historyTitle(h.reason), timestamp: h.createdAt.toISOString(), actor: h.actorRole }));
+}
+
+/**
+ * Bugs 389, 424, 443: the declared price is what the whole line costs. The invoice says how many were fitted:
+ * unit price = line total / quantity when it divides evenly; otherwise one line with the count in its name, so
+ * quantity × unit price always equals the line total (the voucher evidence checks it).
+ */
+export function declaredPartLine(name: string, quantity: number | null | undefined, lineTotal: number) {
+  const q = Math.max(1, Math.floor(Number(quantity) || 1));
+  if (q > 1 && lineTotal % q === 0) return { description: name, quantity: q, unitPrice: lineTotal / q, lineTotal };
+  return { description: q > 1 ? `${name} (×${q})` : name, quantity: 1, unitPrice: lineTotal, lineTotal };
+}
+
+/** Bug 422: the labour of a fixed-price booking before its invoice exists (package price × quantity), 0 when it is not one. */
+export function fixedPackageLabor(b: Pick<Booking, 'pricingModeSnapshot' | 'fixedUnitPriceSnapshot' | 'quantity'> | null | undefined): number {
+  if (!b || b.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE || b.fixedUnitPriceSnapshot == null) return 0;
+  return Number(b.fixedUnitPriceSnapshot) * Math.max(1, Number(b.quantity || 1));
+}
+
+/** Bug 423: the preview of an issued invoice, the same sum the settlement credits (grand total less commission, FixHome parts, shipping and the parts fee). */
+export function invoiceNetPreview(inv: Pick<Invoice, 'laborTotal' | 'partsTotal' | 'grandTotal' | 'commissionAmount' | 'fixHomePartsTotal' | 'shippingFee' | 'partsWarrantyOpsFee' | 'partsWarrantyOpsRateSnapshot'>) {
+  const commission = Number(inv.commissionAmount || 0);
+  const opsFee = Number(inv.partsWarrantyOpsFee || 0);
+  const net = Number(inv.grandTotal) - commission - Number(inv.fixHomePartsTotal || 0) - Number(inv.shippingFee || 0) - opsFee;
+  return { laborTotal: Number(inv.laborTotal), partsTotal: Number(inv.partsTotal), commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: Math.round(Number(inv.partsWarrantyOpsRateSnapshot || 0) * 10000), net: Math.max(0, net) };
 }
 
 /** The order as the apps read it, one shape for the detail and for every list. */

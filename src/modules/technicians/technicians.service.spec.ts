@@ -227,6 +227,16 @@ describe('TechniciansService', () => {
       expect(earnings.commissionRatePercent).toBe(10);
     });
 
+    it('bug 429: splits revenue into labour and parts, and the fee into the service fee and the parts fee', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs')
+          ? [{ value: '1000' }]
+          : [{ orderId: 'order-3', code: 'FH-003', completedAt: new Date('2026-12-21'), customerName: 'C', laborTotal: '350000', partsTotal: '150000', partsOpsFee: '2250', commission: '35000' }]);
+      const earnings = await service.getMyEarnings('user-tech-uuid');
+      expect(earnings).toMatchObject({ totalGross: 500000, totalLabor: 350000, totalParts: 150000, totalServiceFee: 35000, totalPartsFee: 2250, totalCommission: 37250, totalNet: 462750 });
+      expect(earnings.payouts[0]).toMatchObject({ gross: 500000, laborTotal: 350000, partsTotal: 150000, serviceFee: 35000, partsFee: 2250, net: 462750 });
+    });
+
     it('reads labour and commission from the invoice, never a fixed 10% or the parts total', async () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')

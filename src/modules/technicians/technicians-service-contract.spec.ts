@@ -93,11 +93,12 @@ describe('Technician service DTO validation boundaries', () => {
   });
 
   it('rejects non-integer or out-of-range warranty days', async () => {
-    for (const typicalWarrantyDays of [-1, 3651, 1.5, '30' as unknown as number]) {
+    // Bugs 417, 446: at most 365 days, the same limit the app shows (3650 used to be cut to 365 without a word).
+    for (const typicalWarrantyDays of [-1, 366, 3650, 1.5, '30' as unknown as number]) {
       const errors = await validate(assign({ typicalWarrantyDays }));
       expect(errors.map((error) => error.property)).toContain('typicalWarrantyDays');
     }
-    expect(await validate(assign({ typicalWarrantyDays: 3650 }))).toEqual([]);
+    expect(await validate(assign({ typicalWarrantyDays: 365 }))).toEqual([]);
   });
 
   it('rejects empty, over-long, or non-string levels', async () => {
