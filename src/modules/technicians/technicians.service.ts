@@ -464,6 +464,30 @@ export class TechniciansService {
     if (end.getTime() <= Date.now()) {
       throw new BadRequestException('Thời gian nghỉ đã qua, hãy chọn thời gian từ bây giờ trở đi.');
     }
+    // Bug 444: a time off over a job already accepted silently left the job without its technician,
+    // and overlapping time offs piled up. One query checks both.
+    const conflicts: Array<{ kind: string; code: string | null }> = await this.timeOffRepo.manager.query(
+      `(SELECT 'order' AS kind, so.code AS code FROM technician_assignments ta
+          JOIN service_orders so ON so.id = ta.service_order_id
+          JOIN bookings b ON b.id = so.booking_id
+         WHERE ta.technician_id = $1 AND ta.is_active = true
+           AND so.status IN ('accepted', 'en_route', 'under_repair')
+           AND b.preferred_start_at < $4 AND b.preferred_end_at > $3
+         ORDER BY b.preferred_start_at LIMIT 3)
+       UNION ALL
+       (SELECT 'time_off' AS kind, NULL AS code FROM technician_time_off
+         WHERE technician_id = $2 AND start_at < $4 AND end_at > $3 LIMIT 1)`,
+      [userId, profile.id, start, end],
+    );
+    const orders = conflicts.filter((row) => row.kind === 'order').map((row) => row.code).filter(Boolean);
+    if (orders.length) {
+      throw new BadRequestException(
+        `Khoảng nghỉ trùng với đơn đã nhận (${orders.join(', ')}). Hãy hoàn tất hoặc liên hệ FixHome để chuyển đơn trước khi khai nghỉ.`,
+      );
+    }
+    if (conflicts.some((row) => row.kind === 'time_off')) {
+      throw new BadRequestException('Khoảng nghỉ trùng với một khoảng nghỉ đã khai. Hãy sửa hoặc xoá khoảng cũ.');
+    }
 
     const timeOff = this.timeOffRepo.create({
       technicianId: profile.id,

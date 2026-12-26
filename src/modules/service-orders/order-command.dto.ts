@@ -3,6 +3,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EvidenceType, ServiceOrderStatus } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
+import { HasLetterOrDigit } from '../../shared/validation/text.validators';
 
 export class TrackOrderDto {
   @ApiProperty({ example: 'FH-8821', description: 'Service order code.' })
@@ -57,7 +58,7 @@ export class CompletionConfirmationDto {
 }
 export class ReasonDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
-  @IsString() @IsNotEmpty() @MaxLength(2000) reason: string;
+  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
 }
 /** Cancelling one order. A Service Manager may cancel at the customer's request (they called in). */
 export class CancelOrderDto extends ReasonDto {

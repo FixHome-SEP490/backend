@@ -1,6 +1,6 @@
 import type { Invoice } from '../service-orders/entities/invoice.entity';
 import { assertShippingFinancialCutoverAllowed } from '../finance/invoice-shipping-snapshot';
-import { readInvoiceFinancialSnapshot } from '../finance/invoice-financial-snapshot';
+import { readInvoiceFinancialSnapshot, type InvoiceFinancialSnapshot } from '../finance/invoice-financial-snapshot';
 import type { InvoiceItem } from '../service-orders/entities/invoice-item.entity';
 import type { VoucherFundingInvoiceFacts } from './voucher-funding.types';
 import { ConflictException } from '@nestjs/common';
@@ -100,4 +100,19 @@ export function frozenVoucherInvoiceFacts(
     technicianEntitlementVnd: entitlement,
     items: resolvedItems,
   };
+}
+
+/** The FixHome share frozen on the invoice (commission + FixHome parts + shipping +
+ * parts warranty ops fee), the same sum the allocation froze. Returns -1 when
+ * the invoice money does not reconcile, so callers fall into their own conflict path. */
+export function frozenInvoicePlatformDue(invoice: InvoiceFinancialSnapshot): number {
+  const vnd = (value: unknown): number => {
+    const parsed = Number(value);
+    return (typeof value === 'number' || (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value))) &&
+      Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
+  };
+  // Same sum as readInvoiceFinancialSnapshot().platformDue; rows from before PO 21/12/2026 carry no ops fee.
+  const due = vnd(invoice.commissionAmount) + vnd(invoice.fixHomePartsTotal) +
+    vnd(invoice.shippingFee ?? 0) + (invoice.partsWarrantyOpsFee == null ? 0 : vnd(invoice.partsWarrantyOpsFee));
+  return Number.isSafeInteger(due) ? due : -1;
 }

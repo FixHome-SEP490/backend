@@ -1,4 +1,5 @@
 import { voucherAllocationDigest } from './voucher-allocation-digest';
+import { frozenInvoicePlatformDue } from './voucher-frozen-invoice';
 import { ConflictException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { PaymentStatus, Role, SupportCaseStatus, WalletTransactionType } from '../../shared/enums';
@@ -108,8 +109,7 @@ export async function commitVerifiedVoucherSupportRefund(
       vnd(invoice.grandTotal) !== vnd(allocation.originalGrossVnd) ||
       vnd(invoice.commissionAmount) !== vnd(allocation.commissionAmountVnd) ||
       Number(invoice.commissionRateSnapshot) !== allocation.commissionRateSnapshot ||
-      vnd(invoice.commissionAmount) + vnd(invoice.fixHomePartsTotal) +
-        vnd(invoice.shippingFee) !== vnd(allocation.originalPlatformDueVnd)) inconsistent();
+      frozenInvoicePlatformDue(invoice) !== vnd(allocation.originalPlatformDueVnd)) inconsistent();
   const entries = await manager.find(VoucherFundingEntry, { where: { linkId: link.id } });
   const sameSource = entries.filter(entry => entry.refundSourceId === refundSourceId);
   const key = (kind: string) => `REFUND:${refundSourceId}:${invoice.id}:${kind}`;

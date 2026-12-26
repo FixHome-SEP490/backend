@@ -1,5 +1,6 @@
 import { PickType, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { HasLetterOrDigit } from '../../shared/validation/text.validators';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { EXIT_REASON_CODES, type ExitReasonCode } from './cooperation.types';
 
@@ -7,7 +8,7 @@ export class ExitPreviewDto {
   @ApiProperty({ enum: EXIT_REASON_CODES }) @IsIn(EXIT_REASON_CODES) reasonCode: ExitReasonCode;
   @ApiPropertyOptional({ maxLength: 500, description: 'Required (5–500) when reasonCode is OTHER' })
   @ValidateIf((o: ExitPreviewDto) => o.reasonCode === 'OTHER' || o.reasonText != null)
-  @IsString() @Length(5, 500) reasonText?: string;
+  @IsString() @Length(5, 500) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reasonText?: string;
 }
 
 export class ExitConfirmDto {
