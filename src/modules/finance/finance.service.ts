@@ -2383,11 +2383,30 @@ export class FinanceService implements GuaranteeSettler {
       });
     }
     const [dues, total] = await qb.getManyAndCount();
+    // Bug 431: whose due it is and the parts fee inside it, read once for the page.
+    const extra = new Map<string, { technician_id: string | null; technician_name: string | null; parts_fee: string | null }>();
+    if (dues.length) {
+      const rows: Array<{ invoice_id: string; technician_id: string | null; technician_name: string | null; parts_fee: string | null }> = await this.dataSource.query(
+        `SELECT i.id AS invoice_id, i.parts_warranty_ops_fee AS parts_fee, tu.id AS technician_id, tu.full_name AS technician_name
+           FROM invoices i
+           LEFT JOIN technician_assignments ta ON ta.service_order_id = i.service_order_id AND ta.is_active = true
+           LEFT JOIN users tu ON tu.id = ta.technician_id
+          WHERE i.id = ANY($1::uuid[])`,
+        [[...new Set(dues.map((d) => d.invoiceId))]],
+      );
+      for (const r of rows) extra.set(r.invoice_id, r);
+    }
     return {
-      data: dues.map((due) => ({
-        ...toPlatformDueResponse(due),
-        orderCode: (due as PlatformDue & { serviceOrder?: Pick<ServiceOrder, 'code'> | null }).serviceOrder?.code ?? null,
-      })),
+      data: dues.map((due) => {
+        const more = extra.get(due.invoiceId);
+        return {
+          ...toPlatformDueResponse(due),
+          orderCode: (due as PlatformDue & { serviceOrder?: Pick<ServiceOrder, 'code'> | null }).serviceOrder?.code ?? null,
+          technicianId: more?.technician_id ?? null,
+          technicianName: more?.technician_name ?? null,
+          partsFeeSnapshot: Number(more?.parts_fee ?? 0),
+        };
+      }),
       total,
     };
   }

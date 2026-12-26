@@ -104,6 +104,7 @@ const makeFinanceService = (options: {
     }),
   };
   const dataSource = {
+    query: vi.fn(async (): Promise<unknown[]> => []),
     getRepository: vi.fn((entity: unknown) => repositories.get(entity)),
     transaction: vi.fn(async (callback: (value: typeof manager) => unknown) =>
       callback(manager),
@@ -131,6 +132,7 @@ const makeFinanceService = (options: {
   return {
     service,
     manager,
+    dataSource,
     repositories,
     invoiceRepository,
     serviceOrderRepository,
@@ -505,7 +507,8 @@ describe('Dues follow the invoice formula', () => {
 
 describe('Admin platform due list', () => {
   it('returns the order code from one joined query and filters by status', async () => {
-    const { service, platformDueRepository } = makeFinanceService({});
+    const { service, platformDueRepository, dataSource } = makeFinanceService({}) as any;
+    dataSource.query.mockResolvedValueOnce([{ invoice_id: 'inv-1', technician_id: 'tech-1', technician_name: 'Thợ Một', parts_fee: '2250' }]);
     const qb = platformDueRepository.createQueryBuilder();
     qb.getManyAndCount.mockResolvedValueOnce([[{
       id: 'due-1', invoiceId: 'inv-1', serviceOrderId: 'order-1', laborTotalSnapshot: '100000', fixHomePartsTotalSnapshot: '0',
@@ -522,6 +525,11 @@ describe('Admin platform due list', () => {
     expect(result.data[0]).toMatchObject({ id: 'due-1', orderCode: 'FH-20261222-ABCD1234', dueAmount: 10000 });
     expect(result.data[0]).not.toHaveProperty('serviceOrder');
     expect(result.data[1].orderCode).toBeNull();
+    // Bug 431: whose due it is and the parts fee inside it, one query for the page.
+    expect(dataSource.query).toHaveBeenCalledTimes(1);
+    expect(dataSource.query.mock.calls[0][1]).toEqual([['inv-1', 'inv-2']]);
+    expect(result.data[0]).toMatchObject({ technicianId: 'tech-1', technicianName: 'Thợ Một', partsFeeSnapshot: 2250 });
+    expect(result.data[1]).toMatchObject({ technicianId: null, technicianName: null, partsFeeSnapshot: 0 });
   });
 
   it('filters by Vietnam days of the period and refuses a reversed range before querying', async () => {

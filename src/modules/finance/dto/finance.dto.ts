@@ -405,6 +405,15 @@ export class PlatformDueResponseDto {
   @ApiProperty({ type: String, nullable: true, required: false, example: 'FH-20261222-ABCD1234', description: 'Order code (admin list only).' })
   orderCode?: string | null;
 
+  @ApiPropertyOptional({ type: String, nullable: true, description: 'Bug 431: the technician who held the order (admin list only).' })
+  technicianId?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: 'Bug 431: that technician\'s name (admin list only).' })
+  technicianName?: string | null;
+
+  @ApiPropertyOptional({ description: 'Bug 431: the parts warranty-operations fee frozen on the invoice, part of dueAmount (admin list only).' })
+  partsFeeSnapshot?: number;
+
   @ApiProperty({ format: 'uuid' })
   invoiceId: string;
 

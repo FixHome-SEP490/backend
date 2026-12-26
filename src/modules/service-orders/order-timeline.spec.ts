@@ -22,7 +22,7 @@ describe('order timeline', () => {
   it('keeps steps of different times in time order, with their title, time and actor', () => {
     const later = { ...cancelled, createdAt: at('2026-11-02T00:00:00.000Z') };
     expect(orderTimeline({ status: ServiceOrderStatus.CANCELLED }, rows(later, accepted))).toEqual([
-      { status: 'accepted', title: 'Technician accepted invitation', timestamp: '2026-11-01T23:57:42.146Z', actor: 'technician' },
+      { status: 'accepted', title: 'Kỹ thuật viên đã nhận đơn', timestamp: '2026-11-01T23:57:42.146Z', actor: 'technician' },
       { status: 'cancelled', title: 'Không còn thợ thay thế', timestamp: '2026-11-02T00:00:00.000Z', actor: 'system' },
     ]);
   });
@@ -31,5 +31,16 @@ describe('order timeline', () => {
     const history = rows(cancelled, accepted);
     orderTimeline({ status: ServiceOrderStatus.CANCELLED }, history);
     expect(history.map(h => (h as { id: string }).id)).toEqual(['h3', 'h1']);
+  });
+});
+
+describe('historyTitle (bug 378)', () => {
+  it('says internal English notes in Vietnamese and keeps a Vietnamese suffix', async () => {
+    const { historyTitle } = await import('./service-orders.service');
+    expect(historyTitle('Technician accepted invitation')).toBe('Kỹ thuật viên đã nhận đơn');
+    expect(historyTitle('Technician accepted invitation (tự nhận việc)')).toBe('Kỹ thuật viên đã nhận đơn (tự nhận việc)');
+    expect(historyTitle('Repair started (data fix: BEFORE photo taken before the no-quote change)')).toBe('Bắt đầu sửa chữa');
+    expect(historyTitle('Không còn thợ thay thế')).toBe('Không còn thợ thay thế');
+    expect(historyTitle(null)).toBeNull();
   });
 });

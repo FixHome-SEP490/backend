@@ -32,14 +32,14 @@ export class UpdateSkillPricingDto {
     type: Number,
     nullable: true,
     minimum: 0,
-    maximum: 3650,
+    maximum: 365,
     example: 30,
-    description: 'Typical warranty in days. Null clears the value.',
+    description: 'Typical warranty in days, at most 365 like the app and the labour warranty (bugs 417, 446). Null clears the value.',
   })
   @ValidateIf((_dto, value) => value !== undefined && value !== null)
-  @IsInt()
-  @Min(0)
-  @Max(3650)
+  @IsInt({ message: 'Số ngày bảo hành phải là số nguyên.' })
+  @Min(0, { message: 'Số ngày bảo hành không được âm.' })
+  @Max(365, { message: 'Bảo hành công tối đa 365 ngày.' })
   typicalWarrantyDays?: number | null;
 
   @ApiPropertyOptional({

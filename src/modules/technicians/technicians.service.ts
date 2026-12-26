@@ -566,6 +566,11 @@ export class TechniciansService {
 
     let totalGrossLabor = 0;
     let totalCommission = 0;
+    // Bug 429 (PO 26/12/2026): the service fee (commission on labour) and the parts fee, apart.
+    let totalServiceFee = 0;
+    let totalPartsFee = 0;
+    let totalLabor = 0;
+    let totalParts = 0;
     let totalShippingShare = 0;
     let totalOrderValue = 0;
     let paidOrders = 0;
@@ -573,6 +578,10 @@ export class TechniciansService {
     const allPayouts = earnings.map((row) => {
       totalGrossLabor += earningGross(row);
       totalCommission += earningPlatformFee(row);
+      totalServiceFee += row.commission;
+      totalPartsFee += row.partsOpsFee;
+      totalLabor += row.laborTotal;
+      totalParts += row.partsTotal;
       totalShippingShare += row.shippingShare;
       totalOrderValue += row.orderValue;
       if (row.paid) paidOrders += 1;
@@ -585,6 +594,10 @@ export class TechniciansService {
         serviceName: row.serviceName ?? '',
         gross: earningGross(row),
         platformFee: earningPlatformFee(row),
+        laborTotal: row.laborTotal,
+        partsTotal: row.partsTotal,
+        serviceFee: row.commission,
+        partsFee: row.partsOpsFee,
         shippingShare: row.shippingShare,
         net: earningNet(row),
         orderValue: row.orderValue,
@@ -607,6 +620,11 @@ export class TechniciansService {
       totalCompletedOrders: allPayouts.length,
       totalGross: totalGrossLabor,
       totalCommission,
+      /** Bug 429: totalGross is revenue (labour + parts); these split it and the fees. */
+      totalLabor,
+      totalParts,
+      totalServiceFee,
+      totalPartsFee,
       totalShippingShare,
       totalNet: totalGrossLabor - totalCommission - totalShippingShare,
       totalOrderValue,

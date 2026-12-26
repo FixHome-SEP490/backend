@@ -22,7 +22,8 @@ export class AdminRevenueController {
     @Query('to') to?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
+    @Query('unpaid') unpaid?: string,
   ) {
-    return this.service.report({ from, to, page: Number(page), pageSize: Number(pageSize) });
+    return this.service.report({ from, to, page: Number(page), pageSize: Number(pageSize), unpaid: unpaid === 'true' });
   }
 }
