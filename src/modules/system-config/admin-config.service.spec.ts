@@ -102,7 +102,7 @@ describe('AdminConfigService', () => {
   describe('findAll', () => {
     it('returns all config keys with effect metadata', async () => {
       const result = await adminConfigService.findAll();
-      expect(result).toHaveLength(seedConfigs.length);
+      expect(result).toHaveLength(seedConfigs.length - 1); // the retired exit reserve switch is left out
       expect(result[0]).toHaveProperty('effectStatus');
       expect(result[0]).toHaveProperty('key');
       expect(result[0]).toHaveProperty('value');
@@ -191,12 +191,10 @@ describe('AdminConfigService', () => {
   });
 
   describe('findOne', () => {
-    it('FH-13: the live hold can be switched on and off and is ACTIVE; nothing else is accepted', async () => {
-      for (const value of ['on', 'off']) {
-        await expect(adminConfigService.update('technician.cooperation_reserve_live', value, 'user-uuid', 'admin'))
-          .resolves.toMatchObject({ value, effectStatus: 'ACTIVE', consumerEvidence: null });
-      }
-      await expect(adminConfigService.update('technician.cooperation_reserve_live', 'true', 'user-uuid', 'admin')).rejects.toThrow('must be one of [off, on]');
+    it('PO 26/12/2026: the retired exit reserve keys are neither listed, read nor saved', async () => {
+      await expect(adminConfigService.update('technician.cooperation_reserve_live', 'off', 'user-uuid', 'admin')).rejects.toThrow('not found');
+      await expect(adminConfigService.findOne('technician.cooperation_reserve_live')).rejects.toThrow('not found');
+      expect((await adminConfigService.findAll()).map((c) => c.key)).not.toContain('technician.cooperation_reserve_live');
     });
 
     it('FH-01: what the admin page may save is exactly what the guarantee and invitation contact readers accept', async () => {

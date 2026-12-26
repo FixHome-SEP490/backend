@@ -29,7 +29,7 @@ export class WalletSummaryResponseDto {
   @ApiProperty({ description: 'Số dư khả dụng = balance - pendingWithdrawal (VND)', example: 850000 })
   availableBalance: number;
 
-  @ApiProperty({ description: 'Khoản bảo đảm đang giữ khi dừng hợp tác (V3 C03). Chỉ giảm số tiền rút được; không tính vào mức tối thiểu nhận việc (D03). 0 khi chưa áp dụng.', example: 0 })
+  @ApiProperty({ description: 'Luôn 0: PO 26/12/2026 đã bỏ khoản bảo đảm khi dừng hợp tác. Giữ trường để app cũ không vỡ.', example: 0 })
   securityReserveHeld: number;
 
   @ApiProperty({ description: 'FH-13: khoản bảo đảm thật đang giữ và số còn rút được; null khi không giữ gì. Không đổi số dư.', nullable: true, example: { heldVnd: 100000, withdrawableVnd: 550000 } })

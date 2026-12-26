@@ -32,7 +32,7 @@ describe('UAT25 DEV activation', () => {
   const seeded = (): Record<string, string> => ({
     'booking_guarantee.enabled': 'false', 'booking_guarantee.cohort': 'high_risk', 'booking_guarantee.amount_vnd': '50000',
     'booking_guarantee.technician_share_bps': '9000', 'invitation_contact.enabled': 'false', 'technician.cooperation_exit_enabled': 'off',
-    'technician.cooperation_reserve_live': 'off', 'technician.cooperation_reserve_sandbox': 'on', 'wallet.technician_cooperation_security_reserve_vnd': '0',
+    'technician.cooperation_reserve_live': 'off', 'technician.cooperation_reserve_sandbox': 'off', 'wallet.technician_cooperation_security_reserve_vnd': '0',
   });
   function database(config: Record<string, string>) {
     const audits: unknown[][] = [];
@@ -52,7 +52,9 @@ describe('UAT25 DEV activation', () => {
     const db = database(seeded());
     const { applied, values } = await applyUat25Activation(db as never);
     expect(applied).toBe(true);
-    expect(values).toEqual({ ...UAT25_ACTIVATION_VALUES, 'booking_guarantee.technician_share_bps': '9000', 'wallet.technician_cooperation_security_reserve_vnd': '100000' });
+    expect(values).toEqual({ ...UAT25_ACTIVATION_VALUES, 'booking_guarantee.technician_share_bps': '9000' });
+    // PO 26/12/2026: the retired exit reserve is left as it was.
+    expect(db.config).toMatchObject({ 'technician.cooperation_reserve_live': 'off', 'wallet.technician_cooperation_security_reserve_vnd': '0' });
     expect(db.audits).toHaveLength(1);
     expect(db.audits[0][0]).toBe(UAT25_ACTIVATION_ACTION);
     db.config['booking_guarantee.enabled'] = 'false'; // an admin switches it off afterwards
@@ -60,9 +62,11 @@ describe('UAT25 DEV activation', () => {
     expect(db.config['booking_guarantee.enabled']).toBe('false');
   });
 
-  it('keeps an amount the admin already set', async () => {
-    const db = database({ ...seeded(), 'wallet.technician_cooperation_security_reserve_vnd': '250000' });
-    expect((await applyUat25Activation(db as never)).values['wallet.technician_cooperation_security_reserve_vnd']).toBe('250000');
+  it('never switches the retired exit reserve on', async () => {
+    const db = database(seeded());
+    await applyUat25Activation(db as never);
+    expect(db.config['technician.cooperation_reserve_live']).toBe('off');
+    expect(UAT25_ACTIVATION_VALUES).not.toHaveProperty('technician.cooperation_reserve_live');
   });
 
   it('refuses when a key is absent or the guarantee would stay off, and writes no marker', async () => {

@@ -88,10 +88,10 @@ describe.skipIf(!enabled)('FINAL UAT fixtures isolated PostgreSQL gate', () => {
       expect(catalog.fakeMoney.note).toContain('Tiền giả');
       expect(await F.verifyUatLogins(db, env.UAT_FIXTURE_PASSWORD)).toEqual([]);
       expect(await count(`SELECT count(*)::int AS n FROM service_areas WHERE district_code = '00008' AND NOT is_active`)).toBe(1);
-      // EXIT-SECOND: two exits, one shared sandbox hold; the config is put back afterwards.
+      // EXIT-SECOND: two exits. PO 26/12/2026: the security reserve is gone, so neither holds anything; the config is put back afterwards.
       const second = catalog.accounts['EXIT-SECOND'].id;
-      expect(await count(`SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = $1 AND state = $2`, [second, HELD])).toBe(1);
-      expect(await count(`SELECT count(*)::int AS n FROM technician_security_reserves WHERE technician_id = $1 AND hold_id IS NOT NULL`, [second])).toBe(2);
+      expect(await count(`SELECT count(*)::int AS n FROM technician_exit_episodes WHERE technician_id = $1`, [second])).toBe(2);
+      expect(await count(`SELECT count(*)::int AS n FROM technician_security_holds WHERE technician_id = $1 AND state = $2`, [second, HELD])).toBe(0);
       expect((await db.query(`SELECT value FROM system_configs WHERE key = 'technician.cooperation_reserve_sandbox'`))[0].value).toBe('off');
       expect(await count(`SELECT count(*)::int AS n FROM technician_return_requests WHERE status = $1`, [REQUESTED])).toBe(1);
       // CASE-CHAT: one unread message on each thread; CASE-CASH: a disputed cash settlement behind the case.

@@ -1,4 +1,4 @@
-import { heldReserveTotal } from '../technician-cooperation/cooperation-reads';
+import { cooperationWalletState } from '../technician-cooperation/cooperation-reads';
 import {
   BadRequestException,
   HttpException,
@@ -153,10 +153,12 @@ export class WalletService {
     );
     const balance = Number(wallet.balance);
     const availableBalance = balance - pendingWithdrawal;
-    // V3 C03: a held security reserve only lowers what can be withdrawn; the job minimum stays as it is (D03).
-    const securityReserveHeld = await heldReserveTotal(this.walletRepo.manager, technicianId);
-    const withdrawableBalance = Math.max(availableBalance - minimumBalance - securityReserveHeld, 0);
-    const eligibleForJobs = balance >= minimumBalance;
+    // PO 26/12/2026: no security reserve any more. The minimum is kept back until a confirmed exit is in force; a
+    // technician who confirmed an exit is never eligible for jobs, whatever the balance.
+    const coop = await cooperationWalletState(this.walletRepo.manager, technicianId);
+    const securityReserveHeld = 0;
+    const withdrawableBalance = Math.max(availableBalance - (coop.minimumReleased ? 0 : minimumBalance), 0);
+    const eligibleForJobs = !coop.exited && balance >= minimumBalance;
 
     return {
       id: wallet.id,
@@ -168,7 +170,7 @@ export class WalletService {
       minimumWithdrawal: MIN_WITHDRAWAL_AMOUNT,
       availableBalance,
       securityReserveHeld,
-      securityHold: securityReserveHeld > 0 ? { heldVnd: securityReserveHeld, withdrawableVnd: withdrawableBalance } : null,
+      securityHold: null,
       withdrawableBalance,
       eligibleForJobs,
     };

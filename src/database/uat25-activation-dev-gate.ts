@@ -6,9 +6,6 @@ import { readCooperationConfig } from '../modules/technician-cooperation/coopera
 export const UAT25_ACTIVATION_ACTION = 'UAT25_DEV_ACTIVATION';
 export const UAT25_ACTIVATION_ID = 'uat25-dev-activation-v1';
 
-const HOLD_AMOUNT_KEY = 'wallet.technician_cooperation_security_reserve_vnd';
-/** Used only when the admin has not set an amount yet (0 or unreadable). */
-export const UAT25_HOLD_AMOUNT_VND = 100_000;
 
 /** Each value in the format its reader compares with: 'true' for the booking keys, 'on'/'off' for the cooperation keys. */
 export const UAT25_ACTIVATION_VALUES: Readonly<Record<string, string>> = Object.freeze({
@@ -17,8 +14,7 @@ export const UAT25_ACTIVATION_VALUES: Readonly<Record<string, string>> = Object.
   'booking_guarantee.amount_vnd': '50000',
   'invitation_contact.enabled': 'true',
   'technician.cooperation_exit_enabled': 'on',
-  'technician.cooperation_reserve_live': 'on',
-  'technician.cooperation_reserve_sandbox': 'off',
+  // PO 26/12/2026: the exit security reserve is gone, so this activation no longer switches it on.
 });
 /** Read, never written: without a valid share the guarantee stays off whatever its switch says. */
 const SHARE_KEY = 'booking_guarantee.technician_share_bps';
@@ -31,7 +27,7 @@ type ConfigRow = { key: string; value: string };
  */
 export async function applyUat25Activation(manager: Pick<EntityManager, 'query'>): Promise<{ applied: boolean; values: Record<string, string> }> {
   await manager.query("SELECT pg_advisory_xact_lock(hashtext('fixhome-uat25-dev-activation-v1'))");
-  const keys = [...Object.keys(UAT25_ACTIVATION_VALUES), HOLD_AMOUNT_KEY, SHARE_KEY];
+  const keys = [...Object.keys(UAT25_ACTIVATION_VALUES), SHARE_KEY];
   // FOR UPDATE: an admin saving one of these keys at the same moment waits, or is read here.
   const read = async (lock = ''): Promise<Record<string, string>> => Object.fromEntries(
     (await manager.query(`SELECT key, value FROM system_configs WHERE key = ANY($1::text[]) ORDER BY key${lock}`, [keys]) as ConfigRow[])
@@ -45,9 +41,7 @@ export async function applyUat25Activation(manager: Pick<EntityManager, 'query'>
   const missing = keys.filter((key) => before[key] === undefined);
   if (missing.length) throw new Error(`UAT25 DEV activation refused: missing config keys ${missing.join(', ')}`);
 
-  const holdAmount = Number(before[HOLD_AMOUNT_KEY]);
-  const target: Record<string, string> = { ...UAT25_ACTIVATION_VALUES,
-    ...(Number.isSafeInteger(holdAmount) && holdAmount > 0 ? {} : { [HOLD_AMOUNT_KEY]: String(UAT25_HOLD_AMOUNT_VND) }) };
+  const target: Record<string, string> = { ...UAT25_ACTIVATION_VALUES };
   for (const [key, value] of Object.entries(target)) {
     if (before[key] !== value) await manager.query('UPDATE system_configs SET value = $2, updated_at = now() WHERE key = $1', [key, value]);
   }
@@ -60,7 +54,7 @@ export async function applyUat25Activation(manager: Pick<EntityManager, 'query'>
     getInt: async (key, fallback) => { const n = parseInt(values[key] ?? '', 10); return Number.isFinite(n) ? n : fallback; },
   });
   if (!guarantee.enabled || guarantee.cohort !== 'all' || guarantee.amountVnd !== 50_000 || values['invitation_contact.enabled'] !== 'true'
-    || !cooperation.exitEnabled || !cooperation.reserveLive || cooperation.reserveSandbox || cooperation.reserveAmountVnd <= 0) {
+    || !cooperation.exitEnabled) {
     throw new Error('UAT25 DEV activation readback failed; nothing was changed');
   }
   await manager.query(

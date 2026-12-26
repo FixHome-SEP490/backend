@@ -120,13 +120,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
   'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
   'auth.require_phone_verified':        { type: 'int', min: 0, max: 1 },
-  // V3 C exit; FH-13 (PO 25/12/2026): live holds the amount below from what the technician can withdraw (one hold shared
-  // by every exit). Turning it off stops new holds only; an amount of 0 holds nothing.
+  // V3 C exit: whether a technician may start a new exit (PO 26/12/2026 keeps this switch on the admin page).
   'technician.cooperation_exit_enabled': { type: 'enum', enumValues: ['off', 'on'] },
-  'wallet.technician_cooperation_security_reserve_vnd': { type: 'bigint', min: 0, max: 100000000 },
-  'technician.cooperation_reserve_live': { type: 'enum', enumValues: ['off', 'on'] },
-  // FINAL F11: fake-money ledger for UAT; has no effect unless the server also sets COOPERATION_RESERVE_SANDBOX=1.
-  'technician.cooperation_reserve_sandbox': { type: 'enum', enumValues: ['off', 'on'] },
   // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
   'inspection_fee.enabled':             { type: 'boolean' },
   'inspection_fee.amount_vnd':          { type: 'int', min: 5000, max: 1000000 },
@@ -150,6 +145,16 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
  * Dev1-owned flows (Booking/Matching/ServiceOrder) are marked TO_WIRE rather
  * than rewriting their logic in this branch.
  */
+/**
+ * PO 26/12/2026: the exit security reserve is gone. The rows stay in system_configs (the cooperation release check counts
+ * them) but nothing reads their value, so the admin page neither lists nor edits them.
+ */
+export const RETIRED_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'wallet.technician_cooperation_security_reserve_vnd',
+  'technician.cooperation_reserve_live',
+  'technician.cooperation_reserve_sandbox',
+]);
+
 export const KEY_EFFECT: Record<
   string,
   { status: ConfigEffectStatus; evidence: string | null }
@@ -160,12 +165,6 @@ export const KEY_EFFECT: Record<
   'office.min_notice_hours': { status: 'ACTIVE', evidence: null },
   'auth.require_phone_verified': { status: 'ACTIVE', evidence: null },
   'technician.cooperation_exit_enabled': { status: 'ACTIVE', evidence: null },
-  'wallet.technician_cooperation_security_reserve_vnd': { status: 'ACTIVE', evidence: null },
-  'technician.cooperation_reserve_live': { status: 'ACTIVE', evidence: null },
-  'technician.cooperation_reserve_sandbox': {
-    status: 'ACTIVE',
-    evidence: 'Sandbox ledger only (fake money, no wallet row); ignored unless the server env sets COOPERATION_RESERVE_SANDBOX=1.',
-  },
   // Read for new bookings only; each booking keeps the terms it agreed to.
   'inspection_fee.enabled': { status: 'ACTIVE', evidence: null },
   'inspection_fee.amount_vnd': { status: 'ACTIVE', evidence: null },
@@ -388,7 +387,7 @@ export class AdminConfigService {
 
   /** Return all config keys with effect metadata. */
   async findAll(search?: string): Promise<ConfigKeyMeta[]> {
-    const configs = await this.configService.getAll();
+    const configs = (await this.configService.getAll()).filter((c) => !RETIRED_CONFIG_KEYS.has(c.key));
     const filtered = search
       ? configs.filter((c) =>
           c.key.toLowerCase().includes(search.toLowerCase()),
@@ -401,7 +400,7 @@ export class AdminConfigService {
   /** Return a single config key with effect metadata. */
   async findOne(key: string): Promise<ConfigKeyMeta> {
     const all = await this.configService.getAll();
-    const config = all.find((c) => c.key === key);
+    const config = RETIRED_CONFIG_KEYS.has(key) ? undefined : all.find((c) => c.key === key);
     if (!config) {
       throw new NotFoundException(`Config key "${key}" not found`);
     }
@@ -420,7 +419,7 @@ export class AdminConfigService {
   ): Promise<ConfigKeyMeta> {
     // Ensure key exists
     const all = await this.configService.getAll();
-    const current = all.find((c) => c.key === key);
+    const current = RETIRED_CONFIG_KEYS.has(key) ? undefined : all.find((c) => c.key === key);
     if (!current) {
       throw new NotFoundException(`Config key "${key}" not found`);
     }
