@@ -255,6 +255,7 @@ export class FinanceService implements GuaranteeSettler {
       let gross: number;
       let due: number;
       let allocations: CashIntentAllocation[];
+      let orderCode: string | null = null;
       if (scopeKind === 'SOLO') {
         const reference = await manager.findOneBy(Invoice, { serviceOrderId: scopeId });
         if (!reference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy hóa đơn.');
@@ -270,6 +271,7 @@ export class FinanceService implements GuaranteeSettler {
           throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Không tìm thấy đơn sửa chữa.');
         }
         await this.assertNoStoppedCollection(manager, scopeId, scopeKind);
+        orderCode = order.code ?? null;
         const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: scopeId, isActive: true } });
         if (!assignment || !order.completionRequestedAt ||
             ![ServiceOrderStatus.UNDER_REPAIR, ServiceOrderStatus.COMPLETED].includes(order.status) ||
@@ -366,7 +368,7 @@ export class FinanceService implements GuaranteeSettler {
         after: { scopeKind, scopeId, amount: due, voucherReservationId: input.voucherReservationId ?? null } });
       await manager.insert(Notification, { userId: technicianId,
         title: 'Khách đã chọn thanh toán tiền mặt',
-        message: `Khách đã chọn trả ${due.toLocaleString('vi-VN')} ₫ bằng tiền mặt. Chỉ xác nhận sau khi đã thực nhận đủ tiền.`,
+        message: `${cashIntentScopeLabel(scopeKind, orderCode)}: khách đã chọn trả ${due.toLocaleString('vi-VN')} ₫ bằng tiền mặt. Chỉ xác nhận sau khi đã thực nhận đủ tiền.`,
         type: 'CASH_INTENT_CREATED', referenceType: scopeKind, referenceId: scopeId, isRead: false });
       return intent;
     });
@@ -683,6 +685,13 @@ export class FinanceService implements GuaranteeSettler {
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role,
         action: 'CASH_INTENT_CANCELLED', resourceType: 'cash_payment_intent', resourceId: intent.id,
         after: { scopeKind, scopeId } });
+      // Bug 448: the technician saw only the "customer chose cash" notice and could still collect cash
+      // after the customer switched to wallet/VNPay. Tell them in the same transaction.
+      const order = scopeKind === 'SOLO' ? await manager.findOne(ServiceOrder, { where: { id: scopeId } }) : null;
+      await manager.insert(Notification, { userId: intent.technicianId,
+        title: 'Khách đã hủy thanh toán tiền mặt',
+        message: `${cashIntentScopeLabel(scopeKind, order?.code ?? null)}: khách đã hủy lựa chọn trả ${Number(intent.customerDueVnd).toLocaleString('vi-VN')} ₫ bằng tiền mặt. Không thu tiền mặt cho yêu cầu này.`,
+        type: 'CASH_INTENT_CANCELLED', referenceType: scopeKind, referenceId: scopeId, isRead: false });
       return saved;
     });
   }
@@ -3962,4 +3971,10 @@ export class FinanceService implements GuaranteeSettler {
     const constraint = failure?.driverError?.constraint ?? failure?.constraint;
     return code === '23505' && constraint === 'uq_payments_provider_reference';
   }
+}
+
+/** Short label naming which job a cash notice is about (bug 448: technicians with several jobs could not tell). */
+function cashIntentScopeLabel(scopeKind: CashIntentScope, orderCode: string | null): string {
+  if (scopeKind === 'SOLO') return orderCode ? `Đơn ${orderCode}` : 'Đơn sửa chữa';
+  return 'Lượt sửa nhiều thiết bị';
 }

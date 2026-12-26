@@ -51,6 +51,7 @@ describe('TechniciansService', () => {
     };
 
     mockTimeOffRepo = {
+      manager: { query: vi.fn().mockResolvedValue([]) },
       find: vi.fn().mockResolvedValue([]),
       findOne: vi.fn().mockResolvedValue(null),
       create: vi.fn((data) => data),
@@ -175,6 +176,23 @@ describe('TechniciansService', () => {
           endAt: '2026-10-01T08:00:00Z',
         }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject a time off over an accepted job and name the order (bug 444)', async () => {
+      mockTimeOffRepo.manager.query.mockResolvedValueOnce([{ kind: 'order', code: 'FH-20261226-37F8B6FF' }]);
+      await expect(service.createTimeOff('user-tech-uuid', { startAt: inDays(1), endAt: inDays(2) }))
+        .rejects.toThrow('FH-20261226-37F8B6FF');
+      expect(mockTimeOffRepo.save).not.toHaveBeenCalled();
+      const [sql, params] = mockTimeOffRepo.manager.query.mock.calls[0];
+      expect(sql).toContain('technician_assignments');
+      expect(params.slice(0, 2)).toEqual(['user-tech-uuid', 'tech-profile-uuid']);
+    });
+
+    it('should reject a time off overlapping one already declared', async () => {
+      mockTimeOffRepo.manager.query.mockResolvedValueOnce([{ kind: 'time_off', code: null }]);
+      await expect(service.createTimeOff('user-tech-uuid', { startAt: inDays(1), endAt: inDays(2) }))
+        .rejects.toThrow('khoảng nghỉ đã khai');
+      expect(mockTimeOffRepo.save).not.toHaveBeenCalled();
     });
   });
 

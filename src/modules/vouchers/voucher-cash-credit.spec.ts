@@ -143,6 +143,25 @@ describe('confirmed cash company subsidy', () => {
     expect(wallet.mutateBalance).not.toHaveBeenCalled();
   });
 
+  it('accepts an invoice whose frozen PlatformDue carries the parts warranty ops fee', async () => {
+    // Bug 420: labor 200.000 + technician parts 300.000, commission 20.000, ops fee 4.500.
+    const allocation = { ...link.allocationSnapshot[0], originalGrossVnd: 500_000,
+      eligibleBaseVnd: 200_000, subsidyVnd: 40_000, customerDueVnd: 460_000,
+      originalPlatformDueVnd: 24_500, technicianEntitlementVnd: 475_500,
+      commissionRateSnapshot: 0.1, commissionAmountVnd: 20_000 };
+    Object.assign(link, { originalGrossVnd: 500_000, subsidyVnd: 40_000, customerDueVnd: 460_000,
+      allocationSnapshot: [allocation], allocationSha256: voucherAllocationDigest([allocation]) });
+    Object.assign(cash, { declaredAmount: 460_000, confirmedAmount: 460_000 });
+    Object.assign(invoice, { grandTotal: 500_000, commissionAmount: '20000',
+      fixHomePartsTotal: '0', shippingFee: '0', partsWarrantyOpsFee: '4500' });
+    await commitConfirmedCashVoucherFunding(manager, link.reservationId, wallet as WalletService);
+    expect(wallet.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ amount: 40_000, debit: false }));
+    invoice.partsWarrantyOpsFee = '0';
+    entries.length = 0;
+    await expect(commitConfirmedCashVoucherFunding(manager, link.reservationId, wallet as WalletService))
+      .rejects.toThrow();
+  });
+
   it('credits VisitGroup cash per successful invoice only after matching all child confirmations', async () => {
     const second = { ...link.allocationSnapshot[0], invoiceId: 'invoice-2',
       originalGrossVnd: 50, eligibleBaseVnd: 50, subsidyVnd: 40, customerDueVnd: 10,

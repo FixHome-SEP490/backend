@@ -11,6 +11,7 @@ import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { CashPaymentIntent } from './entities/cash-payment-intent.entity';
 import { FinanceService } from './finance.service';
+import { Notification } from '../notifications/entities/notification.entity';
 
 const commandId = '7de9bf22-54ed-4a7f-af84-641706aac559';
 
@@ -279,6 +280,8 @@ describe('cash-first intent', () => {
     expect(save).toHaveBeenCalledOnce();
     expect(manager.findOne).toHaveBeenCalledWith(CashSettlement, expect.anything());
     expect(manager.find).toHaveBeenCalledWith(Payment, expect.anything());
+    expect(manager.insert).toHaveBeenCalledWith(Notification, expect.objectContaining({
+      userId: 'tech-1', type: 'CASH_INTENT_CREATED', message: expect.stringMatching(/^Đơn /) }));
   });
 
   it('rejects a different customer before writing intent', async () => {
@@ -387,13 +390,18 @@ describe('cash-first intent', () => {
 
   it('lets the owner cancel an unreceived intent without a financial mutation', async () => {
     const pending = { id: 'intent-1', scopeKind: 'SOLO', scopeId: 'order-1', customerId: 'customer-1',
-      technicianId: 'tech-1', status: 'pending', cancelCommandId: null };
-    const { service, manager } = setup(pending);
+      technicianId: 'tech-1', status: 'pending', cancelCommandId: null, customerDueVnd: 460_000 };
+    const { service, manager, order } = setup(pending);
+    Object.assign(order, { code: 'FH-20261226-9CE3087A' });
     const result = await (service as any).cancelCashIntent('SOLO', 'order-1',
       { intentId: 'intent-1', commandId }, { id: 'customer-1', role: Role.CUSTOMER });
     expect(result.status).toBe('cancelled');
     expect(manager.save).toHaveBeenCalledWith(CashPaymentIntent, expect.objectContaining({ status: 'cancelled' }));
     expect((service as any).applyConfirmedCash).not.toHaveBeenCalled();
+    // Bug 448: the technician is told, with the order code, not to collect cash any more.
+    expect(manager.insert).toHaveBeenCalledWith(Notification, expect.objectContaining({
+      userId: 'tech-1', type: 'CASH_INTENT_CANCELLED', referenceType: 'SOLO', referenceId: 'order-1',
+      message: expect.stringContaining('Đơn FH-20261226-9CE3087A') }));
   });
 
   it('blocks another payment rail while a cash intent is active', async () => {
