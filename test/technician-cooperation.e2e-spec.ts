@@ -460,8 +460,7 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
 
       expect(await dbA.transaction((m: Any) => applyUat25Activation(m))).toMatchObject({ applied: true });
       const expected = { 'booking_guarantee.enabled': 'true', 'booking_guarantee.cohort': 'all', 'booking_guarantee.amount_vnd': '50000', 'invitation_contact.enabled': 'true',
-        'technician.cooperation_exit_enabled': 'on', 'technician.cooperation_reserve_live': 'on', 'technician.cooperation_reserve_sandbox': 'off',
-        'wallet.technician_cooperation_security_reserve_vnd': '100000' };
+        'technician.cooperation_exit_enabled': 'on' }; // PO 26/12/2026: the retired exit reserve is left as it was
       expect(await all()).toEqual({ ...before, ...expected });
       await dbA.query(`UPDATE system_configs SET value = 'false' WHERE key = 'booking_guarantee.enabled'`);
       expect(await dbB.transaction((m: Any) => applyUat25Activation(m))).toMatchObject({ applied: false, values: { 'booking_guarantee.enabled': 'false' } });
