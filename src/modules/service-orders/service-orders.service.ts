@@ -1,6 +1,6 @@
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX, SYSTEM_CANCEL_REASONS } from './cancel-reasons';
+import { DELAY_NOTICE_CANCEL_REASON, DELAY_NOTICE_VISIT_CANCEL_REASON, ON_BEHALF_OF_CUSTOMER_PREFIX, SUPPORT_REBOOK_CONSENT_REASON, SYSTEM_CANCEL_REASONS } from './cancel-reasons';
 import { customerHighRiskMap, isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { NO_DEPARTURE_CANCEL_REASON } from './no-departure';
 import { Payment } from '../finance/entities/payment.entity';
@@ -2442,12 +2442,13 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * Get status history for an order (D-22 audit trail).
    */
-  async getStatusHistory(orderId: string, actor: { id: string; role: string }): Promise<OrderStatusHistory[]> {
+  async getStatusHistory(orderId: string, actor: { id: string; role: string }): Promise<Array<OrderStatusHistory & { title: string | null }>> {
     await authorizeOrder(this.dataSource.manager, orderId, actor);
-    return this.historyRepo.find({
+    const rows = await this.historyRepo.find({
       where: { serviceOrderId: orderId },
       order: { createdAt: 'ASC' },
     });
+    return statusHistoryView(rows);
   }
 
   /**
@@ -2989,21 +2990,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const invoiceOf = new Map(invoices.map(i => [i.serviceOrderId, i]));
     const open = orders.filter(o => !invoiceOf.has(o.id));
     const partsByOrder = new Map<string, number>();
-    const fixedLabor = new Map<string, number>();
+    const laborOf = new Map<string, number>();
     if (open.length) {
       const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(open.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
       for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
-      // Bug 422: a fixed-price order carries no labor_total until its invoice; the package price is its labour.
-      const noLabor = open.filter(o => !Number(o.laborTotal));
-      if (noLabor.length) {
-        const bookings = await manager.find(Booking, { where: { id: In(noLabor.map(o => o.bookingId)) }, select: { id: true, pricingModeSnapshot: true, fixedUnitPriceSnapshot: true, quantity: true } });
-        const byId = new Map(bookings.map(b => [b.id, b]));
-        for (const o of noLabor) {
-          const b = byId.get(o.bookingId);
-          const fixed = fixedPackageLabor(b);
-          if (fixed > 0) fixedLabor.set(o.id, fixed);
-        }
-      }
+      // Bugs 422, T5 27/12: a fixed-price order's labor_total holds only the approved extra labour until its invoice;
+      // the package price is added on top, as the invoice will. One read for the whole page.
+      const bookings = await manager.find(Booking, { where: { id: In([...new Set(open.map(o => o.bookingId))]) }, select: { id: true, pricingModeSnapshot: true, fixedUnitPriceSnapshot: true, quantity: true } });
+      const byId = new Map(bookings.map(b => [b.id, b]));
+      for (const o of open) laborOf.set(o.id, openOrderLabor(o, byId.get(o.bookingId)));
     }
     const commissionBps = open.length ? await this.configService.getInt('commission.rate_bps', 1000) : 0;
     const opsFeeBps = open.length ? await this.configService.getInt('parts.warranty_ops_fee_bps', 150) : 0;
@@ -3011,7 +3006,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       const inv = invoiceOf.get(order.id);
       if (inv) { out.set(order.id, invoiceNetPreview(inv)); continue; }
       const partsTotal = partsByOrder.get(order.id) ?? 0;
-      const labor = fixedLabor.get(order.id) ?? Number(order.laborTotal);
+      const labor = laborOf.get(order.id) ?? Number(order.laborTotal);
       const commission = Math.round(labor * commissionBps / 10000);
       const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
       out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + partsTotal - commission - opsFee });
@@ -3275,6 +3270,9 @@ const HISTORY_TITLE_VI: Record<string, string> = {
   'Work completed by the technician and payment verified': 'Đã hoàn thành và xác nhận thanh toán',
   'Official quotation rejected; no agreement': 'Khách không đồng ý báo giá',
   'Customer confirmed NO_CHARGE invoice': 'Khách xác nhận hoá đơn 0 đồng',
+  'NO_CHARGE invoice closed with the booking guarantee': 'Hoá đơn 0 đồng đã đóng cùng khoản đảm bảo',
+  'Order progress': 'Cập nhật tiến độ đơn',
+  [SUPPORT_REBOOK_CONSENT_REASON]: 'Khách đồng ý đặt lại lịch theo đề xuất của bộ phận hỗ trợ',
 };
 
 /** The title shown for one history row: known internal notes in Vietnamese, with any Vietnamese suffix kept. */
@@ -3286,6 +3284,18 @@ export function historyTitle(reason: string | null | undefined): string | null {
   const rest = reason.slice(known.length);
   // An English data-fix note in brackets is internal; a Vietnamese one, like "(tự nhận việc)", is kept.
   return HISTORY_TITLE_VI[known] + (/[À-ỹđĐ]/.test(rest) ? rest : '');
+}
+
+/**
+ * Bug 378: GET /service-orders/:id/status-history reads like the order detail. The stored rows stay as written (the audit
+ * trail is never rewritten); each entry gets the Vietnamese `title`, and a system note stored in English is also said in
+ * Vietnamese in `reason`, the field older app builds print. A note a person typed is returned unchanged.
+ */
+export function statusHistoryView<T extends Pick<OrderStatusHistory, 'reason'>>(rows: T[]): Array<T & { title: string | null }> {
+  return rows.map(row => {
+    const title = historyTitle(row.reason);
+    return { ...row, reason: title, title };
+  });
 }
 
 export function orderTimeline(order: Pick<ServiceOrder, 'status'>, history: OrderStatusHistory[]) {
@@ -3310,6 +3320,16 @@ export function declaredPartLine(name: string, quantity: number | null | undefin
 export function fixedPackageLabor(b: Pick<Booking, 'pricingModeSnapshot' | 'fixedUnitPriceSnapshot' | 'quantity'> | null | undefined): number {
   if (!b || b.pricingModeSnapshot !== ServicePricingMode.FIXED_PRICE || b.fixedUnitPriceSnapshot == null) return 0;
   return Number(b.fixedUnitPriceSnapshot) * Math.max(1, Number(b.quantity || 1));
+}
+
+/**
+ * T5 27/12: the labour of an order with no invoice yet. A fixed-price order has no quotation, so its labor_total is
+ * only the extra labour the customer approved; its labour is the package plus that extra, the same sum the invoice
+ * bills. Any other order: its labor_total (approved quotation plus approved extras).
+ */
+export function openOrderLabor(order: Pick<ServiceOrder, 'laborTotal'>, b: Pick<Booking, 'pricingModeSnapshot' | 'fixedUnitPriceSnapshot' | 'quantity'> | null | undefined): number {
+  const recorded = Number(order.laborTotal) || 0;
+  return fixedPackageLabor(b) + recorded;
 }
 
 /** Bug 423: the preview of an issued invoice, the same sum the settlement credits (grand total less commission, FixHome parts, shipping and the parts fee). */

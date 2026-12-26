@@ -10,12 +10,12 @@ export class CreateCostItemDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ example: 'Kiểm tra và sửa máy', maxLength: 2000, description: 'Bắt buộc với dòng tự ghi; dòng chọn từ danh mục (có serviceId) lấy tên từ danh mục.' })
   @ValidateIf(o => !o.serviceId)
-  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) description: string;
+  @IsString({ message: 'Vui lòng nhập mô tả dòng chi phí.' }) @IsNotEmpty({ message: 'Vui lòng nhập mô tả dòng chi phí.' }) @MaxLength(2000, { message: 'Mô tả tối đa 2000 ký tự.' }) @HasLetterOrDigit({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) description: string;
   @ApiProperty({ example: 1, minimum: 1, maximum: 1000 })
-  @IsInt() @Min(1) @Max(1000) quantity: number;
+  @IsInt({ message: 'Số lượng phải là số nguyên.' }) @Min(1, { message: 'Số lượng ít nhất là 1.' }) @Max(1000, { message: 'Số lượng tối đa 1000.' }) quantity: number;
   @ApiPropertyOptional({ example: 120000, minimum: 0, maximum: 999999999, description: 'Giá một đơn vị, VND. Bắt buộc với dòng tự ghi; dòng chọn từ danh mục bị bỏ qua, máy chủ tự lấy giá.' })
   @ValidateIf(o => !o.serviceId)
-  @IsInt() @Min(0) @Max(999999999) unitPrice: number;
+  @IsInt({ message: 'Đơn giá phải là số nguyên (đồng).' }) @Min(0, { message: 'Đơn giá không được âm.' }) @Max(999999999, { message: 'Đơn giá tối đa 999.999.999đ.' }) unitPrice: number;
   @ApiPropertyOptional({ format: 'uuid', description: 'Chi phí phát sinh: dịch vụ chọn từ danh mục (GET /service-orders/:id/extra-labor-options). Có serviceId thì giá do máy chủ quyết định.' })
   @IsOptional() @IsUUID() serviceId?: string | null;
   @ApiPropertyOptional({ example: 'AC-02-01', description: 'Mã mức giá của dịch vụ chọn từ danh mục, nếu dịch vụ có nhiều mức.' })
@@ -75,7 +75,7 @@ export class CreateQuotationDto {
 export class CreateAdditionalCostDto extends CreateQuotationDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiProperty({ maxLength: 2000, description: 'Lý do cần chi phí phát sinh.' })
-  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
+  @IsString({ message: 'Vui lòng nhập lý do.' }) @IsNotEmpty({ message: 'Vui lòng nhập lý do.' }) @MaxLength(2000, { message: 'Lý do tối đa 2000 ký tự.' }) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
   @ApiPropertyOptional({ type: [String], maxItems: 10, description: 'Các tham chiếu bằng chứng kèm chi phí phát sinh, nếu có.' })
   @IsOptional() @IsArray() @ArrayMaxSize(10) @IsString({ each: true }) evidenceUrls?: string[];
 }

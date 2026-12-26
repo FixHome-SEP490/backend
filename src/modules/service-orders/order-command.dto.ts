@@ -46,7 +46,9 @@ export class CompletionRequestDto {
 }
 export class HandoverUpdateRequestDto {
   @ApiProperty({ minLength: 10, maxLength: 1000, example: 'Thiếu tụ điện đã thay', description: 'What is missing or wrong in the declared parts; the technician updates them and hands over again.' })
-  @IsString() @MinLength(10) @MaxLength(1000) note: string;
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsString({ message: 'Vui lòng nhập nội dung cần thợ cập nhật.' }) @MinLength(10, { message: 'Nội dung cần ít nhất 10 ký tự.' }) @MaxLength(1000, { message: 'Nội dung tối đa 1000 ký tự.' })
+  @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) note: string;
 }
 export class CompletionConfirmationDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã kiểm tra kết quả sửa chữa', description: 'Optional customer feedback about completed work.' })

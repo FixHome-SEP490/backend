@@ -20,11 +20,12 @@ function service(invoices: object[] = [], bookings: object[] = []) {
 }
 
 describe('technician net preview on a page of orders', () => {
-  it('is the same figure the detail shows, read with the invoices and the parts once for the page', async () => {
+  it('is the same figure the detail shows, read with the invoices, the parts and the bookings once for the page', async () => {
     const s = service();
-    const orders = [{ id: 'o1', laborTotal: '500000' }, { id: 'o2', laborTotal: '300000' }];
+    const orders = [{ id: 'o1', bookingId: 'b1', laborTotal: '500000' }, { id: 'o2', bookingId: 'b2', laborTotal: '300000' }];
     const page = await s.technicianNetPreviews(orders);
-    expect(s.dataSource.manager.find).toHaveBeenCalledTimes(2);
+    // T5 27/12: the bookings are read for every open order (a fixed-price one with approved extras has labour too), still one read for the page.
+    expect(s.dataSource.manager.find).toHaveBeenCalledTimes(3);
     for (const order of orders) expect(page.get(order.id)).toEqual(await s.technicianNetPreview(order));
     expect(page.get('o1')).toMatchObject({ partsTotal: 250000, partsWarrantyOpsFee: 3750, net: 500000 + 250000 - 50000 - 3750 });
     expect(page.get('o2')).toMatchObject({ partsTotal: 0, partsWarrantyOpsFee: 0, net: 270000 });
@@ -34,6 +35,18 @@ describe('technician net preview on a page of orders', () => {
     const s = service([], [{ id: 'b3', pricingModeSnapshot: ServicePricingMode.FIXED_PRICE, fixedUnitPriceSnapshot: '300000', quantity: 1 }]);
     const page = await s.technicianNetPreviews([{ id: 'o3', bookingId: 'b3', laborTotal: '0' }]);
     expect(page.get('o3')).toMatchObject({ laborTotal: 300000, commissionAmount: 30000, net: 270000 });
+  });
+
+  it('T5 27/12: a fixed-price order with approved extra labour is previewed with the package plus the extra', async () => {
+    const s = service([], [{ id: 'b5', pricingModeSnapshot: ServicePricingMode.FIXED_PRICE, fixedUnitPriceSnapshot: '449000', quantity: 1 }]);
+    const page = await s.technicianNetPreviews([{ id: 'o5', bookingId: 'b5', laborTotal: '100000' }]);
+    expect(page.get('o5')).toMatchObject({ laborTotal: 549000, commissionAmount: 54900, net: 549000 - 54900 });
+  });
+
+  it('T5 27/12: an order whose booking cannot be read keeps its recorded labour', async () => {
+    const s = service([], []);
+    const page = await s.technicianNetPreviews([{ id: 'o6', bookingId: 'gone', laborTotal: '200000' }]);
+    expect(page.get('o6')).toMatchObject({ laborTotal: 200000, commissionAmount: 20000, net: 180000 });
   });
 
   it('423: an issued invoice is previewed with its frozen rates, not the config', async () => {

@@ -2229,6 +2229,58 @@ export function registerDev1Cases(context: () => Context) {
       expect(Number(stored.grandTotal)).toBe(200000);
     });
 
+    it('night 27/12: a fixed-price preview keeps the package with approved extras; status history reads in Vietnamese', async () => {
+      const f = await fixture(), { order } = await accept(f), path = `/service-orders/${order.id}`;
+      // Package 200.000 x 2 before any invoice (bug 422) ...
+      expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ laborTotal: 400000, commissionAmount: 40000 });
+      await arrived(order.id, f.tech);
+      await post(path + '/start-repair', f.tech).expect(200);
+      // C27/379: emoji-only extra reason and an empty item list are refused with a Vietnamese reason, nothing is created.
+      const emoji = await post(path + '/additional-costs', f.tech, { reason: '🔧🔧🔧', items: [{ type: 'labor', description: 'Thay ống đồng', quantity: 1, unitPrice: 50000 }] });
+      expect(emoji.status).toBe(400);
+      expect(JSON.stringify(emoji.body)).toContain('Lý do cần có chữ hoặc số');
+      const empty = await post(path + '/additional-costs', f.tech, { reason: 'Cần thêm công', items: [] });
+      expect(empty.status).toBe(422);
+      expect(JSON.stringify(empty.body)).toContain('Cần ít nhất một dòng chi phí.');
+      // ... and T5: the package plus the approved extra labour once the customer approves it, never only the extra.
+      const extra = unwrap((await post(path + '/additional-costs', f.tech, { reason: 'Thay thêm ống đồng', items: [{ type: 'labor', description: 'Thay ống đồng', quantity: 1, unitPrice: 50000 }] }).expect(201)).body);
+      await post(`/additional-costs/${extra.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
+      expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ laborTotal: 450000, commissionAmount: 45000 });
+      const listed = unwrap((await get('/service-orders/my?page=1&pageSize=20', f.tech).expect(200)).body);
+      const row = listed.find((o: any) => o.id === order.id);
+      expect(row.technicianNetPreview).toMatchObject({ laborTotal: 450000 });
+      // Bug 378: every entry has a Vietnamese title; the stored English note is said in Vietnamese at read time only.
+      const history = unwrap((await get(path + '/status-history', f.owner).expect(200)).body);
+      expect(history.map((h: any) => h.title)).toEqual(expect.arrayContaining(['Kỹ thuật viên đã nhận đơn', 'Kỹ thuật viên đang di chuyển', 'Bắt đầu sửa chữa']));
+      for (const h of history) { expect(h.reason).toBe(h.title); expect(String(h.reason)).not.toMatch(/Technician|Repair started|invitation/); }
+      const stored = await context().db.getRepository('OrderStatusHistory').findBy({ serviceOrderId: order.id });
+      expect(stored.map((h: any) => h.reason)).toContain('Repair started');
+      expect((await get(path + '/status-history', f.outsider)).status).toBeGreaterThanOrEqual(400);
+    });
+
+    it('night 27/12: free text and money limits are refused in Vietnamese (bugs 379, 446, 447)', async () => {
+      const f = await fixture('inspection_required');
+      const put = (path: string, session: Session, body: object) => request(context().app.getHttpServer()).put(`/api/v1${path}`).set('Authorization', `Bearer ${session.accessToken}`).send(body);
+      for (const field of ['description', 'customerNote']) {
+        const r = await post('/bookings', f.owner, { ...f.body, [field]: '😀😀😀 !!!' });
+        expect(r.status, JSON.stringify(r.body)).toBe(400);
+        expect(JSON.stringify(r.body)).toContain('cần có chữ hoặc số');
+      }
+      expect((await post('/bookings', f.owner, { ...f.body, customerNote: 'Gọi trước 😀' })).status).toBe(201);
+      const tooDear = await put(`/technicians/me/services/${f.service.id}`, f.tech, { listedLaborPrice: 9999999999 });
+      expect(tooDear.status).toBe(400);
+      expect(JSON.stringify(tooDear.body)).toContain('Giá công tối đa 999.999.999đ.');
+      await put(`/technicians/me/services/${f.service.id}`, f.tech, { listedLaborPrice: 999999999 }).expect(200);
+      const general = (message: string) => post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message });
+      const emojiOnly = await general('😀😀😀😀😀😀😀😀😀😀😀😀');
+      expect(emojiOnly.status).toBe(400);
+      expect(JSON.stringify(emojiOnly.body)).toContain('Nội dung cần có chữ hoặc số');
+      const short = await general('   ngắn quá   ');
+      expect(short.status).toBe(400);
+      expect(JSON.stringify(short.body)).toContain('Nội dung cần từ 10 đến 2000 ký tự.');
+      expect((await general('Tôi cần hỗ trợ 😀')).status).toBe(201);
+    }, 60000);
+
     it('snapshots the technician labor warranty on accept and uses it as the quote default (PO 10/10/2026)', async () => {
       const f = await fixture('inspection_required'), db = context().db;
       const put = (path: string, session: Session, body: object) => request(context().app.getHttpServer()).put(`/api/v1${path}`).set('Authorization', `Bearer ${session.accessToken}`).send(body);

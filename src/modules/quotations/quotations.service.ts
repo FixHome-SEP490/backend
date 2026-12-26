@@ -77,7 +77,7 @@ export class QuotationsService {
 
   private async validateItems<T extends CreateCostItemDto>(manager: EntityManager, items: T[], labor: LaborWarrantyRule, allowEmpty = false): Promise<T[]> {
     if (!items?.length && allowEmpty) return [];
-    if (!items?.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'At least one cost item required');
+    if (!items?.length) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần ít nhất một dòng chi phí.');
     const validated: T[] = [];
     for (const input of items) {
       const item = { ...input };
@@ -315,7 +315,7 @@ export class QuotationsService {
 
   private async saveAdditional(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor, supersedesId?: string): Promise<AdditionalCostRequest> {
     if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await this.invoiceLocksExtras(manager, order)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
-    if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Reason required');
+    if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Vui lòng nhập lý do chi phí phát sinh.');
     const picked = await this.resolveExtraItems(manager, order, dto, actor);
     // An extra request may carry only parts (PO 21/12/2026): their prices are billed with the labour.
     const items = await this.validateItems(manager, picked, await this.laborWarranty(manager, order, actor.id), !!dto.partDeclarations?.length);

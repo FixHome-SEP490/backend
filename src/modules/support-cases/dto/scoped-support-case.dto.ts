@@ -1,9 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 import { PaginationDto } from '../../../shared/dto';
 import { SUPPORT_CASE_MAX_EVIDENCE_REF_LENGTH, SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
 import { SUPPORT_GENERAL_CATEGORIES, type SupportCaseScopeView, type SupportGeneralCategory } from '../support-case-scope';
+import { HasLetterOrDigit, TextLength } from '../../../shared/validation/text.validators';
 
 const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
 
@@ -13,10 +14,12 @@ export class CreateGeneralSupportCaseDto {
   @IsUUID('4') requestId: string;
 
   @ApiProperty({ enum: SUPPORT_GENERAL_CATEGORIES })
-  @IsIn(SUPPORT_GENERAL_CATEGORIES) category: SupportGeneralCategory;
+  @IsIn(SUPPORT_GENERAL_CATEGORIES, { message: 'Vui lòng chọn chủ đề cần hỗ trợ.' }) category: SupportGeneralCategory;
 
-  @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too.' })
-  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) message: string;
+  @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too. Length counts characters (code points) after trimming; an emoji counts as one.' })
+  @IsString({ message: 'Vui lòng nhập nội dung cần hỗ trợ.' }) @Transform(trimString)
+  @TextLength(10, SUPPORT_CASE_MAX_REASON_LENGTH, { message: `Nội dung cần từ 10 đến ${SUPPORT_CASE_MAX_REASON_LENGTH} ký tự.` })
+  @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) message: string;
 }
 
 export const HISTORICAL_APPEAL_MAX_PHOTOS = 3;
@@ -35,7 +38,9 @@ export class CreateHistoricalAppealDto {
   @IsUUID() serviceOrderId: string;
 
   @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH, description: 'Becomes the first chat message too.' })
-  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) reason: string;
+  @IsString({ message: 'Vui lòng nhập lý do khiếu nại.' }) @Transform(trimString)
+  @TextLength(10, SUPPORT_CASE_MAX_REASON_LENGTH, { message: `Lý do cần từ 10 đến ${SUPPORT_CASE_MAX_REASON_LENGTH} ký tự.` })
+  @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
 
   @ApiPropertyOptional({ type: [String], maxItems: HISTORICAL_APPEAL_MAX_PHOTOS, description: 'Optional photos from POST /media/upload, seen by service managers only. Leave out when there is none.' })
   @IsOptional() @IsArray() @ArrayMaxSize(HISTORICAL_APPEAL_MAX_PHOTOS, { message: `Tối đa ${HISTORICAL_APPEAL_MAX_PHOTOS} ảnh cho một khiếu nại.` })
