@@ -143,7 +143,59 @@ export function HasLetterOrDigit(validationOptions?: ValidationOptions): Propert
         validate: (value: unknown): boolean =>
           typeof value !== 'string' || TEXT_HAS_LETTER_OR_DIGIT.test(value),
         defaultMessage: buildMessage(
-          (eachPrefix) => `${eachPrefix}$property must contain letters or digits`,
+          () => 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.',
+          validationOptions,
+        ),
+      },
+    },
+    validationOptions,
+  );
+}
+
+/**
+ * Bug 379: như HasLetterOrDigit cho trường văn bản tự do KHÔNG bắt buộc. Chuỗi
+ * rỗng hoặc chỉ khoảng trắng nghĩa là "không ghi gì" nên vẫn nhận, giữ nguyên
+ * hành vi cũ của các trường này; có nội dung thì phải có chữ hoặc số.
+ */
+export function HasLetterOrDigitIfFilled(validationOptions?: ValidationOptions): PropertyDecorator {
+  return ValidateBy(
+    {
+      name: 'hasLetterOrDigitIfFilled',
+      validator: {
+        validate: (value: unknown): boolean =>
+          typeof value !== 'string' || value.trim() === '' || TEXT_HAS_LETTER_OR_DIGIT.test(value),
+        defaultMessage: buildMessage(
+          () => 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.',
+          validationOptions,
+        ),
+      },
+    },
+    validationOptions,
+  );
+}
+
+/** Số ký tự người dùng thấy (code point, sau khi bỏ khoảng trắng hai đầu): một emoji tính là một, như ô nhập của app đếm. */
+export function textLength(value: string): number {
+  return [...value.trim()].length;
+}
+
+/**
+ * Bug 447: độ dài tính theo ký tự thật (code point) của chuỗi đã bỏ khoảng trắng
+ * hai đầu, không theo đơn vị UTF-16 như @Length (một emoji bị tính là hai).
+ */
+export function TextLength(min: number, max: number, validationOptions?: ValidationOptions): PropertyDecorator {
+  return ValidateBy(
+    {
+      name: 'textLength',
+      constraints: [min, max],
+      validator: {
+        validate: (value: unknown): boolean => {
+          if (typeof value !== 'string') return false;
+          const n = textLength(value);
+          return n >= min && n <= max;
+        },
+        defaultMessage: buildMessage(
+          () => `Nội dung cần từ ${min} đến ${max} ký tự.`,
           validationOptions,
         ),
       },

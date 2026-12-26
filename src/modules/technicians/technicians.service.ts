@@ -284,7 +284,7 @@ export class TechniciansService {
       wouldBeActive
     ) {
       throw new BadRequestException(
-        'Cannot create or activate an offering for an inactive service or category',
+        'Dịch vụ hoặc danh mục này đang tạm ngưng, chưa bật nhận việc được.',
       );
     }
 
@@ -294,7 +294,7 @@ export class TechniciansService {
       dto.listedLaborPrice !== null
     ) {
       throw new BadRequestException(
-        'Technician cannot override the fixed base price for a FIXED_PRICE service',
+        'Dịch vụ giá cố định dùng giá của FixHome, bạn không đặt giá công riêng được.',
       );
     }
 

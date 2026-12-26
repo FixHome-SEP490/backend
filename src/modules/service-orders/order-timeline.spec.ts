@@ -44,3 +44,39 @@ describe('historyTitle (bug 378)', () => {
     expect(historyTitle(null)).toBeNull();
   });
 });
+
+describe('status-history view (bug 378 retest)', () => {
+  it('gives every entry a Vietnamese title and says system notes in Vietnamese in reason, without touching the stored rows', async () => {
+    const { statusHistoryView } = await import('./service-orders.service');
+    const stored = rows(
+      accepted,
+      { ...accepted, id: 'h4', reason: 'Technician en route (cả lượt)' },
+      { ...accepted, id: 'h5', reason: 'Work completed by the technician and payment verified' },
+      { ...accepted, id: 'h6', reason: 'SUPPORT_REBOOK_CONSENT' },
+      { ...accepted, id: 'h7', reason: 'Order progress' },
+      withdrew,
+      { ...accepted, id: 'h8', reason: null },
+    );
+    const view = statusHistoryView(stored);
+    expect(view.map(v => v.title)).toEqual([
+      'Kỹ thuật viên đã nhận đơn',
+      'Kỹ thuật viên đang di chuyển (cả lượt)',
+      'Đã hoàn thành và xác nhận thanh toán',
+      'Khách đồng ý đặt lại lịch theo đề xuất của bộ phận hỗ trợ',
+      'Cập nhật tiến độ đơn',
+      'Kỹ thuật viên rút trước khi tới',
+      null,
+    ]);
+    expect(view.map(v => v.reason)).toEqual(view.map(v => v.title));
+    // The rest of each row is unchanged and the audit rows themselves are not rewritten.
+    expect(view[0]).toMatchObject({ id: 'h1', toStatus: 'accepted', actorRole: 'technician' });
+    expect(stored[0].reason).toBe('Technician accepted invitation');
+    expect(statusHistoryView([])).toEqual([]);
+  });
+
+  it('keeps a note a person typed as it is', async () => {
+    const { statusHistoryView } = await import('./service-orders.service');
+    const typed = 'Customer asked to come later';
+    expect(statusHistoryView(rows({ ...cancelled, reason: typed }))[0]).toMatchObject({ reason: typed, title: typed });
+  });
+});

@@ -26,3 +26,21 @@ describe('declared part line on the invoice (bugs 389, 424, 443)', () => {
     expect(declaredPartLine('Tụ', null, 50000)).toMatchObject({ quantity: 1, lineTotal: 50000 });
   });
 });
+
+describe('labour of an order before its invoice (T5 27/12)', () => {
+  it('a fixed-price order counts the package plus the approved extra labour, never only one of them', async () => {
+    const { openOrderLabor } = await import('./service-orders.service');
+    const fixed = { pricingModeSnapshot: ServicePricingMode.FIXED_PRICE, fixedUnitPriceSnapshot: '449000' as never, quantity: 1 };
+    expect(openOrderLabor({ laborTotal: 0 as never }, fixed)).toBe(449000);
+    expect(openOrderLabor({ laborTotal: '100000' as never }, fixed)).toBe(549000);
+    expect(openOrderLabor({ laborTotal: 100000 as never }, { ...fixed, quantity: 2 })).toBe(998000);
+    expect(openOrderLabor({ laborTotal: null as never }, fixed)).toBe(449000);
+  });
+
+  it('an inspection order keeps its recorded labour; an unknown booking does not invent one', async () => {
+    const { openOrderLabor } = await import('./service-orders.service');
+    expect(openOrderLabor({ laborTotal: '350000' as never }, { pricingModeSnapshot: ServicePricingMode.INSPECTION_REQUIRED, fixedUnitPriceSnapshot: null as never, quantity: 1 })).toBe(350000);
+    expect(openOrderLabor({ laborTotal: 0 as never }, undefined)).toBe(0);
+    expect(openOrderLabor({ laborTotal: 'abc' as never }, null)).toBe(0);
+  });
+});
