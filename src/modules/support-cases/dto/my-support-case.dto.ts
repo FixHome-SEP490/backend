@@ -1,4 +1,5 @@
 import { IsEnum, IsOptional, IsString, IsUUID, Length, MaxLength } from 'class-validator';
+import { HasLetterOrDigit } from '../../../shared/validation/text.validators';
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
@@ -134,7 +135,7 @@ export class FollowUpSupportCaseDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID('4') commandId: string;
   @ApiProperty({ enum: SupportCaseType }) @IsEnum(SupportCaseType) caseType: SupportCaseType;
   @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH })
-  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) reason: string;
+  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
   @ApiPropertyOptional({ maxLength: SUPPORT_CASE_MAX_DESCRIPTION_LENGTH, nullable: true })
   @IsOptional() @IsString() @Transform(trimString) @MaxLength(SUPPORT_CASE_MAX_DESCRIPTION_LENGTH) description?: string | null;
 }

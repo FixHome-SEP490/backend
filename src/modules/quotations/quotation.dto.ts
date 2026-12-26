@@ -1,5 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { HasLetterOrDigit } from '../../shared/validation/text.validators';
 import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { CostItemType, PartDeclarationSource, PartSource, PartWarrantyOption } from '../../shared/enums';
 
@@ -9,7 +10,7 @@ export class CreateCostItemDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ example: 'Kiểm tra và sửa máy', maxLength: 2000, description: 'Bắt buộc với dòng tự ghi; dòng chọn từ danh mục (có serviceId) lấy tên từ danh mục.' })
   @ValidateIf(o => !o.serviceId)
-  @IsString() @IsNotEmpty() @MaxLength(2000) description: string;
+  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) description: string;
   @ApiProperty({ example: 1, minimum: 1, maximum: 1000 })
   @IsInt() @Min(1) @Max(1000) quantity: number;
   @ApiPropertyOptional({ example: 120000, minimum: 0, maximum: 999999999, description: 'Giá một đơn vị, VND. Bắt buộc với dòng tự ghi; dòng chọn từ danh mục bị bỏ qua, máy chủ tự lấy giá.' })
@@ -74,7 +75,7 @@ export class CreateQuotationDto {
 export class CreateAdditionalCostDto extends CreateQuotationDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiProperty({ maxLength: 2000, description: 'Lý do cần chi phí phát sinh.' })
-  @IsString() @IsNotEmpty() @MaxLength(2000) reason: string;
+  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
   @ApiPropertyOptional({ type: [String], maxItems: 10, description: 'Các tham chiếu bằng chứng kèm chi phí phát sinh, nếu có.' })
   @IsOptional() @IsArray() @ArrayMaxSize(10) @IsString({ each: true }) evidenceUrls?: string[];
 }

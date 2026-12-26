@@ -1,4 +1,5 @@
 import { voucherAllocationDigest } from './voucher-allocation-digest';
+import { frozenInvoicePlatformDue } from './voucher-frozen-invoice';
 import { ConflictException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { CashSettlementStatus, PaymentStatus, WalletTransactionType } from '../../shared/enums';
@@ -76,8 +77,7 @@ export async function commitConfirmedCashVoucherFunding(
         vnd(invoice.grandTotal) !== allocation.originalGrossVnd ||
         vnd(invoice.commissionAmount) !== allocation.commissionAmountVnd ||
         Number(invoice.commissionRateSnapshot) !== allocation.commissionRateSnapshot ||
-        vnd(invoice.commissionAmount) + vnd(invoice.fixHomePartsTotal) +
-          vnd(invoice.shippingFee) !== allocation.originalPlatformDueVnd ||
+        frozenInvoicePlatformDue(invoice) !== allocation.originalPlatformDueVnd ||
         allocation.originalGrossVnd - allocation.originalPlatformDueVnd !==
           allocation.technicianEntitlementVnd ||
         !(invoice.paidAt instanceof Date) || !Number.isFinite(+invoice.paidAt) ||

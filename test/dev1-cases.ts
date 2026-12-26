@@ -225,6 +225,23 @@ export function registerDev1Cases(context: () => Context) {
       expect(atLimit.status, JSON.stringify(atLimit.body)).toBe(201);
     });
 
+    it('refuses a day off over an accepted job or over a day off already declared (bug 444)', async () => {
+      const f = await fixture();
+      const { order, booking } = await accept(f);
+      const window = await context().db.getRepository('Booking').findOneByOrFail({ id: booking.id });
+      const over = await post('/technicians/me/time-off', f.tech, {
+        startAt: new Date(new Date(window.preferredStartAt).getTime() - 3600000).toISOString(),
+        endAt: new Date(new Date(window.preferredEndAt).getTime() + 3600000).toISOString() });
+      expect(over.status, JSON.stringify(over.body)).toBe(400);
+      expect(JSON.stringify(over.body)).toContain(order.code);
+      const startAt = new Date(Date.now() + 30 * 86400000).toISOString(), endAt = new Date(Date.now() + 31 * 86400000).toISOString();
+      expect((await post('/technicians/me/time-off', f.tech, { startAt, endAt })).status).toBe(201);
+      const twice = await post('/technicians/me/time-off', f.tech, {
+        startAt: new Date(Date.now() + 30.5 * 86400000).toISOString(), endAt: new Date(Date.now() + 32 * 86400000).toISOString() });
+      expect(twice.status, JSON.stringify(twice.body)).toBe(400);
+      expect(await context().db.getRepository('TechnicianTimeOff').count({ where: { technicianId: (await context().db.getRepository('TechnicianProfile').findOneByOrFail({ userId: f.tech.user.id })).id } })).toBe(1);
+    });
+
     it('lists conversations with only the counterpart fields the thread list shows (PO 14/10/2026)', async () => {
       const f = await fixture();
       const b = await f.create();

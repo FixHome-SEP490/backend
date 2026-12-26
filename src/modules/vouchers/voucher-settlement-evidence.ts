@@ -1,4 +1,5 @@
 import { voucherAllocationDigest } from './voucher-allocation-digest';
+import { frozenInvoicePlatformDue } from './voucher-frozen-invoice';
 import { ConflictException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { CashSettlementStatus, PaymentAttemptStatus, PaymentMode, PaymentPurpose, PaymentStatus, WalletTransactionType } from '../../shared/enums';
@@ -183,7 +184,7 @@ async function inspectVoucherSettlementFacts(
         amount(invoice.grandTotal) !== allocation.originalGrossVnd ||
         amount(invoice.commissionAmount) !== allocation.commissionAmountVnd ||
         Number(invoice.commissionRateSnapshot) !== allocation.commissionRateSnapshot ||
-        amount(invoice.commissionAmount) + amount(invoice.fixHomePartsTotal) + amount(invoice.shippingFee) !== allocation.originalPlatformDueVnd ||
+        frozenInvoicePlatformDue(invoice) !== allocation.originalPlatformDueVnd ||
         allocation.originalGrossVnd - allocation.originalPlatformDueVnd !== allocation.technicianEntitlementVnd ||
         (link.rail !== 'ZERO' && +invoice.paidAt !== +settledAt) ||
         (link.scopeKind === 'SOLO' && invoice.serviceOrderId !== link.scopeId)) inconsistent();

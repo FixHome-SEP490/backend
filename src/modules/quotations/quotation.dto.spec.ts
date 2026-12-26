@@ -14,3 +14,12 @@ describe('CreateAdditionalCostDto', () => {
     expect(errors.filter(e => e.property === 'items')).toEqual([]);
   });
 });
+
+describe('free text must carry letters or digits (bug 379)', () => {
+  it('refuses an emoji-only reason or item description, accepts a real one', async () => {
+    const bad = plainToInstance(CreateAdditionalCostDto, { reason: '😀😀', items: [], partDeclarations: [part] });
+    expect((await validate(bad)).map(error => error.property)).toContain('reason');
+    const good = plainToInstance(CreateAdditionalCostDto, { reason: 'Khách báo thiếu 😀', items: [], partDeclarations: [part] });
+    expect((await validate(good)).map(error => error.property)).not.toContain('reason');
+  });
+});
