@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-25 22:44 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_uat25_support
+> Cập nhật lần cuối: 2026-12-26 17:52 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/wallet-minimum-coop-exit
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -660,6 +660,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-26 17:52 (UTC+7) | ToanAltF4 | fix/wallet-minimum-coop-exit | Ví thợ khi dừng hợp tác (bug 432, 433, 449, PO 26/12): bỏ khoản bảo đảm và cờ giữ tiền thật/sandbox (3 mục cấu hình ẩn khỏi admin, không còn được đọc); migration thêm dòng wallet.minimum_balance để admin chỉnh; thợ đã xác nhận dừng không đủ điều kiện nhận việc, chỉ giữ số dư tối thiểu, phần trên vẫn rút được; dừng có hiệu lực thì rút được cả số dư.
 - 2026-12-25 22:44 (UTC+7) | hoangtruong01 | hoang_uat25_support | UAT 25/12: FH-02, 03, 04, 08, 10, 12 phía BE (mục 5 dòng UAT 25/12/2026). Test PG và e2e chờ CI.
 - 2026-12-25 22:39 (UTC+7) | hoangtruong01 | hoang_uat25_money | FH-13: khoản bảo đảm thật dùng chung (hold LIVE, migration `1799200000010`), Admin bật được `technician.cooperation_reserve_live`, ví thêm `securityHold`; FH-06: sổ ví nêu lý do thiếu liên kết đơn; FH-01: cache cấu hình không giữ bản đọc cũ; bật cờ DEV một lần (`uat25-activation-dev-release`).
 - 2026-12-25 21:59 (UTC+7) | ToanAltF4 | fix/fin-03-04 | FIN-03: link VNPay có voucher bỏ dở quá hạn + 15 phút chờ thì tự đóng (VNPAY_URL_EXPIRED), ghi PROVIDER_FAILED để nhả giữ voucher; tiền về sau đó bị giữ + mở ca. FIN-04: tiền VNPay của lượt nhiều máy khi phân bổ đổi thì giữ lại + mở ca + audit thay vì chỉ log.

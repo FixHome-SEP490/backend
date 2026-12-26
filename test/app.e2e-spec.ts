@@ -258,7 +258,7 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'CustomerRiskOverrides1799200000005', 'QuoteReportPermission1799200000006', 'RefundAdminApproval1799200000007', 'ContactRevealPermissions1799200000008', 'BookingGuarantee1799200000009', 'TechnicianLiveSecurityHold1799200000010', 'AdminFinanceInsights1799300000000',
       // Its CHECK reads invoices.shipping_shipments, added by the excluded W3InvoicePaymentEnable;
       // covered on a full schema by src/modules/finance/inspection-fee.postgres.spec.ts.
-      'InspectionFee1799400000000',
+      'InspectionFee1799400000000', 'WalletMinimumConfig1799500000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;

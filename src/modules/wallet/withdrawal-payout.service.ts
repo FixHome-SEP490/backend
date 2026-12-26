@@ -1,4 +1,4 @@
-import { heldReserveTotal } from '../technician-cooperation/cooperation-reads';
+import { cooperationWalletState } from '../technician-cooperation/cooperation-reads';
 import {
   ConflictException,
   Inject,
@@ -256,15 +256,16 @@ export class WithdrawalPayoutService implements OnModuleInit, OnModuleDestroy {
         );
       }
 
-      // V3 C03: a held security reserve (read under the wallet lock, the order an exit confirmation uses) is not withdrawable.
-      const reserveHeld = await heldReserveTotal(manager, technicianId);
-      const withdrawable = Math.max(Number(locked.balance) - minimumBalance - reserveHeld, 0);
+      // PO 26/12/2026: wallet.minimum_balance stays in the wallet until a confirmed exit is in force (obligations cleared).
+      const { minimumReleased } = await cooperationWalletState(manager, technicianId);
+      const kept = minimumReleased ? 0 : minimumBalance;
+      const withdrawable = Math.max(Number(locked.balance) - kept, 0);
       if (amount > withdrawable) {
         throw new BusinessException(
           ErrorCodes.VALIDATION_FAILED,
-          reserveHeld > 0
-            ? `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫ (giữ lại tối thiểu ${minimumBalance.toLocaleString('vi-VN')} ₫ và khoản bảo đảm ${reserveHeld.toLocaleString('vi-VN')} ₫ trong ví)`
-            : `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫ (phải giữ lại tối thiểu ${minimumBalance.toLocaleString('vi-VN')} ₫ trong ví)`,
+          kept > 0
+            ? `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫ (phải giữ lại tối thiểu ${minimumBalance.toLocaleString('vi-VN')} ₫ trong ví)`
+            : `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫`,
         );
       }
 

@@ -49,7 +49,7 @@ describe('WalletService', () => {
     };
 
     mockWalletRepo = {
-      // V3 C03: held security reserves (none here).
+      // PO 26/12/2026: the technician's cooperation row (none here: still cooperating).
       manager: { query: vi.fn(async () => [{ total: 0 }]) },
       findOne: vi.fn().mockImplementation(async ({ where }) => {
         if (where?.technicianId === storedWallet.technicianId || where?.id === storedWallet.id) {
@@ -197,14 +197,13 @@ describe('WalletService', () => {
       expect(summary.eligibleForJobs).toBe(true);
     });
 
-    it('V3 C03: shows a held security reserve apart and only lowers what can be withdrawn (D03: not the job minimum)', async () => {
-      mockWalletRepo.manager.query.mockResolvedValueOnce([{ total: '150000' }]);
-      const summary = await service.getWalletSummary('tech-uuid-1');
-      expect(summary.securityReserveHeld).toBe(150000);
-      expect(summary.securityHold).toEqual({ heldVnd: 150000, withdrawableVnd: 500000 });
-      expect(summary.withdrawableBalance).toBe(500000); // 850k - 200k - 150k
-      expect(summary.balance).toBe(850000);
-      expect(summary.eligibleForJobs).toBe(true);
+    it('PO 26/12/2026: a confirmed exit takes no job and keeps only the minimum; once in force the minimum is released', async () => {
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: false }]);
+      const pending = await service.getWalletSummary('tech-uuid-1');
+      expect(pending).toMatchObject({ withdrawableBalance: 650000, eligibleForJobs: false, securityReserveHeld: 0, securityHold: null });
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: true }]);
+      const done = await service.getWalletSummary('tech-uuid-1');
+      expect(done).toMatchObject({ withdrawableBalance: 850000, balance: 850000, eligibleForJobs: false });
     });
 
     it('sets withdrawableBalance to 0 when balance is equal to minimumBalance', async () => {

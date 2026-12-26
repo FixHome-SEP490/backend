@@ -1,12 +1,8 @@
 import type { EntityManager } from 'typeorm';
 import { WARRANTY_CLAIM_ACTIVE_STATUSES, WarrantyStatus } from '../../shared/enums';
-import { COOPERATION_CONFIG_KEYS, COOPERATION_SANDBOX_ENV, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
+import { COOPERATION_CONFIG_KEYS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
 
 const on = (value: string | undefined) => (value ?? '').trim().toLowerCase() === 'on';
-const amount = (value: string | undefined) => {
-  const n = Number(value);
-  return Number.isSafeInteger(n) && n > 0 ? n : 0;
-};
 
 /**
  * The three keys straight from system_configs, not through the 60 s BusinessConfigService cache, so the preview and the
@@ -24,13 +20,28 @@ export async function readCooperationConfig(manager: EntityManager): Promise<Exi
   }
   return {
     exitEnabled: on(value(COOPERATION_CONFIG_KEYS.exitEnabled)),
-    reserveAmountVnd: amount(value(COOPERATION_CONFIG_KEYS.reserveAmount)),
-    reserveLive: on(value(COOPERATION_CONFIG_KEYS.reserveLive)),
-    // FINAL F11: the fake-money ledger needs the key on AND the server env flag, and never runs next to live money.
-    reserveSandbox: on(value(COOPERATION_CONFIG_KEYS.reserveSandbox)) && process.env[COOPERATION_SANDBOX_ENV] === '1'
-      && !on(value(COOPERATION_CONFIG_KEYS.reserveLive)),
+    // PO 26/12/2026: the security reserve and its live/sandbox switches are gone. Only wallet.minimum_balance is kept
+    // back, so no exit quotes or holds money any more, whatever an old row in system_configs still says.
+    reserveAmountVnd: 0,
+    reserveLive: false,
+    reserveSandbox: false,
     updatedAt,
   };
+}
+
+/**
+ * PO 26/12/2026, one read for the wallet: a technician who confirmed an exit takes no new job, and keeps only
+ * wallet.minimum_balance back (the amount above it stays withdrawable). Once that exit is in force (old orders, warranties
+ * and claims all cleared) the minimum is released too. An exit ended by an approved return counts as active again.
+ */
+export async function cooperationWalletState(manager: EntityManager, technicianId: string): Promise<{ exited: boolean; minimumReleased: boolean }> {
+  const [row] = await manager.query(
+    `SELECT (c.state = 'EXITED') AS exited,
+       (c.state = 'EXITED' AND EXISTS (SELECT 1 FROM technician_exit_episodes e WHERE e.technician_id = c.technician_id
+          AND e.ended_at IS NULL AND e.obligations_cleared_at IS NOT NULL)) AS released
+     FROM technician_cooperations c WHERE c.technician_id = $1`, [technicianId],
+  ) as Array<{ exited: boolean; released: boolean }> | undefined ?? [];
+  return { exited: row?.exited === true, minimumReleased: row?.released === true };
 }
 
 /**
@@ -100,19 +111,4 @@ export async function quoteReserve(manager: EntityManager, technicianId: string,
   const spendable = balance - pendingVnd - minimumVnd;
   return { ...base, status: 'QUOTED', balanceVnd: balance, pendingWithdrawalVnd: pendingVnd, minimumBalanceVnd: minimumVnd,
     spendableVnd: spendable, sufficient: spendable >= config.reserveAmountVnd };
-}
-
-/**
- * Held money lowers what a technician can withdraw (never the balance, never the job minimum: D03). FH-13: each LIVE hold
- * counts once from its own row, however many exits share it, and whatever the live switch says now. A reserve row counts
- * only without a hold (V3 shape); a sandbox hold is fake money and never counts.
- */
-export async function heldReserveTotal(manager: EntityManager, technicianId: string): Promise<number> {
-  const [row] = await manager.query(
-    `SELECT ((SELECT COALESCE(sum(amount_vnd), 0) FROM technician_security_holds WHERE technician_id = $1 AND state = 'HELD' AND ledger = 'LIVE')
-       + (SELECT COALESCE(sum(amount_vnd), 0) FROM technician_security_reserves WHERE technician_id = $1 AND state = 'HELD' AND hold_id IS NULL))::bigint AS total`,
-    [technicianId],
-  ) as Array<{ total: string | number }> | undefined ?? [];
-  const total = Number(row?.total ?? 0);
-  return Number.isFinite(total) && total > 0 ? total : 0;
 }
