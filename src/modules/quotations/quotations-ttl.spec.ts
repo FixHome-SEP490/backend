@@ -21,6 +21,7 @@ function setup(config: Map<string, number> = new Map()) {
     findOne: vi.fn(async (entity: unknown) => entity === ServiceOrder ? order : null),
     findOneBy: vi.fn(async (entity: unknown) => entity === Booking ? { id: 'booking-id', customerId: 'customer-id' } : null),
     findOneOrFail: vi.fn(async () => savedCost),
+    find: vi.fn(async () => []), // no dispute
     create: vi.fn((_entity: unknown, values: unknown) => values),
     save: vi.fn(async (entity: unknown, values?: any) => {
       const payload = values ?? entity;

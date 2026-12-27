@@ -152,6 +152,15 @@ export class QuotationsController {
     return { data: request };
   }
 
+  @Post('additional-costs/:id/report')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Báo chi phí phát sinh không hợp lý: khách khi đề xuất đang chờ, hoặc kỹ thuật viên trong 7 ngày sau khi khách từ chối' })
+  async reportAdditionalCost(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReportQuotationDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.quotationsService.reportAdditionalCost(id, dto, req.user) };
+  }
+
   @Get('service-orders/:id/extra-labor-options')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('additional_cost:create')

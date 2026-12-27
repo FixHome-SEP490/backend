@@ -64,7 +64,8 @@ export async function cancellationView(manager: EntityManager, order: Pick<Servi
 }
 
 async function concludedDispute(manager: EntityManager, orderId: string, reader: Reader, staffReadsCases: boolean): Promise<CancellationView['quoteDispute']> {
-  let disputes = await manager.find(QuoteDispute, { where: { serviceOrderId: orderId, decidedAt: Not(IsNull()) }, order: { decidedAt: 'DESC' } });
+  // A conclusion about an additional cost never ended an order.
+  let disputes = await manager.find(QuoteDispute, { where: { serviceOrderId: orderId, targetType: 'INITIAL_QUOTATION', decidedAt: Not(IsNull()) }, order: { decidedAt: 'DESC' } });
   if (disputes.length && reader.role === Role.TECHNICIAN) {
     // Only a conclusion about their own quotation.
     const own = new Set((await manager.find(Quotation, { where: { id: In(disputes.map(d => d.quotationId)), technicianId: reader.id }, select: { id: true } })).map(q => q.id));

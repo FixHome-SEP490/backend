@@ -5,11 +5,13 @@ import { ArrayMaxSize, ArrayUnique, IsArray, IsOptional, IsString, IsUUID, Match
 import { In, type EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { CostItemType, QuotationStatus, Role, ServiceOrderStatus, SupportCaseStatus } from '../../shared/enums';
+import { AdditionalCostStatus, CostItemType, QuotationStatus, Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { QuotationItem } from '../quotations/entities/quotation-item.entity';
 import { Quotation } from '../quotations/entities/quotation.entity';
+import { AdditionalCostItem } from '../service-orders/entities/additional-cost-item.entity';
+import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { OrderPartDeclaration } from '../service-orders/entities/order-part-declaration.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { authorizeOrder } from '../service-orders/order-access';
@@ -17,7 +19,7 @@ import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { UPLOADED_PHOTO } from '../support-cases/dto/scoped-support-case.dto';
 import { SUPPORT_CASE_MAX_EVIDENCE_REFS, SUPPORT_CASE_MAX_EVIDENCE_REF_LENGTH } from '../support-cases/support-case.constants';
 import { respondByFor } from '../support-cases/support-case-policy';
-import { activeManagerIds, lockBookingChain, openQuoteDispute, tell } from './booking-guarantee';
+import { activeManagerIds, lockBookingChain, openQuoteDispute, openReviewCase, tell } from './booking-guarantee';
 import { QuoteDispute, type QuoteDisputeStatus } from './entities/quote-dispute.entity';
 
 /** How long after a refusal the technician may ask a manager to look at it. */
@@ -74,12 +76,42 @@ export async function assertQuotationNotUnderReview(manager: EntityManager, quot
   }
 }
 
+/** The dispute of each additional cost, keyed by the cost's id. */
+export async function costDisputesOf(manager: EntityManager, costIds: string[]): Promise<Map<string, QuoteDispute>> {
+  if (!costIds.length) return new Map();
+  const rows = await manager.find(QuoteDispute, { where: { additionalCostRequestId: In(costIds) } });
+  return new Map((Array.isArray(rows) ? rows : [])
+    .filter(row => typeof row?.supportCaseId === 'string' && typeof row.additionalCostRequestId === 'string').map(row => [row.additionalCostRequestId!, row]));
+}
+
+/** Every additional cost the apps read carries `dispute`, like a quotation does. */
+export async function withCostDisputes<T extends { id: string }>(manager: EntityManager, costs: T[]): Promise<Array<T & { dispute: QuoteDisputeView | null }>> {
+  const byId = await costDisputesOf(manager, costs.map(c => c.id));
+  return costs.map(c => Object.assign(c, { dispute: quoteDisputeView(byId.get(c.id)) }));
+}
+
+/** An additional cost being looked at by a manager can be neither approved, refused nor replaced. */
+export async function assertCostNotUnderReview(manager: EntityManager, costId: string): Promise<void> {
+  if ((await costDisputesOf(manager, [costId])).get(costId)?.status === 'OPEN') {
+    throw new BusinessException(ErrorCodes.QUOTATION_UNDER_REVIEW, 'Chi phí phát sinh đang được quản lý dịch vụ xem xét. Vui lòng chờ kết luận.');
+  }
+}
+
 export interface QuoteLine { id: string; name: string; type: string; quantity: number; unitPrice: number; amount: number }
 
 /** Every priced line of a quotation: its labour lines and the parts declared with it that are billed. */
 export async function quoteLines(manager: EntityManager, quotationId: string): Promise<QuoteLine[]> {
   const items = await manager.find(QuotationItem, { where: { quotationId }, order: { createdAt: 'ASC' } });
-  const parts = await manager.find(OrderPartDeclaration, { where: { quotationId, billed: true }, order: { createdAt: 'ASC' } });
+  return pricedLines(items, await manager.find(OrderPartDeclaration, { where: { quotationId, billed: true }, order: { createdAt: 'ASC' } }));
+}
+
+/** The same lines of an additional cost. */
+export async function costLines(manager: EntityManager, additionalCostRequestId: string): Promise<QuoteLine[]> {
+  const items = await manager.find(AdditionalCostItem, { where: { requestId: additionalCostRequestId }, order: { createdAt: 'ASC' } });
+  return pricedLines(items, await manager.find(OrderPartDeclaration, { where: { additionalCostRequestId, billed: true }, order: { createdAt: 'ASC' } }));
+}
+
+function pricedLines(items: Array<Pick<QuotationItem, 'id' | 'description' | 'type' | 'quantity' | 'unitPrice' | 'lineTotal'>>, parts: OrderPartDeclaration[]): QuoteLine[] {
   return [
     ...items.map(i => ({ id: i.id, name: i.description, type: i.type as string, quantity: i.quantity, unitPrice: Number(i.unitPrice), amount: Number(i.lineTotal) })),
     // The declared price is the price of the whole line.
@@ -157,6 +189,71 @@ export async function reportQuotation(manager: EntityManager, quotationId: strin
   await auditReport(manager, actor, dispute, dto);
   await tell(manager, supportCase.assignedManagerId ? [supportCase.assignedManagerId] : await activeManagerIds(manager), 'Kỹ thuật viên đã gửi ý kiến về báo giá',
     `Hồ sơ báo giá đơn #${order.code} có thêm ý kiến của kỹ thuật viên.`, 'QUOTE_DISPUTE_OPENED', 'SUPPORT_CASE', supportCase.id);
+  return dispute;
+}
+
+async function auditCostReport(manager: EntityManager, actor: Actor, dispute: QuoteDispute, dto: ReportQuotationDto): Promise<void> {
+  await manager.insert(AuditLog, { actorUserId: actor.id, actorRole: actor.role, action: 'ADDITIONAL_COST_REPORTED', resourceType: 'additional_cost_request',
+    resourceId: dispute.additionalCostRequestId!, before: null,
+    after: { requestId: dto.requestId, supportCaseId: dispute.supportCaseId, itemIds: dto.itemIds ?? [], reason: dto.reason } as never, ip: null, userAgent: null });
+}
+
+/**
+ * "Báo chi phí phát sinh không hợp lý" (SM-03, 27/12/2026), on the same form, case and conclusion as a quotation. The
+ * order's customer, while the cost waits for them: that one cost is locked until a manager concludes. The technician who
+ * sent it, within 7 days of a refusal: a finding only. One case per cost. The order, its approved work and any guarantee
+ * are never touched here. The locks are those of a report on a quotation.
+ */
+export async function reportAdditionalCost(manager: EntityManager, costId: string, dto: ReportQuotationDto, actor: Actor): Promise<QuoteDispute> {
+  const ref = await manager.findOneBy(AdditionalCostRequest, { id: costId });
+  const refOrder = ref && await manager.findOneBy(ServiceOrder, { id: ref.serviceOrderId });
+  const booking = refOrder && await manager.findOneBy(Booking, { id: refOrder.bookingId });
+  if (!ref || !refOrder || !booking) throw new ForbiddenException('Additional cost not found');
+  const byCustomer = actor.role === Role.CUSTOMER && booking.customerId === actor.id;
+  const byTechnician = actor.role === Role.TECHNICIAN && ref.technicianId === actor.id;
+  if (!byCustomer && !byTechnician) throw new ForbiddenException('Additional cost not found');
+  await lockBookingChain(manager, booking);
+  const order = await manager.findOneOrFail(ServiceOrder, { where: { id: refOrder.id }, lock: { mode: 'pessimistic_write' } });
+  const cost = await manager.findOneByOrFail(AdditionalCostRequest, { id: costId });
+  const existing = (await costDisputesOf(manager, [costId])).get(costId) ?? null;
+  const requestId = dto.requestId.toLowerCase();
+  // The same command again gets the finished result, whatever has happened to the order since.
+  if (existing && (byCustomer ? existing.customerRequestId : existing.technicianRequestId) === requestId) return existing;
+  if (existing?.status === 'OPEN') throw new BusinessException(ErrorCodes.QUOTATION_UNDER_REVIEW, 'Chi phí phát sinh này đã được báo cáo. Vui lòng chờ quản lý dịch vụ kết luận.');
+  if (existing) throw new BusinessException(ErrorCodes.CONFLICT, 'Chi phí phát sinh này đã có kết luận của quản lý dịch vụ.');
+  if (byCustomer) {
+    if (cost.status !== AdditionalCostStatus.PENDING_APPROVAL || new Date(cost.expiresAt) <= new Date() || order.status !== ServiceOrderStatus.UNDER_REPAIR) {
+      throw new BusinessException(ErrorCodes.ADDITIONAL_COST_ALREADY_DECIDED, 'Chi phí phát sinh không còn chờ bạn quyết định.');
+    }
+    // An order stopped at the customer's home takes no more decisions.
+    await authorizeOrder(manager, order.id, actor, 'customer', true);
+  } else {
+    if (cost.status !== AdditionalCostStatus.REJECTED || !cost.decidedAt) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi được sau khi khách từ chối chi phí phát sinh.');
+    if (Date.now() - new Date(cost.decidedAt).getTime() > QUOTE_REPORT_WINDOW_DAYS * 86_400_000) {
+      throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, `Đã quá ${QUOTE_REPORT_WINDOW_DAYS} ngày kể từ khi khách từ chối chi phí phát sinh.`);
+    }
+  }
+  if (dto.itemIds?.length) {
+    const known = new Set((await costLines(manager, costId)).map(line => line.id));
+    if (dto.itemIds.some(id => !known.has(id))) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Có dòng không thuộc chi phí phát sinh này.');
+  }
+  const supportCase = await openReviewCase(manager, { caseType: SupportCaseType.QUOTE_DISPUTE, noticeTitle: 'Chi phí phát sinh cần xem xét', bookingId: booking.id, serviceOrderId: order.id,
+    customerId: booking.customerId, technicianId: cost.technicianId, createdByUserId: actor.id, orderCode: order.code,
+    reason: byCustomer ? `Khách báo chi phí phát sinh không hợp lý, đơn #${order.code}` : `Khách từ chối chi phí phát sinh đơn #${order.code}`,
+    description: dto.reason, evidenceRefs: dto.evidenceRefs, respondBy: byCustomer ? respondByFor(order.status, true) ?? undefined : undefined });
+  const dispute = await manager.save(QuoteDispute, manager.create(QuoteDispute, { targetType: 'ADDITIONAL_COST', quotationId: null, additionalCostRequestId: costId,
+    serviceOrderId: order.id, supportCaseId: supportCase.id, status: 'OPEN', customerReason: byCustomer ? dto.reason : null, technicianReason: byCustomer ? null : dto.reason,
+    customerRequestId: byCustomer ? requestId : null, technicianRequestId: byCustomer ? null : requestId, reportedItemIds: dto.itemIds ?? [] }));
+  await auditCostReport(manager, actor, dispute, dto);
+  // The open order screens of both sides follow this row, so they read the lock again.
+  await manager.update(AdditionalCostRequest, { id: costId }, { updatedAt: new Date() });
+  if (byCustomer) {
+    await tell(manager, [cost.technicianId], 'Khách nhờ quản lý xem chi phí phát sinh', `Khách của đơn #${order.code} thấy chi phí phát sinh chưa hợp lý. Đề xuất tạm chờ quản lý dịch vụ kết luận, bạn tiếp tục phần việc đã chốt.`,
+      'QUOTE_DISPUTE_OPENED', 'SERVICE_ORDER', order.id);
+  } else {
+    await tell(manager, [booking.customerId], 'Kỹ thuật viên nhờ quản lý xem chi phí phát sinh', `Kỹ thuật viên của đơn #${order.code} nhờ quản lý dịch vụ xem lại việc từ chối chi phí phát sinh.`,
+      'QUOTE_DISPUTE_OPENED', 'SERVICE_ORDER', order.id);
+  }
   return dispute;
 }
 

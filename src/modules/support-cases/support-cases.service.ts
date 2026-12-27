@@ -16,6 +16,7 @@ import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
 import { assertGenericRebookClosureAllowed } from './rebook-closure';
 import { assertGenericRefundClosureAllowed, assertNotGenericRefund } from './refund-closure';
+import { caseTargets, type CaseTarget } from './case-target';
 import { assertNoGuaranteeDecisionPending, caseGuaranteeViews, GUARANTEE_DECISION_CODES } from './quote-dispute-decision';
 import { applyGuarantee, collectible, lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
 import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
@@ -526,8 +527,9 @@ export class SupportCasesService {
     const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
     const acceptable = await this.acceptableProposals(cases, actor, consent);
     const technicianPhotos = await this.casesWithTechnicianPhotos(cases, actor);
+    const targets = await caseTargets(this.supportCaseRepository.manager, cases);
     return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id),
-      acceptable, technicianPhotos)), total };
+      acceptable, technicianPhotos, targets.get(c.id) ?? null)), total };
   }
 
   async findMineById(
@@ -546,7 +548,8 @@ export class SupportCasesService {
     const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
     const acceptable = await this.acceptableProposals([supportCase], actor, consent);
     return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
-      followUp.has(supportCase.id), acceptable, await this.casesWithTechnicianPhotos([supportCase], actor));
+      followUp.has(supportCase.id), acceptable, await this.casesWithTechnicianPhotos([supportCase], actor),
+      (await caseTargets(this.supportCaseRepository.manager, [supportCase])).get(supportCase.id) ?? null);
   }
 
   /**
@@ -660,7 +663,7 @@ export class SupportCasesService {
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
     consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set(),
-    technicianPhotos: ReadonlySet<string> = new Set()): MySupportCaseDto {
+    technicianPhotos: ReadonlySet<string> = new Set(), target: CaseTarget | null = null): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -669,6 +672,7 @@ export class SupportCasesService {
     return {
       id: supportCase.id,
       caseType: supportCase.caseType,
+      target,
       status: supportCase.status,
       requestIntent: supportCase.requestIntent ?? null,
       ...(supportCase.requestIntent === 'stop_or_replace'
@@ -846,6 +850,7 @@ export class SupportCasesService {
 
     const [cases, total] = await qb.getManyAndCount();
     const correlations = await groupStopCorrelations(this.supportCaseRepository.manager, cases);
+    const targets = await caseTargets(this.supportCaseRepository.manager, cases);
     const orderIds = [...new Set(cases.map(item => item.serviceOrderId).filter((id): id is string => !!id))];
     // One query for the whole page, not one per row.
     const orders = orderIds.length
@@ -863,6 +868,7 @@ export class SupportCasesService {
     return {
       data: cases.map((supportCase) => ({
         ...this.toSummaryDto(supportCase, supportCase.serviceOrderId ? codes.get(supportCase.serviceOrderId) ?? null : null),
+        target: targets.get(supportCase.id) ?? null,
         groupIncident: correlations.get(supportCase.id) ?? null,
         ...(actor ? { unreadMessageCount: unread.get(supportCase.id) ?? 0 } : {}),
       })),
@@ -926,10 +932,12 @@ export class SupportCasesService {
     const followUps = [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(supportCase.status)
       ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
         order: { createdAt: 'ASC' } }) : [];
-    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase);
+    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase,
+      ref => (ref.startsWith('cloudinary://') ? this.moduleRef.get(OrderEvidenceStorage, { strict: false }).signedUrl(ref) : Promise.resolve(ref)));
     const context = actor ? await readEscalationContext(this.supportCaseRepository.manager, supportCase,
       await this.moduleRef.get(RbacService, { strict: false }).hasPermission(actor.role, 'user:read_all', actor.id)) : null;
-    return { ...detail, ...guarantee, ...context, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
+    const target = (await caseTargets(this.supportCaseRepository.manager, [supportCase])).get(supportCase.id) ?? null;
+    return { ...detail, ...guarantee, ...context, target, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(

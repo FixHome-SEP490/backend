@@ -39,8 +39,10 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { WarrantyCoverage } from '../service-orders/entities/warranty-coverage.entity';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
 import { Service } from '../services/entities/service.entity';
-import { decideQuoteDispute, type QuoteDisputeDecision } from '../support-cases/quote-dispute-decision';
+import { caseTargets } from '../support-cases/case-target';
+import { caseGuaranteeViews, decideQuoteDispute, type QuoteDisputeDecision } from '../support-cases/quote-dispute-decision';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { ScopedSupportCasesService } from '../support-cases/scoped-support-cases.service';
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import { TechnicianReportService } from '../support-cases/technician-report.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
@@ -57,7 +59,7 @@ import { WalletTransaction } from '../wallet/entities/wallet-transaction.entity'
 import { WithdrawalRequest } from '../wallet/entities/withdrawal-request.entity';
 import { SettlementService } from '../wallet/settlement.service';
 import { WalletService } from '../wallet/wallet.service';
-import { guaranteeOf, technicianGuarantees } from './booking-guarantee';
+import { guaranteeOf, settleEndedGuarantee, technicianGuarantees } from './booking-guarantee';
 import { guaranteeOffered, readGuaranteePolicy } from './guarantee-policy';
 
 /**
@@ -977,6 +979,176 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       await decide(pending.caseId!, await takeCase(pending.caseId!), 'REASONABLE');
       expect(await guarantee(v.one)).toMatchObject({ status: 'RETAINED', technicianShare: 45000, platformShare: 5000 });
       expect(await earned(v.technician.id)).toBe(45000);
+    });
+  });
+
+  describe('SM-03: an additional cost is disputed on its own, through the same case', () => {
+    const REASON = 'Phần việc thêm này không cần thiết';
+    /** An order being repaired, its first quotation approved at 300.000đ, with one extra of 80.000đ waiting. */
+    async function repairing() {
+      const o = await quoted();
+      await quotations.decideQuotation(o.quotationId, 'APPROVE', o.customer);
+      await seed((q) => q(`UPDATE service_orders SET status='under_repair' WHERE id=$1`, [o.orderId]));
+      return { ...o, cost: await extra(o, 80000) };
+    }
+    const extraDto = (labor: number) => ({ reason: 'Tụ hỏng cần thay', items: [{ type: CostItemType.LABOR, description: 'Công thay tụ', quantity: 1, unitPrice: labor }] }) as never;
+    const extra = (o: { orderId: string; technician: Actor }, labor: number) => quotations.createAdditionalCost(o.orderId, extraDto(labor), o.technician);
+    const report = (costId: string, actor: Actor, requestId: string = randomUUID(), itemIds?: string[]) =>
+      quotations.reportAdditionalCost(costId, { requestId, reason: REASON, ...(itemIds ? { itemIds } : {}) }, actor);
+    const costOf = async (o: { orderId: string; customer: Actor }, id: string) => (await quotations.findAdditionalCostsByOrderId(o.orderId, o.customer)).find((c) => c.id === id)!;
+    /** Everything a conclusion on an extra may never move. */
+    const untouched = async (o: { orderId: string; booking: { id: string }; customer: Actor; technician: Actor }) => ({
+      order: (await db.query('SELECT status::text, labor_total, parts_total, grand_total, cancelled_at FROM service_orders WHERE id=$1', [o.orderId]))[0],
+      booking: (await db.query('SELECT status::text FROM bookings WHERE id=$1', [o.booking.id]))[0],
+      quotations: await db.query('SELECT id, status::text, decided_at FROM quotations WHERE service_order_id=$1', [o.orderId]),
+      cancellations: await count('cancellations WHERE service_order_id=$1', [o.orderId]),
+      invoices: await invoicesOf(o.orderId),
+      guarantee: (await db.query('SELECT * FROM booking_guarantees WHERE booking_id=$1', [o.booking.id]))[0],
+      money: [await balance(o.customer.id), await earned(o.technician.id)],
+      ledger: await count('customer_wallet_transactions t JOIN customer_wallets w ON w.id=t.wallet_id WHERE w.user_id=$1', [o.customer.id]),
+    });
+
+    it('the customer reports it from the card: one case however often it is sent, and that proposal is locked', async () => {
+      const o = await repairing(), requestId = randomUUID(), before = await untouched(o);
+      expect(o.cost.dispute).toBeNull();
+      const first = await report(o.cost.id, o.customer, requestId, [o.cost.items[0].id]);
+      expect(first.additionalCost).toMatchObject({ id: o.cost.id, status: 'pending_approval', dispute: { status: 'OPEN', supportCaseId: first.supportCaseId, caseCode: first.caseCode } });
+      expect(await report(o.cost.id, o.customer, requestId.toUpperCase())).toMatchObject({ supportCaseId: first.supportCaseId });
+      await expect(report(o.cost.id, o.customer)).rejects.toMatchObject(code('QUOTATION_UNDER_REVIEW'));
+      expect(await casesOf(o.orderId)).toEqual([{ id: first.supportCaseId, type: 'quote_dispute', status: 'open' }]);
+      expect(await db.query('SELECT target_type, quotation_id, additional_cost_request_id FROM quote_disputes WHERE support_case_id=$1', [first.supportCaseId]))
+        .toEqual([{ target_type: 'ADDITIONAL_COST', quotation_id: null, additional_cost_request_id: o.cost.id }]);
+      for (const action of ['APPROVE', 'REJECT'] as const) await expect(quotations.decideAdditionalCost(o.cost.id, action, o.customer)).rejects.toMatchObject(code('QUOTATION_UNDER_REVIEW'));
+      await expect(quotations.reviseAdditionalCost(o.cost.id, extraDto(50000), o.technician)).rejects.toMatchObject(code('QUOTATION_UNDER_REVIEW'));
+      expect(await untouched(o)).toEqual(before);
+    });
+
+    it('only the order\'s own customer and technician, only their own lines, and only when it is their turn', async () => {
+      const o = await repairing(), other = await repairing();
+      for (const stranger of [other.customer, other.technician, await account(Role.SERVICE_MANAGER), await account(Role.ADMIN)]) await expect(report(o.cost.id, stranger)).rejects.toMatchObject({ status: 403 });
+      await expect(report(o.cost.id, o.customer, randomUUID(), [other.cost.items[0].id])).rejects.toMatchObject(code('VALIDATION_FAILED'));
+      await expect(report(o.cost.id, o.technician)).rejects.toMatchObject(code('ORDER_INVALID_TRANSITION'));
+      await quotations.decideAdditionalCost(o.cost.id, 'APPROVE', o.customer);
+      await expect(report(o.cost.id, o.customer)).rejects.toMatchObject(code('ADDITIONAL_COST_ALREADY_DECIDED'));
+      await db.query(`UPDATE additional_cost_requests SET expires_at=now() - interval '1 minute' WHERE id=$1`, [other.cost.id]);
+      await expect(report(other.cost.id, other.customer)).rejects.toMatchObject(code('ADDITIONAL_COST_ALREADY_DECIDED'));
+      expect([...await casesOf(o.orderId), ...await casesOf(other.orderId)]).toEqual([]);
+    });
+
+    it('does not run out while a manager looks at it; reasonable gives the customer the whole time again and nothing else moves', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer);
+      const sibling = await extra(o, 20000);
+      await db.query(`UPDATE additional_cost_requests SET created_at=created_at - interval '3 hours', expires_at=expires_at - interval '3 hours' WHERE service_order_id=$1`, [o.orderId]);
+      expect((await costOf(o, o.cost.id)).status).toBe('pending_approval');
+      expect((await costOf(o, sibling.id)).status).toBe('expired');
+      await expect(orders.requestCompletion(o.orderId, {}, o.technician)).rejects.toBeDefined();
+      const before = await untouched(o), manager = await takeCase(supportCaseId), requestId = randomUUID();
+      const detail = await db.transaction(async (m) => caseGuaranteeViews(m, await m.findOneByOrFail(SupportCase, { id: supportCaseId })));
+      expect(detail).toMatchObject({ guaranteeReview: null, quoteDispute: { targetType: 'ADDITIONAL_COST', quotationId: null, additionalCostRequestId: o.cost.id, targetPending: true, orderClosed: false,
+        proposalReason: 'Tụ hỏng cần thay', laborTotal: 80000, partsTotal: 0, grandTotal: 80000, customerReason: REASON, guarantee: null, allowedDecisions: ['REASONABLE', 'UNREASONABLE', 'REQUEST_REVISION'] } });
+      expect(detail.quoteDispute!.quotationNo).toMatch(/-PS1$/);
+      for (let i = 0; i < 2; i += 1) await decide(supportCaseId, manager, 'REASONABLE', 'Giá đúng với việc phải làm', requestId);
+      expect(await untouched(o)).toEqual(before);
+      const reopened = await costOf(o, o.cost.id);
+      expect(reopened).toMatchObject({ status: 'pending_approval', dispute: { status: 'REASONABLE', conclusionText: 'Giá đúng với việc phải làm' } });
+      expect(new Date(reopened.expiresAt).getTime() - Date.now()).toBeGreaterThan(55 * 60_000);
+      expect(await casesOf(o.orderId)).toEqual([{ id: supportCaseId, type: 'quote_dispute', status: 'resolved' }]);
+      for (const user of [o.customer, o.technician]) expect(await count(`notifications WHERE user_id=$1 AND type='QUOTE_DISPUTE_DECIDED' AND reference_id=$2`, [user.id, o.orderId])).toBe(1);
+      await expect(report(o.cost.id, o.customer)).rejects.toMatchObject(code('CONFLICT'));
+      await expect(decide(supportCaseId, manager, 'UNREASONABLE')).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
+      expect(await quotations.decideAdditionalCost(o.cost.id, 'APPROVE', o.customer)).toMatchObject({ status: 'approved' });
+      expect(Number((await db.query('SELECT grand_total FROM service_orders WHERE id=$1', [o.orderId]))[0].grand_total)).toBe(380000);
+    });
+
+    it.each(['UNREASONABLE', 'REQUEST_REVISION'] as const)('%s cancels that one proposal: the order goes on, the guarantee stays held, and the technician may send another', async (decision) => {
+      const o = await repairing(), approved = await extra(o, 30000);
+      await quotations.decideAdditionalCost(approved.id, 'APPROVE', o.customer);
+      const { supportCaseId } = await report(o.cost.id, o.customer), before = await untouched(o);
+      await decide(supportCaseId, await takeCase(supportCaseId), decision);
+      expect(await untouched(o)).toEqual(before);
+      expect(before).toMatchObject({ order: { status: 'under_repair' }, guarantee: { status: 'HELD' } });
+      expect((await costOf(o, o.cost.id)).status).toBe('cancelled');
+      expect((await costOf(o, approved.id)).status).toBe('approved');
+      for (const action of ['APPROVE', 'REJECT'] as const) await expect(quotations.decideAdditionalCost(o.cost.id, action, o.customer)).rejects.toMatchObject(code('ADDITIONAL_COST_ALREADY_DECIDED'));
+      const second = await quotations.reviseAdditionalCost(o.cost.id, extraDto(50000), o.technician);
+      expect(second).toMatchObject({ status: 'pending_approval', supersedesId: o.cost.id, dispute: null });
+      // The new version is another proposal, so it may be reported in its own case.
+      expect((await report(second.id, o.customer)).supportCaseId).not.toBe(supportCaseId);
+    });
+
+    it('the technician may ask within 7 days of a refusal: a finding only, whatever it is', async () => {
+      for (const decision of ['REASONABLE', 'UNREASONABLE'] as const) {
+        const o = await repairing();
+        await quotations.decideAdditionalCost(o.cost.id, 'REJECT', o.customer);
+        const touchedAt = async () => new Date((await db.query('SELECT updated_at FROM additional_cost_requests WHERE id=$1', [o.cost.id]))[0].updated_at).getTime();
+        const atRefusal = await touchedAt();
+        const { supportCaseId } = await report(o.cost.id, o.technician), before = await untouched(o), manager = await takeCase(supportCaseId);
+        const atReport = await touchedAt();
+        expect(atReport).toBeGreaterThan(atRefusal);
+        await expect(decide(supportCaseId, manager, 'REQUEST_REVISION')).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
+        await decide(supportCaseId, manager, decision);
+        expect(await untouched(o)).toEqual(before);
+        expect((await costOf(o, o.cost.id)).status).toBe('rejected');
+        expect(await touchedAt()).toBeGreaterThan(atReport);
+      }
+      const late = await repairing();
+      await quotations.decideAdditionalCost(late.cost.id, 'REJECT', late.customer);
+      await db.query(`UPDATE additional_cost_requests SET decided_at=now() - interval '8 days' WHERE id=$1`, [late.cost.id]);
+      await expect(report(late.cost.id, late.technician)).rejects.toMatchObject(code('ORDER_INVALID_TRANSITION'));
+    });
+
+    it('only the manager in charge concludes, never with a guarantee decision', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer), manager = await takeCase(supportCaseId);
+      await expect(decide(supportCaseId, await account(Role.SERVICE_MANAGER), 'UNREASONABLE')).rejects.toMatchObject(code('SUPPORT_CASE_NOT_OWNER'));
+      await expect(decide(supportCaseId, o.customer, 'UNREASONABLE')).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
+      for (const decision of ['RELEASE', 'RETAIN'] as const) await expect(decide(supportCaseId, manager, decision)).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
+      expect((await costOf(o, o.cost.id)).status).toBe('pending_approval');
+    });
+
+    it('an order that ended meanwhile: its own rules settle the guarantee, the open extra has no say, and the conclusion is a record', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer);
+      await seed(async (q) => {
+        await q(`UPDATE service_orders SET status='cancelled', cancelled_at=now() WHERE id=$1`, [o.orderId]);
+        await q(`UPDATE bookings SET status='cancelled' WHERE id=$1`, [o.booking.id]);
+        await q(`UPDATE additional_cost_requests SET status='cancelled', decided_at=now() WHERE id=$1`, [o.cost.id]);
+      });
+      const manager = await takeCase(supportCaseId), before = await untouched(o);
+      expect(before.guarantee.status).toBe('HELD');
+      await expect(decide(supportCaseId, manager, 'REQUEST_REVISION')).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
+      await decide(supportCaseId, manager, 'UNREASONABLE');
+      expect(await untouched(o)).toEqual(before);
+      expect(((await orders.findById(o.orderId, o.customer)) as { cancellation?: { quoteDispute: unknown } }).cancellation?.quoteDispute).toBeNull();
+      await db.transaction((m) => settleEndedGuarantee(m, o.booking));
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+    });
+
+    it('each party reads in their own support list and case which kind of dispute it is', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer), target = { type: 'ADDITIONAL_COST', id: o.cost.id };
+      const first = await quoted(), { supportCaseId: initial } = await quotations.reportQuotation(first.quotationId, { requestId: randomUUID(), reason: REASON }, first.customer);
+      const threads = new ScopedSupportCasesService(db, undefined as never, undefined as never);
+      for (const party of [o.customer, o.technician]) {
+        expect((await threads.myThreads(party, {} as never)).data).toEqual([expect.objectContaining({ caseId: supportCaseId, caseType: 'quote_dispute', target })]);
+      }
+      expect((await threads.myThreads(first.customer, {} as never)).data[0]).toMatchObject({ caseId: initial, target: { type: 'INITIAL_QUOTATION', id: first.quotationId } });
+      const cases = await db.manager.find(SupportCase);
+      expect((await caseTargets(db.manager, cases)).get(supportCaseId)).toEqual(target);
+    });
+
+    it('report and approve at the same time: exactly one stands', async () => {
+      const o = await repairing();
+      const results = await race('service_orders', o.orderId, () => [quotations.decideAdditionalCost(o.cost.id, 'APPROVE', o.customer), report(o.cost.id, o.customer)]);
+      expect(won(results)).toBe(1);
+      expect(['QUOTATION_UNDER_REVIEW', 'ADDITIONAL_COST_ALREADY_DECIDED']).toContain(failure(results).response?.code);
+    });
+
+    it('the table itself refuses a dispute with no target, two targets, or a second one for the same cost', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer);
+      const insert = (type: string, quotationId: string | null, costId: string | null) => db.query(
+        `INSERT INTO quote_disputes(target_type,quotation_id,additional_cost_request_id,service_order_id,support_case_id) VALUES ($1,$2,$3,$4,$5)`, [type, quotationId, costId, o.orderId, supportCaseId]);
+      await expect(insert('ADDITIONAL_COST', null, null)).rejects.toThrow(/ck_quote_disputes_target/);
+      await expect(insert('ADDITIONAL_COST', o.quotationId, o.cost.id)).rejects.toThrow(/ck_quote_disputes_target/);
+      await expect(insert('INITIAL_QUOTATION', null, o.cost.id)).rejects.toThrow(/ck_quote_disputes_target/);
+      await expect(insert('ADDITIONAL_COST', null, o.cost.id)).rejects.toThrow(/uq_quote_disputes_additional_cost/);
     });
   });
 

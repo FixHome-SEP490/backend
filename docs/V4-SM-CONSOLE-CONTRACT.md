@@ -621,3 +621,13 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
 - Trả `{ data: message, meta: { duplicate } }`. Gửi lại cùng `clientMessageId` trả tin đã lưu; cùng mã cho nội dung khác là 409 `SUPPORT_CHAT_CLIENT_ID_REUSED`. Ca đã đóng là 403 `SUPPORT_CHAT_READ_ONLY`, không lưu tệp.
 - Mọi tin chat (REST và socket) có `attachment: { kind: 'image', mimeType } | null`. Tin ảnh có `content` cố định "Đã gửi ảnh" để danh sách và bản app cũ vẫn đọc được; client vẽ ảnh thì không hiện dòng này.
 - Xem: `GET /support/cases/mine/:id/chat/messages/:messageId/attachment` và `GET /support/cases/:id/chat/:channel/messages/:messageId/attachment` trả thẳng byte ảnh, không lưu cache. Sai ca, sai kênh hoặc tin chữ đều 404. Ca đã đóng vẫn xem được.
+
+## Tranh chấp chi phí phát sinh (SM-03, 27/12/2026)
+
+Migration `1799700000000-QuoteDisputeTarget`, dev-release `quote-dispute-target-dev-release.ts`. Dùng chung `quote_disputes` và ca `quote_dispute`.
+
+- `POST /additional-costs/:id/report {requestId, reason, itemIds?, evidenceRefs?}` -> `{ supportCaseId, caseCode, additionalCost }`. Khách gửi khi khoản đang chờ duyệt và còn hạn; thợ gửi trong 7 ngày sau khi khách từ chối. Gửi lại cùng `requestId` trả ca đã có; mỗi khoản chỉ có một ca.
+- Mỗi khoản phát sinh trả thêm `dispute: { status, supportCaseId, caseCode, conclusionText, … } | null`. Khi `status = OPEN`: duyệt, từ chối, thay thế đều 409 `QUOTATION_UNDER_REVIEW` và khoản không tự hết hạn.
+- Kết luận qua `POST /support/cases/:id/quote-dispute/decision`: `REASONABLE` mở lại khoản đó với đủ thời gian duyệt như lúc gửi; `UNREASONABLE` và `REQUEST_REVISION` hủy đúng khoản đó, thợ gửi bản mới qua `supersedesId`. Khi thợ là người phản ánh thì chỉ có `REASONABLE`, `UNREASONABLE` và chỉ ghi nhận. Đơn, khoản đảm bảo, kết quả lần đến và phần đã duyệt không đổi.
+- `quoteDispute` trong chi tiết ca của SM thêm `targetType`, `additionalCostRequestId`, `targetPending`, `proposalReason`, `proposalPhotoUrls`; `quotationId` và `guarantee` là null với khoản phát sinh.
+- `GET /support/cases`, `:id`, `mine`, `mine/:id` và `mine/threads` có thêm `target: { type, id } | null`, giống `subject.target` của inbox.
