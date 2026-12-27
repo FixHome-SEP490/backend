@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { BookingsModule } from '../bookings/bookings.module';
+import { SupportCasesModule } from '../support-cases/support-cases.module';
 import { VisitGroupsModule } from '../visit-groups/visit-groups.module';
 import { Address } from '../users/entities/address.entity';
 import { PrivateBookingPhotoUpload } from '../media/entities/private-booking-photo-upload.entity';
@@ -13,7 +14,7 @@ import { AssistedBookingDraftsController, MyAssistedBookingDraftsController } fr
 import { AssistedBookingDraftsService } from './assisted-booking-drafts.service';
 
 @Module({
-  imports: [BookingsModule, VisitGroupsModule,
+  imports: [BookingsModule, VisitGroupsModule, SupportCasesModule,
     TypeOrmModule.forFeature([BookingDraft, BookingDraftSubmitReceipt, AssistedBookingDraft, Address, PrivateBookingPhotoUpload])],
   controllers: [BookingDraftsController, AssistedBookingDraftsController, MyAssistedBookingDraftsController],
   providers: [BookingDraftsService, AssistedBookingDraftsService],

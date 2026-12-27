@@ -98,6 +98,8 @@ const PERMISSIONS: [string, string, string, string][] = [
   // PO 24/12/2026: granted by migrations 1799200000005/6 too; a fresh database is seeded after them, with no role to grant to then
   ['customer_risk:read', 'customer_risk', 'read', 'Read why a customer carries the high-risk label and its overrides'],
   ['quote_report:read', 'quote_report', 'read', "Read the technicians' quote refusal report"],
+  // request 27/12/2026: a service manager prepares a booking draft; only the customer's confirmation books it
+  ['booking:draft_assist', 'booking', 'draft_assist', 'Prepare a booking draft for the customer of a support case'],
   // Technician cooperation (V3 C)
   ['technician_cooperation:read', 'technician_cooperation', 'read', 'Read technician exits and return requests'],
   ['technician_cooperation:decide', 'technician_cooperation', 'decide', 'Decide technician return requests'],
@@ -174,6 +176,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'support:read_all', 'support:resolve',
     'technician_cooperation:read', 'technician_cooperation:decide',
     'dashboard:read_operational',
+    'booking:draft_assist',
     'customer_risk:read', 'quote_report:read',
   ],
   admin: [

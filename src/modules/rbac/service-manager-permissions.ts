@@ -12,6 +12,8 @@ export const SERVICE_MANAGER_TOGGLEABLE_PERMISSIONS: ReadonlyArray<{
 }> = [
   { code: 'dashboard:read_operational', group: 'Tổng quan', label: 'Xem tổng quan vận hành' },
   { code: 'booking:read_all', group: 'Đơn sửa chữa', label: 'Xem tất cả đơn đặt' },
+  // request 27/12/2026: a role default (was per account only). It books nothing: only the customer's confirmation does.
+  { code: 'booking:draft_assist', group: 'Đơn sửa chữa', label: 'Soạn đơn nháp hộ khách' },
   { code: 'order:update_status', group: 'Đơn sửa chữa', label: 'Cập nhật trạng thái đơn' },
   { code: 'order:cancel', group: 'Đơn sửa chữa', label: 'Huỷ đơn thay khách hoặc thợ' },
   { code: 'support:read_all', group: 'Hỗ trợ', label: 'Xem yêu cầu hỗ trợ' },
@@ -44,7 +46,6 @@ export const SERVICE_MANAGER_ACCOUNT_ONLY_PERMISSIONS: ReadonlyArray<{
   label: string;
 }> = [
   { code: 'refund:propose', group: 'Hoàn tiền', label: 'Đề xuất hoàn tiền vào ví khách' },
-  { code: 'booking:draft_assist', group: 'Đặt lịch', label: 'Soạn bản nháp đặt lịch gửi khách xác nhận' },
   { code: 'customer_risk:override', group: 'Người dùng', label: 'Tạm gỡ hoặc khôi phục nhãn khách rủi ro cao' },
   { code: 'user:reveal_customer_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của khách (có lý do, ghi nhật ký)' },
   { code: 'user:reveal_technician_contact', group: 'Người dùng', label: 'Xem đầy đủ số điện thoại, email của thợ (có lý do, ghi nhật ký)' },

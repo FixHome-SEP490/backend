@@ -21,7 +21,7 @@ interface SupportChatSocket extends Socket {
   data: { user?: { id: string; role: string } };
 }
 
-export type SupportChatEvent = 'support-chat:message' | 'support-chat:read';
+export type SupportChatEvent = 'support-chat:message' | 'support-chat:read' | 'support-chat:draft';
 
 const caseRoom = (caseId: string) => `support-chat:${caseId}`;
 /** Same personal room MessagingGateway joins every socket to on connect. */

@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { DataSource, LessThanOrEqual, QueryFailedError, type EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -12,18 +12,21 @@ import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pe
 import { SERVICE_AREA_PAUSED_MESSAGE, customerAddressOptions } from '../bookings/service-area-gate';
 import { Notification } from '../notifications/entities/notification.entity';
 import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
+import { SupportCaseChatService } from '../support-cases/chat/support-case-chat.service';
+import { supportChatChannels } from '../support-cases/chat/support-case-chat.policy';
+import type { SupportCaseMessage } from '../support-cases/entities/support-case-message.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { User } from '../users/entities/user.entity';
 import { VisitGroupsService } from '../visit-groups/visit-groups.service';
 import { computeAssistedQuote, quoteFingerprint, quoteOfBookings, type AssistedQuote } from './assisted-booking-quote';
 import { assertPlainStaffText, parseAssistedRequest, type AssistedRequest } from './assisted-booking-request';
 import type {
-  AcceptAssistedDraftDto, DeclineAssistedDraftDto, PreviewAssistedDraftDto, ProposeAssistedDraftDto, QueryMyAssistedDraftsDto,
+  AcceptAssistedDraftDto, DeclineAssistedDraftDto, PreviewAssistedDraftDto, PreviewMyAssistedDraftDto, ProposeAssistedDraftDto, QueryMyAssistedDraftsDto,
   ReviseAssistedDraftDto, WithdrawAssistedDraftDto,
 } from './assisted-booking-draft.dto';
 import { AssistedBookingDraft } from './entities/assisted-booking-draft.entity';
 
-/** DECISIONS_R4 D14: all four, read fresh in the transaction; `booking:draft_assist` is granted per account only. */
+/** DECISIONS_R4 D14: all four, read fresh in the transaction. `booking:draft_assist` is a role default since 27/12/2026. */
 export const ASSISTED_DRAFT_CODES = ['booking:draft_assist', 'booking:read_all', 'support:read_all', 'support:resolve'] as const;
 /** DECISIONS_R4 D9: a draft lives until its session starts, at most 48 hours. */
 export const ASSISTED_DRAFT_TTL_MS = 48 * 60 * 60 * 1000;
@@ -61,6 +64,7 @@ export class AssistedBookingDraftsService {
     private readonly bookings: BookingsService,
     private readonly visitGroups: VisitGroupsService,
     private readonly auditLogService: AuditLogService,
+    private readonly chat: SupportCaseChatService,
   ) {}
 
   // ---------------------------------------------------------------- service manager
@@ -107,7 +111,8 @@ export class AssistedBookingDraftsService {
     const request = parseAssistedRequest(dto.request);
     const contextNote = dto.contextNote === undefined ? null : assertPlainStaffText(dto.contextNote, 500);
     const fingerprint = sha({ action: 'propose', caseId: dto.caseId, request: dto.request, contextNote, quote: dto.expectedQuoteFingerprint });
-    return this.run(async (tx) => {
+    let message: SupportCaseMessage | null = null;
+    const outcome = await this.run(async (tx) => {
       await this.assertStaff(tx, actor);
       const earlier = await tx.findOne(AssistedBookingDraft, { where: { proposeCommandId: dto.commandId } });
       if (earlier) {
@@ -134,16 +139,22 @@ export class AssistedBookingDraftsService {
       await tx.insert(Notification, { userId: customerId, title: 'FixHome gửi bản nháp đặt lịch',
         message: 'FixHome gửi bản nháp đặt lịch để bạn xem và xác nhận. Chưa có lịch nào được tạo.',
         type: 'ASSISTED_BOOKING_DRAFT_PROPOSED', referenceType: 'SUPPORT_CASE', referenceId: dto.caseId, isRead: false });
+      message = await this.chat.appendDraftMessage(tx, draft, actor.id,
+        'FixHome gửi bạn đơn nháp đặt dịch vụ. Chưa tạo đơn cho đến khi bạn xác nhận.');
       return { receipt: this.receipt('ASSISTED_DRAFT_PROPOSED', draft, now), draft: this.view(draft, actor), replayed: false };
     });
+    if (message) await this.chat.publishDraftMessage(message);
+    return outcome;
   }
 
-  /** D11: the customer never edits a draft; the service manager revises it, which bumps the version. */
+  /** D11: the service manager revises a waiting draft, which bumps the version; the customer's own edits travel with accept. */
   async revise(draftId: string, dto: ReviseAssistedDraftDto, actor: Actor) {
     const request = parseAssistedRequest(dto.request);
     const contextNote = dto.contextNote === undefined ? null : assertPlainStaffText(dto.contextNote, 500);
     const fingerprint = sha({ action: 'revise', draftId, version: dto.expectedVersion, request: dto.request, contextNote,
       quote: dto.expectedQuoteFingerprint });
+    let message: SupportCaseMessage | null = null;
+    let revised: AssistedBookingDraft | null = null;
     const outcome = await this.run(async (tx) => {
       await this.assertStaff(tx, actor);
       const draft = await this.draftForStaff(tx, draftId, actor);
@@ -166,13 +177,19 @@ export class AssistedBookingDraftsService {
       await tx.insert(Notification, { userId: draft.customerId, title: 'Bản nháp đặt lịch đã được cập nhật',
         message: 'FixHome đã cập nhật bản nháp đặt lịch. Vui lòng xem lại trước khi xác nhận. Chưa có lịch nào được tạo.',
         type: 'ASSISTED_BOOKING_DRAFT_REVISED', referenceType: 'SUPPORT_CASE', referenceId: draft.caseId, isRead: false });
+      message = await this.chat.appendDraftMessage(tx, saved, actor.id,
+        'FixHome đã cập nhật đơn nháp đặt dịch vụ. Chưa tạo đơn cho đến khi bạn xác nhận.');
+      revised = saved;
       return { receipt: this.receipt('ASSISTED_DRAFT_REVISED', saved, now), draft: this.view(saved, actor), replayed: false };
     });
+    if (message) await this.chat.publishDraftMessage(message);
+    if (revised) this.chat.publishDraftChange(revised);
     return this.finish(outcome);
   }
 
   async withdraw(draftId: string, dto: WithdrawAssistedDraftDto, actor: Actor) {
     const fingerprint = sha({ action: 'withdraw', draftId });
+    let changedDraft: AssistedBookingDraft | null = null;
     const outcome = await this.run(async (tx) => {
       if (actor.role !== Role.SERVICE_MANAGER) throw this.denied();
       const replay = await this.decisionReplay(tx, dto.commandId, fingerprint, actor.id, 'ASSISTED_DRAFT_WITHDRAWN');
@@ -187,8 +204,10 @@ export class AssistedBookingDraftsService {
       await tx.insert(Notification, { userId: draft.customerId, title: 'Bản nháp đặt lịch đã được rút lại',
         message: 'FixHome đã rút bản nháp đặt lịch. Không có lịch nào được tạo.',
         type: 'ASSISTED_BOOKING_DRAFT_WITHDRAWN', referenceType: 'SUPPORT_CASE', referenceId: draft.caseId, isRead: false });
+      changedDraft = saved;
       return { receipt: this.receipt('ASSISTED_DRAFT_WITHDRAWN', saved, now), draft: this.view(saved, actor), replayed: false };
     });
+    if (changedDraft) this.chat.publishDraftChange(changedDraft);
     return this.finish(outcome);
   }
 
@@ -228,10 +247,33 @@ export class AssistedBookingDraftsService {
       quoteChanged: !currentQuote || currentQuote.fingerprint !== draft.quoteFingerprint };
   }
 
+  /** request 27/12/2026: the customer changes the address, day, quantity or description before confirming; nothing is written. */
+  async previewMine(draftId: string, dto: PreviewMyAssistedDraftDto, customer: Actor) {
+    this.assertCustomer(customer);
+    const request = parseAssistedRequest(dto.request);
+    const manager = this.dataSource.manager;
+    const draft = await manager.findOne(AssistedBookingDraft, { where: { id: draftId, customerId: customer.id } });
+    if (!draft) throw new NotFoundException('Không tìm thấy bản nháp đặt lịch.');
+    if (this.view(draft, customer).status !== 'PENDING') throw unavailable('Bản nháp không còn chờ xác nhận.');
+    this.assertSameServices(draft, request);
+    return this.evaluate(manager, customer.id, request);
+  }
+
+  /** The customer edits what FixHome prepared; another service is a new request, so the case still tells what was agreed. */
+  private assertSameServices(draft: AssistedBookingDraft, request: AssistedRequest): void {
+    const services = (value: AssistedRequest) => JSON.stringify((value.kind === 'booking' ? [value.data.serviceId]
+      : value.data.items.map((item) => item.serviceId)).map((id) => id.toLowerCase()).sort());
+    if (request.kind !== draft.kind || services(request) !== services(draft.request as unknown as AssistedRequest)) {
+      throw new BadRequestException('Không đổi được dịch vụ trong đơn nháp này. Hãy nhắn FixHome để soạn lại.');
+    }
+  }
+
   async accept(draftId: string, dto: AcceptAssistedDraftDto, customer: Actor) {
     this.assertCustomer(customer);
+    const edited = dto.request === undefined ? null : parseAssistedRequest(dto.request);
+    let changedDraft: AssistedBookingDraft | null = null;
     const fingerprint = sha({ action: 'accept', draftId, version: dto.expectedVersion, quote: dto.quoteFingerprint,
-      ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}) });
+      ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}), ...(edited ? { request: dto.request } : {}) });
     const outcome = await this.run(async (tx) => {
       await lockPendingVisitCustomer(tx, customer.id);
       const replay = await this.decisionReplay(tx, dto.operationKey, fingerprint, customer.id, 'ASSISTED_DRAFT_ACCEPTED');
@@ -241,7 +283,9 @@ export class AssistedBookingDraftsService {
       if (draft.version !== dto.expectedVersion) throw changed();
       const ended = await this.endIfStale(tx, draft, null);
       if (ended) return ended;
-      const request = parseAssistedRequest(draft.request);
+      if (edited) this.assertSameServices(draft, edited);
+      const request = edited ?? parseAssistedRequest(draft.request);
+      const editedQuote = edited ? await computeAssistedQuote(tx, edited) : null;
       let bookingId: string | null = null;
       let visitGroupId: string | null = null;
       let created: Booking[];
@@ -261,18 +305,22 @@ export class AssistedBookingDraftsService {
         this.quoteChanged({ lines: stored, computedAt: new Date().toISOString(), fingerprint: quoteFingerprint(stored) }, draft.version);
       }
       const now = new Date();
+      // Both sides then read what the customer confirmed, not what was first proposed.
+      if (edited && editedQuote) Object.assign(draft, { request: dto.request, quote: editedQuote, quoteFingerprint: dto.quoteFingerprint });
       Object.assign(draft, { status: 'ACCEPTED', version: draft.version + 1, decidedBy: customer.id, decidedAt: now,
         decisionOperationKey: dto.operationKey, decisionFingerprint: fingerprint, bookingId, visitGroupId, updatedAt: now });
       const saved = await tx.save(AssistedBookingDraft, draft);
       await this.auditLogService.logWithManagerStrict(tx, { actorUserId: customer.id, actorRole: customer.role,
         action: 'ASSISTED_BOOKING_DRAFT_ACCEPTED', resourceType: 'support_case', resourceId: draft.caseId,
         after: { draftId: draft.id, version: saved.version, kind: draft.kind, bookingId, visitGroupId, proposedBy: draft.proposedBy,
-          operationKey: dto.operationKey, quoteFingerprint: dto.quoteFingerprint } });
+          operationKey: dto.operationKey, quoteFingerprint: dto.quoteFingerprint, editedByCustomer: !!edited } });
       await tx.insert(Notification, { userId: draft.proposedBy, title: 'Khách đã xác nhận bản nháp đặt lịch',
         message: 'Khách đã xác nhận bản nháp đặt lịch. Yêu cầu đặt lịch đã được tạo và đi theo luồng ghép thợ bình thường.',
         type: 'ASSISTED_BOOKING_DRAFT_ACCEPTED', referenceType: 'SUPPORT_CASE', referenceId: draft.caseId, isRead: false });
+      changedDraft = saved;
       return { receipt: this.receipt('ASSISTED_DRAFT_ACCEPTED', saved, now), draft: this.view(saved, customer), replayed: false };
     });
+    if (changedDraft) this.chat.publishDraftChange(changedDraft);
     return this.finish(outcome);
   }
 
@@ -280,6 +328,7 @@ export class AssistedBookingDraftsService {
     this.assertCustomer(customer);
     const note = dto.note === undefined ? null : assertPlainStaffText(dto.note, 500);
     const fingerprint = sha({ action: 'decline', draftId, version: dto.expectedVersion, note });
+    let changedDraft: AssistedBookingDraft | null = null;
     const outcome = await this.run(async (tx) => {
       await lockPendingVisitCustomer(tx, customer.id);
       const replay = await this.decisionReplay(tx, dto.operationKey, fingerprint, customer.id, 'ASSISTED_DRAFT_DECLINED');
@@ -297,28 +346,30 @@ export class AssistedBookingDraftsService {
       await tx.insert(Notification, { userId: draft.proposedBy, title: 'Khách chưa đồng ý bản nháp đặt lịch',
         message: 'Khách đã từ chối bản nháp đặt lịch. Xem ghi chú của khách trong hồ sơ hỗ trợ.',
         type: 'ASSISTED_BOOKING_DRAFT_DECLINED', referenceType: 'SUPPORT_CASE', referenceId: draft.caseId, isRead: false });
+      changedDraft = saved;
       return { receipt: this.receipt('ASSISTED_DRAFT_DECLINED', saved, now), draft: this.view(saved, customer), replayed: false };
     });
+    if (changedDraft) this.chat.publishDraftChange(changedDraft);
     return this.finish(outcome);
   }
 
   // ---------------------------------------------------------------- shared
 
   private async assertStaff(tx: EntityManager, actor: Actor): Promise<void> {
-    if (actor.role !== Role.SERVICE_MANAGER || !await hasFreshServiceManagerPermissions(tx, actor.id, ASSISTED_DRAFT_CODES)) {
+    if (actor.role !== Role.SERVICE_MANAGER || !await hasFreshServiceManagerPermissions(tx, actor.id, ASSISTED_DRAFT_CODES, { roleDefaults: true })) {
       throw this.denied();
     }
   }
 
   private denied() {
-    return new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản chưa được bật quyền soạn bản nháp đặt lịch cho khách.');
+    return new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản đang bị tắt quyền soạn đơn hộ khách. Liên hệ Admin để bật lại.');
   }
 
   private assertCustomer(customer: Actor): void {
     if (!customer || customer.role !== Role.CUSTOMER) throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Chỉ khách hàng xác nhận bản nháp.');
   }
 
-  /** D10, FH-04: only an open booking_help case with a customer, owned by this service manager. */
+  /** D10, request 27/12/2026: any open case whose customer can chat, with or without an order, owned by this service manager. */
   private async ownedCase(tx: EntityManager, caseId: string, actor: Actor, lock: boolean): Promise<SupportCase> {
     const supportCase = await tx.findOne(SupportCase, { where: { id: caseId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!supportCase) throw new NotFoundException(`Support case ${caseId} not found`);
@@ -326,12 +377,9 @@ export class AssistedBookingDraftsService {
       throw new BusinessException(ErrorCodes.SUPPORT_CASE_NOT_OWNER, 'Chỉ quản lý đang phụ trách hồ sơ mới soạn bản nháp đặt lịch.');
     }
     if (!OPEN_CASE.includes(supportCase.status)) throw unavailable('Hồ sơ đã kết thúc.');
-    if (!supportCase.customerId || supportCase.caseScope === 'historical_appeal') {
+    // The draft travels in the customer's chat, so a case without that thread (appeal, technician delay) has nowhere to send it.
+    if (supportCase.caseScope === 'historical_appeal' || !supportChatChannels(supportCase).includes('customer')) {
       throw unavailable('Hồ sơ này không có khách hàng để gửi bản nháp đặt lịch.');
-    }
-    // PO 25/12/2026 (FH-04): the same rule as the console, only a case the customer opened to book a service.
-    if (supportCase.supportCategory !== 'booking_help') {
-      throw unavailable('Hồ sơ này không thuộc loại đặt dịch vụ nên không soạn được bản nháp đặt lịch.');
     }
     return supportCase;
   }
@@ -423,7 +471,7 @@ export class AssistedBookingDraftsService {
       if (!supportCase || !OPEN_CASE.includes(supportCase.status)) ended = { ended: 'INVALIDATED', reason: 'CASE_CLOSED' };
       else if (supportCase.assignedManagerId !== draft.proposedBy) ended = { ended: 'INVALIDATED', reason: 'CASE_REASSIGNED' };
       else if (supportCase.customerId !== draft.customerId) ended = { ended: 'INVALIDATED', reason: 'CUSTOMER_CHANGED' };
-      else if (!actor && !await hasFreshServiceManagerPermissions(tx, draft.proposedBy, ASSISTED_DRAFT_CODES)) {
+      else if (!actor && !await hasFreshServiceManagerPermissions(tx, draft.proposedBy, ASSISTED_DRAFT_CODES, { roleDefaults: true })) {
         ended = { ended: 'INVALIDATED', reason: 'PROPOSER_REVOKED' };
       }
     }

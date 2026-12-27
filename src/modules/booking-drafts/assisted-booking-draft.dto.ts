@@ -41,6 +41,12 @@ export class AcceptAssistedDraftDto {
   @ApiProperty({ description: 'currentQuote.fingerprint the customer is accepting.' }) @Matches(FINGERPRINT) quoteFingerprint: string;
   @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc; chỉ khách tự chọn, nhân viên soạn bản nháp không gửi được.' })
   @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto) guaranteeConsent?: GuaranteeConsentDto;
+  @ApiPropertyOptional({ description: 'Nội dung khách đã chỉnh, cùng dạng draft.request; bỏ trống là nhận nguyên bản nháp. Không đổi được loại bản nháp và dịch vụ.' })
+  @IsOptional() @IsObject() request?: Record<string, unknown>;
+}
+
+export class PreviewMyAssistedDraftDto {
+  @ApiProperty({ description: 'Nội dung khách đang chỉnh, cùng dạng draft.request.' }) @IsDefined() @IsObject() request: Record<string, unknown>;
 }
 
 export class DeclineAssistedDraftDto {

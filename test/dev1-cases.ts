@@ -427,6 +427,48 @@ export function registerDev1Cases(context: () => Context) {
       expect(capped.body.error.code).toBe('SUPPORT_OPEN_CASE_LIMIT');
     }, 60000);
 
+    it('request 27/12: a support request without an order → the manager sends a draft in the chat → the customer edits and confirms → one real booking', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const item = unwrap((await post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message: 'Nhờ FixHome đặt giúp thợ' }).expect(201)).body);
+      const day = new Date(Date.now() + 7 * 3600000 + 4 * 86400000).toISOString().slice(0, 10);
+      const draftRequest = { kind: 'booking', data: { serviceId: f.service.id, addressId: f.address.id, mode: 'scheduled', date: day, slot: 'morning', description: 'Máy không chạy' } };
+      // Not in charge yet: refused. Then the manager takes the case; no per-account setting is needed.
+      expect((await get(`/assisted-booking-drafts/context?caseId=${item.id}`, manager)).status).toBe(403);
+      await post(`/support/cases/${item.id}/review`, manager).expect(200);
+      const priced = await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request: draftRequest });
+      expect(priced.status, JSON.stringify(priced.body)).toBe(200);
+      const propose = { caseId: item.id, commandId: randomUUID(), request: draftRequest, expectedQuoteFingerprint: unwrap(priced.body).quote.fingerprint };
+      const sent = await post('/assisted-booking-drafts', manager, propose);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      await post('/assisted-booking-drafts', manager, propose).expect(201);
+      const draftId = sent.body.data.draft.id;
+      const cards = async (path: string, who: Session) => (await get(path, who).expect(200)).body.data.filter((m: any) => m.assistedDraft?.id === draftId);
+      const mineChat = `/support/cases/mine/${item.id}/chat/messages`;
+      expect(await cards(mineChat, f.owner)).toEqual([expect.objectContaining({ senderRole: 'manager', assistedDraft: expect.objectContaining({ status: 'PENDING', bookingId: null }) })]);
+      expect(unwrap((await get('/bookings/my', f.owner).expect(200)).body)).toHaveLength(0);
+
+      const edited = { kind: 'booking', data: { ...draftRequest.data, slot: 'afternoon', quantity: 2 } };
+      expect((await post(`/assisted-booking-drafts/mine/${draftId}/preview`, f.outsider, { request: edited })).status).toBe(404);
+      const repriced = await post(`/assisted-booking-drafts/mine/${draftId}/preview`, f.owner, { request: edited });
+      expect(repriced.status, JSON.stringify(repriced.body)).toBe(200);
+      const accept = { operationKey: randomUUID(), expectedVersion: 1, quoteFingerprint: unwrap(repriced.body).quote.fingerprint, request: edited };
+      const [first, second] = await Promise.all([post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept), post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept)]);
+      expect([first.status, second.status], JSON.stringify([first.body, second.body])).toEqual([200, 200]);
+      const bookingId = first.body.data.receipt.bookingId;
+      expect(second.body.data.receipt.bookingId).toBe(bookingId);
+      denied(await post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, { ...accept, operationKey: randomUUID() }));
+
+      const mine = unwrap((await get('/bookings/my', f.owner).expect(200)).body);
+      expect(mine.map((row: any) => row.id)).toEqual([bookingId]);
+      expect(mine[0].quantity).toBe(2);
+      expect(unwrap((await get(`/bookings/${bookingId}`, manager).expect(200)).body).id).toBe(bookingId);
+      for (const [path, who] of [[mineChat, f.owner], [`/support/cases/${item.id}/chat/customer/messages`, manager]] as const) {
+        expect((await cards(path, who))[0].assistedDraft).toMatchObject({ status: 'ACCEPTED', bookingId, schedule: { slot: 'afternoon' } });
+      }
+    }, 60000);
+
     it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
       const f = await fixture();
       const { order } = await accept(f);

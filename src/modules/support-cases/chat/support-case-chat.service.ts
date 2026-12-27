@@ -22,6 +22,8 @@ import {
 } from './support-case-chat.policy';
 import { technicianReplacedByConsent } from '../rebook-consent';
 import { SupportChatGateway } from './support-case-chat.gateway';
+import { assistedDraftSummary, type AssistedDraftSummary } from '../../booking-drafts/assisted-draft-summary';
+import { AssistedBookingDraft } from '../../booking-drafts/entities/assisted-booking-draft.entity';
 import { MOVE_READ_CURSOR_SQL, unreadAfterCursor } from './read-cursor';
 
 export interface SupportChatMessageView {
@@ -38,6 +40,8 @@ export interface SupportChatMessageView {
   /** Only on the viewer's own messages, so an optimistic bubble can be matched. */
   clientMessageId: string | null;
   createdAt: Date;
+  /** The booking draft shown as a card under this message; null for an ordinary message. */
+  assistedDraft: AssistedDraftSummary | null;
 }
 
 export interface SupportChatChannelView {
@@ -74,6 +78,7 @@ export function toMessageView(
   message: SupportCaseMessage,
   viewer: Pick<SupportChatViewer, 'id' | 'staff'>,
   names: ReadonlyMap<string, string>,
+  drafts: ReadonlyMap<string, AssistedDraftSummary> = new Map(),
 ): SupportChatMessageView {
   const hideSender = !viewer.staff && message.senderRole === 'manager';
   const mine = message.senderId === viewer.id;
@@ -88,6 +93,7 @@ export function toMessageView(
     content: message.content,
     clientMessageId: mine ? message.clientMessageId : null,
     createdAt: message.createdAt,
+    assistedDraft: (message.assistedDraftId && drafts.get(message.assistedDraftId)) || null,
   };
 }
 
@@ -250,9 +256,9 @@ export class SupportCaseChatService {
     }
     const rows = await qb.getMany();
     const page = rows.slice(0, limit);
-    const names = await this.namesFor(manager, page, viewer);
+    const [names, drafts] = await Promise.all([this.namesFor(manager, page, viewer), this.draftsFor(manager, page)]);
     return {
-      data: page.map((m) => toMessageView(m, viewer, names)),
+      data: page.map((m) => toMessageView(m, viewer, names, drafts)),
       nextBefore: rows.length > limit ? page[page.length - 1].id : null,
     };
   }
@@ -269,7 +275,45 @@ export class SupportCaseChatService {
     return new Map(users.map((u) => [u.id, u.fullName]));
   }
 
+  /** The drafts these messages carry, as they are now; only drafts of the message's own case. */
+  private async draftsFor(manager: EntityManager, messages: SupportCaseMessage[]): Promise<Map<string, AssistedDraftSummary>> {
+    const carriers = messages.filter((m) => m.assistedDraftId);
+    if (!carriers.length) return new Map();
+    const rows = await manager.find(AssistedBookingDraft, {
+      where: { id: In([...new Set(carriers.map((m) => m.assistedDraftId as string))]), caseId: carriers[0].caseId },
+    });
+    return new Map(rows.map((row) => [row.id, assistedDraftSummary(row)]));
+  }
+
   // ------------------------------------------------------------------ writes
+
+  /**
+   * request 27/12/2026: the message that carries a booking draft to the customer, written in the draft's own transaction. The
+   * caller already holds the case lock and checked that the sender is the manager in charge of an open case.
+   */
+  async appendDraftMessage(tx: EntityManager, draft: AssistedBookingDraft, senderId: string, content: string): Promise<SupportCaseMessage> {
+    return tx.save(SupportCaseMessage, tx.create(SupportCaseMessage, {
+      caseId: draft.caseId, channel: 'customer' as const, senderId, senderRole: 'manager' as const, content,
+      clientMessageId: `draft:${draft.id}:${draft.version}`, assistedDraftId: draft.id,
+    }));
+  }
+
+  /** After commit: shows a draft message to both sides. The draft flow sends its own notice, so none is added here. */
+  async publishDraftMessage(message: SupportCaseMessage): Promise<void> {
+    const supportCase = await this.dataSource.manager.findOne(SupportCase, { where: { id: message.caseId } }).catch(() => null);
+    if (supportCase) await this.publish(supportCase, message, null);
+  }
+
+  /** After commit: the card changed state (revised, withdrawn, accepted, declined). A missed event is recovered by the next read. */
+  publishDraftChange(draft: AssistedBookingDraft): void {
+    try {
+      const payload = { caseId: draft.caseId, channel: 'customer', draft: assistedDraftSummary(draft) };
+      this.gateway?.emitToCase(draft.caseId, 'support-chat:draft', payload);
+      this.gateway?.emitToUser(draft.customerId, 'support-chat:draft', payload);
+    } catch (error) {
+      this.logger.warn(`Support draft publish failed for case ${draft.caseId}: ${error instanceof Error ? error.message : 'unknown'}`);
+    }
+  }
 
   async send(
     caseId: string,
@@ -331,7 +375,7 @@ export class SupportCaseChatService {
     }
 
     const names = await this.namesFor(this.dataSource.manager, [outcome.message], viewer);
-    const view = toMessageView(outcome.message, viewer, names);
+    const view = toMessageView(outcome.message, viewer, names, await this.draftsFor(this.dataSource.manager, [outcome.message]));
     if (!outcome.duplicate) await this.publish(outcome.supportCase, outcome.message, outcome.notifyUserId);
     return { message: view, duplicate: outcome.duplicate };
   }
@@ -397,12 +441,13 @@ export class SupportCaseChatService {
   private async publish(supportCase: SupportCase, message: SupportCaseMessage, notifyUserId: string | null): Promise<void> {
     try {
       const staffNames = await this.namesFor(this.dataSource.manager, [message], { staff: true });
+      const drafts = await this.draftsFor(this.dataSource.manager, [message]);
       // The staff room is shared by several managers, so `mine` there is computed by each client from senderId,
       // and clientMessageId rides along so the sending manager can match its pending bubble.
       this.gateway?.emitToCase(supportCase.id, 'support-chat:message', {
         caseId: supportCase.id,
         channel: message.channel,
-        message: { ...toMessageView(message, { id: '', staff: true }, staffNames), clientMessageId: message.clientMessageId },
+        message: { ...toMessageView(message, { id: '', staff: true }, staffNames, drafts), clientMessageId: message.clientMessageId },
       });
       const partyId = supportChatParty(supportCase, message.channel);
       if (partyId) {
@@ -410,7 +455,7 @@ export class SupportCaseChatService {
         this.gateway?.emitToUser(partyId, 'support-chat:message', {
           caseId: supportCase.id,
           channel: message.channel,
-          message: toMessageView(message, { id: partyId, staff: false }, partyNames),
+          message: toMessageView(message, { id: partyId, staff: false }, partyNames, drafts),
         });
       }
       if (notifyUserId && this.notifications) {

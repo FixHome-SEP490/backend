@@ -39,11 +39,12 @@ const matches = (row: Row, where: Row = {}) => Object.entries(where).every(([key
   return row[key] === value;
 });
 
-function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string; category?: string | null } = {}) {
+function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string; category?: string | null; caseType?: string; caseScope?: string | null; roleGrant?: boolean } = {}) {
   const store = new Map<unknown, Row[]>();
   const rows = (entity: unknown) => { if (!store.has(entity)) store.set(entity, []); return store.get(entity)!; };
   rows(SupportCase).push({ id: CASE_ID, status: options.caseStatus ?? SupportCaseStatus.IN_REVIEW, customerId: CUSTOMER.id,
-    assignedManagerId: options.assigned === undefined ? SM.id : options.assigned, caseScope: options.category === null ? null : 'general',
+    assignedManagerId: options.assigned === undefined ? SM.id : options.assigned, caseType: options.caseType ?? 'other',
+    caseScope: options.caseScope !== undefined ? options.caseScope : options.category === null ? null : 'general',
     supportCategory: options.category === undefined ? 'booking_help' : options.category, workflowVersion: 3 });
   rows(User).push({ id: CUSTOMER.id, role: Role.CUSTOMER, isActive: true, status: 'active', bookingSuspendedUntil: null, fullName: 'Khách' },
     { id: SM.id, role: Role.SERVICE_MANAGER, isActive: true, status: 'active', fullName: 'Quản lý dịch vụ' });
@@ -51,7 +52,7 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
   const service = { id: SERVICE_ID, code: 'LEGACY-TEST', name: 'Sửa ống nước', isActive: true,
     pricingMode: ServicePricingMode.FIXED_PRICE, fixedPrice: options.fixedPrice ?? '199000.00', scopeDescription: 'Thay một vòi', description: null };
   rows(Service).push(service);
-  const overrides = options.overrides === undefined ? { 'booking:draft_assist': true } : options.overrides;
+  const overrides = options.overrides === undefined ? {} : options.overrides;
   const sql: string[] = [];
   let seq = 100;
   const tx: Row = {
@@ -64,7 +65,7 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
       }
       if (/FROM user_scopes/.test(text)) return overrides === null ? [] : [{ overrides }];
       if (/FROM roles r JOIN role_permissions/.test(text)) {
-        return ['booking:read_all', 'support:read_all', 'support:resolve'].map((code) => ({ code }));
+        return [...(options.roleGrant === false ? [] : ['booking:draft_assist']), 'booking:read_all', 'support:read_all', 'support:resolve'].map((code) => ({ code }));
       }
       if (/SELECT id FROM users WHERE id = \$1 FOR UPDATE/.test(text)) return [{ id: params[0] }];
       if (/COUNT\(DISTINCT/.test(text)) return [{ pending: 0 }];
@@ -103,8 +104,12 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
   const visitGroups = { contact: vi.fn(async () => ({ enabled: false, deviceLimit: 5, hotline: null })), create: vi.fn() };
   const audits: Row[] = [];
   const audit = { logWithManagerStrict: vi.fn(async (_tx: unknown, entry: Row) => { audits.push(entry); }) };
-  const svc = new AssistedBookingDraftsService(dataSource as never, bookings as never, visitGroups as never, audit as never);
-  return { svc, tx, rows, sql, bookings, audits, service };
+  const chat = {
+    appendDraftMessage: vi.fn(async (_tx: unknown, draft: Row, senderId: string, content: string) => ({ caseId: draft.caseId, assistedDraftId: draft.id, senderId, content })),
+    publishDraftMessage: vi.fn(async () => undefined), publishDraftChange: vi.fn(),
+  };
+  const svc = new AssistedBookingDraftsService(dataSource as never, bookings as never, visitGroups as never, audit as never, chat as never);
+  return { svc, chat, tx, rows, sql, bookings, audits, service };
 }
 
 async function previewAndPropose(h: ReturnType<typeof harness>, commandId = uuid(1), body = request()) {
@@ -156,9 +161,24 @@ describe('D2 service manager prepares a draft', () => {
     expect(draft.quote.lines[0]).toMatchObject({ unitPriceVnd: 199000, quantity: 2, pricingMode: ServicePricingMode.FIXED_PRICE });
   });
 
-  it.each([null, 'other', 'account_login'])('FH-04: a case of category %s cannot prepare a draft, even for its owner with all four codes', async (category) => {
+  it.each([null, 'other', 'account_login', 'booking_help'])('request 27/12: an open case of category %s, with or without an order, can prepare a draft', async (category) => {
     const h = harness({ category });
-    await expect(h.svc.context(CASE_ID, SM)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    expect((await h.svc.context(CASE_ID, SM)).addresses).toHaveLength(1);
+    expect((await previewAndPropose(h)).receipt.status).toBe('PENDING');
+  });
+
+  it.each([{ caseScope: 'historical_appeal' }, { caseType: 'technician_delay', category: null }])('a case without a customer chat cannot carry a draft: %o', async (options) => {
+    await expect(harness(options).svc.context(CASE_ID, SM)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+  });
+
+  it('sends the draft as one chat message in the same transaction and publishes it once, not on a replay', async () => {
+    const h = harness();
+    const first = await previewAndPropose(h);
+    await previewAndPropose(h);
+    expect(h.chat.appendDraftMessage).toHaveBeenCalledTimes(1);
+    expect(h.chat.appendDraftMessage.mock.calls[0][0]).toBe(h.tx);
+    expect(h.chat.appendDraftMessage.mock.calls[0][1]).toMatchObject({ id: first.receipt.draftId, caseId: CASE_ID });
+    expect(h.chat.publishDraftMessage).toHaveBeenCalledTimes(1);
   });
 
   it('replays the same command and refuses the same command with another payload', async () => {
@@ -170,10 +190,12 @@ describe('D2 service manager prepares a draft', () => {
     await expect(previewAndPropose(h, uuid(1), request({ quantity: 3 }))).rejects.toMatchObject({ response: { code: 'SUPPORT_COMMAND_REUSED' } });
   });
 
-  it('needs the per-account permission, read fresh; a missing user_scopes row denies', async () => {
-    for (const overrides of [{}, null, { 'booking:draft_assist': false }]) {
-      const h = harness({ overrides });
-      await expect(h.svc.preview({ caseId: CASE_ID, request: request() }, SM)).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  it('is a role default, also for an account without its own settings; an admin can switch it off', async () => {
+    for (const overrides of [{}, null]) {
+      expect((await harness({ overrides }).svc.preview({ caseId: CASE_ID, request: request() }, SM)).quote.lines).toHaveLength(1);
+    }
+    for (const options of [{ overrides: { 'booking:draft_assist': false } }, { roleGrant: false }]) {
+      await expect(harness(options).svc.preview({ caseId: CASE_ID, request: request() }, SM)).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
     }
     expect([...ASSISTED_DRAFT_CODES]).toEqual(['booking:draft_assist', 'booking:read_all', 'support:read_all', 'support:resolve']);
   });
@@ -225,6 +247,36 @@ describe('D2 customer decides', () => {
       .rejects.toMatchObject({ response: { code: 'SUPPORT_COMMAND_REUSED' } });
   });
 
+  it('request 27/12: the customer edits, sees the new price, and only the accept books the edited content, once', async () => {
+    const h = harness();
+    const proposed = await previewAndPropose(h);
+    const id = proposed.receipt.draftId;
+    const edited = request({ quantity: 3, slot: 'afternoon', description: 'Vòi bếp rỉ nước' });
+    const priced = await h.svc.previewMine(id, { request: edited }, CUSTOMER);
+    expect(priced.quote.lines[0].quantity).toBe(3);
+    expect(h.bookings.create).not.toHaveBeenCalled();
+    const body = { operationKey: uuid(20), expectedVersion: 1, quoteFingerprint: priced.quote.fingerprint, request: edited };
+    const accepted = await h.svc.accept(id, body, CUSTOMER);
+    expect(h.bookings.create.mock.calls[0][0]).toMatchObject({ quantity: 3, slot: 'afternoon', description: 'Vòi bếp rỉ nước' });
+    expect(accepted.draft).toMatchObject({ status: 'ACCEPTED', schedule: { slot: 'afternoon' }, quote: { fingerprint: priced.quote.fingerprint } });
+    expect((await h.svc.accept(id, body, CUSTOMER)).replayed).toBe(true);
+    await expect(h.svc.accept(id, { ...body, operationKey: uuid(21) }, CUSTOMER)).rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
+    expect(h.bookings.create).toHaveBeenCalledTimes(1);
+    expect(h.chat.publishDraftChange).toHaveBeenCalledTimes(1);
+    expect(h.audits.at(-1)!.after.editedByCustomer).toBe(true);
+  });
+
+  it('request 27/12: an edit cannot switch the service, use another address or touch someone else\'s draft', async () => {
+    const h = harness();
+    const id = (await previewAndPropose(h)).receipt.draftId;
+    await expect(h.svc.previewMine(id, { request: request({ serviceId: uuid(70) }) }, CUSTOMER)).rejects.toThrow('Không đổi được dịch vụ');
+    await expect(h.svc.accept(id, { operationKey: uuid(22), expectedVersion: 1, quoteFingerprint: 'f'.repeat(64), request: request({ serviceId: uuid(70) }) }, CUSTOMER))
+      .rejects.toThrow('Không đổi được dịch vụ');
+    await expect(h.svc.previewMine(id, { request: request({ addressId: uuid(77) }) }, CUSTOMER)).rejects.toMatchObject({ response: { code: 'OWNERSHIP_DENIED' } });
+    await expect(h.svc.previewMine(id, { request: request() }, { id: uuid(55), role: Role.CUSTOMER })).rejects.toThrow('Không tìm thấy');
+    expect(h.bookings.create).not.toHaveBeenCalled();
+  });
+
   it('a price change between propose and accept throws the current quote (the transaction rolls back)', async () => {
     const h = harness();
     const proposed = await previewAndPropose(h);
@@ -239,7 +291,7 @@ describe('D2 customer decides', () => {
     const proposed = await previewAndPropose(h);
     const draft = h.rows(AssistedBookingDraft)[0];
     const scopes = h.tx.query.getMockImplementation()!;
-    h.tx.query.mockImplementation(async (text: string, params: unknown[]) => (/FROM user_scopes/.test(text) ? [{ overrides: {} }] : scopes(text, params)));
+    h.tx.query.mockImplementation(async (text: string, params: unknown[]) => (/FROM user_scopes/.test(text) ? [{ overrides: { 'booking:draft_assist': false } }] : scopes(text, params)));
     await expect(h.svc.accept(proposed.receipt.draftId, { operationKey: uuid(7), expectedVersion: 1, quoteFingerprint: draft.quoteFingerprint }, CUSTOMER))
       .rejects.toMatchObject({ response: { code: 'SUPPORT_ACTION_UNAVAILABLE' } });
     expect(draft).toMatchObject({ status: 'INVALIDATED', invalidatedReason: 'PROPOSER_REVOKED' });

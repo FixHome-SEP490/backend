@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { assistedDraftSummary } from '../../booking-drafts/assisted-draft-summary';
 import { NotFoundException, ValidationPipe } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../../common/decorators/roles.decorator';
@@ -301,5 +302,21 @@ describe('V6 CHAT-01 read cursor SQL', () => {
   it('moves only forward by (time, id); a NULL id ranks after every message of that instant', () => {
     expect(MOVE_READ_CURSOR_SQL).toContain("COALESCE(EXCLUDED.last_read_message_id, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)");
     expect(MOVE_READ_CURSOR_SQL.match(/THEN EXCLUDED\./g)).toHaveLength(2);
+  });
+});
+
+describe('request 27/12/2026: a message can carry a booking draft', () => {
+  it('shows the draft as it is now, to both sides, and null on an ordinary message', () => {
+    const row = {
+      id: 'd-1', caseId: 'c-1', status: 'PENDING', version: 1, kind: 'booking', quote: { lines: [], computedAt: 'x' }, quoteFingerprint: 'f',
+      request: { kind: 'booking', data: { addressId: 'secret-address', date: '2026-12-30', slot: 'morning' } }, contextNote: null,
+      expiresAt: new Date(Date.now() - 1000), bookingId: null, visitGroupId: null,
+    };
+    const drafts = new Map([['d-1', assistedDraftSummary(row as never)]]);
+    const message = { id: 'm', caseId: 'c-1', channel: 'customer', senderId: 's', senderRole: 'manager', content: 'x', clientMessageId: 'draft:d-1:1', createdAt: new Date() };
+    const view = toMessageView({ ...message, assistedDraftId: 'd-1' } as never, { id: 'u', staff: false }, new Map(), drafts);
+    expect(view.assistedDraft).toMatchObject({ id: 'd-1', status: 'EXPIRED', schedule: { date: '2026-12-30', slot: 'morning' } });
+    expect(JSON.stringify(view)).not.toContain('secret-address');
+    expect(toMessageView(message as never, { id: 'u', staff: true }, new Map(), drafts).assistedDraft).toBeNull();
   });
 });

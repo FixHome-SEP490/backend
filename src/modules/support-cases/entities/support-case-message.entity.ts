@@ -26,4 +26,8 @@ export class SupportCaseMessage extends BaseEntity {
 
   @Column({ name: 'client_message_id', type: 'varchar', length: 64 })
   clientMessageId: string;
+
+  /** request 27/12/2026: the booking draft this message carries to the customer (written by the draft flow, never by a client). */
+  @Column({ name: 'assisted_draft_id', type: 'uuid', nullable: true })
+  assistedDraftId?: string | null;
 }

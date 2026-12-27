@@ -509,9 +509,9 @@ Mỗi dòng:
 
 Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. Bản nháp cá nhân của khách (`/booking-drafts/current`) không bị đọc hay ghi.
 
-**Quyền.** Mã `booking:draft_assist` chỉ bật cho từng tài khoản SM qua `PUT /admin/rbac/service-manager/accounts/:userId/permissions/booking:draft_assist`. Ngoài mã này, mỗi lệnh còn kiểm lại trong transaction `booking:read_all`, `support:read_all` và `support:resolve`.
+**Quyền (yêu cầu 27/12/2026).** Mã `booking:draft_assist` là quyền mặc định của vai trò SM (migration `1799600000000-AssistedDraftChat`); Admin tắt được theo vai trò hoặc từng tài khoản. Mỗi lệnh còn kiểm lại trong transaction `booking:read_all`, `support:read_all` và `support:resolve`.
 
-**Điều kiện hồ sơ.** Chỉ SM đang phụ trách hồ sơ (`assignedManagerId`) được soạn. Hồ sơ phải `OPEN` hoặc `IN_REVIEW` và có `customerId`. Hồ sơ khiếu nại sau hủy (`historical_appeal`) bị từ chối. Khách gọi điện thì mở hồ sơ hỗ trợ chung N01 trước.
+**Điều kiện hồ sơ (yêu cầu 27/12/2026, thay FH-04).** Chỉ SM đang phụ trách hồ sơ (`assignedManagerId`) được soạn. Hồ sơ phải `OPEN` hoặc `IN_REVIEW` và có kênh chat với khách, đã có hoặc chưa có đơn, mọi chủ đề. `historical_appeal` và `technician_delay` bị từ chối.
 
 **Nội dung yêu cầu (`request`).** Cùng dạng khách tự gửi: `{ "kind": "booking", "data": CreateBookingDto }` hoặc `{ "kind": "visit_group", "data": CreateVisitGroupDto }`.
 - Bắt buộc `mode: "scheduled"` kèm `date` và `slot`.
@@ -566,6 +566,14 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 ```
 
 **Loại thông báo:** `ASSISTED_BOOKING_DRAFT_PROPOSED`, `…_REVISED` và `…_WITHDRAWN` gửi cho khách; `…_ACCEPTED` và `…_DECLINED` gửi cho SM. Tất cả có `referenceType: SUPPORT_CASE` và `referenceId: caseId`.
+
+### Thẻ đơn nháp trong chat và khách chỉnh trước khi xác nhận (yêu cầu 27/12/2026)
+
+- Gửi hoặc sửa bản nháp thì backend tự ghi một tin vào kênh `customer` trong cùng transaction rồi phát `support-chat:message`. Gửi lại cùng `commandId` không sinh tin thứ hai.
+- Mọi tin chat (REST và socket) có `assistedDraft`: null, hoặc `{id, caseId, status, version, kind, schedule, quote, contextNote, expiresAt, bookingId, visitGroupId}` theo trạng thái lúc đọc, không có địa chỉ. Một bản nháp có thể có nhiều tin; client chỉ vẽ thẻ ở tin mới nhất.
+- Socket `support-chat:draft` `{caseId, channel: 'customer', draft}` tới phòng hồ sơ và phòng cá nhân của khách khi sửa, rút, xác nhận, từ chối.
+- `POST /assisted-booking-drafts/mine/:id/preview {request}`: khách xem lại giá sau khi chỉnh, không ghi gì. Trả như preview của SM.
+- `accept` nhận thêm `request` tùy chọn (cùng dạng, cùng luật như trên): lịch được tạo theo nội dung khách đã chỉnh, bản nháp lưu lại đúng nội dung đó. Không đổi được `kind` và dịch vụ (400). `quoteFingerprint` khi đó lấy từ preview của khách. `request` nằm trong fingerprint của `operationKey`.
 
 ## Thẻ số tab "Hồ sơ" · `GET /support/cases/counts` (wireframe web 24/12/2026)
 

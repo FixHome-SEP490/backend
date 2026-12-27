@@ -5,7 +5,7 @@ import { JwtAuthGuard, PermissionGuard, RolesGuard } from '../../common/guards';
 import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
 import { Role } from '../../shared/enums';
 import {
-  AcceptAssistedDraftDto, AssistedDraftCaseQueryDto, DeclineAssistedDraftDto, PreviewAssistedDraftDto, ProposeAssistedDraftDto,
+  AcceptAssistedDraftDto, AssistedDraftCaseQueryDto, DeclineAssistedDraftDto, PreviewAssistedDraftDto, PreviewMyAssistedDraftDto, ProposeAssistedDraftDto,
   QueryMyAssistedDraftsDto, ReviseAssistedDraftDto, WithdrawAssistedDraftDto,
 } from './assisted-booking-draft.dto';
 import { AssistedBookingDraftsService } from './assisted-booking-drafts.service';
@@ -93,6 +93,14 @@ export class MyAssistedBookingDraftsController {
   @ApiOperation({ summary: 'Khách: chi tiết bản nháp, kèm báo giá tính lại lúc này' })
   async detail(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() customer: Actor) {
     return { data: await this.drafts.mineDetail(id, customer) };
+  }
+
+  @Post(':id/preview')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Khách: xem lại giá và điều kiện sau khi chỉnh bản nháp, không ghi gì' })
+  async preview(@Param('id', ParseUUIDPipe) id: string, @Body() dto: PreviewMyAssistedDraftDto, @CurrentUser() customer: Actor) {
+    return { data: await this.drafts.previewMine(id, dto, customer) };
   }
 
   @Post(':id/accept')

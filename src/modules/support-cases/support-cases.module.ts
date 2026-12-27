@@ -63,6 +63,6 @@ import { QuoteDisputeDecisionController } from './quote-dispute-decision.control
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
     ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService, ScopedSupportCasesService, RefundProposalService,
     AccountHelpService],
-  exports: [SupportCasesService],
+  exports: [SupportCasesService, SupportCaseChatService],
 })
 export class SupportCasesModule {}
