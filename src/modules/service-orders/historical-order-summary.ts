@@ -1,3 +1,4 @@
+import type { TechnicianGuaranteeOutcome } from '../booking-guarantee/guarantee-outcome';
 import type { QuoteDeclined } from '../booking-guarantee/quote-dispute';
 import type { CancellationView } from './cancellation-view';
 import type { ServiceOrder } from './entities/service-order.entity';
@@ -18,6 +19,8 @@ export interface HistoricalOrderSummary {
   cancelReason?: string | null;
   /** FH-03: who, why, when, and the manager's conclusion about this technician's quotation. */
   cancellation?: CancellationView | null;
+  /** The customer's guarantee concluded about this technician on this order: what reached their wallet and why. */
+  guaranteeOutcome?: TechnicianGuaranteeOutcome | null;
   serviceName?: string | null;
   /** Only for the technician who quoted a visit whose inspection fee is due: where to collect it. */
   inspectionVisitGroupId?: string;

@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
+import { guaranteeOutcomes, walletGuaranteeView } from '../booking-guarantee/guarantee-outcome';
 import { CustomerWallet } from './entities/customer-wallet.entity';
 import { CustomerWalletTransaction, type CustomerWalletTransactionType } from './entities/customer-wallet-transaction.entity';
 
@@ -115,12 +116,15 @@ export class CustomerWalletService {
     // Money set aside by booking guarantees: already out of `balance`, still the customer's until it is settled.
     const [held] = await this.dataSource.query(
       `SELECT COALESCE(SUM(amount_vnd), 0)::bigint AS held FROM booking_guarantees WHERE customer_id = $1 AND status IN ('HELD', 'REVIEW_PENDING')`, [userId]) as Array<{ held: string }>;
+    // The outcome comes from the guarantee itself: keeping it writes no second entry, and a balance never says why.
+    const guarantees = await guaranteeOutcomes(this.dataSource, rows.flatMap((t) => (t.referenceType === 'BOOKING_GUARANTEE' && t.referenceId ? [t.referenceId] : [])), userId);
     return {
       balance: Number(wallet.balance),
       heldVnd: Number(held?.held ?? 0),
       transactions: rows.map((t) => ({
         id: t.id, type: t.type, amount: Number(t.amount), balanceAfter: Number(t.balanceAfter),
         description: t.description, referenceType: t.referenceType, referenceId: t.referenceId, createdAt: t.createdAt,
+        guarantee: t.referenceType === 'BOOKING_GUARANTEE' ? walletGuaranteeView(guarantees.get(t.referenceId ?? '')) : null,
       })),
       meta: { page: safePage, limit, total, totalPages: Math.ceil(total / limit) },
     };

@@ -20,6 +20,7 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { creditTechnician } from '../wallet/wallet-entry';
 import { BookingGuarantee, GUARANTEE_STATUSES, type GuaranteeAllocation, type GuaranteeStatus } from './entities/booking-guarantee.entity';
 import { QuoteDispute, type QuoteDisputeStatus } from './entities/quote-dispute.entity';
+import { guaranteeOutcomes } from './guarantee-outcome';
 import { GUARANTEE_ENABLED_KEY, guaranteeOffer, guaranteeOffered, type GuaranteePolicy } from './guarantee-policy';
 
 /**
@@ -138,6 +139,8 @@ export async function holdGuarantee(manager: EntityManager, input: {
     description: 'Giữ khoản đảm bảo đặt lịch' });
   await audit(manager, { id: customerId, role: Role.CUSTOMER }, 'BOOKING_GUARANTEE_HELD', guarantee.id, {
     amountVnd: guarantee.amountVnd, policyVersion: guarantee.policyVersion, bookingId: guarantee.bookingId, visitGroupId: guarantee.visitGroupId });
+  await tell(manager, [customerId], 'Đã giữ khoản đảm bảo', `FixHome đang giữ ${vnd(guarantee.amountVnd)} trong ví của bạn để đảm bảo cho ${guarantee.visitGroupId ? 'lịch sửa nhiều thiết bị' : 'lịch'} vừa đặt. Tiền chưa bị thu.`,
+    'GUARANTEE_HELD', guarantee.visitGroupId ? 'VISIT_GROUP' : 'BOOKING', (guarantee.visitGroupId ?? guarantee.bookingId)!);
   return guarantee;
 }
 
@@ -156,15 +159,14 @@ async function settle(manager: EntityManager, guarantee: BookingGuarantee, value
   return true;
 }
 
-/** What a customer's or technician's notice opens: the order, or the booking while there is none. */
-async function subject(manager: EntityManager, g: BookingGuarantee): Promise<readonly [string, string]> {
-  const rows: Array<{ bookingId: string; orderId: string | null }> = await manager.query(
-    `SELECT b.id AS "bookingId", so.id AS "orderId" FROM bookings b
-       LEFT JOIN visit_group_items vi ON vi.booking_id = b.id LEFT JOIN service_orders so ON so.booking_id = b.id
-      WHERE CASE WHEN $2::boolean THEN b.visit_group_id = $1::uuid ELSE b.id = $1::uuid END
-      ORDER BY (so.id IS NULL), vi.sequence NULLS LAST, b.id LIMIT 1`, [g.visitGroupId ?? g.bookingId, !!g.visitGroupId]);
-  const row = rows?.[0];
-  return row?.orderId ? ['SERVICE_ORDER', row.orderId] : ['BOOKING', row?.bookingId ?? (g.bookingId ?? g.visitGroupId)!];
+type NoticeReference = readonly [referenceType: string, referenceId: string];
+
+/** What a notice about this guarantee names and opens: the order it was decided on, the visit it covers, or the booking while there is no order. */
+async function noticeTarget(manager: EntityManager, g: BookingGuarantee): Promise<{ of: string; caseType: SupportCaseType | null; reference: NoticeReference }> {
+  const found = (await guaranteeOutcomes(manager, [g.id])).get(g.id);
+  const reference: NoticeReference = found?.orderId ? ['SERVICE_ORDER', found.orderId] : g.visitGroupId ? ['VISIT_GROUP', g.visitGroupId] : ['BOOKING', g.bookingId!];
+  const code = found?.orderCode ? `đơn #${found.orderCode}` : '';
+  return { of: code ? ` của ${code}` : g.visitGroupId ? ' của lịch sửa nhiều thiết bị' : ' của lịch đặt', caseType: found?.caseType ?? null, reference };
 }
 
 /** Everything back to the customer. Safe to repeat. */
@@ -176,8 +178,14 @@ export async function releaseGuarantee(manager: EntityManager, guarantee: Bookin
   if (!done) return false;
   await audit(manager, input.actor ?? SYSTEM, 'BOOKING_GUARANTEE_RELEASED', guarantee.id, { releasedVnd: guarantee.releasedVnd, reason: guarantee.reasonText,
     supportCaseId: guarantee.supportCaseId, decision: input.decision ?? null });
-  await tell(manager, [guarantee.customerId], 'Khoản đảm bảo đã về ví', `FixHome đã trả ${vnd(guarantee.amountVnd)} khoản đảm bảo về ví của bạn. ${guarantee.reasonText}`,
-    'GUARANTEE_RELEASED', ...await subject(manager, guarantee));
+  const target = await noticeTarget(manager, guarantee);
+  await tell(manager, [guarantee.customerId], 'Khoản đảm bảo đã về ví', `FixHome đã trả ${vnd(guarantee.amountVnd)} khoản đảm bảo${target.of} về ví của bạn. Lý do: ${guarantee.reasonText}`,
+    'GUARANTEE_RELEASED', ...target.reference);
+  // A conclusion about a quotation has its own notice to the technician; one about a cancelled visit has none.
+  if (input.decision && target.caseType === SupportCaseType.CANCELLATION_REVIEW) {
+    await tell(manager, [guarantee.technicianId], 'Quản lý đã kết luận về khoản đảm bảo', `Khoản đảm bảo${target.of} được trả lại cho khách, ví của bạn không có thay đổi. Lý do: ${guarantee.reasonText}`,
+      'GUARANTEE_RELEASED', ...target.reference);
+  }
   return true;
 }
 
@@ -203,11 +211,12 @@ export async function retainGuarantee(manager: EntityManager, guarantee: Booking
   }
   await audit(manager, input.actor, 'BOOKING_GUARANTEE_RETAINED', guarantee.id, { retainedVnd: guarantee.retainedVnd, ...split, technicianId: input.technicianId,
     reason: guarantee.reasonText, supportCaseId: input.supportCaseId, decision: input.decision ?? null });
-  await tell(manager, [guarantee.customerId], 'Khoản đảm bảo đã được giữ', `Theo kết luận của quản lý dịch vụ, FixHome giữ ${vnd(guarantee.amountVnd)} khoản đảm bảo. Lý do: ${guarantee.reasonText}`,
-    'GUARANTEE_RETAINED', ...await subject(manager, guarantee));
+  const target = await noticeTarget(manager, guarantee);
+  await tell(manager, [guarantee.customerId], 'Khoản đảm bảo đã được giữ', `Theo kết luận của quản lý dịch vụ, FixHome giữ ${vnd(guarantee.amountVnd)} khoản đảm bảo${target.of}. Ví của bạn không bị trừ thêm. Lý do: ${guarantee.reasonText}`,
+    'GUARANTEE_RETAINED', ...target.reference);
   if (split.technicianShareVnd > 0) {
-    await tell(manager, [input.technicianId], 'Đã cộng khoản đảm bảo vào ví', `Ví của bạn được cộng ${vnd(split.technicianShareVnd)} từ khoản đảm bảo theo kết luận của quản lý dịch vụ.`,
-      'GUARANTEE_RETAINED', ...await subject(manager, guarantee));
+    await tell(manager, [input.technicianId], 'Đã cộng khoản đảm bảo vào ví', `Ví của bạn được cộng ${vnd(split.technicianShareVnd)} từ khoản đảm bảo${target.of} theo kết luận của quản lý dịch vụ. Lý do: ${guarantee.reasonText}`,
+      'GUARANTEE_RETAINED', ...target.reference);
   }
   return true;
 }
@@ -282,23 +291,27 @@ export async function applyGuarantee(manager: EntityManager, held: { guarantee: 
   const done = await settle(manager, guarantee, { status: 'APPLIED', appliedVnd, releasedVnd, retainedVnd: 0, allocations,
     reasonText: releasedVnd > 0 ? 'Đã trừ vào hóa đơn sửa chữa, phần còn lại trả về ví.' : 'Đã trừ vào hóa đơn sửa chữa.' });
   if (!done) return;
-  const cash: Array<Record<string, unknown>> = [];
+  const cash: Array<{ technicianId: string; invoiceId: string; serviceOrderId: string; amountVnd: number }> = [];
   for (const allocation of allocations) {
     const technicianId = input.cashTechnicians?.get(allocation.invoiceId);
     if (!technicianId) continue;
     await creditTechnician(manager, technicianId, { type: WalletTransactionType.ADJUSTMENT, amount: allocation.amountVnd,
       referenceType: GUARANTEE_REFERENCE, referenceId: guarantee.id, idempotencyKey: `GUARANTEE_CASH_CREDIT:${guarantee.id}:${allocation.invoiceId}`,
       description: 'Phần hóa đơn khách đã trả bằng khoản đảm bảo (đơn thu tiền mặt)' });
-    cash.push({ technicianId, invoiceId: allocation.invoiceId, amountVnd: allocation.amountVnd });
+    cash.push({ technicianId, invoiceId: allocation.invoiceId, serviceOrderId: allocation.serviceOrderId, amountVnd: allocation.amountVnd });
   }
   await audit(manager, input.actor ?? SYSTEM, 'BOOKING_GUARANTEE_APPLIED', guarantee.id, { appliedVnd, releasedVnd, allocations, cashCredits: cash });
+  const target = await noticeTarget(manager, guarantee);
   await tell(manager, [guarantee.customerId], 'Đã trừ khoản đảm bảo vào hóa đơn', releasedVnd > 0
-    ? `Khoản đảm bảo đã trừ ${vnd(appliedVnd)} vào hóa đơn, còn ${vnd(releasedVnd)} đã trả về ví của bạn.`
-    : `Khoản đảm bảo đã trừ ${vnd(appliedVnd)} vào hóa đơn của bạn.`, 'GUARANTEE_APPLIED', ...await subject(manager, guarantee));
+    ? `Khoản đảm bảo${target.of} đã trừ ${vnd(appliedVnd)} vào hóa đơn, còn ${vnd(releasedVnd)} đã trả về ví của bạn.`
+    : `Khoản đảm bảo${target.of} đã trừ ${vnd(appliedVnd)} vào hóa đơn của bạn.`, 'GUARANTEE_APPLIED', ...target.reference);
+  if (!cash.length) return;
+  const orders = await manager.query('SELECT id, code FROM service_orders WHERE id = ANY($1::uuid[])', [cash.map(credit => credit.serviceOrderId)]) as Array<{ id: string; code: string }>;
   for (const credit of cash) {
-    await tell(manager, [credit.technicianId as string], 'Đã cộng phần đảm bảo vào ví',
-      `Khách trả ${vnd(credit.amountVnd as number)} của hóa đơn bằng khoản đảm bảo. FixHome đã cộng số tiền này vào ví của bạn.`,
-      'GUARANTEE_APPLIED', ...await subject(manager, guarantee));
+    const code = (Array.isArray(orders) ? orders : []).find(order => order.id === credit.serviceOrderId)?.code;
+    await tell(manager, [credit.technicianId], 'Đã cộng phần đảm bảo vào ví',
+      `Khách trả ${vnd(credit.amountVnd)} của hóa đơn${code ? ` đơn #${code}` : ''} bằng khoản đảm bảo. FixHome đã cộng số tiền này vào ví của bạn.`,
+      'GUARANTEE_APPLIED', 'SERVICE_ORDER', credit.serviceOrderId);
   }
 }
 
@@ -496,8 +509,10 @@ export async function settleEndedGuarantee(manager: EntityManager, booking: Scop
   await manager.update(BookingGuarantee, { id: guarantee.id, status: 'HELD' }, { status: 'REVIEW_PENDING', supportCaseId, technicianId: ending.technicianId,
     reasonText: 'Quản lý dịch vụ đang xem xét. Tiền chưa bị thu.' });
   await audit(manager, actor, 'BOOKING_GUARANTEE_REVIEW', guarantee.id, { amountVnd: guarantee.amountVnd, by: ending.by, supportCaseId, serviceOrderId: device.orderId });
+  const why = ending.by === 'quote' ? 'báo giá chưa được kết luận' : !device.stopReason ? 'đơn bị hủy sau khi kỹ thuật viên đã xuất phát'
+    : ABSENT_STOP_REASONS.includes(device.stopReason) ? 'kỹ thuật viên báo không gặp hoặc không liên lạc được với bạn' : 'kỹ thuật viên đã dừng đơn tại nhà bạn';
   await tell(manager, [guarantee.customerId], 'Khoản đảm bảo đang được xem xét',
-    `Khoản đảm bảo ${vnd(guarantee.amountVnd)} của đơn #${device.orderCode ?? ''} đang chờ quản lý dịch vụ xem xét. Tiền chưa bị thu.`,
+    `Khoản đảm bảo ${vnd(guarantee.amountVnd)} của đơn #${device.orderCode ?? ''} đang chờ quản lý dịch vụ xem xét vì ${why}. Tiền chưa bị thu.`,
     ending.by === 'quote' ? 'QUOTE_DISPUTE_OPENED' : 'SUPPORT_CASE_OPENED', 'SERVICE_ORDER', device.orderId!);
 }
 

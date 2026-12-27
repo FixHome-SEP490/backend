@@ -279,6 +279,13 @@ describe('L08 wallet ledger: links (F6, F7)', () => {
     expect(ledgerLink('SOMETHING_NEW', linkRow, LINK).source).toBe('UNKNOWN');
   });
 
+  it('SM-05: the technician\'s share of a kept guarantee names the reason and the case, no other row does', () => {
+    const kept = { ...linkRow, guaranteeReason: 'Báo giá đúng', guaranteeCaseId: 's1' };
+    expect(ledgerLink('BOOKING_GUARANTEE', kept, LINK)).toMatchObject({ serviceOrderCode: 'FH-9', guaranteeReason: 'Báo giá đúng', guaranteeCaseId: 's1' });
+    expect(ledgerLink('BOOKING_GUARANTEE', kept, NO_LINK)).toMatchObject({ guaranteeReason: null, guaranteeCaseId: null });
+    expect(ledgerLink('SERVICE_ORDER', kept, LINK)).toMatchObject({ guaranteeReason: null, guaranteeCaseId: null });
+  });
+
   it('a withdrawal row carries its request and status (shown without the order codes); an unresolved reference stays null', () => {
     expect(ledgerLink('WITHDRAWAL_REQUEST', linkRow, NO_LINK)).toMatchObject({ withdrawalRequestId: 'w', withdrawalStatus: WithdrawalStatus.PROCESSING });
     expect(ledgerLink('WITHDRAWAL_REQUEST', { ...linkRow, withdrawalStatus: 'WEIRD' }, LINK).withdrawalStatus).toBeNull();

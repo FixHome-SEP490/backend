@@ -18,8 +18,8 @@ export interface CancellationView {
   /** A sentence the server writes, or the reader's own words; staff read what was typed. */
   reason: string | null;
   at: string | null;
-  /** The manager's latest conclusion about a quotation of this order. */
-  quoteDispute: { decision: Exclude<QuoteDisputeStatus, 'OPEN'>; decidedAt: string; caseId: string | null } | null;
+  /** The manager's latest conclusion about a quotation of this order, in the words both parties were told. */
+  quoteDispute: { decision: Exclude<QuoteDisputeStatus, 'OPEN'>; decidedAt: string; caseId: string | null; conclusionText: string | null } | null;
 }
 
 /** Reasons the server writes itself, as every party may read them. */
@@ -78,5 +78,6 @@ async function concludedDispute(manager: EntityManager, orderId: string, reader:
     const item = await manager.findOne(SupportCase, { where: { id: dispute.supportCaseId }, select: { id: true, customerId: true, technicianId: true, caseType: true } });
     canOpen = !!item && item.caseType !== SupportCaseType.TECHNICIAN_DELAY && (reader.role === Role.CUSTOMER ? item.customerId : item.technicianId) === reader.id;
   }
-  return { decision: dispute.status as Exclude<QuoteDisputeStatus, 'OPEN'>, decidedAt: iso(dispute.decidedAt)!, caseId: canOpen ? dispute.supportCaseId : null };
+  return { decision: dispute.status as Exclude<QuoteDisputeStatus, 'OPEN'>, decidedAt: iso(dispute.decidedAt)!, caseId: canOpen ? dispute.supportCaseId : null,
+    conclusionText: dispute.conclusionText ?? null };
 }

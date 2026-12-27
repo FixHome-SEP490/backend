@@ -683,8 +683,32 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       for (const reader of [o.customer, o.technician]) {
         expect((await orders.findById(o.orderId, reader) as { cancellation?: unknown }).cancellation).toEqual({
           by: 'service_manager', reason: 'Quản lý dịch vụ kết luận báo giá không hợp lý', at: expect.any(String),
-          quoteDispute: { decision: 'UNREASONABLE', decidedAt: expect.any(String), caseId: first.supportCaseId } });
+          quoteDispute: { decision: 'UNREASONABLE', decidedAt: expect.any(String), caseId: first.supportCaseId, conclusionText: expect.any(String) } });
       }
+    });
+
+    it('SM-05: found reasonable first and refused afterwards, it is kept without a second debit and both sides can read why', async () => {
+      const o = await quoted();
+      const { supportCaseId } = await quotations.reportQuotation(o.quotationId, { requestId: randomUUID(), reason: 'Giá gấp đôi nơi khác báo' }, o.customer);
+      await decide(supportCaseId, await takeCase(supportCaseId), 'REASONABLE', 'Báo giá đúng với thiết bị');
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'HELD' });
+      await reject(o.quotationId, o.customer);
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'RETAINED', retained: AMOUNT, technicianShare: 45000, platformShare: 5000 });
+      expect(await earned(o.technician.id)).toBe(45000);
+      const [{ code: orderCode }] = await db.query('SELECT code FROM service_orders WHERE id=$1', [o.orderId]) as Array<{ code: string }>;
+      const wallet = await wallets.summary(o.customer.id);
+      expect(wallet).toMatchObject({ balance: 0, heldVnd: 0 });
+      expect(wallet.transactions.filter(t => t.referenceType === 'BOOKING_GUARANTEE')).toMatchObject([{ type: 'guarantee_hold', guarantee: { status: 'RETAINED', retainedVnd: AMOUNT,
+        releasedVnd: 0, orderId: o.orderId, orderCode, supportCaseId, reasonText: 'Báo giá đúng với thiết bị' } }]);
+      for (const user of [o.customer, o.technician]) {
+        const notices = await db.query(`SELECT message, reference_type AS "referenceType", reference_id AS "referenceId" FROM notifications WHERE user_id=$1 AND type='GUARANTEE_RETAINED'`, [user.id]) as Array<{ message: string }>;
+        expect(notices).toMatchObject([{ referenceType: 'SERVICE_ORDER', referenceId: o.orderId }]);
+        expect(notices[0].message).toContain(orderCode);
+      }
+      expect(await count(`notifications WHERE user_id=$1 AND type='GUARANTEE_HELD'`, [o.customer.id])).toBe(1);
+      const history = await orders.findById(o.orderId, o.technician) as { guaranteeOutcome?: unknown };
+      expect(history.guaranteeOutcome).toMatchObject({ status: 'RETAINED', creditedVnd: 45000, reasonText: 'Báo giá đúng với thiết bị', supportCaseId });
+      expect(JSON.stringify(history)).not.toMatch(/platformShare|retainedVnd/);
     });
 
     it('T22: refused first and found unreasonable afterwards, the money also comes back', async () => {

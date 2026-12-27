@@ -155,7 +155,7 @@ export function applyLedgerFilters<T extends object>(qb: SelectQueryBuilder<T>, 
 /** The links of one page of rows, read by id in one statement (never joined into the paged query). $1 wallet, $2 ids. */
 export const LEDGER_LINK_SQL = `SELECT tx.id::text AS id, so.id::text AS "serviceOrderId", so.code AS "serviceOrderCode",
     wc.id::text AS "warrantyClaimId", wr.id::text AS "withdrawalRequestId", wr.status::text AS "withdrawalStatus",
-    e.kind AS "voucherEntryKind"
+    e.kind AS "voucherEntryKind", g.reason_text AS "guaranteeReason", g.support_case_id::text AS "guaranteeCaseId"
   FROM wallet_transactions tx
   LEFT JOIN warranty_claims wc ON tx.reference_type = 'WARRANTY_CLAIM' AND wc.id = ${referenceUuid('tx')}
   LEFT JOIN voucher_funding_entries e ON tx.reference_type IN ('VOUCHER_FUNDING', 'VOUCHER_REFUND') AND ${VOUCHER_ENTRY_OF_ROW_SQL('e', 'tx')}
@@ -176,6 +176,7 @@ export const LEDGER_LINK_SQL = `SELECT tx.id::text AS id, so.id::text AS "servic
 export type LedgerLinkRow = {
   id: string; serviceOrderId: string | null; serviceOrderCode: string | null; warrantyClaimId: string | null;
   withdrawalRequestId: string | null; withdrawalStatus: string | null; voucherEntryKind: string | null;
+  guaranteeReason?: string | null; guaranteeCaseId?: string | null;
 };
 
 export type LedgerLink = {
@@ -186,6 +187,9 @@ export type LedgerLink = {
   withdrawalRequestId: string | null;
   withdrawalStatus: WithdrawalStatus | null;
   voucherEntryKind: string | null;
+  /** Only on the technician's share of a guarantee that was kept: the manager's reason and the case. Never the amount held or the platform's part. */
+  guaranteeReason: string | null;
+  guaranteeCaseId: string | null;
 };
 
 const WITHDRAWAL_STATUSES = Object.values(WithdrawalStatus) as string[];
@@ -207,6 +211,8 @@ export function ledgerLink(referenceType: string | null | undefined, row: Ledger
     withdrawalStatus: source === 'WITHDRAWAL_REQUEST' && WITHDRAWAL_STATUSES.includes(String(row?.withdrawalStatus))
       ? row!.withdrawalStatus as WithdrawalStatus : null,
     voucherEntryKind: voucher ? row?.voucherEntryKind ?? null : null,
+    guaranteeReason: orderSide && source === 'BOOKING_GUARANTEE' ? row?.guaranteeReason ?? null : null,
+    guaranteeCaseId: orderSide && source === 'BOOKING_GUARANTEE' ? row?.guaranteeCaseId ?? null : null,
   };
 }
 
