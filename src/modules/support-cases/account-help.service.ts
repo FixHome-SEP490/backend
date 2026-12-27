@@ -1,8 +1,8 @@
-import { Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, QueryFailedError, type EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { AccountStatus, Role, SupportCaseStatus } from '../../shared/enums';
+import { AccountStatus, OtpPurpose, Role, SupportCaseStatus } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { AuthService } from '../auth/auth.service';
 import { Notification } from '../notifications/entities/notification.entity';
@@ -34,7 +34,8 @@ export interface AccountHelpView {
     identityStatus: string | null;
   };
   actions: {
-    passwordReset: { available: boolean; reason: string | null; lastRequestedAt: string | null };
+    /** `retryAt`: another code can only be asked for after this moment; null when it can be now. A time, never a code. */
+    passwordReset: { available: boolean; reason: string | null; lastRequestedAt: string | null; lastSentTo: string | null; retryAt: string | null };
     profileUpdate: { available: boolean; reason: string | null; fields: string[] };
   };
   history: Array<{ at: string; action: HelpAction; byName: string | null; summary: string }>;
@@ -56,6 +57,8 @@ export function personOfCase(item: Pick<SupportCase, 'customerId' | 'technicianI
  */
 @Injectable()
 export class AccountHelpService {
+  private readonly logger = new Logger(AccountHelpService.name);
+
   constructor(private readonly dataSource: DataSource, private readonly auth: AuthService, private readonly auditLogService: AuditLogService) {}
 
   async read(caseId: string, actor: Actor): Promise<AccountHelpView> {
@@ -65,11 +68,12 @@ export class AccountHelpService {
     });
   }
 
-  async sendPasswordReset(caseId: string, dto: AccountHelpPasswordResetDto, actor: Actor, ip: string): Promise<{ sentTo: string | null; requestedAt: string }> {
+  async sendPasswordReset(caseId: string, dto: AccountHelpPasswordResetDto, actor: Actor, ip: string):
+  Promise<{ sentTo: string | null; requestedAt: string; retryAt: string | null }> {
     return this.run(async (tx) => {
       const { supportCase, person } = await this.open(tx, caseId, actor, true);
       const earlier = await this.earlier(tx, dto.requestId, caseId, actor, 'PASSWORD_RESET_SENT');
-      if (earlier) return { sentTo: earlier.after.sentTo ?? null, requestedAt: earlier.after.requestedAt };
+      if (earlier) return { sentTo: earlier.after.sentTo ?? null, requestedAt: earlier.after.requestedAt, retryAt: await this.retryAt(tx, person.email) };
       const refusal = this.passwordRefusal(supportCase, person);
       if (refusal) throw unavailable(refusal);
       const email = person.email!;
@@ -80,8 +84,15 @@ export class AccountHelpService {
       const requestedAt = new Date().toISOString();
       // Written first: without the audit row no code goes out, and a failed send takes the row back.
       await this.audit(tx, actor, 'PASSWORD_RESET_SENT', caseId, null, { requestId: dto.requestId, userId: person.id, sentTo, requestedAt });
-      await this.auth.forgotPassword({ email });
-      return { sentTo, requestedAt };
+      try {
+        await this.auth.forgotPassword({ email });
+      } catch (error) {
+        if (error instanceof HttpException) throw error; // Already a sentence to show (cooldown, mail not configured).
+        // The mail server's own message may carry the address: only the kind of error is logged.
+        this.logger.warn(`password reset mail failed: ${error instanceof Error ? error.name : 'unknown error'}`);
+        throw new ServiceUnavailableException('Chưa gửi được email đặt lại mật khẩu. Vui lòng thử lại sau một phút.');
+      }
+      return { sentTo, requestedAt, retryAt: await this.retryAt(tx, email) };
     });
   }
 
@@ -128,6 +139,16 @@ export class AccountHelpService {
     const person = personId ? await this.person(tx, personId) : null;
     if (!person) throw unavailable('Hồ sơ này không gắn với tài khoản khách hàng hoặc kỹ thuật viên nào.');
     return { supportCase, person, granted };
+  }
+
+  /** When the forgot-password flow accepts the next request for this email (60 seconds after a code). Reads the time only. */
+  private async retryAt(tx: EntityManager, email: string | null): Promise<string | null> {
+    if (!email) return null;
+    const [row]: Array<{ retryAt: Date | string | null }> = await tx.query(
+      `SELECT max(resend_available_at) AS "retryAt" FROM otp_verifications
+        WHERE email = $1 AND purpose = $2 AND is_used = false AND expires_at > now() AND resend_available_at > now()`,
+      [email.toLowerCase().trim(), OtpPurpose.RESET_PASSWORD]);
+    return row?.retryAt ? new Date(row.retryAt).toISOString() : null;
   }
 
   /** The password hash is never read, only whether there is one. */
@@ -180,7 +201,8 @@ export class AccountHelpService {
         identityStatus: granted.has('technician:verify') ? person.identity ?? 'none' : null,
       },
       actions: {
-        passwordReset: { available: !password, reason: password, lastRequestedAt: lastReset ? new Date(lastReset.after.requestedAt).toISOString() : null },
+        passwordReset: { available: !password, reason: password, lastRequestedAt: lastReset ? new Date(lastReset.after.requestedAt).toISOString() : null,
+          lastSentTo: lastReset?.after.sentTo ?? null, retryAt: password ? null : await this.retryAt(tx, person.email) },
         profileUpdate: { available: !profile, reason: profile, fields: profile ? [] : ['fullName'] },
       },
       history: rows.slice(0, HISTORY_SHOWN).map((row) => ({

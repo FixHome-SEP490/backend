@@ -42,6 +42,26 @@ export interface ObligationSnapshot {
   observedAt: string;
 }
 
+export const OBLIGATION_KINDS = ['ORDER', 'WARRANTY', 'CLAIM'] as const;
+export type ObligationKind = typeof OBLIGATION_KINDS[number];
+
+/** SM-07: one obligation as the technician sees it. `dueAt`: the appointment (ORDER, own CLAIM) or the last warranty day (WARRANTY). */
+export interface ObligationItem {
+  kind: ObligationKind;
+  orderId: string;
+  orderCode: string | null;
+  claimId: string | null;
+  status: string;
+  dueAt: string | null;
+  /** WARRANTY only: the order's coverages still running. */
+  coverages: Array<{ id: string; label: string; status: string; expiresAt: string }>;
+  /** The technician's own screens can show it. False: say blockedReason and offer support instead. */
+  canOpen: boolean;
+  /** Nothing to do on it (a claim another technician holds). */
+  readOnly: boolean;
+  blockedReason: string | null;
+}
+
 /**
  * The reserve as shown at step 1 and kept on the receipt.
  * NOT_APPLIED: reserve_live off or amount 0 (display only, "Chưa áp dụng").

@@ -40,4 +40,16 @@ export class WalletSummaryResponseDto {
 
   @ApiProperty({ description: 'Đủ điều kiện nhận việc mới (balance >= minimumBalance)', example: true })
   eligibleForJobs: boolean;
+
+  @ApiProperty({ description: 'SM-07: trạng thái hợp tác, tách khỏi mức ký quỹ. EXITED: đã dừng hợp tác, không nhắc nạp tiền để nhận việc.', enum: ['ACTIVE', 'EXITED'], example: 'ACTIVE' })
+  cooperationState: 'ACTIVE' | 'EXITED';
+
+  @ApiProperty({ description: 'Đã dừng hợp tác và các việc cũ đã xong: không giữ lại mức tối thiểu nữa.', example: false })
+  minimumReleased: boolean;
+
+  @ApiProperty({ description: 'Phần số dư khả dụng đang giữ lại (VND) = MAX(availableBalance, 0) - withdrawableBalance', example: 200000 })
+  retainedBalance: number;
+
+  @ApiProperty({ description: 'Lúc hệ thống xác nhận không còn việc cũ sau khi dừng hợp tác; null khi chưa xác nhận.', nullable: true, example: null })
+  obligationsClearedAt: string | null;
 }

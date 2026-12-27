@@ -3,11 +3,11 @@ import { validate } from 'class-validator';
 import { randomUUID } from 'crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Role, WarrantyStatus } from '../../shared/enums';
-import { readObligations } from './cooperation-reads';
+import { cooperationWalletState, listObligations, readObligations } from './cooperation-reads';
 import { ServiceManagerTechnicianCooperationController } from './technician-cooperation.controllers';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 import { COOPERATION_POLICY_VERSION } from './cooperation.types';
-import { ReturnRequestDto } from './cooperation.dto';
+import { ObligationListQueryDto, ReturnRequestDto } from './cooperation.dto';
 
 type Row = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 const TECH = '11111111-1111-4111-8111-111111111111';
@@ -32,6 +32,7 @@ function harness() {
     /** V6: per technician and exit cutoff (params[3]); falls back to `obligations`. */
     obligationsFor: null as null | ((technicianId: string, cutoff: Date | null) => { activeOrders: number; activeWarranties: number; openClaims: number }),
     obligationCutoffs: [] as Array<Date | null>,
+    listRows: [] as Row[], listParams: [] as unknown[][], isolation: [] as string[],
     pendingWithdrawal: 0, minimum: 200000, seq: 122,
     locks: [] as string[],
   };
@@ -47,6 +48,10 @@ function harness() {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM system_configs WHERE key = ANY')) {
         return Object.entries(state.config).map(([key, value]) => ({ key, value, updatedAt: new Date('2026-12-21T00:00:00Z') }));
+      }
+      if (sql.includes('WITH items AS')) {
+        state.listParams.push(params);
+        return state.listRows;
       }
       if (sql.includes('"activeOrders"')) {
         if (state.obligationFails) throw new Error('timeout');
@@ -102,7 +107,10 @@ function harness() {
     }),
     insert: vi.fn(async (entity: unknown, data: Row) => { tables[name(entity)].push({ ...data }); }),
   };
-  const dataSource: Row = { manager, transaction: vi.fn(async (fn: (m: Row) => unknown) => fn(manager)), query: manager.query };
+  const dataSource: Row = { manager, transaction: vi.fn(async (...args: unknown[]) => {
+    if (typeof args[0] === 'string') state.isolation.push(args[0]);
+    return (args.at(-1) as (m: Row) => unknown)(manager);
+  }), query: manager.query };
   const audit = { logWithManagerStrict: vi.fn(async (_m: unknown, entry: Row) => { tables.AuditLog.push(entry); }) };
   const notifications = { createNotification: vi.fn(async () => ({})) };
   const service = new TechnicianCooperationService(dataSource as never, audit as never, notifications as never);
@@ -508,5 +516,95 @@ describe('FINAL F11 obligation reads (decision 2)', () => {
     expect(sql).not.toContain("c.status::text = 'active'");
     expect(sql).toMatch(/warranty_claims w WHERE w\.status::text = ANY\(\$3::text\[\]\)\s+AND \(EXISTS/);
     expect(params[3]).toBe(cutoff);
+  });
+});
+
+describe('SM-07: the list of obligations behind the counts', () => {
+  const claim = (over: Row = {}) => ({ kind: 'CLAIM', orderId: 'o-1', orderCode: 'FH-1', claimId: 'c-1', status: 'accepted', dueAt: null, coverages: null,
+    held: true, holder: true, handedAway: false, ...over });
+
+  it('uses the very same conditions and parameters as the counts', async () => {
+    const calls: Array<[string, unknown[]]> = [];
+    const query = vi.fn(async (sql: string, params: unknown[]) => { calls.push([sql, params]); return sql.includes('WITH items') ? [] : [{ activeOrders: 0, activeWarranties: 0, openClaims: 0 }]; });
+    const now = new Date('2026-12-27T00:00:00Z');
+    const cutoff = new Date('2026-12-01T00:00:00Z');
+    await readObligations({ query } as never, TECH, now, cutoff);
+    await listObligations({ query } as never, TECH, now, cutoff, { kind: 'WARRANTY', page: 3, limit: 20 });
+    const [[countSql, countParams], [listSql, listParams]] = calls;
+    // Every condition of the counts, word for word, is a condition of the list.
+    const conditions = [...countSql.matchAll(/WHERE (a\.technician_id = \$1 AND a\.is_active[\s\S]*?)\) AS "activeOrders"|WHERE (c\.status::text[\s\S]*?)\) AS "activeWarranties"|WHERE (w\.status::text[\s\S]*?)\) AS "openClaims"/g)]
+      .map((m) => m[1] ?? m[2] ?? m[3]);
+    expect(conditions).toHaveLength(3);
+    for (const condition of conditions) expect(listSql).toContain(condition);
+    expect(listParams.slice(0, 5)).toEqual(countParams);
+    expect(listParams.slice(5)).toEqual(['WARRANTY', 20, 40]);
+  });
+
+  it('gives counts and page from one snapshot, scoped to the current exit; totals follow the counts', async () => {
+    const h = harness();
+    const { receipt } = await exit(h);
+    h.state.obligationCutoffs.length = 0;
+    h.state.listRows = [{ kind: 'WARRANTY', orderId: 'o-9', orderCode: 'FH-9', claimId: null, status: 'active', dueAt: new Date('2027-03-01T00:00:00Z'),
+      coverages: [{ id: 'cv-1', label: 'Thay block', status: 'active', expiresAt: '2027-03-01T00:00:00+00:00' }, { id: 'cv-2', label: null, status: 'pending', expiresAt: '2027-02-01T00:00:00+00:00' }],
+      held: true, holder: true, handedAway: false }];
+    const all = await h.service.obligations(TECH, {});
+    expect(h.state.isolation).toContain('REPEATABLE READ');
+    expect(all.meta).toMatchObject({ total: 8, page: 1, limit: 10, totalPages: 1, episodeId: receipt.episodeId, obligationsClearedAt: null,
+      obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 } });
+    expect(all.data[0]).toEqual({ kind: 'WARRANTY', orderId: 'o-9', orderCode: 'FH-9', claimId: null, status: 'active', dueAt: '2027-03-01T00:00:00.000Z',
+      coverages: [{ id: 'cv-1', label: 'Thay block', status: 'active', expiresAt: '2027-03-01T00:00:00.000Z' }, { id: 'cv-2', label: 'Bảo hành dịch vụ', status: 'pending', expiresAt: '2027-02-01T00:00:00.000Z' }],
+      canOpen: true, readOnly: false, blockedReason: null });
+    const warranties = await h.service.obligations(TECH, { kind: 'WARRANTY', page: 2, limit: 2 });
+    expect(warranties.meta).toMatchObject({ total: 5, page: 2, totalPages: 3 });
+    // Same cutoff for counts and list: the confirmation of this exit.
+    expect(h.state.obligationCutoffs.map(String)).toEqual(h.state.listParams.map((p) => String(p[3])));
+    expect((h.state.listParams[0][3] as Date).toISOString()).toBe(receipt.confirmedAt);
+    // The observed time of the counts is the one the list used.
+    expect((h.state.listParams[0][1] as Date).toISOString()).toBe(all.meta.obligations.observedAt);
+  });
+
+  it('a technician who works again is not scoped to the old exit', async () => {
+    const h = harness();
+    await exit(h);
+    Object.assign(h.tables.TechnicianCooperation[0], { state: 'ACTIVE', currentEpisodeId: null });
+    const res = await h.service.obligations(TECH, {});
+    expect(res.meta.episodeId).toBeNull();
+    expect(h.state.listParams[0][3]).toBeNull();
+  });
+
+  it('a claim someone else holds is listed read only; it opens only where the warranty screen already lets the technician read it', async () => {
+    const query = vi.fn(async () => [claim(), claim({ claimId: 'c-2', holder: false, handedAway: true }), claim({ claimId: 'c-3', holder: false }),
+      claim({ claimId: 'c-4', holder: false, held: false })]);
+    const items = await listObligations({ query } as never, TECH, new Date(), null, { page: 1, limit: 10 });
+    expect(items.map((i) => [i.canOpen, i.readOnly])).toEqual([[true, false], [true, true], [false, true], [false, true]]);
+    expect(items[0].blockedReason).toBeNull();
+    expect(items[1].blockedReason).toContain('đã giao cho kỹ thuật viên khác');
+    expect(items[2].blockedReason).toContain('liên hệ hỗ trợ');
+    expect(items[3].blockedReason).toContain('đang chờ FixHome giao kỹ thuật viên');
+    // Nothing about the other technician leaves the server.
+    expect(JSON.stringify(items)).not.toMatch(/holder|handedAway|technicianId/);
+  });
+
+  it('a failed read is an error, never an empty list', async () => {
+    const h = harness();
+    await exit(h);
+    h.state.obligationFails = true;
+    await expect(h.service.obligations(TECH, {})).rejects.toThrow('timeout');
+  });
+
+  it('refuses an unknown kind and a page size over 50', async () => {
+    for (const body of [{ kind: 'REFUND' }, { limit: '51' }, { page: '0' }]) {
+      expect(await validate(plainToInstance(ObligationListQueryDto, body))).not.toHaveLength(0);
+    }
+    expect(await validate(plainToInstance(ObligationListQueryDto, { kind: 'CLAIM', page: '2', limit: '50' }))).toHaveLength(0);
+  });
+
+  it('the cleared time for the wallet only exists once the exit is in force', async () => {
+    const at = new Date('2026-12-26T03:00:00Z');
+    const state = (row: Row | undefined) => cooperationWalletState({ query: vi.fn(async () => (row ? [row] : [])) } as never, TECH);
+    expect(await state({ exited: true, released: true, clearedAt: at })).toEqual({ exited: true, minimumReleased: true, obligationsClearedAt: at.toISOString() });
+    expect(await state({ exited: true, released: false, clearedAt: null })).toEqual({ exited: true, minimumReleased: false, obligationsClearedAt: null });
+    expect(await state({ exited: false, released: false, clearedAt: at })).toEqual({ exited: false, minimumReleased: false, obligationsClearedAt: null });
+    expect(await state(undefined)).toEqual({ exited: false, minimumReleased: false, obligationsClearedAt: null });
   });
 });
