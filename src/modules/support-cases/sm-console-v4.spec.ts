@@ -131,7 +131,8 @@ const row = (over: Record<string, unknown> = {}) => ({
   case_id: 'case-1', channel: 'customer', case_status: 'in_review', assigned_manager_id: 'sm-1', manager_name: 'SM Một',
   service_order_id: 'order-1', booking_id: 'booking-1', order_code: 'FH-3012', order_status: 'en_route', party_name: 'Nguyễn An', case_type: 'quality', case_scope: null, support_category: null,
   message_id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', message_at: new Date('2026-12-21T07:02:00Z'), sender_role: 'customer',
-  opened_at: new Date('2026-12-21T07:00:00Z'), is_new: false, unread: 2, ...over,
+  opened_at: new Date('2026-12-21T07:00:00Z'), is_new: false, unread: 2,
+  target_type: null, target_id: null, reporter_reason: 'Máy lạnh  chảy nước\nsau khi sửa', needs: 'SM', district_name: 'Quận 7', province_name: 'TP. Hồ Chí Minh', ...over,
 });
 
 describe('V4 B1: GET /support/cases/inbox', () => {
@@ -162,9 +163,10 @@ describe('V4 B1: GET /support/cases/inbox', () => {
     expect(result.data[0]).toEqual({
       caseId: 'case-1', channel: 'customer', caseStatus: 'in_review',
       assignment: { isMine: true, displayName: 'SM Một' },
-      context: { serviceOrderId: 'order-1', orderCode: 'FH-3012', bookingId: 'booking-1', orderStatus: 'en_route' },
+      context: { serviceOrderId: 'order-1', orderCode: 'FH-3012', bookingId: 'booking-1', orderStatus: 'en_route', area: 'Quận 7, TP. Hồ Chí Minh' },
       counterpart: { displayName: 'Nguyễn An', role: 'customer' },
-      subject: { scope: 'ORDER', category: null, caseType: 'quality' },
+      subject: { scope: 'ORDER', category: null, caseType: 'quality', target: null, reasonSnippet: 'Máy lạnh chảy nước sau khi sửa' },
+      needs: 'SM',
       lastMessage: { id: 'msg-1', preview: 'Tôi cần đổi kỹ thuật viên', createdAt: '2026-12-21T07:02:00.000Z', senderRole: 'customer' },
       openedAt: '2026-12-21T07:00:00.000Z', isNew: false,
       unreadCount: 2,
@@ -195,6 +197,36 @@ describe('V4 B1: GET /support/cases/inbox', () => {
     expect(item).toMatchObject({ caseId: 'case-1', channel: 'customer', lastMessage: null, openedAt: '2026-12-21T07:00:00.000Z', isNew: true, unreadCount: 0, assignment: null });
   });
 
+  it('SM-04: tells an additional cost from the first quotation, with the reporter words and who must act, before any message', async () => {
+    const waiting = { case_type: 'quote_dispute', assigned_manager_id: null, case_status: 'open', message_id: null, preview: null, message_at: null,
+      sender_role: null, unread: 0, is_new: true, needs: 'CLAIM', reporter_reason: 'Giá cao hơn thợ khác' };
+    const { service, queries } = inboxService({ total: 2, rows: [
+      row({ ...waiting, target_type: 'INITIAL_QUOTATION', target_id: 'quote-1' }),
+      row({ ...waiting, case_id: 'case-2', target_type: 'ADDITIONAL_COST', target_id: 'cost-1', reporter_reason: 'x'.repeat(300) }),
+    ] });
+    const { data } = await service.inbox(query(), SM);
+    expect(data[0]).toMatchObject({ lastMessage: null, needs: 'CLAIM',
+      subject: { target: { type: 'INITIAL_QUOTATION', id: 'quote-1' }, reasonSnippet: 'Giá cao hơn thợ khác' } });
+    expect(data[1].subject.target).toEqual({ type: 'ADDITIONAL_COST', id: 'cost-1' });
+    expect(data[1].subject.reasonSnippet).toHaveLength(160);
+    const count = queries.find(q => /count\(\*\)::int AS total/.test(q.sql))!;
+    const page = queries.find(q => /SELECT c\.id AS case_id/.test(q.sql))!;
+    // An additional cost has no quotation: the row must not depend on one. The total never pays for the extra reads.
+    expect(page.sql).not.toMatch(/JOIN quotations/);
+    expect(page.sql.match(/(?<!LEFT )JOIN (LATERAL \(\s*SELECT|quote_disputes|bookings)/g) ?? []).toEqual(['JOIN LATERAL (\n        SELECT']);
+    expect(count.sql).not.toMatch(/quote_disputes|bookings b/);
+    // Only the reporter's words: a manager's intake and the internal decision texts are never read here.
+    expect(page.sql).toMatch(/c\.contact_source IS NULL AND c\.created_by_user_id IN \(c\.customer_id, c\.technician_id\)/);
+    expect(page.sql).not.toMatch(/resolution_reason|responsibility_reason|conclusion_text|private_note/);
+  });
+
+  it('SM-04: shows the area only to a manager who may read orders, and a photo as words', async () => {
+    const { service } = inboxService({ total: 1, permissions: ['support:read_all'], rows: [row({ preview: 'Đã gửi ảnh' })] });
+    const [item] = (await service.inbox(query(), SM)).data;
+    expect(item.context.area).toBeNull();
+    expect(item.lastMessage?.preview).toBe('Đã gửi ảnh');
+  });
+
   it('applies the filters with parameters, never string-built', async () => {
     const { service, queries } = inboxService({ total: 0 });
     await service.inbox(query({ unreadOnly: 'true', assignee: 'MINE', channel: 'TECHNICIAN', status: 'open', q: "50%_'x" }), SM);
@@ -215,7 +247,7 @@ describe('V4 B1: GET /support/cases/inbox', () => {
     const result = await service.inbox(query({ q: 'Nguyễn' }), SM);
     expect(result.data[0].counterpart.displayName).toBeNull();
     expect(result.data[0].assignment).toEqual({ isMine: true, displayName: null });
-    expect(result.data[0].context).toEqual({ serviceOrderId: 'order-1', orderCode: null, bookingId: 'booking-1', orderStatus: null });
+    expect(result.data[0].context).toEqual({ serviceOrderId: 'order-1', orderCode: null, bookingId: 'booking-1', orderStatus: null, area: null });
     expect(queries[0].sql).toMatch(/\(false\)|AND false/);
   });
 
