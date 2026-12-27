@@ -924,7 +924,8 @@ export class SupportCasesService {
     const followUps = [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(supportCase.status)
       ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
         order: { createdAt: 'ASC' } }) : [];
-    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase);
+    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase,
+      ref => (ref.startsWith('cloudinary://') ? this.moduleRef.get(OrderEvidenceStorage, { strict: false }).signedUrl(ref) : Promise.resolve(ref)));
     return { ...detail, ...guarantee, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 

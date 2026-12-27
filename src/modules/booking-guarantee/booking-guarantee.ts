@@ -504,7 +504,7 @@ export async function settleEndedGuarantee(manager: EntityManager, booking: Scop
 /** A support case in the ordinary queue, with every manager told. */
 export async function openReviewCase(manager: EntityManager, input: {
   caseType: SupportCaseType; bookingId: string; serviceOrderId: string; customerId: string; technicianId: string | null; createdByUserId: string | null;
-  orderCode: string; reason: string; description?: string | null; evidenceRefs?: string[] | null; respondBy?: Date;
+  orderCode: string; reason: string; description?: string | null; evidenceRefs?: string[] | null; respondBy?: Date; noticeTitle?: string;
 }): Promise<SupportCase> {
   const supportCase = await manager.save(SupportCase, manager.create(SupportCase, {
     caseType: input.caseType, status: SupportCaseStatus.OPEN, bookingId: input.bookingId, serviceOrderId: input.serviceOrderId, customerId: input.customerId,
@@ -512,7 +512,7 @@ export async function openReviewCase(manager: EntityManager, input: {
     description: input.description?.slice(0, 5000) || null, evidenceRefs: input.evidenceRefs?.length ? input.evidenceRefs : null, resolvedAt: null, isUrgent: false,
     respondBy: input.respondBy ?? new Date(Date.now() + GUARANTEE_REVIEW_RESPOND_HOURS * 3_600_000), holdCompletion: false, workflowVersion: 0,
   }));
-  await tell(manager, await activeManagerIds(manager), input.caseType === SupportCaseType.QUOTE_DISPUTE ? 'Tranh chấp báo giá cần xem xét' : 'Khoản đảm bảo cần xem xét',
+  await tell(manager, await activeManagerIds(manager), input.noticeTitle ?? (input.caseType === SupportCaseType.QUOTE_DISPUTE ? 'Tranh chấp báo giá cần xem xét' : 'Khoản đảm bảo cần xem xét'),
     input.reason + '.', input.caseType === SupportCaseType.QUOTE_DISPUTE ? 'QUOTE_DISPUTE_OPENED' : 'SUPPORT_CASE_OPENED', 'SUPPORT_CASE', supportCase.id);
   return supportCase;
 }
@@ -529,7 +529,7 @@ export async function openQuoteDispute(manager: EntityManager, input: {
     customerId: input.customerId, technicianId: input.technicianId, createdByUserId: input.createdByUserId, orderCode: input.orderCode,
     reason: input.declined ? `Khách từ chối báo giá đơn #${input.orderCode}` : `Khách báo giá không hợp lý, đơn #${input.orderCode}`,
     description: input.technicianReason ?? customerReason, evidenceRefs: input.evidenceRefs, respondBy: input.respondBy });
-  return manager.save(QuoteDispute, manager.create(QuoteDispute, { quotationId: input.quotationId, serviceOrderId: input.serviceOrderId, supportCaseId: supportCase.id,
+  return manager.save(QuoteDispute, manager.create(QuoteDispute, { targetType: 'INITIAL_QUOTATION', quotationId: input.quotationId, serviceOrderId: input.serviceOrderId, supportCaseId: supportCase.id,
     status: 'OPEN', customerReason, technicianReason: input.technicianReason ?? null, customerRequestId: input.customerRequestId ?? null,
     technicianRequestId: input.technicianRequestId ?? null, reportedItemIds: input.itemIds ?? [] }));
 }

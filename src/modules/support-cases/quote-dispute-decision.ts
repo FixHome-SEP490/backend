@@ -5,7 +5,7 @@ import { IsIn, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
 import type { EntityManager } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { CancelActor, QuotationStatus, Role, ServiceOrderStatus, SupportCaseStatus } from '../../shared/enums';
+import { AdditionalCostStatus, CancelActor, QuotationStatus, Role, ServiceOrderStatus, SupportCaseStatus } from '../../shared/enums';
 import type { AuditLogService } from '../audit-log/audit-log.service';
 import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
 import {
@@ -13,8 +13,8 @@ import {
   settleEndedGuarantee, tell,
 } from '../booking-guarantee/booking-guarantee';
 import { BookingGuarantee, type GuaranteeStatus } from '../booking-guarantee/entities/booking-guarantee.entity';
-import { QuoteDispute, type QuoteDisputeStatus } from '../booking-guarantee/entities/quote-dispute.entity';
-import { quoteLines, type QuoteLine } from '../booking-guarantee/quote-dispute';
+import { QuoteDispute, type QuoteDisputeStatus, type QuoteDisputeTargetType } from '../booking-guarantee/entities/quote-dispute.entity';
+import { costLines, quoteLines, type QuoteLine } from '../booking-guarantee/quote-dispute';
 import { Booking } from '../bookings/entities/booking.entity';
 import { recordVisitOutcome } from '../bookings/visit-group-guard';
 import { Quotation } from '../quotations/entities/quotation.entity';
@@ -22,6 +22,8 @@ import { QuotationItem } from '../quotations/entities/quotation-item.entity';
 import { hasFreshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
 import { QUOTE_UNREASONABLE_REASON } from '../service-orders/cancel-reasons';
 import { closeOrderNoAgreement } from '../service-orders/close-no-agreement';
+import { AdditionalCostItem } from '../service-orders/entities/additional-cost-item.entity';
+import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { hasOnsiteInterruption } from '../service-orders/onsite-interruption';
 import { SupportCase } from './entities/support-case.entity';
@@ -50,8 +52,17 @@ export class QuoteDisputeDecisionDto {
 }
 
 export interface QuoteDisputeDetail {
-  quotationId: string;
+  targetType: QuoteDisputeTargetType;
+  /** Null for an additional cost. */
+  quotationId: string | null;
+  /** Null for a quotation. */
+  additionalCostRequestId: string | null;
   quotationNo: string;
+  /** The quotation or the additional cost still waits for the customer; false once decided, cancelled, or the order stopped. */
+  targetPending: boolean;
+  /** An additional cost only: why the technician proposed it, and the photos they attached (signed links). */
+  proposalReason: string | null;
+  proposalPhotoUrls: string[];
   orderClosed: boolean;
   laborTotal: number;
   partsTotal: number;
@@ -73,6 +84,8 @@ export interface CaseGuaranteeViews {
 interface Subject {
   dispute: QuoteDispute | null;
   quote: Quotation | null;
+  /** Set only when the dispute is about an additional cost; then `quote` and `guarantee` are null. */
+  cost: AdditionalCostRequest | null;
   order: ServiceOrder | null;
   booking: Booking | null;
   guarantee: BookingGuarantee | null;
@@ -83,17 +96,23 @@ interface Subject {
 const isOpenCase = (item: Pick<SupportCase, 'status'>) => [SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(item.status);
 /** The quotation is still the one the customer has to answer. */
 const quotePending = (s: Subject) => s.quote?.status === QuotationStatus.SENT && s.order?.status === ServiceOrderStatus.EN_ROUTE && !s.stopped;
+/** The additional cost is still the one the customer has to answer. */
+const costPending = (s: Subject) => s.cost?.status === AdditionalCostStatus.PENDING_APPROVAL && s.order?.status === ServiceOrderStatus.UNDER_REPAIR && !s.stopped;
+const targetPending = (s: Subject) => (s.dispute?.targetType === 'ADDITIONAL_COST' ? costPending(s) : quotePending(s));
 const underReviewHere = (s: Subject, caseId: string) => s.guarantee?.status === 'REVIEW_PENDING' && s.guarantee.supportCaseId === caseId;
 
 export async function loadSubject(manager: EntityManager, item: SupportCase, lockGuarantee = false): Promise<Subject> {
   const found = await manager.findOne(QuoteDispute, { where: { supportCaseId: item.id } });
   const dispute = found?.supportCaseId === item.id ? found : null;
-  const quote = dispute ? await manager.findOne(Quotation, { where: { id: dispute.quotationId } }) : null;
+  const extra = dispute?.targetType === 'ADDITIONAL_COST';
+  const quote = dispute && !extra ? await manager.findOne(Quotation, { where: { id: dispute.quotationId! } }) : null;
+  const cost = extra ? await manager.findOne(AdditionalCostRequest, { where: { id: dispute.additionalCostRequestId! } }) : null;
   const orderId = dispute?.serviceOrderId ?? item.serviceOrderId;
   const order = orderId ? await manager.findOne(ServiceOrder, { where: { id: orderId } }) : null;
   const bookingId = order?.bookingId ?? item.bookingId;
   const booking = bookingId ? await manager.findOne(Booking, { where: { id: bookingId } }) : null;
-  return { dispute, quote, order, booking, guarantee: await guaranteeOf(manager, booking, lockGuarantee),
+  // The guarantee of the booking is not a subject of an additional cost: nothing below may read or move it.
+  return { dispute, quote, cost, order, booking, guarantee: extra ? null : await guaranteeOf(manager, booking, lockGuarantee),
     stopped: !!dispute && !!order && await hasOnsiteInterruption(manager, order.id) };
 }
 
@@ -101,15 +120,18 @@ export function allowedDecisions(item: Pick<SupportCase, 'id' | 'status'>, s: Su
   if (!isOpenCase(item)) return [];
   if (s.dispute) {
     if (s.dispute.status !== 'OPEN') return [];
-    return ['REASONABLE', 'UNREASONABLE', ...(quotePending(s) ? ['REQUEST_REVISION' as const] : [])];
+    return ['REASONABLE', 'UNREASONABLE', ...(targetPending(s) ? ['REQUEST_REVISION' as const] : [])];
   }
   return underReviewHere(s, item.id) ? ['RELEASE', 'RETAIN'] : [];
 }
 
 /** The parts of the service manager's case detail this module owns; read only. */
-export async function caseGuaranteeViews(manager: EntityManager, item: SupportCase): Promise<CaseGuaranteeViews> {
+export async function caseGuaranteeViews(manager: EntityManager, item: SupportCase, signPhoto: (ref: string) => Promise<string> = async ref => ref): Promise<CaseGuaranteeViews> {
   const subject = await loadSubject(manager, item);
   const { dispute, quote, order } = subject;
+  if (dispute?.targetType === 'ADDITIONAL_COST') {
+    return { guarantee: guaranteeView(await guaranteeOf(manager, subject.booking), true), guaranteeReview: null, quoteDispute: await additionalCostDetail(manager, item, subject, signPhoto) };
+  }
   const guarantee = guaranteeView(subject.guarantee, true);
   const decisions = allowedDecisions(item, subject);
   if (!dispute || !quote || !order) {
@@ -122,11 +144,35 @@ export async function caseGuaranteeViews(manager: EntityManager, item: SupportCa
   const laborTotal = Number(quote.laborTotal);
   const partsTotal = Number(quote.partsTotal);
   return { guarantee, guaranteeReview: null, quoteDispute: {
-    quotationId: quote.id, quotationNo: `${order.code}-BG${quote.version}`, orderClosed: [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(order.status),
+    targetType: 'INITIAL_QUOTATION', quotationId: quote.id, additionalCostRequestId: null, targetPending: quotePending(subject), proposalReason: null, proposalPhotoUrls: [],
+    quotationNo: `${order.code}-BG${quote.version}`, orderClosed: isClosed(order),
     laborTotal, partsTotal, grandTotal: laborTotal + partsTotal + warrantyFees,
     items: lines.map(line => ({ ...line, reported: reported.has(line.id) })),
     customerReason: dispute.customerReason ?? null, technicianReason: dispute.technicianReason ?? null, guarantee, allowedDecisions: decisions,
   } };
+}
+
+const isClosed = (order: ServiceOrder) => [ServiceOrderStatus.CANCELLED, ServiceOrderStatus.COMPLETED].includes(order.status);
+
+async function additionalCostDetail(manager: EntityManager, item: SupportCase, s: Subject, signPhoto: (ref: string) => Promise<string>): Promise<QuoteDisputeDetail | null> {
+  const { dispute, cost, order } = s;
+  if (!dispute || !cost || !order) return null;
+  const reported = new Set(dispute.reportedItemIds ?? []);
+  const lines = await costLines(manager, cost.id);
+  const warrantyFees = (await manager.find(AdditionalCostItem, { where: { requestId: cost.id } })).reduce((sum, line) => sum + Number(line.warrantyFee ?? 0), 0);
+  // The place of this proposal among the order's, oldest first: a number staff can say on the phone.
+  const siblings = await manager.find(AdditionalCostRequest, { where: { serviceOrderId: order.id }, order: { createdAt: 'ASC', id: 'ASC' }, select: { id: true, createdAt: true } });
+  const laborTotal = Number(cost.totalLaborDelta);
+  const partsTotal = Number(cost.totalPartsDelta);
+  // One unreadable photo must not hide the case.
+  const photos = await Promise.all((cost.evidenceUrls ?? []).map(ref => signPhoto(ref).catch(() => null)));
+  return {
+    targetType: 'ADDITIONAL_COST', quotationId: null, additionalCostRequestId: cost.id, targetPending: costPending(s),
+    quotationNo: `${order.code}-PS${siblings.findIndex(row => row.id === cost.id) + 1}`, orderClosed: isClosed(order),
+    proposalReason: cost.reason ?? null, proposalPhotoUrls: photos.filter((url): url is string => !!url),
+    laborTotal, partsTotal, grandTotal: laborTotal + partsTotal + warrantyFees, items: lines.map(line => ({ ...line, reported: reported.has(line.id) })),
+    customerReason: dispute.customerReason ?? null, technicianReason: dispute.technicianReason ?? null, guarantee: null, allowedDecisions: allowedDecisions(item, s),
+  };
 }
 
 /** This case holds a decision about a quotation or a guarantee that only its owning service manager can make. */
@@ -161,6 +207,21 @@ async function isReplay(manager: EntityManager, caseId: string, dto: QuoteDisput
 }
 
 /**
+ * The conclusion on an additional cost touches that one cost and nothing else: not the order, its approved work, the
+ * visit, the invoice or the guarantee. Reasonable gives the customer the whole time to answer they had at first; the
+ * other two end the proposal, and the technician may send another one.
+ */
+async function concludeAdditionalCost(manager: EntityManager, cost: AdditionalCostRequest, decision: QuoteDisputeDecision, now: Date): Promise<void> {
+  const waiting = { id: cost.id, status: AdditionalCostStatus.PENDING_APPROVAL };
+  if (decision === 'REASONABLE') {
+    const window = new Date(cost.expiresAt).getTime() - new Date(cost.createdAt).getTime();
+    await manager.update(AdditionalCostRequest, waiting, { expiresAt: new Date(Math.max(new Date(cost.expiresAt).getTime(), now.getTime() + window)) });
+  } else {
+    await manager.update(AdditionalCostRequest, waiting, { status: AdditionalCostStatus.CANCELLED, decidedAt: now });
+  }
+}
+
+/**
  * The manager's conclusion, whole in one transaction: the dispute, the quotation, the order it may close, the
  * guarantee and the case. Locks: customer, manager's account, booking chain, order, case, dispute, guarantee, wallets.
  */
@@ -184,7 +245,9 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
   if (!isOpenCase(item)) unavailable('Hồ sơ đã kết thúc.');
   if (before.dispute) await manager.findOne(QuoteDispute, { where: { id: before.dispute.id }, lock: { mode: 'pessimistic_write' } });
   const subject = await loadSubject(manager, item, true);
-  const { dispute, quote, order, booking, guarantee } = subject;
+  const { dispute, quote, cost, order, booking, guarantee } = subject;
+  const extra = dispute?.targetType === 'ADDITIONAL_COST';
+  if (extra && !cost) unavailable('Không tìm thấy chi phí phát sinh của hồ sơ này.');
   if (!order || !booking || !allowedDecisions(item, subject).includes(dto.decision)) unavailable('Quyết định này không còn áp dụng cho hồ sơ. Vui lòng tải lại.');
   await assertNoSafetyPauseOnCase(manager, caseId);
   await assertGenericRebookClosureAllowed(manager, caseId);
@@ -195,10 +258,11 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
   const requestId = dto.requestId.toLowerCase();
   const here = underReviewHere(subject, caseId);
   const decision = { by: actor.id, requestId };
-  const closesOrder = dto.decision === 'UNREASONABLE' && quotePending(subject);
+  const closesOrder = !extra && dto.decision === 'UNREASONABLE' && quotePending(subject);
   if (dispute) {
     await manager.update(QuoteDispute, { id: dispute.id }, { status: DISPUTE_STATUS[dto.decision]!, conclusionText: dto.reason, decidedAt: now, decidedBy: actor.id, decisionRequestId: requestId });
   }
+  if (extra) await concludeAdditionalCost(manager, cost!, dto.decision, now);
   if ((closesOrder || dto.decision === 'REQUEST_REVISION') && quote) await manager.update(Quotation, { id: quote.id }, { status: QuotationStatus.SUPERSEDED });
   if (closesOrder) {
     await closeOrderNoAgreement(manager, order!, actor, CancelActor.SERVICE_MANAGER, QUOTE_UNREASONABLE_REASON);
@@ -219,7 +283,7 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
     } else if (here) {
       await releaseGuarantee(manager, guarantee, { reasonText: dto.reason, actor, decision });
     }
-  } else {
+  } else if (!extra) {
     // Held with the order just closed here, or nothing to settle yet.
     await settleEndedGuarantee(manager, booking, actor);
   }
@@ -230,8 +294,25 @@ export async function decideQuoteDispute(manager: EntityManager, audit: Pick<Aud
   await audit.logWithManagerStrict(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'SUPPORT_CASE_RESOLVE', resourceType: 'support_case', resourceId: caseId,
     before: { status: item.status }, after: { status: SupportCaseStatus.RESOLVED, finalStatus: SupportCaseStatus.RESOLVED, resolutionCode, reason: dto.reason, workflowVersion,
       resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', guaranteeRequestId: requestId, decision: dto.decision, quotationId: dispute?.quotationId ?? null,
+      ...(extra ? { additionalCostRequestId: cost!.id } : {}),
       guaranteeId: guarantee?.id ?? null, guaranteeStatus: guarantee?.status ?? null, orderClosed: closesOrder } });
-  if (dispute) await tellConclusion(manager, order!, booking!.customerId, quote?.technicianId ?? null, dto, closesOrder, subject.stopped);
+  if (extra) await tellCostConclusion(manager, order!, booking!.customerId, cost!.technicianId, dto, costPending(subject));
+  else if (dispute) await tellConclusion(manager, order!, booking!.customerId, quote?.technicianId ?? null, dto, closesOrder, subject.stopped);
+}
+
+async function tellCostConclusion(manager: EntityManager, order: ServiceOrder, customerId: string, technicianId: string, dto: QuoteDisputeDecisionDto, pending: boolean): Promise<void> {
+  const title = 'Quản lý đã kết luận về chi phí phát sinh';
+  const what = `Chi phí phát sinh đơn #${order.code}`;
+  const goesOn = pending ? ' Phần việc đã chốt không thay đổi.' : '';
+  const [forCustomer, forTechnician] = dto.decision === 'REQUEST_REVISION'
+    ? [`Quản lý dịch vụ đã yêu cầu kỹ thuật viên gửi lại chi phí phát sinh cho đơn #${order.code}. Bạn chưa cần làm gì. Lý do: ${dto.reason}`,
+      `Quản lý dịch vụ yêu cầu bạn gửi lại chi phí phát sinh cho đơn #${order.code}. Lý do: ${dto.reason}`]
+    : dto.decision === 'REASONABLE'
+      ? [`${what} được kết luận là hợp lý.${pending ? ' Bạn có thể đồng ý hoặc từ chối.' : ''} Lý do: ${dto.reason}`, `${what} được kết luận là hợp lý.${pending ? ' Đang chờ khách quyết định.' : ''} Lý do: ${dto.reason}`]
+      : [`${what} được kết luận là chưa hợp lý.${pending ? ' Bạn không phải trả khoản này.' : ''}${goesOn} Lý do: ${dto.reason}`,
+        `${what} được kết luận là chưa hợp lý.${pending ? ' Đề xuất đã hủy.' : ''}${goesOn} Lý do: ${dto.reason}`];
+  await tell(manager, [customerId], title, forCustomer, 'QUOTE_DISPUTE_DECIDED', 'SERVICE_ORDER', order.id);
+  await tell(manager, [technicianId], title, forTechnician, 'QUOTE_DISPUTE_DECIDED', 'SERVICE_ORDER', order.id);
 }
 
 async function tellConclusion(manager: EntityManager, order: ServiceOrder, customerId: string, technicianId: string | null, dto: QuoteDisputeDecisionDto, closesOrder: boolean, stopped: boolean): Promise<void> {

@@ -1524,7 +1524,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * A reopened handover the technician never answered must not hold the customer's payment forever: after
    * HANDOVER_UPDATE_TTL_MS the invoice is reissued with the parts as they are and the handover is sent again.
-   * A proposal still waiting for the customer is the customer's turn, so it is left alone.
+   * A proposal still waiting for the customer (or for a manager looking at it) is not the technician's turn, so it is left alone.
    * ponytail: fixed 24 h; make it a system_configs key if the PO wants it tunable.
    */
   async sweepStaleHandoverUpdates(limit = 20): Promise<number> {
@@ -1532,7 +1532,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       `SELECT o.id FROM service_orders o
         WHERE o.status::text = $1 AND o.completion_requested_at IS NULL
           AND o.handover_update_requested_at < now() - ($2 * interval '1 millisecond')
-          AND NOT EXISTS (SELECT 1 FROM additional_cost_requests a WHERE a.service_order_id = o.id AND a.status::text = $4 AND a.expires_at > now())
+          AND NOT EXISTS (SELECT 1 FROM additional_cost_requests a WHERE a.service_order_id = o.id AND a.status::text = $4 AND (a.expires_at > now()
+            OR EXISTS (SELECT 1 FROM quote_disputes qd WHERE qd.additional_cost_request_id = a.id AND qd.status = 'OPEN')))
         ORDER BY o.handover_update_requested_at ASC LIMIT $3`,
       [ServiceOrderStatus.UNDER_REPAIR, HANDOVER_UPDATE_TTL_MS, limit, AdditionalCostStatus.PENDING_APPROVAL],
     );

@@ -34,12 +34,13 @@ import { RepairEvidence } from '../service-orders/entities/repair-evidence.entit
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { extraLaborOptions } from './extra-labor-options';
 import { lockCustomer, settleEndedGuarantee } from '../booking-guarantee/booking-guarantee';
-import { acknowledgeDecline, assertQuotationNotUnderReview, caseCode, reportQuotation, withDisputes, type QuoteDisputeView, type ReportQuotationDto } from '../booking-guarantee/quote-dispute';
+import { acknowledgeDecline, assertCostNotUnderReview, assertQuotationNotUnderReview, caseCode, reportAdditionalCost, reportQuotation, withCostDisputes, withDisputes, type QuoteDisputeView, type ReportQuotationDto } from '../booking-guarantee/quote-dispute';
 import { approvePartDeclarations, declaredPartsTotal, loadDeclarationViews, loadPartConfig, savePartDeclarations, toPartDeclarationViews, type PartDeclarationView } from '../service-orders/part-records';
 export { CreateCostItemDto, CreateQuotationDto, CreateAdditionalCostDto } from './quotation.dto';
 type Actor = { id: string; role: string };
 /** Every quotation the apps read says whether a manager is looking at it. */
 type QuotationView = Quotation & { dispute: QuoteDisputeView | null };
+type AdditionalCostView = AdditionalCostRequest & { dispute: QuoteDisputeView | null };
 const EVIDENCE_REF = 'cloudinary://evidence/';
 
 interface LaborWarrantyRule { days: number; max: number }
@@ -259,7 +260,7 @@ export class QuotationsService {
     return decided;
   }
 
-  async createAdditionalCost(orderId: string, dto: CreateAdditionalCostDto, actor: Actor): Promise<AdditionalCostRequest> {
+  async createAdditionalCost(orderId: string, dto: CreateAdditionalCostDto, actor: Actor): Promise<AdditionalCostView> {
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, orderId, actor, 'technician', true);
       return this.saveAdditional(manager, order, dto, actor);
@@ -313,7 +314,7 @@ export class QuotationsService {
     return out;
   }
 
-  private async saveAdditional(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor, supersedesId?: string): Promise<AdditionalCostRequest> {
+  private async saveAdditional(manager: EntityManager, order: ServiceOrder, dto: CreateAdditionalCostDto, actor: Actor, supersedesId?: string): Promise<AdditionalCostView> {
     if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await this.invoiceLocksExtras(manager, order)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Chỉ gửi chi phí phát sinh khi đang sửa chữa và chưa chốt hóa đơn.');
     if (!dto.reason?.trim()) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Vui lòng nhập lý do chi phí phát sinh.');
     const picked = await this.resolveExtraItems(manager, order, dto, actor);
@@ -358,7 +359,7 @@ export class QuotationsService {
         }
       })();
     }
-    return Object.assign(cost, { evidenceUrls: await this.signEvidence(cost.evidenceUrls), partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)) });
+    return Object.assign(cost, { evidenceUrls: await this.signEvidence(cost.evidenceUrls), partDeclarations: await toPartDeclarationViews(declared, [], await loadPartConfig(this.configService)), dispute: null });
   }
 
   async listExtraLaborOptions(orderId: string, actor: Actor) {
@@ -368,17 +369,31 @@ export class QuotationsService {
     });
   }
 
-  async findAdditionalCostsByOrderId(orderId: string, actor: Actor): Promise<AdditionalCostRequest[]> {
+  /** Additional costs as the apps read them: with their declared parts, signed photos and dispute. */
+  private async costViews(manager: EntityManager, costs: AdditionalCostRequest[]): Promise<AdditionalCostView[]> {
+    const rows = await withCostDisputes(manager, await this.withParts(manager, 'additionalCostRequestId', costs));
+    for (const row of rows) row.evidenceUrls = await this.signEvidence(row.evidenceUrls);
+    return rows;
+  }
+
+  async findAdditionalCostsByOrderId(orderId: string, actor: Actor): Promise<AdditionalCostView[]> {
     return this.dataSource.transaction(async manager => {
       await authorizeOrder(manager, orderId, actor, 'read', true);
       await expireAdditionalCosts(manager, orderId);
-      const rows = await this.withParts(manager, 'additionalCostRequestId', await manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
-      for (const row of rows) row.evidenceUrls = await this.signEvidence(row.evidenceUrls);
-      return rows;
+      return this.costViews(manager, await manager.find(AdditionalCostRequest, { where: { serviceOrderId: orderId }, relations: ['items'], order: { createdAt: 'DESC' } }));
     });
   }
 
-  async decideAdditionalCost(id: string, action: 'APPROVE' | 'REJECT', actor: Actor): Promise<AdditionalCostRequest> {
+  /** "Báo chi phí phát sinh không hợp lý": the same case flow as a quotation, on this one cost. */
+  async reportAdditionalCost(id: string, dto: ReportQuotationDto, actor: Actor): Promise<{ supportCaseId: string; caseCode: string; additionalCost: AdditionalCostView }> {
+    return this.dataSource.transaction(async manager => {
+      const dispute = await reportAdditionalCost(manager, id, dto, actor);
+      const cost = await manager.findOneOrFail(AdditionalCostRequest, { where: { id }, relations: ['items'] });
+      return { supportCaseId: dispute.supportCaseId, caseCode: caseCode(dispute.supportCaseId), additionalCost: (await this.costViews(manager, [cost]))[0] };
+    });
+  }
+
+  async decideAdditionalCost(id: string, action: 'APPROVE' | 'REJECT', actor: Actor): Promise<AdditionalCostView> {
     const ref = await this.additionalCostRepo.findOneBy({ id });
     if (!ref) throw new ForbiddenException('Additional cost not found');
     return this.dataSource.transaction(async manager => {
@@ -386,7 +401,8 @@ export class QuotationsService {
       const cost = await manager.findOneOrFail(AdditionalCostRequest, { where: { id }, relations: ['items'] });
       if (!['APPROVE','REJECT'].includes(action)) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid decision');
       const target = action === 'APPROVE' ? AdditionalCostStatus.APPROVED : AdditionalCostStatus.REJECTED;
-      if (cost.status === target) return cost;
+      if (cost.status === target) return (await withCostDisputes(manager, [cost]))[0];
+      if (cost.status === AdditionalCostStatus.PENDING_APPROVAL) await assertCostNotUnderReview(manager, cost.id);
       if (cost.status !== AdditionalCostStatus.PENDING_APPROVAL || cost.expiresAt <= new Date() || order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || await this.invoiceLocksExtras(manager, order)) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_ALREADY_DECIDED, 'Chi phí phát sinh không còn chờ duyệt hoặc đơn đã chốt hóa đơn.');
       if (action === 'APPROVE') {
         await manager.save(AdditionalCostItem, cost.items);
@@ -415,17 +431,18 @@ export class QuotationsService {
       }
       const saved = await manager.save(cost);
       saved.evidenceUrls = await this.signEvidence(saved.evidenceUrls); // after the save: the signed link is never written to the database
-      return saved;
+      return (await withCostDisputes(manager, [saved]))[0];
     });
   }
 
-  async reviseAdditionalCost(id: string, dto: CreateAdditionalCostDto, actor: Actor): Promise<AdditionalCostRequest> {
+  async reviseAdditionalCost(id: string, dto: CreateAdditionalCostDto, actor: Actor): Promise<AdditionalCostView> {
     const ref = await this.additionalCostRepo.findOneBy({ id });
     if (!ref) throw new ForbiddenException('Additional cost not found');
     return this.dataSource.transaction(async manager => {
       const order = await authorizeOrder(manager, ref.serviceOrderId, actor, 'technician', true);
       const old = await manager.findOneByOrFail(AdditionalCostRequest, { id });
       if (old.status === AdditionalCostStatus.APPROVED) throw new BusinessException(ErrorCodes.ADDITIONAL_COST_IMMUTABLE, 'Approved cost is immutable');
+      await assertCostNotUnderReview(manager, id);
       const revised = await this.saveAdditional(manager, order, dto, actor, id);
       if (old.status === AdditionalCostStatus.PENDING_APPROVAL) await manager.update(AdditionalCostRequest, id, { status: AdditionalCostStatus.CANCELLED });
       return revised;
