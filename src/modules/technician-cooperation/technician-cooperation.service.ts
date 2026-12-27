@@ -9,8 +9,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { User } from '../users/entities/user.entity';
 import { Wallet } from '../wallet/entities/wallet.entity';
 import { RETURN_STATUSES } from './cooperation.dto';
-import type { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
-import { obligationsClear, quoteReserve, readCooperationConfig, readObligations } from './cooperation-reads';
+import type { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ObligationListQueryDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
+import { listObligations, obligationsClear, quoteReserve, readCooperationConfig, readObligations } from './cooperation-reads';
 import { COOPERATION_POLICY_VERSION, COOPERATION_TERMS, EXIT_PREVIEW_TTL_MS, type ExitConfigSnapshot, type ObligationSnapshot, type ReserveQuote } from './cooperation.types';
 import { TechnicianCooperation } from './entities/technician-cooperation.entity';
 import { TechnicianExitEpisode } from './entities/technician-exit-episode.entity';
@@ -126,6 +126,27 @@ export class TechnicianCooperationService {
       pastReceipts: episodes.filter((e) => e.id !== current?.id)
         .map((e) => ({ episodeId: e.id, receiptNo: e.receiptNo, confirmedAt: e.confirmedAt.toISOString(), endedAt: e.endedAt?.toISOString() ?? null })),
     };
+  }
+
+  /**
+   * SM-07: the obligations behind the counts of getMine. Counts and page are read in one snapshot with one observed time
+   * and one exit scope, so they agree. A read error propagates (the app says it could not load), never an empty list.
+   */
+  async obligations(technicianId: string, query: ObligationListQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 10;
+    return this.dataSource.transaction('REPEATABLE READ', async (manager) => {
+      const cooperation = await manager.findOneBy(TechnicianCooperation, { technicianId });
+      const episode = cooperation?.currentEpisodeId ? await manager.findOneBy(TechnicianExitEpisode, { id: cooperation.currentEpisodeId }) : null;
+      const cutoff = episode?.confirmedAt ?? null;
+      const now = new Date();
+      const counts = await readObligations(manager, technicianId, now, cutoff);
+      const data = await listObligations(manager, technicianId, now, cutoff, { kind: query.kind, page, limit });
+      const total = query.kind === 'ORDER' ? counts.activeOrders : query.kind === 'WARRANTY' ? counts.activeWarranties
+        : query.kind === 'CLAIM' ? counts.openClaims : counts.activeOrders + counts.activeWarranties + counts.openClaims;
+      return { data, meta: { total, page, limit, totalPages: Math.ceil(total / limit), obligations: counts,
+        episodeId: episode?.id ?? null, obligationsClearedAt: episode?.obligationsClearedAt?.toISOString() ?? null } };
+    });
   }
 
   /** Step 1: what happens if the technician stops now. No effect; expires after 15 minutes. */

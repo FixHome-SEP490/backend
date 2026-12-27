@@ -85,6 +85,21 @@ describe('SupportCasesService own-case reads', () => {
     expect(await read(false)).toEqual([[photo], [photo]]);
   });
 
+  it('names what a quote dispute is about in the list and the detail; every other case says null without a query', async () => {
+    const read = async (supportCase: SupportCase, rows: object[]) => {
+      const { service, supportRepository } = makeService(supportCase);
+      supportRepository.manager.find.mockImplementation(async (entity: { name: string }) => (entity.name === 'QuoteDispute' ? rows : []));
+      const actor = { id: CUSTOMER_ID, role: Role.CUSTOMER };
+      const targets = [(await service.findMine(actor, new QueryMySupportCasesDto())).data[0].target, (await service.findMineById(supportCase.id, actor)).target];
+      return { targets, asked: supportRepository.manager.find.mock.calls.some(([entity]) => entity.name === 'QuoteDispute') };
+    };
+    const dispute = makeCase({ caseType: SupportCaseType.QUOTE_DISPUTE });
+    const extra = { type: 'ADDITIONAL_COST', id: 'cost-1' }, first = { type: 'INITIAL_QUOTATION', id: 'quote-1' };
+    expect((await read(dispute, [{ supportCaseId: dispute.id, targetType: extra.type, additionalCostRequestId: extra.id, quotationId: null }])).targets).toEqual([extra, extra]);
+    expect((await read(dispute, [{ supportCaseId: dispute.id, targetType: first.type, additionalCostRequestId: null, quotationId: first.id }])).targets).toEqual([first, first]);
+    expect(await read(makeCase(), [])).toEqual({ targets: [null, null], asked: false });
+  });
+
   it('filters a customer by customerId and a technician by technicianId', async () => {
     const customer = makeService();
     await customer.service.findMine(

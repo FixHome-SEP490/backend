@@ -10,6 +10,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { RbacService } from '../rbac/rbac.service';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
+import { CASE_TARGET_SQL } from './case-target';
 import { unreadAfterCursor } from './chat/read-cursor';
 import type { SupportChatChannel } from './entities/support-case-message.entity';
 import { SupportCase, SupportCaseMessage } from './entities';
@@ -236,7 +237,8 @@ export class ScopedSupportCasesService {
       `SELECT c.id::text AS "caseId", c.case_type::text AS "caseType", c.case_scope AS "caseScope", c.support_category AS category,
           c.status::text AS "caseStatus", c.service_order_id::text AS "serviceOrderId", o.code AS "orderCode",
           c.booking_id::text AS "bookingId", lm.id::text AS "lastId", lm.preview, lm.created_at AS "lastAt", lm.sender_role AS "lastRole",
-          lm.sender_id::text AS "lastSender", un.n AS unread, COALESCE(lm.created_at, c.created_at) AS "activityAt"
+          lm.sender_id::text AS "lastSender", un.n AS unread, COALESCE(lm.created_at, c.created_at) AS "activityAt",
+          (${CASE_TARGET_SQL}) AS target
         ${from} ORDER BY COALESCE(lm.created_at, c.created_at) DESC, c.id DESC LIMIT ${limit} OFFSET ${(page - 1) * limit}`, params);
     const [totals] = await this.dataSource.query(
       `SELECT count(*)::int AS total, count(*) FILTER (WHERE un.n > 0)::int AS "unreadThreads" ${from}`, params);
@@ -244,7 +246,7 @@ export class ScopedSupportCasesService {
     return {
       data: rows.map((row) => ({
         caseId: row.caseId, caseType: row.caseType, scope: scopeView(row.caseScope as string | null), category: row.category ?? null,
-        caseStatus: row.caseStatus, channel,
+        target: row.target ?? null, caseStatus: row.caseStatus, channel,
         context: { serviceOrderId: row.serviceOrderId ?? null, orderCode: row.orderCode ?? null, bookingId: row.bookingId ?? null },
         lastMessage: row.lastId ? {
           id: row.lastId, preview: row.preview, createdAt: row.lastAt, senderRole: row.lastRole,

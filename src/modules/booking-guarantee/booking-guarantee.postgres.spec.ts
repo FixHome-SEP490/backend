@@ -39,8 +39,10 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { WarrantyCoverage } from '../service-orders/entities/warranty-coverage.entity';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
 import { Service } from '../services/entities/service.entity';
+import { caseTargets } from '../support-cases/case-target';
 import { caseGuaranteeViews, decideQuoteDispute, type QuoteDisputeDecision } from '../support-cases/quote-dispute-decision';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
+import { ScopedSupportCasesService } from '../support-cases/scoped-support-cases.service';
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import { TechnicianReportService } from '../support-cases/technician-report.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
@@ -683,8 +685,32 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       for (const reader of [o.customer, o.technician]) {
         expect((await orders.findById(o.orderId, reader) as { cancellation?: unknown }).cancellation).toEqual({
           by: 'service_manager', reason: 'Quản lý dịch vụ kết luận báo giá không hợp lý', at: expect.any(String),
-          quoteDispute: { decision: 'UNREASONABLE', decidedAt: expect.any(String), caseId: first.supportCaseId } });
+          quoteDispute: { decision: 'UNREASONABLE', decidedAt: expect.any(String), caseId: first.supportCaseId, conclusionText: expect.any(String) } });
       }
+    });
+
+    it('SM-05: found reasonable first and refused afterwards, it is kept without a second debit and both sides can read why', async () => {
+      const o = await quoted();
+      const { supportCaseId } = await quotations.reportQuotation(o.quotationId, { requestId: randomUUID(), reason: 'Giá gấp đôi nơi khác báo' }, o.customer);
+      await decide(supportCaseId, await takeCase(supportCaseId), 'REASONABLE', 'Báo giá đúng với thiết bị');
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'HELD' });
+      await reject(o.quotationId, o.customer);
+      expect(await guarantee(o.booking)).toMatchObject({ status: 'RETAINED', retained: AMOUNT, technicianShare: 45000, platformShare: 5000 });
+      expect(await earned(o.technician.id)).toBe(45000);
+      const [{ code: orderCode }] = await db.query('SELECT code FROM service_orders WHERE id=$1', [o.orderId]) as Array<{ code: string }>;
+      const wallet = await wallets.summary(o.customer.id);
+      expect(wallet).toMatchObject({ balance: 0, heldVnd: 0 });
+      expect(wallet.transactions.filter(t => t.referenceType === 'BOOKING_GUARANTEE')).toMatchObject([{ type: 'guarantee_hold', guarantee: { status: 'RETAINED', retainedVnd: AMOUNT,
+        releasedVnd: 0, orderId: o.orderId, orderCode, supportCaseId, reasonText: 'Báo giá đúng với thiết bị' } }]);
+      for (const user of [o.customer, o.technician]) {
+        const notices = await db.query(`SELECT message, reference_type AS "referenceType", reference_id AS "referenceId" FROM notifications WHERE user_id=$1 AND type='GUARANTEE_RETAINED'`, [user.id]) as Array<{ message: string }>;
+        expect(notices).toMatchObject([{ referenceType: 'SERVICE_ORDER', referenceId: o.orderId }]);
+        expect(notices[0].message).toContain(orderCode);
+      }
+      expect(await count(`notifications WHERE user_id=$1 AND type='GUARANTEE_HELD'`, [o.customer.id])).toBe(1);
+      const history = await orders.findById(o.orderId, o.technician) as { guaranteeOutcome?: unknown };
+      expect(history.guaranteeOutcome).toMatchObject({ status: 'RETAINED', creditedVnd: 45000, reasonText: 'Báo giá đúng với thiết bị', supportCaseId });
+      expect(JSON.stringify(history)).not.toMatch(/platformShare|retainedVnd/);
     });
 
     it('T22: refused first and found unreasonable afterwards, the money also comes back', async () => {
@@ -1012,7 +1038,7 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     it('does not run out while a manager looks at it; reasonable gives the customer the whole time again and nothing else moves', async () => {
       const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer);
       const sibling = await extra(o, 20000);
-      await db.query(`UPDATE additional_cost_requests SET created_at=now() - interval '3 hours', expires_at=now() - interval '2 hours' WHERE service_order_id=$1`, [o.orderId]);
+      await db.query(`UPDATE additional_cost_requests SET created_at=created_at - interval '3 hours', expires_at=expires_at - interval '3 hours' WHERE service_order_id=$1`, [o.orderId]);
       expect((await costOf(o, o.cost.id)).status).toBe('pending_approval');
       expect((await costOf(o, sibling.id)).status).toBe('expired');
       await expect(orders.requestCompletion(o.orderId, {}, o.technician)).rejects.toBeDefined();
@@ -1089,6 +1115,18 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       expect(((await orders.findById(o.orderId, o.customer)) as { cancellation?: { quoteDispute: unknown } }).cancellation?.quoteDispute).toBeNull();
       await db.transaction((m) => settleEndedGuarantee(m, o.booking));
       expect(await guarantee(o.booking)).toMatchObject({ status: 'RELEASED', released: AMOUNT });
+    });
+
+    it('each party reads in their own support list and case which kind of dispute it is', async () => {
+      const o = await repairing(), { supportCaseId } = await report(o.cost.id, o.customer), target = { type: 'ADDITIONAL_COST', id: o.cost.id };
+      const first = await quoted(), { supportCaseId: initial } = await quotations.reportQuotation(first.quotationId, { requestId: randomUUID(), reason: REASON }, first.customer);
+      const threads = new ScopedSupportCasesService(db, undefined as never, undefined as never);
+      for (const party of [o.customer, o.technician]) {
+        expect((await threads.myThreads(party, {} as never)).data).toEqual([expect.objectContaining({ caseId: supportCaseId, caseType: 'quote_dispute', target })]);
+      }
+      expect((await threads.myThreads(first.customer, {} as never)).data[0]).toMatchObject({ caseId: initial, target: { type: 'INITIAL_QUOTATION', id: first.quotationId } });
+      const cases = await db.manager.find(SupportCase);
+      expect((await caseTargets(db.manager, cases)).get(supportCaseId)).toEqual(target);
     });
 
     it('report and approve at the same time: exactly one stands', async () => {

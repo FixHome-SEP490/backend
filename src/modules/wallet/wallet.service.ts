@@ -173,6 +173,10 @@ export class WalletService {
       securityHold: null,
       withdrawableBalance,
       eligibleForJobs,
+      cooperationState: coop.exited ? 'EXITED' : 'ACTIVE',
+      minimumReleased: coop.minimumReleased,
+      retainedBalance: Math.max(availableBalance, 0) - withdrawableBalance,
+      obligationsClearedAt: coop.obligationsClearedAt,
     };
   }
 

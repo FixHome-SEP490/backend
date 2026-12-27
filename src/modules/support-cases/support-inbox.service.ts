@@ -10,6 +10,7 @@ import { NEEDS_ACTION_SQL } from '../service-orders/warranty-claims-manager.serv
 import { ACTIONABLE_WORK_REASONS, actionableCasesSql, type ActionableWork } from './support-case-actionable';
 import { SUPPORT_CHAT_PREVIEW_LENGTH } from './chat/support-case-chat.policy';
 import type { SupportChatChannel, SupportChatSenderRole } from './entities/support-case-message.entity';
+import type { QuoteDisputeTargetType } from '../booking-guarantee/entities/quote-dispute.entity';
 import type { SupportInboxQueryDto } from './dto/support-inbox.dto';
 import { unreadAfterCursor } from './chat/read-cursor';
 
@@ -18,6 +19,9 @@ const CASE_CODE = /^[0-9a-f]{8}$/i;
 /** The profile review list reads at most this many profiles; at the cap the count is not exact any more. */
 export const WORK_SUMMARY_MAX_ITEMS = 12;
 
+/** What the reporter wrote, as shown on one row. */
+export const SUPPORT_INBOX_REASON_LENGTH = 160;
+
 export interface SupportInboxActor { id: string; role: string }
 
 export interface SupportInboxRow {
@@ -25,10 +29,23 @@ export interface SupportInboxRow {
   channel: SupportChatChannel;
   caseStatus: SupportCaseStatus;
   assignment: { isMine: boolean; displayName: string | null } | null;
-  context: { serviceOrderId: string | null; orderCode: string | null; bookingId: string | null; orderStatus: string | null };
+  context: { serviceOrderId: string | null; orderCode: string | null; bookingId: string | null; orderStatus: string | null;
+    /** District and province of the booking, never the street address; null without the right to read orders. */
+    area: string | null };
   counterpart: { displayName: string | null; role: SupportChatChannel };
   /** N01/L03: what the thread is about; a general case or an appeal has no order flow. */
-  subject: { scope: SupportCaseScopeView; category: string | null; caseType: string };
+  subject: {
+    scope: SupportCaseScopeView; category: string | null; caseType: string;
+    /** SM-04: the quotation or the additional cost in dispute; null on every other case. */
+    target: { type: QuoteDisputeTargetType; id: string } | null;
+    /** The words of the customer or technician who opened the case; null when a manager or the system wrote it. */
+    reasonSnippet: string | null;
+  };
+  /**
+   * SM-04, who has to act: a manager must take the case, its manager, or an admin who was asked. Null when it is closed,
+   * or while the customer answers a rebook proposal or a new technician is still to come.
+   */
+  needs: 'CLAIM' | 'SM' | 'ADMIN' | null;
   /** Null while nobody has written on this thread yet; a message is never made up for it. */
   lastMessage: { id: string; preview: string; createdAt: string; senderRole: SupportChatSenderRole } | null;
   /** When the case was opened. */
@@ -57,6 +74,49 @@ interface ProfileReviewLike { scanAll(): Promise<ProfileReviewRowLike[] | null> 
 const NEW_CASE_SQL = `(lm.id IS NULL AND c.assigned_manager_id IS NULL AND c.status::text IN ('${SupportCaseStatus.OPEN}', '${SupportCaseStatus.IN_REVIEW}'))`;
 /** Where a case without messages shows: the side that opened it, else the customer, else the technician. */
 const OPENER_CHANNEL_SQL = `CASE WHEN c.technician_id IS NOT NULL AND (c.customer_id IS NULL OR c.created_by_user_id = c.technician_id) THEN 'technician' ELSE 'customer' END`;
+
+/**
+ * SM-04: read for the shown rows only, never for the counts. Every join is LEFT: the dispute of an additional cost has no
+ * quotation and must still show.
+ */
+const DETAIL_JOINS_SQL = `
+      LEFT JOIN LATERAL (
+        SELECT q.target_type, COALESCE(q.additional_cost_request_id, q.quotation_id) AS target_id, q.customer_reason, q.technician_reason
+          FROM quote_disputes q WHERE q.support_case_id = c.id
+         ORDER BY q.created_at DESC, q.id DESC LIMIT 1
+      ) qd ON true
+      LEFT JOIN LATERAL (
+        SELECT rp.status FROM support_case_rebook_proposals rp WHERE rp.case_id = c.id
+         ORDER BY rp.proposed_at DESC, rp.id DESC LIMIT 1
+      ) lp ON true
+      LEFT JOIN bookings b ON b.id = COALESCE(c.booking_id, o.booking_id)`;
+
+/** The reporter's own words. A manager's intake note and a text the system wrote are not the reporter's. */
+const REPORTER_REASON_SQL = `CASE
+                WHEN qd.target_type IS NOT NULL AND c.created_by_user_id = c.technician_id THEN COALESCE(qd.technician_reason, qd.customer_reason)
+                WHEN qd.target_type IS NOT NULL THEN COALESCE(qd.customer_reason, qd.technician_reason)
+                WHEN c.contact_source IS NULL AND c.created_by_user_id IN (c.customer_id, c.technician_id)
+                  THEN COALESCE(NULLIF(btrim(c.description), ''), c.reason)
+              END`;
+
+/** Same reading of the case as "Đến lượt bạn" (support-case-actionable.ts), for any manager's case. */
+const NEEDS_SQL = `CASE
+                WHEN c.status::text NOT IN ('${SupportCaseStatus.OPEN}', '${SupportCaseStatus.IN_REVIEW}') THEN NULL
+                WHEN c.assigned_manager_id IS NULL THEN 'CLAIM'
+                WHEN c.resolution_code = 'escalate_admin' THEN 'ADMIN'
+                WHEN lp.status = 'PENDING' OR (lp.status = 'ACCEPTED' AND c.rebook_service_order_id IS NULL) THEN NULL
+                ELSE 'SM'
+              END`;
+
+const TARGET_TYPES: readonly QuoteDisputeTargetType[] = ['INITIAL_QUOTATION', 'ADDITIONAL_COST'];
+
+/** One line, cut at a whole character. */
+const snippet = (value: unknown): string | null => {
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  const chars = [...text];
+  if (!chars.length) return null;
+  return chars.length > SUPPORT_INBOX_REASON_LENGTH ? `${chars.slice(0, SUPPORT_INBOX_REASON_LENGTH - 1).join('').trimEnd()}…` : text;
+};
 
 const iso = (value: unknown): string | null => {
   if (value === null || value === undefined) return null;
@@ -125,7 +185,7 @@ export class SupportInboxService {
       }
       where.push(or.length ? `(${or.join(' OR ')})` : 'false');
     }
-    const from = `
+    const build = (extra: string) => `
       FROM support_cases c
       CROSS JOIN LATERAL (VALUES ('customer'::text, c.customer_id), ('technician'::text, c.technician_id)) AS ch(channel, party_id)
       LEFT JOIN LATERAL (
@@ -142,9 +202,9 @@ export class SupportInboxService {
       ) un
       LEFT JOIN users p ON p.id = ch.party_id
       LEFT JOIN service_orders o ON o.id = c.service_order_id
-      LEFT JOIN users am ON am.id = c.assigned_manager_id
+      LEFT JOIN users am ON am.id = c.assigned_manager_id${extra}
       WHERE ${where.join(' AND ')}`;
-    return { from, params, add };
+    return { from: build(''), pageFrom: build(DETAIL_JOINS_SQL), params, add };
   }
 
   async inbox(query: SupportInboxQueryDto, actor: SupportInboxActor) {
@@ -152,7 +212,7 @@ export class SupportInboxService {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 50);
     const [names, orders] = await Promise.all([this.permitted(actor, 'user:read_all'), this.permitted(actor, 'order:read_related')]);
-    const { from, params, add } = this.threadSql(actor, query, { names, orders });
+    const { from, pageFrom, params, add } = this.threadSql(actor, query, { names, orders });
     const totalRows: Array<{ total: number }> = await this.dataSource.query(`SELECT count(*)::int AS total ${from}`, [...params]);
     const total = Number(totalRows[0]?.total ?? 0);
     const limitParam = add(limit);
@@ -162,8 +222,10 @@ export class SupportInboxService {
               c.service_order_id, c.booking_id, o.code AS order_code, o.status::text AS order_status, p.full_name AS party_name,
               c.case_type::text AS case_type, c.case_scope, c.support_category,
               lm.id AS message_id, lm.preview, lm.created_at AS message_at, lm.sender_role, un.n AS unread,
-              c.created_at AS opened_at, ${NEW_CASE_SQL} AS is_new
-       ${from}
+              c.created_at AS opened_at, ${NEW_CASE_SQL} AS is_new,
+              qd.target_type, qd.target_id, ${REPORTER_REASON_SQL} AS reporter_reason, ${NEEDS_SQL} AS needs,
+              b.district_name_snapshot AS district_name, b.province_name_snapshot AS province_name
+       ${pageFrom}
        ORDER BY COALESCE(lm.created_at, c.created_at) DESC, lm.id DESC NULLS LAST, c.id ASC, ch.channel ASC
        LIMIT ${limitParam} OFFSET ${offsetParam}`, params) : [];
     const data: SupportInboxRow[] = rows.map((row) => ({
@@ -178,10 +240,15 @@ export class SupportInboxService {
         orderCode: orders ? (row.order_code as string | null) ?? null : null,
         bookingId: (row.booking_id as string | null) ?? null,
         orderStatus: orders ? (row.order_status as string | null) ?? null : null,
+        area: orders ? [row.district_name, row.province_name].filter(Boolean).join(', ') || null : null,
       },
       counterpart: { displayName: names ? (row.party_name as string | null) ?? null : null, role: row.channel as SupportChatChannel },
       subject: { scope: scopeView(row.case_scope as string | null), category: (row.support_category as string | null) ?? null,
-        caseType: String(row.case_type) },
+        caseType: String(row.case_type),
+        target: row.target_id && TARGET_TYPES.includes(row.target_type as QuoteDisputeTargetType)
+          ? { type: row.target_type as QuoteDisputeTargetType, id: String(row.target_id) } : null,
+        reasonSnippet: snippet(row.reporter_reason) },
+      needs: (row.needs as SupportInboxRow['needs']) ?? null,
       lastMessage: row.message_id ? {
         id: String(row.message_id),
         preview: String(row.preview ?? ''),

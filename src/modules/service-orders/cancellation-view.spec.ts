@@ -12,7 +12,7 @@ const customer = { id: 'c1', role: Role.CUSTOMER };
 const technician = { id: 't1', role: Role.TECHNICIAN };
 const manager = { id: 'm1', role: Role.SERVICE_MANAGER };
 const byManager = (reason: string) => ({ actor: CancelActor.SERVICE_MANAGER, actorUserId: 'm1', reason, createdAt: AT }) as never;
-const dispute = { quotationId: 'q1', supportCaseId: 'case1', status: 'UNREASONABLE', decidedAt: AT };
+const dispute = { quotationId: 'q1', supportCaseId: 'case1', status: 'UNREASONABLE', decidedAt: AT, conclusionText: 'Giá cao hơn thị trường' };
 
 const db = (quoteOwner = 't1', disputes = [dispute]) => ({
   find: vi.fn(async (entity: unknown) => (entity === QuoteDispute ? disputes : entity === Quotation && quoteOwner === 't1' ? [{ id: 'q1' }] : [])),
@@ -22,7 +22,7 @@ const db = (quoteOwner = 't1', disputes = [dispute]) => ({
 describe('FH-03 cancellation explained', () => {
   it('tells every party the manager concluded the quotation was unreasonable, with a case they may open', async () => {
     const expected = { by: 'service_manager', reason: QUOTE_UNREASONABLE_REASON, at: AT.toISOString(),
-      quoteDispute: { decision: 'UNREASONABLE', decidedAt: AT.toISOString(), caseId: 'case1' } };
+      quoteDispute: { decision: 'UNREASONABLE', decidedAt: AT.toISOString(), caseId: 'case1', conclusionText: 'Giá cao hơn thị trường' } };
     for (const reader of [customer, technician]) expect(await cancellationView(db(), order, byManager(QUOTE_UNREASONABLE_REASON), reader)).toEqual(expected);
     expect(await cancellationView(db(), order, byManager(QUOTE_UNREASONABLE_REASON), manager, true)).toEqual(expected);
     expect((await cancellationView(db(), order, byManager(QUOTE_UNREASONABLE_REASON), manager, false))!.quoteDispute!.caseId).toBeNull();

@@ -337,8 +337,9 @@ export class SupportCasesController {
   @ApiNotFoundResponse({ description: 'Support case not found' })
   async findOne(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: SupportCaseActor,
   ): Promise<SupportCaseDetailDto> {
-    return this.supportCasesService.findById(id);
+    return this.supportCasesService.findById(id, actor);
   }
 
   @Post(':id/review')

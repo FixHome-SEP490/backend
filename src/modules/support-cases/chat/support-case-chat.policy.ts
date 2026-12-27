@@ -6,6 +6,10 @@ import { isFinalCase } from '../public-case-text';
 export const SUPPORT_CHAT_CHANNELS: readonly SupportChatChannel[] = ['customer', 'technician'];
 export const SUPPORT_CHAT_MAX_LENGTH = 2000;
 export const SUPPORT_CHAT_PREVIEW_LENGTH = 120;
+
+/** SM-04: stored as the text of a photo message, so every preview and any older app shows words instead of nothing. */
+export const SUPPORT_CHAT_IMAGE_TEXT = 'Đã gửi ảnh';
+
 /** What a customer or technician sees instead of the manager behind a message. */
 export const SUPPORT_CHAT_MANAGER_LABEL = 'FixHome';
 

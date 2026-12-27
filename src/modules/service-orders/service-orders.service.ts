@@ -97,6 +97,7 @@ import { loadVisitCharge } from '../finance/visit-charge';
 import {
   guaranteeCoveredScopes, guaranteeOf, guaranteesOf, guaranteeView, lockGuaranteeCustomer, settleEndedGuarantee, sweepGuarantees, technicianGuarantees, UNKNOWN_GUARANTEE, visitScope,
 } from '../booking-guarantee/booking-guarantee';
+import { technicianGuaranteeOutcome } from '../booking-guarantee/guarantee-outcome';
 import { quoteDeclinedFor, withDisputes } from '../booking-guarantee/quote-dispute';
 import { inspectionFeeBasis } from '../finance/inspection-fee';
 import { groupSiblings, mirrorGroupStatus, recordVisitOutcome, refuseLoneGroupedBookingAction } from '../bookings/visit-group-guard';
@@ -1175,7 +1176,10 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       if (cancellation?.reason === NO_DEPARTURE_CANCEL_REASON) { summary.cancelledBy = 'system'; summary.cancelReason = cancellation.reason; }
       else if (cancellation?.actor === CancelActor.TECHNICIAN) { summary.cancelledBy = own ? 'technician' : null; summary.cancelReason = own ? cancellation.reason : null; }
       else if (cancellation) summary.cancelledBy = cancellation.actor;
-      if (assignment) summary.cancellation = await cancellationView(this.dataSource.manager, order, cancellation, { id: assignment.technicianId, role: Role.TECHNICIAN });
+      if (assignment) {
+        summary.cancellation = await cancellationView(this.dataSource.manager, order, cancellation, { id: assignment.technicianId, role: Role.TECHNICIAN });
+        summary.guaranteeOutcome = await technicianGuaranteeOutcome(this.dataSource.manager, order.id, assignment.technicianId);
+      }
       // The quoting technician of a visit with a due inspection fee needs the visit to collect it.
       // A failed fee lookup only leaves the hint out: the summary itself must still be readable.
       if (booking?.visitGroupId && booking.inspectionFeeTerms && assignment) {

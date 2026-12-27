@@ -249,6 +249,39 @@ export class SupportCaseTechnicianDelayDto {
   @ApiProperty({ nullable: true }) currentOrderCode: string | null;
 }
 
+/** SM-06: a member of staff by name. */
+export class SupportCasePersonDto {
+  @ApiProperty({ format: 'uuid' }) id: string;
+  @ApiProperty({ nullable: true }) fullName: string | null;
+}
+
+/** SM-06: who the case is about. Name, status and masked contact are null when the reader lacks user:read_all. */
+export class SupportCaseRequesterDto {
+  @ApiProperty({ format: 'uuid' }) userId: string;
+  @ApiProperty({ description: 'customer | technician' }) role: string;
+  @ApiProperty({ nullable: true }) fullName: string | null;
+  @ApiProperty({ nullable: true, description: 'Account status, e.g. active or locked' }) status: string | null;
+  @ApiProperty({ nullable: true }) emailMasked: string | null;
+  @ApiProperty({ nullable: true }) phoneMasked: string | null;
+}
+
+export class SupportCaseEscalationAnswerDto {
+  @ApiProperty({ enum: ['SUPPORT_MANAGER_PLAN', 'REJECT_REQUEST', 'NEED_MORE_INFO'] }) conclusion: string;
+  @ApiProperty() note: string;
+  @ApiProperty() respondedAt: Date;
+  @ApiProperty({ nullable: true }) adminName: string | null;
+}
+
+/** SM-06: the latest escalation to an admin. The service manager stays in charge of the case throughout. */
+export class SupportCaseEscalationDto {
+  @ApiProperty({ enum: ['WAITING_ADMIN', 'ANSWERED', 'CLOSED'], description: 'CLOSED: the case ended or moved on before an answer' }) state: 'WAITING_ADMIN' | 'ANSWERED' | 'CLOSED';
+  @ApiProperty() escalatedAt: Date;
+  @ApiProperty({ type: SupportCasePersonDto, nullable: true }) escalatedBy: SupportCasePersonDto | null;
+  @ApiProperty({ nullable: true }) reason: string | null;
+  @ApiProperty({ type: [String], description: 'Internal evidence ids given with the escalation; the evidence of the case itself is in evidenceRefs.' }) evidenceRefs: string[];
+  @ApiProperty({ type: SupportCaseEscalationAnswerDto, nullable: true }) adminResponse: SupportCaseEscalationAnswerDto | null;
+}
+
 export class SupportCaseDetailDto extends SupportCaseSummaryDto {
   @ApiPropertyOptional({ type: SupportCaseBookingContextDto, nullable: true })
   booking: SupportCaseBookingContextDto | null;
@@ -282,6 +315,15 @@ export class SupportCaseDetailDto extends SupportCaseSummaryDto {
 
   @ApiPropertyOptional({ nullable: true, description: 'Hủy sau khi kỹ thuật viên xuất phát: khoản đảm bảo chờ kết luận.' })
   guaranteeReview?: { guarantee: GuaranteeView | null; allowedDecisions: string[] } | null;
+
+  @ApiPropertyOptional({ type: SupportCaseRequesterDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the customer or technician the case is about.' })
+  requester?: SupportCaseRequesterDto | null;
+
+  @ApiPropertyOptional({ type: SupportCasePersonDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the service manager in charge.' })
+  assignedManager?: SupportCasePersonDto | null;
+
+  @ApiPropertyOptional({ type: SupportCaseEscalationDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the latest escalation to an admin; null when never escalated.' })
+  escalation?: SupportCaseEscalationDto | null;
 }
 
 export { SupportCaseDetailDto as SupportCaseResponseDto };

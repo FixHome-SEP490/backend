@@ -23,6 +23,7 @@ Admin sửa các khóa này qua `PATCH /admin/config/:key` có sẵn.
 | Route | Body | Trả về |
 |---|---|---|
 | `GET /technicians/me/cooperation` | — | `CooperationMine` (mục 1.1) |
+| `GET /technicians/me/cooperation/obligations?kind=ORDER\|WARRANTY\|CLAIM&page=&limit=` (SM-07, tối đa 50/trang) | — | `{data: ObligationItem[], meta: {total, page, limit, totalPages, obligations, episodeId, obligationsClearedAt}}`. `ObligationItem = {kind, orderId, orderCode, claimId, status, dueAt, coverages[], canOpen, readOnly, blockedReason}`. Cùng điều kiện, lượt nghỉ và thời điểm với số đếm; bảo hành gom một dòng mỗi đơn; yêu cầu đã giao người khác chỉ xem. Lỗi đọc trả lỗi, không trả danh sách trống. |
 | `POST /technicians/me/cooperation/exit-preview` | `{reasonCode: TEMPORARY_BREAK\|CHANGE_JOB\|OTHER, reasonText?}`. `reasonText` 5–500 ký tự, bắt buộc khi `OTHER` | `{previewId, expiresAt, policyVersion, reasonCode, reasonText, obligations, reserve}` |
 | `POST /technicians/me/cooperation/exit-confirm` | `{previewId, acceptedPolicyVersion, requestId: UUIDv4}` | `{data: ExitReceipt, meta: {replayed}}` |
 | `GET /technicians/me/cooperation/receipts/:episodeId` | — | `ExitReceipt`. Chỉ chủ biên nhận xem được, người khác nhận 404. |

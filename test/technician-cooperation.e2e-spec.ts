@@ -394,6 +394,77 @@ describe.skipIf(!enabled)('V3 C technician cooperation isolated PostgreSQL gate'
     expect(episode.obligations_cleared_at).toBeNull();
   }, 60000);
 
+  it('SM-07: the list of obligations always agrees with the counts, scoped to the exit, one row per warranty order', async () => {
+    const technician = await user(Role.TECHNICIAN, 'tech-obligations');
+    const other = await user(Role.TECHNICIAN, 'tech-other');
+    const sm = await user(Role.SERVICE_MANAGER, 'sm-obligations');
+    const customerOf = async (orderId: string) => (await dbA.query(
+      'SELECT b.customer_id AS id FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1', [orderId]))[0].id;
+    const assign = (orderId: string, technicianId: string, active = true) => dbA.query(
+      'INSERT INTO technician_assignments (service_order_id, technician_id, is_active) VALUES ($1, $2, $3)', [orderId, technicianId, active]);
+    const claimOn = async (orderId: string, holder: string | null) => dbA.getRepository(E.WarrantyClaim).save({ serviceOrderId: orderId,
+      customerId: await customerOf(orderId), technicianId: holder, description: 'Synthetic claim' });
+    const cover = (orderId: string, days: number, status: string) => dbA.getRepository(E.Coverage).save({ serviceOrderId: orderId,
+      warrantyDaysSnapshot: 30, expiresAt: new Date(Date.now() + days * 86_400_000), status });
+
+    const working = await order();
+    await assign(working.id, technician.id);
+    const done = await order();
+    await assign(done.id, technician.id, false);
+    await dbA.query(`UPDATE service_orders SET status = 'completed' WHERE id = $1`, [done.id]);
+    // Two running coverages on one order are one warranty; an expired one is not counted.
+    await cover(done.id, 10, 'active');
+    await cover(done.id, 30, 'pending');
+    await cover(done.id, -1, 'active');
+    const own = await claimOn(done.id, technician.id);
+    const handed = await claimOn(working.id, other.id);
+    await dbA.query('INSERT INTO warranty_handovers (warranty_claim_id, sequence, from_technician_id, to_technician_id, manager_id) VALUES ($1, 1, $2, $3, $4)',
+      [handed.id, technician.id, other.id, sm.id]);
+    const unassigned = await order();
+    await assign(unassigned.id, technician.id, false);
+    await dbA.query(`UPDATE service_orders SET status = 'completed' WHERE id = $1`, [unassigned.id]);
+    const waiting = await claimOn(unassigned.id, null);
+
+    const { receipt } = await exitNow(technician.id);
+    // Work taken after the confirmation never enters this exit.
+    const later = await order();
+    await assign(later.id, technician.id);
+    await dbA.query(`UPDATE technician_assignments SET assigned_at = $1 WHERE service_order_id = $2`,
+      [new Date(new Date(receipt.confirmedAt).getTime() + 60_000), later.id]);
+    // A claim opened late on an old order still counts.
+    const all = await S.coopB.obligations(technician.id, { limit: 50 });
+    expect(all.meta.obligations).toMatchObject({ activeOrders: 1, activeWarranties: 1, openClaims: 3 });
+    expect(all.meta).toMatchObject({ total: 5, episodeId: receipt.episodeId, obligationsClearedAt: null });
+    expect(all.data).toHaveLength(5);
+    expect(all.data.map((i: Any) => i.kind)).toEqual(['ORDER', 'CLAIM', 'CLAIM', 'CLAIM', 'WARRANTY']);
+    for (const [kind, key] of [['ORDER', 'activeOrders'], ['WARRANTY', 'activeWarranties'], ['CLAIM', 'openClaims']] as const) {
+      const one = await S.coopB.obligations(technician.id, { kind, limit: 50 });
+      expect(one.data).toHaveLength(one.meta.obligations[key]);
+      expect(one.meta.total).toBe(one.meta.obligations[key]);
+    }
+    expect(all.data[0]).toMatchObject({ orderId: working.id, orderCode: working.code, status: 'accepted', canOpen: true, readOnly: false });
+    const warranty = all.data[4];
+    expect(warranty).toMatchObject({ orderId: done.id, orderCode: done.code, status: 'active', canOpen: true });
+    expect(warranty.coverages.map((c: Any) => c.status)).toEqual(['active', 'pending']);
+    expect(warranty.dueAt).toBe(warranty.coverages[1].expiresAt);
+    const claims = Object.fromEntries(all.data.filter((i: Any) => i.kind === 'CLAIM').map((i: Any) => [i.claimId, i]));
+    expect(claims[own.id]).toMatchObject({ canOpen: true, readOnly: false, blockedReason: null });
+    expect(claims[handed.id]).toMatchObject({ canOpen: true, readOnly: true });
+    expect(claims[waiting.id]).toMatchObject({ canOpen: false, readOnly: true });
+    // Pages neither repeat nor lose a row.
+    const paged = [];
+    for (let page = 1; page <= 3; page++) paged.push(...(await S.coopB.obligations(technician.id, { page, limit: 2 })).data);
+    expect(paged.map((i: Any) => `${i.kind}:${i.claimId ?? i.orderId}`)).toEqual(all.data.map((i: Any) => `${i.kind}:${i.claimId ?? i.orderId}`));
+
+    // Approved return: the later order is an obligation again, no exit scope any more.
+    const { request } = await S.coopA.requestReturn(technician.id, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() });
+    await S.coopA.decide(request.id, { decision: 'APPROVE', expectedVersion: request.version, commandId: randomUUID() }, { id: sm.id, role: Role.SERVICE_MANAGER });
+    await dbA.query(`UPDATE technician_assignments SET assigned_at = now() WHERE service_order_id = $1`, [later.id]);
+    const back = await S.coopB.obligations(technician.id, { kind: 'ORDER' });
+    expect(back.meta).toMatchObject({ total: 2, episodeId: null });
+    expect(back.data.map((i: Any) => i.orderId).sort()).toEqual([working.id, later.id].sort());
+  }, 60000);
+
   describe('PO 26/12/2026: the wallet after an exit, with no security reserve', () => {
     const setConfig = (key: string, value: string) => dbA.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
     /** Real wallet and withdrawal services on pool B; only the bank transfer itself is a stub. */

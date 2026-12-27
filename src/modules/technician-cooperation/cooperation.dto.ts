@@ -2,7 +2,7 @@ import { PickType, ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { HasLetterOrDigit } from '../../shared/validation/text.validators';
 import { IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
-import { EXIT_REASON_CODES, type ExitReasonCode } from './cooperation.types';
+import { EXIT_REASON_CODES, OBLIGATION_KINDS, type ExitReasonCode, type ObligationKind } from './cooperation.types';
 
 export class ExitPreviewDto {
   @ApiProperty({ enum: EXIT_REASON_CODES }) @IsIn(EXIT_REASON_CODES) reasonCode: ExitReasonCode;
@@ -26,6 +26,13 @@ export class ReturnRequestDto {
   @IsOptional() @IsUUID() returnRequestId?: string | null;
   @ApiPropertyOptional({ minimum: 0, nullable: true, description: 'L06: returnRequest.version the app shows (answering NEEDS_INFO, or asking again after REJECTED). Changed meanwhile, or no request any more: 409 COOPERATION_VERSION_CHANGED, nothing written. Omit (or null) when the app showed no request.' })
   @IsOptional() @IsInt() @Min(0) expectedVersion?: number | null;
+}
+
+/** SM-07: the technician's own obligations, one page. */
+export class ObligationListQueryDto {
+  @ApiPropertyOptional({ enum: OBLIGATION_KINDS, description: 'Omitted: jobs, then claims, then warranties' }) @IsOptional() @IsIn(OBLIGATION_KINDS) kind?: ObligationKind;
+  @ApiPropertyOptional({ minimum: 1, maximum: 10000 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(10000) page?: number;
+  @ApiPropertyOptional({ minimum: 1, maximum: 50, default: 10 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) limit?: number;
 }
 
 export const RETURN_DECISIONS = ['APPROVE', 'REJECT', 'NEEDS_INFO'] as const;

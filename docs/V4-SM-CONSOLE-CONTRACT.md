@@ -601,5 +601,33 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
 - Số thẻ: `GET /service-manager/technicians/counts` `{availability, verificationStatus}`, `GET /service-manager/customers/counts` `{status, identityStatus|null}`, `GET /service-manager/technician-cooperation/counts` `{state, returnStatus}`, `GET /service-manager/checkin-face-reviews` `meta.counts {pending, approved, rejected}`. Mỗi nhóm theo các bộ lọc khác, bỏ qua bộ lọc của chính nó.
 - Hỗ trợ tài khoản, SM chủ ca, `support:resolve` + `support:read_all` + `user:read_all`:
   - `GET /support/cases/:id/account-help` -> `{ person, actions: { passwordReset: {available, reason, lastRequestedAt}, profileUpdate: {available, reason, fields} }, history: [{at, action: 'PASSWORD_RESET_SENT'|'PROFILE_UPDATED', byName, summary}] }`; `person.identityStatus` null khi thiếu `technician:verify`.
+  - SM-06 (27/12): `passwordReset` thêm `lastSentTo` (email che) và `retryAt` (lúc gửi lại được, null khi gửi được ngay; chỉ là thời điểm, không có mã); `POST .../password-reset` trả thêm `retryAt`. Máy chủ thư lỗi: 503 "Chưa gửi được email đặt lại mật khẩu. Vui lòng thử lại sau một phút.", không ghi lịch sử.
+  - SM-06 (27/12): `GET /support/cases/:id` thêm `requester {userId, role, fullName, status, emailMasked, phoneMasked}` (tên và liên hệ che là null khi thiếu `user:read_all`), `assignedManager {id, fullName}`, `escalation {state: WAITING_ADMIN|ANSWERED|CLOSED, escalatedAt, escalatedBy, reason, evidenceRefs, adminResponse}` (null khi chưa chuyển). Chuyển quản trị viên không đổi quản lý phụ trách.
   - `POST .../password-reset {requestId}` -> `{ sentTo, requestedAt }`; mã chỉ tới email của người đó, cùng giới hạn với quên mật khẩu công khai.
   - `PATCH .../profile {requestId, fullName 2-200, reason 10-300}` -> như GET. Danh tính đã xác minh thì không sửa được. Gửi lại cùng `requestId` không gửi mã hay sửa lần hai.
+
+## Nhãn vấn đề và ảnh trong Hội thoại (SM-04, 27/12/2026)
+
+**`GET /support/cases/inbox`**, mỗi hàng có thêm:
+
+- `subject.target`: `{ type: 'INITIAL_QUOTATION' | 'ADDITIONAL_COST', id }` khi ca là tranh chấp báo giá, còn lại null. `caseType` vẫn là `quote_dispute` cho cả hai loại.
+- `subject.reasonSnippet`: lời khách hoặc thợ đã báo, một dòng, tối đa 160 ký tự. Null khi ca do quản lý hoặc hệ thống mở. Không bao giờ là ghi chú nội bộ.
+- `needs`: `CLAIM` (chưa ai nhận), `SM` (người phụ trách), `ADMIN` (đã chuyển quản trị viên), null khi ca đã đóng hoặc đang chờ khách hay thợ mới trả lời đề xuất đặt lại.
+- `context.area`: quận, tỉnh của lịch hẹn; null khi thiếu `order:read_related`. Không trả địa chỉ.
+
+**Ảnh trong chat hỗ trợ** (migration `1799800000000-SupportCaseChatImages`, dev-release `support-case-chat-images-dev-release.ts`):
+
+- Gửi: `POST /support/cases/mine/:id/chat/attachments` và `POST /support/cases/:id/chat/:channel/attachments`, multipart `file` + `clientMessageId`. Quyền gửi giống tin chữ. Chỉ JPG, PNG, WebP, tối đa 10 MB; loại khác 400, tệp quá lớn 413.
+- Trả `{ data: message, meta: { duplicate } }`. Gửi lại cùng `clientMessageId` trả tin đã lưu; cùng mã cho nội dung khác là 409 `SUPPORT_CHAT_CLIENT_ID_REUSED`. Ca đã đóng là 403 `SUPPORT_CHAT_READ_ONLY`, không lưu tệp.
+- Mọi tin chat (REST và socket) có `attachment: { kind: 'image', mimeType } | null`. Tin ảnh có `content` cố định "Đã gửi ảnh" để danh sách và bản app cũ vẫn đọc được; client vẽ ảnh thì không hiện dòng này.
+- Xem: `GET /support/cases/mine/:id/chat/messages/:messageId/attachment` và `GET /support/cases/:id/chat/:channel/messages/:messageId/attachment` trả thẳng byte ảnh, không lưu cache. Sai ca, sai kênh hoặc tin chữ đều 404. Ca đã đóng vẫn xem được.
+
+## Tranh chấp chi phí phát sinh (SM-03, 27/12/2026)
+
+Migration `1799700000000-QuoteDisputeTarget`, dev-release `quote-dispute-target-dev-release.ts`. Dùng chung `quote_disputes` và ca `quote_dispute`.
+
+- `POST /additional-costs/:id/report {requestId, reason, itemIds?, evidenceRefs?}` -> `{ supportCaseId, caseCode, additionalCost }`. Khách gửi khi khoản đang chờ duyệt và còn hạn; thợ gửi trong 7 ngày sau khi khách từ chối. Gửi lại cùng `requestId` trả ca đã có; mỗi khoản chỉ có một ca.
+- Mỗi khoản phát sinh trả thêm `dispute: { status, supportCaseId, caseCode, conclusionText, … } | null`. Khi `status = OPEN`: duyệt, từ chối, thay thế đều 409 `QUOTATION_UNDER_REVIEW` và khoản không tự hết hạn.
+- Kết luận qua `POST /support/cases/:id/quote-dispute/decision`: `REASONABLE` mở lại khoản đó với đủ thời gian duyệt như lúc gửi; `UNREASONABLE` và `REQUEST_REVISION` hủy đúng khoản đó, thợ gửi bản mới qua `supersedesId`. Khi thợ là người phản ánh thì chỉ có `REASONABLE`, `UNREASONABLE` và chỉ ghi nhận. Đơn, khoản đảm bảo, kết quả lần đến và phần đã duyệt không đổi.
+- `quoteDispute` trong chi tiết ca của SM thêm `targetType`, `additionalCostRequestId`, `targetPending`, `proposalReason`, `proposalPhotoUrls`; `quotationId` và `guarantee` là null với khoản phát sinh.
+- `GET /support/cases/mine`, `mine/:id` và `mine/threads` có thêm `target: { type, id } | null`, giống `subject.target` của inbox.

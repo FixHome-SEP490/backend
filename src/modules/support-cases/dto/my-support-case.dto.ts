@@ -5,6 +5,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import { SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
 import { SUPPORT_CASE_MAX_DESCRIPTION_LENGTH, SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
+import type { CaseTarget } from '../case-target';
 import { CASE_NEXT_STEPS, CASE_WAITING_ON, type CaseNextStep, type CaseWaitingOn } from '../mine-progress';
 
 /** SM R2 B01: what the customer sees of a rebook proposal. Never the manager's notes, never the decline note. */
@@ -48,6 +49,9 @@ export class MySupportCaseDto {
 
   @ApiProperty({ enum: SupportCaseType })
   caseType: SupportCaseType;
+
+  @ApiProperty({ nullable: true, description: 'quote_dispute only: { type: INITIAL_QUOTATION | ADDITIONAL_COST, id }, as in the manager inbox; null on every other case.' })
+  target: CaseTarget | null;
 
   @ApiProperty({ enum: SupportCaseStatus })
   status: SupportCaseStatus;
