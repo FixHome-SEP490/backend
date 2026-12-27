@@ -99,6 +99,22 @@ describe('AdminConfigService', () => {
     });
   });
 
+  describe('fee keys are stored trimmed (night 27/12)', () => {
+    it('stores " 1000 " as "1000" and still refuses decimals, exponents and out-of-range values', async () => {
+      await expect(adminConfigService.update('commission.rate_bps', ' 1000 ', 'user-uuid', 'admin')).resolves.toMatchObject({ value: '1000' });
+      expect(mockConfigService.set).toHaveBeenLastCalledWith('commission.rate_bps', '1000', 'user-uuid');
+      expect(mockAuditLogService.log).toHaveBeenLastCalledWith(expect.objectContaining({ after: { key: 'commission.rate_bps', value: '1000' } }));
+      for (const bad of ['10.5', '1e3', '0x10', '5001', '-1', '', ' ']) {
+        await expect(adminConfigService.update('commission.rate_bps', bad, 'user-uuid', 'admin')).rejects.toThrow();
+      }
+    });
+
+    it('keeps a string value exactly as typed', async () => {
+      await expect(adminConfigService.update('support.hotline', ' 1900 1234 ', 'user-uuid', 'admin')).resolves.toBeDefined();
+      expect(mockConfigService.set).toHaveBeenLastCalledWith('support.hotline', ' 1900 1234 ', 'user-uuid');
+    });
+  });
+
   describe('findAll', () => {
     it('returns all config keys with effect metadata', async () => {
       const result = await adminConfigService.findAll();
