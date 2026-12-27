@@ -273,6 +273,8 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e WALLET_MINIMUM_CONFIG_DEV_RELEASE=1 backend node dist/database/wallet-minimum-config-dev-release.js
             # Booking draft cards in the support chat: one nullable column + booking:draft_assist as a service manager default.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSISTED_DRAFT_CHAT_DEV_RELEASE=1 backend node dist/database/assisted-draft-chat-dev-release.js
+            # SM-03 (27/12/2026): quote_disputes gains its target (initial quotation or additional cost); existing rows keep their quotation.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e QUOTE_DISPUTE_TARGET_DEV_RELEASE=1 backend node dist/database/quote-dispute-target-dev-release.js
             # SM-04 photos in the support chat (SM UAT 27/12/2026): four nullable columns and one CHECK on support_case_messages.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CHAT_IMAGES_DEV_RELEASE=1 backend node dist/database/support-case-chat-images-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
