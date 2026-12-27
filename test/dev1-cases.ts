@@ -2825,6 +2825,14 @@ export function registerDev1Cases(context: () => Context) {
         const listed = unwrap((await get(`/conversations/${conversation.id}/messages`, f.tech).expect(200)).body);
         expect(listed.find((m: any) => m.id === message.id)).toMatchObject({ attachment: { kind: 'image' } });
 
+        // A double tap sends the same client id twice at once: one bubble, both answers name it (28/12).
+        const twice = await Promise.all([1, 2].map(() => post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh tới chưa ạ?', clientMessageId: 'tap-twice-1' })));
+        expect(twice.map((r) => r.status)).toEqual([201, 201]);
+        expect(unwrap(twice[0].body).id).toBe(unwrap(twice[1].body).id);
+        expect((await db.query("SELECT count(*)::int AS n FROM messages WHERE conversation_id = $1 AND client_message_id = 'tap-twice-1'", [conversation.id]))[0].n).toBe(1);
+        // Only invisible characters is an empty message.
+        expect((await post(`/conversations/${conversation.id}/messages`, f.owner, { content: '\u200b\u200b\ufeff' })).status).toBe(400);
+
         // Paid: the order completes and the chat closes for both sides, calls included.
         await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
         await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner).expect(200);

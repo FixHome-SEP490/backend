@@ -49,6 +49,7 @@ function makeMessage(overrides: Partial<Message> = {}): Message {
 }
 
 describe('MessagingService', () => {
+  let lockQuery: any;
   let conversationRepo: any;
   let messageRepo: any;
   let service: MessagingService;
@@ -70,6 +71,8 @@ describe('MessagingService', () => {
       create: vi.fn((v: unknown) => v),
       save: vi.fn(),
     };
+    lockQuery = vi.fn().mockResolvedValue([]);
+    messageRepo.manager = { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ query: lockQuery, getRepository: () => messageRepo })) };
     service = new MessagingService(conversationRepo, messageRepo);
   });
 
@@ -240,6 +243,47 @@ describe('MessagingService', () => {
 
       expect(message.id).toBe(existing.id);
       expect(messageRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('checks and saves a client id under one lock, so an overlapping retry finds the first', async () => {
+      messageRepo.findOneBy.mockResolvedValue(null);
+      messageRepo.save.mockImplementation(async (v: Message) => ({ ...makeMessage(), ...v }));
+
+      await service.sendMessage('conv1', CUSTOMER, { content: 'Anh tới chưa ạ?', clientMessageId: 'tap-1' });
+
+      expect(lockQuery).toHaveBeenCalledWith('SELECT pg_advisory_xact_lock(hashtext($1))', [`chat-message:conv1:${CUSTOMER.id}:tap-1`]);
+      const lockAt = lockQuery.mock.invocationCallOrder[0];
+      expect(messageRepo.findOneBy.mock.invocationCallOrder[0]).toBeGreaterThan(lockAt);
+      expect(messageRepo.save.mock.invocationCallOrder[0]).toBeGreaterThan(lockAt);
+    });
+
+    it('a replay inside the lock returns the first bubble and does not touch the thread again', async () => {
+      const first = makeMessage({ clientMessageId: 'tap-2' });
+      messageRepo.findOneBy.mockResolvedValue(first);
+
+      const { message } = await service.sendMessage('conv1', CUSTOMER, { content: 'Anh tới chưa ạ?', clientMessageId: 'tap-2' });
+
+      expect(message.id).toBe(first.id);
+      expect(messageRepo.save).not.toHaveBeenCalled();
+      expect(conversationRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('without a client id it saves directly, no transaction', async () => {
+      messageRepo.save.mockImplementation(async (v: Message) => ({ ...makeMessage(), ...v }));
+      await service.sendMessage('conv1', CUSTOMER, { content: 'Xin chào' });
+      expect(messageRepo.manager.transaction).not.toHaveBeenCalled();
+      expect(messageRepo.save).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['\u200b\u200b', '\ufeff', ' \u200d \u2060 ', '\u00ad'])('refuses a message of only invisible characters (%j)', async (content) => {
+      await expect(service.sendMessage('conv1', CUSTOMER, { content })).rejects.toThrow('Tin nhắn trống.');
+      expect(messageRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('keeps a message whose visible text sits between invisible characters', async () => {
+      messageRepo.save.mockImplementation(async (v: Message) => ({ ...makeMessage(), ...v }));
+      const { message } = await service.sendMessage('conv1', CUSTOMER, { content: '\u200bOk 😀' });
+      expect(message.content).toBe('\u200bOk 😀');
     });
   });
 
