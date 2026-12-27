@@ -603,3 +603,19 @@ Nhận đúng các tham số lọc của danh sách: `actionable`, `stopOrReplac
   - `GET /support/cases/:id/account-help` -> `{ person, actions: { passwordReset: {available, reason, lastRequestedAt}, profileUpdate: {available, reason, fields} }, history: [{at, action: 'PASSWORD_RESET_SENT'|'PROFILE_UPDATED', byName, summary}] }`; `person.identityStatus` null khi thiếu `technician:verify`.
   - `POST .../password-reset {requestId}` -> `{ sentTo, requestedAt }`; mã chỉ tới email của người đó, cùng giới hạn với quên mật khẩu công khai.
   - `PATCH .../profile {requestId, fullName 2-200, reason 10-300}` -> như GET. Danh tính đã xác minh thì không sửa được. Gửi lại cùng `requestId` không gửi mã hay sửa lần hai.
+
+## Nhãn vấn đề và ảnh trong Hội thoại (SM-04, 27/12/2026)
+
+**`GET /support/cases/inbox`**, mỗi hàng có thêm:
+
+- `subject.target`: `{ type: 'INITIAL_QUOTATION' | 'ADDITIONAL_COST', id }` khi ca là tranh chấp báo giá, còn lại null. `caseType` vẫn là `quote_dispute` cho cả hai loại.
+- `subject.reasonSnippet`: lời khách hoặc thợ đã báo, một dòng, tối đa 160 ký tự. Null khi ca do quản lý hoặc hệ thống mở. Không bao giờ là ghi chú nội bộ.
+- `needs`: `CLAIM` (chưa ai nhận), `SM` (người phụ trách), `ADMIN` (đã chuyển quản trị viên), null khi ca đã đóng hoặc đang chờ khách hay thợ mới trả lời đề xuất đặt lại.
+- `context.area`: quận, tỉnh của lịch hẹn; null khi thiếu `order:read_related`. Không trả địa chỉ.
+
+**Ảnh trong chat hỗ trợ** (migration `1799800000000-SupportCaseChatImages`, dev-release `support-case-chat-images-dev-release.ts`):
+
+- Gửi: `POST /support/cases/mine/:id/chat/attachments` và `POST /support/cases/:id/chat/:channel/attachments`, multipart `file` + `clientMessageId`. Quyền gửi giống tin chữ. Chỉ JPG, PNG, WebP, tối đa 10 MB; loại khác 400, tệp quá lớn 413.
+- Trả `{ data: message, meta: { duplicate } }`. Gửi lại cùng `clientMessageId` trả tin đã lưu; cùng mã cho nội dung khác là 409 `SUPPORT_CHAT_CLIENT_ID_REUSED`. Ca đã đóng là 403 `SUPPORT_CHAT_READ_ONLY`, không lưu tệp.
+- Mọi tin chat (REST và socket) có `attachment: { kind: 'image', mimeType } | null`. Tin ảnh có `content` cố định "Đã gửi ảnh" để danh sách và bản app cũ vẫn đọc được; client vẽ ảnh thì không hiện dòng này.
+- Xem: `GET /support/cases/mine/:id/chat/messages/:messageId/attachment` và `GET /support/cases/:id/chat/:channel/messages/:messageId/attachment` trả thẳng byte ảnh, không lưu cache. Sai ca, sai kênh hoặc tin chữ đều 404. Ca đã đóng vẫn xem được.

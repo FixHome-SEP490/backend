@@ -1,7 +1,8 @@
-import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, EntityManager, In, QueryFailedError } from 'typeorm';
 import { BusinessException } from '../../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../../shared/constants/error-codes';
+import { ChatAttachmentStorage, type ChatAttachmentContent, type ChatAttachmentFile } from '../../messaging/chat-attachment-storage.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { User } from '../../users/entities/user.entity';
 import { SupportCase } from '../entities/support-case.entity';
@@ -12,6 +13,7 @@ import {
   isSupportChatStaff,
   partyChannelFor,
   senderRoleOf,
+  SUPPORT_CHAT_IMAGE_TEXT,
   SUPPORT_CHAT_MANAGER_LABEL,
   SUPPORT_CHAT_PREVIEW_LENGTH,
   supportChatChannels,
@@ -42,6 +44,8 @@ export interface SupportChatMessageView {
   createdAt: Date;
   /** The booking draft shown as a card under this message; null for an ordinary message. */
   assistedDraft: AssistedDraftSummary | null;
+  /** The photo sent as this message; its bytes are at .../messages/:id/attachment. `content` then only names it for a plain list. */
+  attachment: { kind: 'image'; mimeType: string } | null;
 }
 
 export interface SupportChatChannelView {
@@ -68,6 +72,14 @@ export interface SupportChatSendResult {
 export const SUPPORT_CHAT_NOTIFICATION_TYPE = 'SUPPORT_CHAT_MESSAGE';
 const UNIQUE_VIOLATION = '23505';
 const CLIENT_ID_INDEX = 'uq_support_case_messages_client';
+const INVALID_IMAGE = 'Chỉ gửi được ảnh JPG, PNG hoặc WebP, tối đa 10 MB.';
+
+/** What one send stores: text, or a photo already in private storage. */
+interface SupportChatDraft {
+  content: string;
+  clientMessageId: string;
+  attachment?: { ref: string; mimeType: string; size: number };
+}
 
 export function toViewer(actor: { id: string; role: string }): SupportChatViewer {
   return { id: actor.id, role: actor.role, staff: isSupportChatStaff(actor.role) };
@@ -94,11 +106,12 @@ export function toMessageView(
     clientMessageId: mine ? message.clientMessageId : null,
     createdAt: message.createdAt,
     assistedDraft: (message.assistedDraftId && drafts.get(message.assistedDraftId)) || null,
+    attachment: message.attachmentKind === 'image' ? { kind: 'image', mimeType: message.attachmentMime ?? 'image/jpeg' } : null,
   };
 }
 
 /**
- * B7 (SM 18/12/2026): text chat on a support case. Two threads per case, manager side with the customer and
+ * B7 (SM 18/12/2026): chat on a support case, text and (SM-04, 27/12/2026) one private photo per message. Two threads per case, manager side with the customer and
  * manager side with the technician; each party only ever reaches its own. Staff (service managers, admins) read
  * both; only the manager who holds the case writes. A closed case is read-only for everyone.
  */
@@ -110,6 +123,7 @@ export class SupportCaseChatService {
     private readonly dataSource: DataSource,
     @Optional() private readonly notifications?: NotificationsService,
     @Optional() private readonly gateway?: SupportChatGateway,
+    @Optional() private readonly attachments?: ChatAttachmentStorage,
   ) {}
 
   // ------------------------------------------------------------------ access
@@ -321,7 +335,80 @@ export class SupportCaseChatService {
     actor: { id: string; role: string },
     dto: { content: string; clientMessageId: string },
   ): Promise<SupportChatSendResult> {
+    return this.store(caseId, requested, toViewer(actor), { content: dto.content, clientMessageId: dto.clientMessageId });
+  }
+
+  /**
+   * SM-04: a photo as one message, under exactly the rules of a text message (same thread, same right to write, same
+   * retry id). Who may write is checked before the upload, so a stranger or a closed case never stores a file, and again
+   * with the row, because an upload takes seconds. A file that ends up on no message is removed.
+   */
+  async sendImage(
+    caseId: string,
+    requested: string,
+    actor: { id: string; role: string },
+    clientMessageId: string,
+    file?: ChatAttachmentFile,
+  ): Promise<SupportChatSendResult> {
     const viewer = toViewer(actor);
+    const manager = this.dataSource.manager;
+    const { supportCase, channels } = await this.access(manager, caseId, viewer, requested);
+    const channel = channels[0];
+    const prior = await manager.findOneBy(SupportCaseMessage, { caseId, channel, senderId: viewer.id, clientMessageId });
+    if (!prior) await this.requireWritable(manager, supportCase, viewer, channel);
+    if (!this.attachments) throw new ServiceUnavailableException('Chat attachment storage is not configured');
+    const image = this.inspectImage(this.attachments, file);
+    const draft = { content: SUPPORT_CHAT_IMAGE_TEXT, clientMessageId };
+    if (prior) {
+      const message = this.sameOrConflict(prior, { ...draft, attachment: { ref: '', ...image } });
+      return { message: toMessageView(message, viewer, await this.namesFor(manager, [message], viewer)), duplicate: true };
+    }
+    const ref = await this.attachments.upload(caseId, 'image', file as ChatAttachmentFile);
+    try {
+      const result = await this.store(caseId, requested, viewer, { ...draft, attachment: { ref, ...image } });
+      if (result.duplicate) await this.attachments.discard(ref, caseId);
+      return result;
+    } catch (error) {
+      // Refused: nothing points at the file. Any other failure may have happened after the row was stored, so the file stays.
+      if (error instanceof HttpException) await this.attachments.discard(ref, caseId);
+      throw error;
+    }
+  }
+
+  private inspectImage(storage: ChatAttachmentStorage, file?: ChatAttachmentFile): { mimeType: string; size: number } {
+    let detected: ReturnType<ChatAttachmentStorage['inspect']>;
+    try {
+      detected = storage.inspect(file);
+    } catch {
+      throw new BadRequestException(INVALID_IMAGE);
+    }
+    if (detected.kind !== 'image') throw new BadRequestException(INVALID_IMAGE);
+    return { mimeType: detected.mimeType, size: (file as ChatAttachmentFile).size };
+  }
+
+  /** The bytes of one photo, for anyone who may read that thread; one 404 for another case, another thread and a text message. */
+  async imageContent(caseId: string, requested: string, actor: { id: string; role: string }, messageId: string): Promise<ChatAttachmentContent> {
+    const manager = this.dataSource.manager;
+    const { channels } = await this.access(manager, caseId, toViewer(actor), requested);
+    const message = await manager
+      .createQueryBuilder(SupportCaseMessage, 'm')
+      .addSelect('m.attachmentRef')
+      .where('m.id = :messageId AND m.case_id = :caseId AND m.channel = :channel', { messageId, caseId, channel: channels[0] })
+      .getOne();
+    if (!message?.attachmentRef || message.attachmentKind !== 'image') throw new NotFoundException(`Support case ${caseId} not found`);
+    if (!this.attachments) throw new ServiceUnavailableException('Chat attachment storage is not configured');
+    return this.attachments.download(message.attachmentRef, caseId);
+  }
+
+  private async requireWritable(manager: EntityManager, supportCase: SupportCase, viewer: SupportChatViewer, channel: SupportChatChannel): Promise<void> {
+    const replaced = channel === 'technician' && await technicianReplacedByConsent(manager, supportCase.id);
+    const reason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
+    if (reason) {
+      throw new BusinessException(ErrorCodes.SUPPORT_CHAT_READ_ONLY, 'Không thể gửi tin trong hồ sơ này', { reason });
+    }
+  }
+
+  private async store(caseId: string, requested: string, viewer: SupportChatViewer, dto: SupportChatDraft): Promise<SupportChatSendResult> {
     let outcome: {
       message: SupportCaseMessage;
       duplicate: boolean;
@@ -337,13 +424,9 @@ export class SupportCaseChatService {
           caseId, channel, senderId: viewer.id, clientMessageId: dto.clientMessageId,
         });
         // A retry returns what was stored, even after the case closed.
-        if (prior) return { message: this.sameOrConflict(prior, dto.content), duplicate: true, supportCase, notifyUserId: null };
+        if (prior) return { message: this.sameOrConflict(prior, dto), duplicate: true, supportCase, notifyUserId: null };
 
-        const replaced = channel === 'technician' && await technicianReplacedByConsent(tx, caseId);
-        const reason = supportChatReadOnlyReason(supportCase, viewer, channel, replaced);
-        if (reason) {
-          throw new BusinessException(ErrorCodes.SUPPORT_CHAT_READ_ONLY, 'Không thể gửi tin trong hồ sơ này', { reason });
-        }
+        await this.requireWritable(tx, supportCase, viewer, channel);
         const message = await tx.save(SupportCaseMessage, tx.create(SupportCaseMessage, {
           caseId,
           channel,
@@ -351,6 +434,10 @@ export class SupportCaseChatService {
           senderRole: senderRoleOf(viewer),
           content: dto.content,
           clientMessageId: dto.clientMessageId,
+          ...(dto.attachment ? {
+            attachmentKind: 'image' as const, attachmentRef: dto.attachment.ref,
+            attachmentMime: dto.attachment.mimeType, attachmentSize: dto.attachment.size,
+          } : {}),
         }));
 
         // Manager writes reach the party; party writes reach the manager holding the case (none yet: nobody).
@@ -371,7 +458,7 @@ export class SupportCaseChatService {
         caseId, channel: channels[0], senderId: viewer.id, clientMessageId: dto.clientMessageId,
       });
       if (!stored) throw error;
-      outcome = { message: this.sameOrConflict(stored, dto.content), duplicate: true, supportCase, notifyUserId: null };
+      outcome = { message: this.sameOrConflict(stored, dto), duplicate: true, supportCase, notifyUserId: null };
     }
 
     const names = await this.namesFor(this.dataSource.manager, [outcome.message], viewer);
@@ -380,8 +467,11 @@ export class SupportCaseChatService {
     return { message: view, duplicate: outcome.duplicate };
   }
 
-  private sameOrConflict(stored: SupportCaseMessage, content: string): SupportCaseMessage {
-    if (stored.content !== content) {
+  /** A retry carries what was stored: the same text, or a photo of the same type and size. */
+  private sameOrConflict(stored: SupportCaseMessage, sent: SupportChatDraft): SupportCaseMessage {
+    const photo = sent.attachment ?? null;
+    if (stored.content !== sent.content || (stored.attachmentKind === 'image') !== !!photo
+      || (photo && (stored.attachmentMime !== photo.mimeType || stored.attachmentSize !== photo.size))) {
       throw new BusinessException(
         ErrorCodes.SUPPORT_CHAT_CLIENT_ID_REUSED,
         'clientMessageId đã được dùng cho một tin khác',

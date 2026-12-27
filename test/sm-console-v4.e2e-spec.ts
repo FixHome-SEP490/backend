@@ -200,6 +200,16 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
     expect((byKey.get(`${both.id}:customer`) as Any).unreadCount).toBe(1);
     expect((byKey.get(`${both.id}:customer`) as Any).lastMessage.senderRole).toBe('manager');
     expect((byKey.get(`${both.id}:customer`) as Any).assignment).toEqual({ isMine: true, displayName: 'Synthetic sm-a' });
+    // SM-04: who must act and the reporter's own words, without needing a message; nothing is made up for a case the system opened.
+    expect(byKey.get(`${empty.id}:customer`)).toMatchObject({ needs: 'CLAIM', subject: { reasonSnippet: 'Synthetic V4 case', target: null } });
+    expect(byKey.get(`${emptyTech.id}:technician`)).toMatchObject({ needs: 'SM', subject: { reasonSnippet: 'Synthetic V4 case' } });
+    expect(byKey.get(`${both.id}:customer`)).toMatchObject({ needs: 'SM', subject: { reasonSnippet: null } });
+    // A photo message is complete or it is not stored, and it is never a video.
+    for (const [kind, ref, mime, size] of [['video', 'cloudinary://x', 'video/mp4', 10], ['image', null, 'image/jpeg', 10], ['image', 'cloudinary://x', 'image/jpeg', null]]) {
+      await expect(dbA.query(`INSERT INTO support_case_messages (case_id, channel, sender_id, sender_role, content, client_message_id,
+          attachment_kind, attachment_ref, attachment_mime, attachment_size) VALUES ($1, 'customer', $2, 'customer', 'x', $3, $4, $5, $6, $7)`,
+      [both.id, customer.id, randomUUID(), kind, ref, mime, size])).rejects.toThrow(/ck_support_case_messages_attachment/);
+    }
     // Three threads share one timestamp: paging one at a time returns each exactly once, in the same order.
     const paged: string[] = [];
     for (let page = 1; page <= 5; page++) {
