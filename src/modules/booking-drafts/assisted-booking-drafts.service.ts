@@ -19,7 +19,8 @@ import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { User } from '../users/entities/user.entity';
 import { VisitGroupsService } from '../visit-groups/visit-groups.service';
 import { computeAssistedQuote, quoteFingerprint, quoteOfBookings, type AssistedQuote } from './assisted-booking-quote';
-import { assertPlainStaffText, parseAssistedRequest, type AssistedRequest } from './assisted-booking-request';
+import { assertPlainStaffText, parseAssistedRequest, withoutUploads, type AssistedRequest } from './assisted-booking-request';
+import { assistedDraftSchedule } from './assisted-draft-summary';
 import type {
   AcceptAssistedDraftDto, DeclineAssistedDraftDto, PreviewAssistedDraftDto, PreviewMyAssistedDraftDto, ProposeAssistedDraftDto, QueryMyAssistedDraftsDto,
   ReviseAssistedDraftDto, WithdrawAssistedDraftDto,
@@ -250,7 +251,7 @@ export class AssistedBookingDraftsService {
   /** request 27/12/2026: the customer changes the address, day, quantity or description before confirming; nothing is written. */
   async previewMine(draftId: string, dto: PreviewMyAssistedDraftDto, customer: Actor) {
     this.assertCustomer(customer);
-    const request = parseAssistedRequest(dto.request);
+    const request = parseAssistedRequest(dto.request, 'customer');
     const manager = this.dataSource.manager;
     const draft = await manager.findOne(AssistedBookingDraft, { where: { id: draftId, customerId: customer.id } });
     if (!draft) throw new NotFoundException('Không tìm thấy bản nháp đặt lịch.');
@@ -270,7 +271,7 @@ export class AssistedBookingDraftsService {
 
   async accept(draftId: string, dto: AcceptAssistedDraftDto, customer: Actor) {
     this.assertCustomer(customer);
-    const edited = dto.request === undefined ? null : parseAssistedRequest(dto.request);
+    const edited = dto.request === undefined ? null : parseAssistedRequest(dto.request, 'customer');
     let changedDraft: AssistedBookingDraft | null = null;
     const fingerprint = sha({ action: 'accept', draftId, version: dto.expectedVersion, quote: dto.quoteFingerprint,
       ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}), ...(edited ? { request: dto.request } : {}) });
@@ -306,7 +307,7 @@ export class AssistedBookingDraftsService {
       }
       const now = new Date();
       // Both sides then read what the customer confirmed, not what was first proposed.
-      if (edited && editedQuote) Object.assign(draft, { request: dto.request, quote: editedQuote, quoteFingerprint: dto.quoteFingerprint });
+      if (edited && editedQuote) Object.assign(draft, { request: withoutUploads(dto.request!), quote: editedQuote, quoteFingerprint: dto.quoteFingerprint });
       Object.assign(draft, { status: 'ACCEPTED', version: draft.version + 1, decidedBy: customer.id, decidedAt: now,
         decisionOperationKey: dto.operationKey, decisionFingerprint: fingerprint, bookingId, visitGroupId, updatedAt: now });
       const saved = await tx.save(AssistedBookingDraft, draft);
@@ -419,10 +420,10 @@ export class AssistedBookingDraftsService {
     };
   }
 
-  /** D9: until the session starts (or ends, for an evening already under way), never past 48 hours. */
+  /** D9: until the session starts (or ends, for an evening already under way), never past 48 hours. "Tới ngay" has no session. */
   private expiry(request: AssistedRequest, now: Date): Date {
     const cap = now.getTime() + ASSISTED_DRAFT_TTL_MS;
-    const window = slotWindow(request.data.date!, request.data.slot as BookingSlot);
+    const window = request.data.mode === 'urgent' ? null : slotWindow(request.data.date!, request.data.slot as BookingSlot);
     if (!window) return new Date(cap);
     const edge = window.start.getTime() > now.getTime() ? window.start.getTime() : window.end.getTime();
     return new Date(Math.min(edge, cap));
@@ -519,10 +520,9 @@ export class AssistedBookingDraftsService {
     const expired = row.status === 'PENDING' && row.expiresAt.getTime() <= Date.now();
     const status = expired ? 'EXPIRED' : row.status;
     const live = status === 'PENDING';
-    const data = (row.request?.data ?? {}) as Record<string, unknown>;
     return {
       id: row.id, caseId: row.caseId, status, version: row.version, kind: row.kind,
-      schedule: { mode: 'scheduled', date: data.date ?? null, slot: data.slot ?? null },
+      schedule: assistedDraftSchedule(row),
       request: row.request, quote: { ...row.quote, fingerprint: row.quoteFingerprint }, contextNote: row.contextNote,
       proposedBy: row.proposedBy, expiresAt: row.expiresAt.toISOString(), createdAt: row.createdAt?.toISOString?.() ?? null,
       decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null, declineNote: row.declineNote,

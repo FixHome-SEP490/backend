@@ -13,7 +13,8 @@ import { User } from '../users/entities/user.entity';
 import { quoteFingerprint, quoteOfBookings } from './assisted-booking-quote';
 import { parseAssistedRequest } from './assisted-booking-request';
 import { AssistedBookingDraftsController, MyAssistedBookingDraftsController } from './assisted-booking-drafts.controller';
-import { ASSISTED_DRAFT_CODES, AssistedBookingDraftsService } from './assisted-booking-drafts.service';
+import { ASSISTED_DRAFT_CODES, ASSISTED_DRAFT_TTL_MS, AssistedBookingDraftsService } from './assisted-booking-drafts.service';
+import { assistedDraftSummary } from './assisted-draft-summary';
 import { invalidateAssistedDraftsForCase } from './assisted-draft-closure';
 import { BookingDraftsController } from './booking-drafts.controller';
 import { AssistedBookingDraft } from './entities/assisted-booking-draft.entity';
@@ -30,6 +31,8 @@ const uuid = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000
 const futureDate = () => vnDate(new Date(Date.now() + 3 * 24 * 3600_000));
 const request = (extra: Row = {}) => ({ kind: 'booking', data: {
   serviceId: SERVICE_ID, addressId: ADDRESS_ID, mode: 'scheduled', date: futureDate(), slot: 'morning', quantity: 2, ...extra } });
+
+const urgent = (extra: Row = {}) => ({ kind: 'booking', data: { serviceId: SERVICE_ID, addressId: ADDRESS_ID, mode: 'urgent', quantity: 2, ...extra } });
 
 const matches = (row: Row, where: Row = {}) => Object.entries(where).every(([key, value]) => {
   if (value && typeof value === 'object' && '_type' in value) {
@@ -118,15 +121,33 @@ async function previewAndPropose(h: ReturnType<typeof harness>, commandId = uuid
 }
 
 describe('D2 assisted request allow-list (DECISIONS_R4 D1)', () => {
-  it('accepts a scheduled booking and refuses uploads, AI sessions, free windows, urgent mode and links', () => {
+  it('accepts a scheduled booking and refuses uploads, AI sessions, free windows and links', () => {
     expect(parseAssistedRequest(request()).kind).toBe('booking');
     for (const extra of [{ photoUploadIds: [uuid(1)] }, { mediaUrls: ['x'] }, { aiSessionId: 'abc' }, { aiDiagnosisId: uuid(2) },
-      { preferredStartAt: '2030-01-01T00:00:00Z' }, { mode: 'urgent' }, { description: 'xem https://evil.example' }, { customerNote: 'a\u0007b' }, { inspectionFeeConsent: { policyVersion: 'IF1-50000' } },
+      { preferredStartAt: '2030-01-01T00:00:00Z' }, { mode: 'urgent' }, { mode: 'later' }, { description: 'xem https://evil.example' }, { customerNote: 'a\u0007b' }, { inspectionFeeConsent: { policyVersion: 'IF1-50000' } },
       { guaranteeConsent: { policyVersion: 'BG1-50000-9000' } }]) {
       expect(() => parseAssistedRequest(request(extra))).toThrow();
     }
     expect(() => parseAssistedRequest({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'scheduled', date: futureDate(),
       slot: 'morning', items: [{ serviceId: SERVICE_ID, photoUploadIds: [uuid(3)] }] } })).toThrow();
+  });
+
+  it('SM-01: "Tới ngay" carries no date and no session, for one device or several; a schedule still needs both', () => {
+    expect(parseAssistedRequest(urgent()).data).toMatchObject({ mode: 'urgent' });
+    expect(parseAssistedRequest({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'urgent', items: [{ serviceId: SERVICE_ID }] } }).data).toMatchObject({ mode: 'urgent' });
+    for (const extra of [{ date: futureDate() }, { slot: 'morning' }, { date: null }]) expect(() => parseAssistedRequest(urgent(extra))).toThrow('không kèm ngày và buổi');
+    for (const missing of ['date', 'slot', 'mode']) {
+      const body = request();
+      delete (body.data as Row)[missing];
+      expect(() => parseAssistedRequest(body)).toThrow();
+    }
+  });
+
+  it('SM-02: only the customer adds photos, by upload id; public links stay refused', () => {
+    expect(() => parseAssistedRequest(request({ photoUploadIds: [uuid(1)] }))).toThrow();
+    expect(parseAssistedRequest(request({ photoUploadIds: [uuid(1)] }), 'customer').data).toMatchObject({ photoUploadIds: [uuid(1)] });
+    expect(() => parseAssistedRequest(request({ mediaUrls: ['x'] }), 'customer')).toThrow();
+    expect(() => parseAssistedRequest(request({ guaranteeConsent: { policyVersion: 'BG1-50000-9000' } }), 'customer')).toThrow();
   });
 });
 
@@ -264,6 +285,45 @@ describe('D2 customer decides', () => {
     expect(h.bookings.create).toHaveBeenCalledTimes(1);
     expect(h.chat.publishDraftChange).toHaveBeenCalledTimes(1);
     expect(h.audits.at(-1)!.after.editedByCustomer).toBe(true);
+  });
+
+  it('SM-01: "Tới ngay" goes through propose, revise, the chat card, preview and accept without a date', async () => {
+    const h = harness();
+    const proposed = await previewAndPropose(h, uuid(1), urgent() as never);
+    const id = proposed.receipt.draftId;
+    const none = { mode: 'urgent', date: null, slot: null };
+    expect(proposed.draft.schedule).toEqual(none);
+    expect(assistedDraftSummary(h.rows(AssistedBookingDraft)[0] as never).schedule).toEqual(none);
+    expect(h.rows(AssistedBookingDraft)[0].expiresAt.getTime()).toBeGreaterThan(Date.now() + ASSISTED_DRAFT_TTL_MS - 60_000);
+    const fingerprint = proposed.draft.quote.fingerprint;
+    // Schedule → now → schedule: each is a new version the customer has to review.
+    const scheduled = await h.svc.revise(id, { commandId: uuid(2), expectedVersion: 1, request: request(), expectedQuoteFingerprint: fingerprint }, SM);
+    expect(scheduled.draft).toMatchObject({ version: 2, schedule: { mode: 'scheduled', slot: 'morning' } });
+    const back = await h.svc.revise(id, { commandId: uuid(3), expectedVersion: 2, request: urgent(), expectedQuoteFingerprint: fingerprint }, SM);
+    expect(back.draft).toMatchObject({ version: 3, schedule: none });
+    expect((await h.svc.mineDetail(id, CUSTOMER))).toMatchObject({ schedule: none, quoteChanged: false, availability: { slotValid: true } });
+    expect((await h.svc.previewMine(id, { request: urgent() }, CUSTOMER)).availability.slotValid).toBe(true);
+    expect(h.bookings.create).not.toHaveBeenCalled();
+    await expect(h.svc.accept(id, { operationKey: uuid(4), expectedVersion: 1, quoteFingerprint: fingerprint }, CUSTOMER))
+      .rejects.toMatchObject({ response: { code: 'SUPPORT_CASE_VERSION_CHANGED' } });
+    await h.svc.accept(id, { operationKey: uuid(5), expectedVersion: 3, quoteFingerprint: fingerprint }, CUSTOMER);
+    expect(h.bookings.create).toHaveBeenCalledTimes(1);
+    expect(h.bookings.create.mock.calls[0][0]).toMatchObject({ mode: 'urgent' });
+    expect(h.bookings.create.mock.calls[0][0].date).toBeUndefined();
+  });
+
+  it('SM-02: the customer switches to "Tới ngay" and adds a photo; the booking gets it, the draft the manager reads does not', async () => {
+    const h = harness();
+    const id = (await previewAndPropose(h)).receipt.draftId;
+    const edited = urgent({ photoUploadIds: [uuid(40)] });
+    const priced = await h.svc.previewMine(id, { request: edited }, CUSTOMER);
+    const body = { operationKey: uuid(23), expectedVersion: 1, quoteFingerprint: priced.quote.fingerprint, request: edited };
+    const accepted = await h.svc.accept(id, body, CUSTOMER);
+    expect(h.bookings.create.mock.calls[0][0]).toMatchObject({ mode: 'urgent', photoUploadIds: [uuid(40)] });
+    expect(accepted.draft.schedule).toEqual({ mode: 'urgent', date: null, slot: null });
+    expect(JSON.stringify(h.rows(AssistedBookingDraft)[0].request)).not.toContain(uuid(40));
+    expect((await h.svc.accept(id, body, CUSTOMER)).replayed).toBe(true);
+    expect(h.bookings.create).toHaveBeenCalledTimes(1);
   });
 
   it('request 27/12: an edit cannot switch the service, use another address or touch someone else\'s draft', async () => {

@@ -12,7 +12,7 @@ export class AssistedDraftCaseQueryDto {
 
 export class PreviewAssistedDraftDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID() caseId: string;
-  @ApiProperty({ description: '`{kind: "booking"|"visit_group", data}` as the customer would submit it; mode "scheduled" with date and slot only.' })
+  @ApiProperty({ description: '`{kind: "booking"|"visit_group", data}` as the customer would submit it; mode "scheduled" with date and slot, or "urgent" with neither.' })
   @IsDefined() @IsObject() request: Record<string, unknown>;
 }
 
@@ -41,7 +41,7 @@ export class AcceptAssistedDraftDto {
   @ApiProperty({ description: 'currentQuote.fingerprint the customer is accepting.' }) @Matches(FINGERPRINT) quoteFingerprint: string;
   @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc; chỉ khách tự chọn, nhân viên soạn bản nháp không gửi được.' })
   @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto) guaranteeConsent?: GuaranteeConsentDto;
-  @ApiPropertyOptional({ description: 'Nội dung khách đã chỉnh, cùng dạng draft.request; bỏ trống là nhận nguyên bản nháp. Không đổi được loại bản nháp và dịch vụ.' })
+  @ApiPropertyOptional({ description: 'Nội dung khách đã chỉnh, cùng dạng draft.request; bỏ trống là nhận nguyên bản nháp. Không đổi được loại bản nháp và dịch vụ. Khách được kèm photoUploadIds do chính mình tải lên.' })
   @IsOptional() @IsObject() request?: Record<string, unknown>;
 }
 

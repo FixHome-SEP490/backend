@@ -471,6 +471,30 @@ export function registerDev1Cases(context: () => Context) {
       }
     }, 60000);
 
+    it('SM-01/SM-02 27/12: an urgent draft → the customer confirms with nothing but "Tới ngay" → one urgent booking', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const item = unwrap((await post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message: 'Nhờ FixHome cho thợ tới ngay' }).expect(201)).body);
+      await post(`/support/cases/${item.id}/review`, manager).expect(200);
+      const request = { kind: 'booking', data: { serviceId: f.service.id, addressId: f.address.id, mode: 'urgent', description: 'Máy không chạy' } };
+      const dated = { kind: 'booking', data: { ...request.data, date: '2030-01-01', slot: 'morning' } };
+      expect((await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request: dated })).status).toBe(400);
+      const priced = await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request });
+      expect(priced.status, JSON.stringify(priced.body)).toBe(200);
+      const sent = await post('/assisted-booking-drafts', manager, { caseId: item.id, commandId: randomUUID(), request,
+        expectedQuoteFingerprint: unwrap(priced.body).quote.fingerprint });
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      const draftId = sent.body.data.draft.id;
+      const detail = unwrap((await get(`/assisted-booking-drafts/mine/${draftId}`, f.owner).expect(200)).body);
+      expect(detail.schedule).toEqual({ mode: 'urgent', date: null, slot: null });
+      const accept = { operationKey: randomUUID(), expectedVersion: detail.version, quoteFingerprint: detail.currentQuote.fingerprint, request };
+      const [first, second] = await Promise.all([post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept), post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept)]);
+      expect([first.status, second.status], JSON.stringify([first.body, second.body])).toEqual([200, 200]);
+      const mine = unwrap((await get('/bookings/my', f.owner).expect(200)).body);
+      expect(mine.map((row: any) => [row.id, row.bookingMode, row.slot ?? null])).toEqual([[first.body.data.receipt.bookingId, 'urgent', null]]);
+    }, 60000);
+
     it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
       const f = await fixture();
       const { order } = await accept(f);
