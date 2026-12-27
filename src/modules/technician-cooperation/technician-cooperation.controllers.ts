@@ -6,7 +6,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Role } from '../../shared/enums';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
+import { CooperationCountsQueryDto, CooperationListQueryDto, ExitConfirmDto, ExitPreviewDto, ObligationListQueryDto, ReturnDecisionDto, ReturnRequestDto } from './cooperation.dto';
 import { TechnicianCooperationService } from './technician-cooperation.service';
 
 type Req = { user: { id: string; role: string } };
@@ -24,6 +24,12 @@ export class TechnicianCooperationController {
   @ApiOperation({ summary: 'Technician: cooperation state, current receipt, return request, capabilities' })
   getMine(@Req() req: Req) {
     return this.cooperation.getMine(req.user.id);
+  }
+
+  @Get('obligations')
+  @ApiOperation({ summary: 'Technician: my remaining orders, warranties and open claims (paged); meta carries the counts read at the same moment' })
+  obligations(@Req() req: Req, @Query() query: ObligationListQueryDto) {
+    return this.cooperation.obligations(req.user.id, query);
   }
 
   @Post('exit-preview')
