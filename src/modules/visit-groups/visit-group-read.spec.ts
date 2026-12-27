@@ -4,7 +4,7 @@ import { validateSync } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { VisitGroupsService } from './visit-groups.service';
 import { VisitGroupMyPageQueryDto, VisitGroupAssignedPageQueryDto } from './visit-group-page.dto';
-import { deriveVisitGroupStatus } from './visit-group-read';
+import { deriveVisitGroupStatus, visitGroupStatusSql } from './visit-group-read';
 import { ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -284,6 +284,18 @@ describe('VisitGroupsService parent paging', () => {
     expect(deriveVisitGroupStatus([child(1, { outcome: 'quote_declined', orderStatus: 'cancelled' })])).toBe('quote_declined');
     expect(deriveVisitGroupStatus([child(1, { bookingStatus: 'cancelled', orderStatus: null, orderId: null })])).toBe('cancelled');
     expect(deriveVisitGroupStatus([child(1, { outcome: 'succeeded', orderStatus: 'completed' })])).toBe('completed');
+  });
+
+  it('a group with no device left reads as cancelled when it is marked cancelled, not as a live request (28/12)', () => {
+    expect(deriveVisitGroupStatus([], 'cancelled')).toBe('cancelled');
+    expect(deriveVisitGroupStatus([])).toBe('no_technician');
+    expect(deriveVisitGroupStatus([], 'submitted')).toBe('no_technician');
+    // The marker never overrides a device that is still running.
+    expect(deriveVisitGroupStatus([child(1, { orderStatus: 'under_repair' })], 'cancelled')).toBe('under_repair');
+    const sql = visitGroupStatusSql('vg');
+    expect(sql.indexOf("vg.status = 'cancelled' THEN 'cancelled'")).toBeGreaterThan(-1);
+    expect(sql.indexOf("vg.status = 'cancelled' THEN 'cancelled'")).toBeLessThan(sql.indexOf("THEN 'under_repair'"));
+    expect(sql).toMatch(/WHEN NOT EXISTS \(\s*SELECT 1 FROM visit_group_items vgi[\s\S]*?vg\.status = 'cancelled' THEN 'cancelled'/);
   });
 
   it.each([

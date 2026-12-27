@@ -879,6 +879,29 @@ export function registerDev1Cases(context: () => Context) {
       expect((await state()).status).toBe('cancelled');
     });
 
+    it('a cancelled visit with no device left reads as cancelled, never as a live request (28/12)', async () => {
+      const f = await fixture(), db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const setGroups = async (on: boolean) => {
+        await db.query(`UPDATE "system_configs" SET "value" = $1 WHERE "key" = 'visit_group.enabled'`, [String(on)]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      try {
+        await setGroups(true);
+        const [row] = await db.query(
+          `INSERT INTO visit_groups (customer_id, address_id, booking_mode, status, preferred_start_at, preferred_end_at, idempotency_key)
+           VALUES ($1, $2, 'urgent', 'cancelled', now() - interval '30 days', now() - interval '30 days' + interval '2 hours', $3) RETURNING id`,
+          [f.owner.user.id, f.address.id, `empty-${Date.now()}`]);
+        const page = async (status?: string) => unwrap((await get(`/visit-groups/my-page?page=1&pageSize=50${status ? `&status=${status}` : ''}`, f.owner).expect(200)).body) as any;
+        const rows = (p: any) => (Array.isArray(p) ? p : p.data ?? p.items ?? []) as any[];
+        expect(rows(await page()).find((g) => g.id === row.id)?.status).toBe('cancelled');
+        expect(rows(await page('no_technician')).some((g) => g.id === row.id)).toBe(false);
+        expect(rows(await page('cancelled')).some((g) => g.id === row.id)).toBe(true);
+      } finally {
+        await setGroups(false);
+      }
+    });
+
     it('warns and cancels a visit nobody set out for as one, and never splits one whose devices diverged', async () => {
       const f = await fixture(), db = context().db;
       const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');

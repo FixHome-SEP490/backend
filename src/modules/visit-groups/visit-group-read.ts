@@ -42,8 +42,13 @@ const isTerminal = (item: VisitGroupReadItemStatus) =>
   item.orderStatus === 'cancelled' ||
   item.bookingStatus === 'cancelled';
 
-/** Derive the parent row's status from its child lifecycle; VisitGroup.status is only a legacy submitted/cancelled marker. */
-export function deriveVisitGroupStatus(items: readonly VisitGroupReadItemStatus[]): VisitGroupReadStatus {
+/**
+ * Derive the parent row's status from its child lifecycle; VisitGroup.status is only a legacy submitted/cancelled marker.
+ * A group left with no device at all has nothing to derive from: its cancelled marker is all there is, and it used to
+ * fall through to "no_technician" and show as a live request to the customer and in the matching queue (28/12).
+ */
+export function deriveVisitGroupStatus(items: readonly VisitGroupReadItemStatus[], legacyStatus?: string | null): VisitGroupReadStatus {
+  if (!items.length && legacyStatus === 'cancelled') return 'cancelled';
   const active = items.filter(item => !isTerminal(item));
   if (active.some((item) => item.orderStatus === 'under_repair')) return 'under_repair';
   if (active.some((item) => item.orderStatus === 'en_route' && item.hasActiveAssignment)) return 'en_route';
@@ -99,6 +104,7 @@ export function visitGroupStatusSql(groupAlias = 'vg'): string {
   const allSucceeded = `${hasChildren} AND NOT ${childrenExcept("vgi.outcome = 'succeeded' OR (vgi.outcome IS NULL AND vo.status = 'completed')")}`;
 
   return `CASE
+    WHEN NOT ${hasChildren} AND ${groupAlias}.status = 'cancelled' THEN 'cancelled'
     WHEN ${childExists(`${activeChild} AND vo.status = 'under_repair'`)} THEN 'under_repair'
     WHEN ${hasActiveOrder('en_route')} THEN 'en_route'
     WHEN ${hasActiveOrder('accepted')} THEN 'accepted'

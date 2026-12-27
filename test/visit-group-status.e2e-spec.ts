@@ -37,13 +37,29 @@ describe('VisitGroup historical status PostgreSQL projection', () => {
     }).join(',');
     const result = await client!.query(`WITH
       fixture(id,status,outcome,is_active) AS (VALUES ${values}),
-      visit_groups AS (SELECT 'group'::text AS id),
+      -- The legacy marker says cancelled: it must never override a device that still has a lifecycle.
+      visit_groups AS (SELECT 'group'::text AS id, 'cancelled'::text AS status),
       visit_group_items AS (SELECT 'group'::text AS group_id, id AS booking_id, outcome FROM fixture),
       bookings AS (SELECT id, 'matched'::text AS status FROM fixture),
       service_orders AS (SELECT id, id AS booking_id, status FROM fixture),
       technician_assignments AS (SELECT id AS service_order_id, is_active FROM fixture)
       SELECT ${visitGroupStatusSql()} AS status FROM visit_groups vg`, parameters);
-    expect(deriveVisitGroupStatus(items)).toBe(expected);
+    expect(deriveVisitGroupStatus(items, 'cancelled')).toBe(expected);
+    expect(result.rows).toEqual([{ status: expected }]);
+  });
+
+  it.each([
+    { marker: 'cancelled', expected: 'cancelled' },
+    { marker: 'submitted', expected: 'no_technician' },
+  ])('a group with no device and marker $marker reads $expected in TS and PostgreSQL (28/12)', async ({ marker, expected }) => {
+    const result = await client!.query(`WITH
+      visit_groups AS (SELECT 'group'::text AS id, $1::text AS status),
+      visit_group_items AS (SELECT NULL::text AS group_id, NULL::text AS booking_id, NULL::text AS outcome WHERE false),
+      bookings AS (SELECT NULL::text AS id, NULL::text AS status WHERE false),
+      service_orders AS (SELECT NULL::text AS id, NULL::text AS booking_id, NULL::text AS status WHERE false),
+      technician_assignments AS (SELECT NULL::text AS service_order_id, NULL::boolean AS is_active WHERE false)
+      SELECT ${visitGroupStatusSql()} AS status FROM visit_groups vg`, [marker]);
+    expect(deriveVisitGroupStatus([], marker)).toBe(expected);
     expect(result.rows).toEqual([{ status: expected }]);
   });
 });
