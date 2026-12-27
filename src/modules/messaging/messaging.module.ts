@@ -35,6 +35,6 @@ import {
   ],
   controllers: [ConversationsController, MessagesController],
   providers: [MessagingService, CallRegistryService, MessagingGateway, AcceptGreetingPublisher, ChatAttachmentStorage, RealtimeChangeListener],
-  exports: [MessagingService, MessagingGateway, AcceptGreetingPublisher],
+  exports: [MessagingService, MessagingGateway, AcceptGreetingPublisher, ChatAttachmentStorage],
 })
 export class MessagingModule {}

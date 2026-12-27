@@ -6,6 +6,7 @@ import { AccountHelpService } from './account-help.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLogModule } from '../audit-log/audit-log.module';
 import { MediaModule } from '../media/media.module';
+import { MessagingModule } from '../messaging/messaging.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
@@ -43,6 +44,7 @@ import { QuoteDisputeDecisionController } from './quote-dispute-decision.control
     AuthModule,
     MediaModule,
     CustomerWalletModule,
+    MessagingModule,
     NotificationsModule,
     ReputationModule,
     TypeOrmModule.forFeature([
