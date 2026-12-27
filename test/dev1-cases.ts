@@ -435,7 +435,9 @@ export function registerDev1Cases(context: () => Context) {
       const day = new Date(Date.now() + 7 * 3600000 + 4 * 86400000).toISOString().slice(0, 10);
       const draftRequest = { kind: 'booking', data: { serviceId: f.service.id, addressId: f.address.id, mode: 'scheduled', date: day, slot: 'morning', description: 'Máy không chạy' } };
       // Not in charge yet: refused. Then the manager takes the case; no per-account setting is needed.
-      expect((await get(`/assisted-booking-drafts/context?caseId=${item.id}`, manager)).status).toBe(403);
+      const early = await get(`/assisted-booking-drafts/context?caseId=${item.id}`, manager);
+      expect(early.status).toBe(409);
+      expect(early.body.error.code).toBe('SUPPORT_CASE_NOT_OWNER');
       await post(`/support/cases/${item.id}/review`, manager).expect(200);
       const priced = await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request: draftRequest });
       expect(priced.status, JSON.stringify(priced.body)).toBe(200);
