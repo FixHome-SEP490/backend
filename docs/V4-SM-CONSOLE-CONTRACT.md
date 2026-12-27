@@ -514,7 +514,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 **Điều kiện hồ sơ (yêu cầu 27/12/2026, thay FH-04).** Chỉ SM đang phụ trách hồ sơ (`assignedManagerId`) được soạn. Hồ sơ phải `OPEN` hoặc `IN_REVIEW` và có kênh chat với khách, đã có hoặc chưa có đơn, mọi chủ đề. `historical_appeal` và `technician_delay` bị từ chối.
 
 **Nội dung yêu cầu (`request`).** Cùng dạng khách tự gửi: `{ "kind": "booking", "data": CreateBookingDto }` hoặc `{ "kind": "visit_group", "data": CreateVisitGroupDto }`.
-- Bắt buộc `mode: "scheduled"` kèm `date` và `slot`.
+- `mode: "scheduled"` kèm `date` và `slot`, hoặc `mode: "urgent"` ("Tới ngay", SM-01) không có `date`/`slot` (gửi kèm thì 400). `schedule` trả `{mode, date, slot}`, với `urgent` thì `date` và `slot` là null.
 - Không được gửi: `photoUploadIds`, `mediaUrls`, `aiDiagnosisId`, `aiSessionId`, `idempotencyKey`, `preferredStartAt`, `preferredEndAt`.
 - Các trường chữ không chứa đường dẫn hay ký tự điều khiển.
 - `addressId` phải là địa chỉ đã lưu của khách trong hồ sơ và không nằm ở vùng tạm dừng.
@@ -533,7 +533,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 
 - `quote.lines[]`: `{serviceId, serviceName, pricingMode, unitPriceVnd|null, quantity, variantCode|null, scope|null}`. Không có tổng tiền hay hoa hồng.
 - "availability" chỉ gồm: buổi còn hợp lệ, vùng không tạm dừng, khách còn lượt chờ. Đây **không** phải lịch rảnh của thợ.
-- Hạn bản nháp = sớm hơn giữa lúc buổi hẹn bắt đầu (nếu là buổi tối đang diễn ra thì lúc buổi kết thúc) và 48 giờ sau khi gửi.
+- Hạn bản nháp = sớm hơn giữa lúc buổi hẹn bắt đầu (nếu là buổi tối đang diễn ra thì lúc buổi kết thúc) và 48 giờ sau khi gửi; bản "Tới ngay" là 48 giờ.
 - Mỗi hồ sơ chỉ có một bản nháp `PENDING`.
 - Hồ sơ được kết luận (resolve/reject, hoặc hoàn tiền D3 được duyệt) thì các bản nháp đang chờ chuyển `INVALIDATED` (`invalidatedReason: CASE_CLOSED`).
 
@@ -573,7 +573,7 @@ Theo DECISIONS_R4 D1–D14. Migration `1799200000004-AssistedBookingDrafts`. B�
 - Mọi tin chat (REST và socket) có `assistedDraft`: null, hoặc `{id, caseId, status, version, kind, schedule, quote, contextNote, expiresAt, bookingId, visitGroupId}` theo trạng thái lúc đọc, không có địa chỉ. Một bản nháp có thể có nhiều tin; client chỉ vẽ thẻ ở tin mới nhất.
 - Socket `support-chat:draft` `{caseId, channel: 'customer', draft}` tới phòng hồ sơ và phòng cá nhân của khách khi sửa, rút, xác nhận, từ chối.
 - `POST /assisted-booking-drafts/mine/:id/preview {request}`: khách xem lại giá sau khi chỉnh, không ghi gì. Trả như preview của SM.
-- `accept` nhận thêm `request` tùy chọn (cùng dạng, cùng luật như trên): lịch được tạo theo nội dung khách đã chỉnh, bản nháp lưu lại đúng nội dung đó. Không đổi được `kind` và dịch vụ (400). `quoteFingerprint` khi đó lấy từ preview của khách. `request` nằm trong fingerprint của `operationKey`.
+- `accept` nhận thêm `request` tùy chọn (cùng dạng, cùng luật như trên): lịch được tạo theo nội dung khách đã chỉnh, bản nháp lưu lại đúng nội dung đó. Không đổi được `kind` và dịch vụ (400). `quoteFingerprint` khi đó lấy từ preview của khách. `request` nằm trong fingerprint của `operationKey`. Riêng khách được kèm `photoUploadIds` (ảnh chính khách đã tải lên, kiểm quyền như đặt lịch thường); mã ảnh chỉ lưu ở lịch, không lưu lại trong bản nháp.
 
 ## Thẻ số tab "Hồ sơ" · `GET /support/cases/counts` (wireframe web 24/12/2026)
 

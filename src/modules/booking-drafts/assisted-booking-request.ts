@@ -10,6 +10,8 @@ export type AssistedRequest = { kind: 'booking'; data: CreateBookingDto } | { ki
 // guaranteeConsent: the customer chooses the guarantee when accepting the draft, never the staff member.
 const FORBIDDEN_DATA_KEYS = ['mediaUrls', 'photoUploadIds', 'aiDiagnosisId', 'aiSessionId', 'idempotencyKey', 'preferredStartAt', 'preferredEndAt', 'inspectionFeeConsent', 'guaranteeConsent'];
 const FORBIDDEN_ITEM_KEYS = ['photoUploadIds', 'mediaUrls'];
+/** The customer may add their own private uploads while confirming; the booking flow checks who uploaded them. */
+const CUSTOMER_KEYS = ['photoUploadIds'];
 const TEXT_KEYS = ['description', 'customerNote', 'deviceLabel'];
 
 const invalid = (message = 'Nội dung bản nháp đặt lịch không hợp lệ.'): never => { throw new BadRequestException(message); };
@@ -31,23 +33,36 @@ function checkTexts(source: Record<string, unknown>): void {
 
 /**
  * Staff request for a booking or a visit group, as the customer's accept will submit it. Validated by the same
- * parser the customer's own draft submit uses, plus the D1 allow-list: scheduled date and session only.
+ * parser the customer's own draft submit uses, plus the D1 allow-list. Two arrivals, as when customers book themselves:
+ * `scheduled` with a date and a session, or `urgent` ("Tới ngay") with neither.
  */
-export function parseAssistedRequest(value: unknown): AssistedRequest {
+export function parseAssistedRequest(value: unknown, author: 'staff' | 'customer' = 'staff'): AssistedRequest {
   assertBoundedDraftJson(value);
   if (!record(value) || !record(value.data)) return invalid();
   const data = value.data;
-  if (FORBIDDEN_DATA_KEYS.some((key) => key in data)) invalid('Bản nháp của nhân viên không gửi kèm ảnh, phiên trợ lý, khung giờ tự do, đồng ý phí kiểm tra hay khoản đảm bảo.');
-  if (data.mode !== 'scheduled' || typeof data.date !== 'string' || typeof data.slot !== 'string') {
-    invalid('Bản nháp cần chọn ngày và buổi (mode scheduled).');
+  const refused = (keys: string[], source: Record<string, unknown>) =>
+    keys.some((key) => key in source && !(author === 'customer' && CUSTOMER_KEYS.includes(key)));
+  if (refused(FORBIDDEN_DATA_KEYS, data)) invalid('Bản nháp của nhân viên không gửi kèm ảnh, phiên trợ lý, khung giờ tự do, đồng ý phí kiểm tra hay khoản đảm bảo.');
+  if (data.mode === 'urgent') {
+    if ('date' in data || 'slot' in data) invalid('Đơn "Tới ngay" không kèm ngày và buổi.');
+  } else if (data.mode !== 'scheduled' || typeof data.date !== 'string' || typeof data.slot !== 'string') {
+    invalid('Hãy chọn "Tới ngay", hoặc chọn ngày và buổi.');
   }
   checkTexts(data);
   if (value.kind === 'visit_group') {
     if (!Array.isArray(data.items)) return invalid();
     for (const item of data.items) {
-      if (!record(item) || FORBIDDEN_ITEM_KEYS.some((key) => key in item)) invalid('Bản nháp của nhân viên không gửi kèm ảnh.');
+      if (!record(item) || refused(FORBIDDEN_ITEM_KEYS, item)) invalid('Bản nháp của nhân viên không gửi kèm ảnh.');
       checkTexts(item as Record<string, unknown>);
     }
   }
   return parseDraftSubmit(value) as AssistedRequest;
+}
+
+/** What the draft keeps of a confirmed request: the service manager reads it, so the customer's upload ids stay with the booking. */
+export function withoutUploads(request: Record<string, unknown>): { kind: 'booking' | 'visit_group'; data: Record<string, unknown> } {
+  const strip = ({ photoUploadIds: _uploads, ...rest }: Record<string, unknown>) => rest;
+  const data = strip(request.data as Record<string, unknown>);
+  if (Array.isArray(data.items)) data.items = data.items.map((item) => strip(item as Record<string, unknown>));
+  return { kind: request.kind as 'booking' | 'visit_group', data };
 }
