@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { BadRequestException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +24,7 @@ function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | nu
   const person: Row = { id: 'customer-1', role: 'customer', status: 'active', isActive: true, fullName: 'Nguyễn Văn A', email: 'khach@example.com',
     phone: '0901234567', emailVerified: true, phoneVerified: false, hasPassword: true, hasGoogle: false, identity: null, identityVerified: false, ...options.person };
   const audits: Row[] = [];
+  const otp = { retryAt: null as Date | null, asked: [] as unknown[][] };
   const notifications: Row[] = [];
   const tx = {
     findOne: vi.fn(async () => supportCase),
@@ -36,6 +38,11 @@ function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | nu
         return [...rows].reverse();
       }
       if (sql.includes('FOR UPDATE')) return [];
+      if (sql.includes('FROM otp_verifications')) {
+        expect(sql).not.toMatch(/code_hash|SELECT \*/);
+        otp.asked.push(params);
+        return [{ retryAt: otp.retryAt }];
+      }
       return params[0] === person.id ? [{ ...person }] : [];
     }),
   };
@@ -48,7 +55,7 @@ function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | nu
   const auth = { forgotPassword: vi.fn(async () => ({ message: 'ok', otp: '123456' })) };
   const granted = options.codes === undefined ? [...ACCOUNT_HELP_CODES, 'technician:verify'] : options.codes;
   vi.mocked(freshServiceManagerPermissions).mockResolvedValue(granted && new Set(granted));
-  return { service: new AccountHelpService(dataSource as never, auth as never, audit as never), tx, auth, audits, notifications, person, supportCase };
+  return { service: new AccountHelpService(dataSource as never, auth as never, audit as never), tx, auth, audits, notifications, person, supportCase, otp };
 }
 const code = (value: string) => ({ response: { code: value } });
 
@@ -61,7 +68,7 @@ describe('FH-12 account help on a support case', () => {
     expect(view).toEqual({
       person: { userId: 'customer-1', role: 'customer', fullName: 'Nguyễn Văn A', emailMasked: 'k***@example.com', phoneMasked: '090••••567', emailVerified: true,
         phoneVerified: false, status: 'active', signInMethods: ['google'], identityStatus: 'none' },
-      actions: { passwordReset: { available: true, reason: null, lastRequestedAt: null }, profileUpdate: { available: true, reason: null, fields: ['fullName'] } },
+      actions: { passwordReset: { available: true, reason: null, lastRequestedAt: null, lastSentTo: null, retryAt: null }, profileUpdate: { available: true, reason: null, fields: ['fullName'] } },
       history: [],
     });
     expect((await setup({ codes: [...ACCOUNT_HELP_CODES] }).service.read('case-1', OWNER)).person.identityStatus).toBeNull();
@@ -70,7 +77,7 @@ describe('FH-12 account help on a support case', () => {
   it('starts the forgot-password flow for that person once per requestId and never returns a code', async () => {
     const h = setup();
     const first = await h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.1');
-    expect(first).toEqual({ sentTo: 'k***@example.com', requestedAt: expect.any(String) });
+    expect(first).toEqual({ sentTo: 'k***@example.com', requestedAt: expect.any(String), retryAt: null });
     expect(await h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.1')).toEqual(first);
     expect(h.auth.forgotPassword.mock.calls).toEqual([[{ email: 'khach@example.com' }]]);
     expect(JSON.stringify(h.audits)).not.toMatch(/123456|khach@example|0901234567/);
@@ -83,10 +90,41 @@ describe('FH-12 account help on a support case', () => {
   it('keeps no trace when the code could not be sent, so the same requestId can be tried again', async () => {
     const h = setup();
     h.auth.forgotPassword.mockRejectedValueOnce(new Error('mail down'));
-    await expect(h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.2')).rejects.toThrow('mail down');
+    // SM-06: a sentence to show with a way on, never the mail server's own message.
+    await expect(h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.2')).rejects.toMatchObject({ status: 503,
+      message: 'Chưa gửi được email đặt lại mật khẩu. Vui lòng thử lại sau một phút.' });
     expect(h.audits).toEqual([]);
     await h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.2');
     expect(h.auth.forgotPassword).toHaveBeenCalledTimes(2);
+  });
+
+  it('SM-06: says when the next code can be asked for, reading the time only, and keeps the cooldown sentence of the flow', async () => {
+    const h = setup({ person: { email: 'Khach@Example.com ' } });
+    h.otp.retryAt = new Date('2026-12-27T03:01:00.000Z');
+    const sent = await h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.4');
+    expect(sent.retryAt).toBe('2026-12-27T03:01:00.000Z');
+    expect(h.otp.asked[0]).toEqual(['khach@example.com', 'RESET_PASSWORD']);
+    const { passwordReset } = (await h.service.read('case-1', OWNER)).actions;
+    expect(passwordReset).toEqual({ available: true, reason: null, lastRequestedAt: sent.requestedAt, lastSentTo: sent.sentTo, retryAt: '2026-12-27T03:01:00.000Z' });
+    h.auth.forgotPassword.mockRejectedValueOnce(new BadRequestException('Vui lòng đợi 42 giây trước khi yêu cầu mã OTP mới'));
+    await expect(h.service.sendPasswordReset('case-1', { requestId: R2 }, OWNER, '10.0.0.4')).rejects.toMatchObject({ status: 400, message: 'Vui lòng đợi 42 giây trước khi yêu cầu mã OTP mới' });
+    expect(h.audits).toHaveLength(1);
+  });
+
+  it('SM-06: an account with no email, a locked account and a closed case send no email and say why', async () => {
+    for (const [options, words] of [
+      [{ person: { email: null } }, 'chưa có email'],
+      [{ person: { status: 'locked' } }, 'đang bị khóa'],
+      [{ supportCase: { status: SupportCaseStatus.REJECTED } }, 'đã kết thúc'],
+    ] as Array<[Row, string]>) {
+      const h = setup(options);
+      const { passwordReset } = (await h.service.read('case-1', OWNER)).actions;
+      expect(passwordReset).toMatchObject({ available: false, reason: expect.stringContaining(words), retryAt: null });
+      await expect(h.service.sendPasswordReset('case-1', { requestId: R1 }, OWNER, '10.0.0.5')).rejects.toMatchObject({
+        response: { code: 'SUPPORT_ACTION_UNAVAILABLE', message: expect.stringContaining(words) } });
+      expect(h.auth.forgotPassword).not.toHaveBeenCalled();
+      expect(h.audits).toEqual([]);
+    }
   });
 
   it('counts with the public forgot-password limit', async () => {

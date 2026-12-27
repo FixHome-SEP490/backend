@@ -67,8 +67,11 @@ describe('Support case single-resource envelope', () => {
     expect(supportCasesService.findMineById).toHaveBeenCalledWith(detail.id, actor);
     expect(supportCasesService.findById).not.toHaveBeenCalled();
 
-    const found = await controller.findOne(detail.id);
+    const reader = { id: 'admin-1', role: 'admin' };
+    const found = await controller.findOne(detail.id, reader);
     expect(found).toBe(detail);
+    // SM-06: the reader goes along, so the detail can say who the case is about and why it was escalated.
+    expect(supportCasesService.findById).toHaveBeenCalledWith(detail.id, reader);
     expect(found).not.toHaveProperty('data');
 
     const resolved = await controller.resolve(detail.id, {} as any, {

@@ -36,6 +36,7 @@ import { ModuleRef } from '@nestjs/core';
 import { RbacService } from '../rbac/rbac.service';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { readCaseEvidencePhoto } from './case-evidence';
+import { readEscalationContext } from './escalation-context';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -912,7 +913,8 @@ export class SupportCasesService {
     return { ...base, ...rebook, ...contact, ...safety, ...answer, canCloseAfterAdmin };
   }
 
-  async findById(id: string): Promise<SupportCaseDetailDto> {
+  /** With `actor` (the detail read by staff) the answer also says who the case is about, who is in charge and the escalation (SM-06). */
+  async findById(id: string, actor?: SupportCaseActor): Promise<SupportCaseDetailDto> {
     const supportCase = await this.supportCaseRepository.findOneBy({ id });
     if (!supportCase) {
       throw new NotFoundException(`Support case ${id} not found`);
@@ -925,7 +927,9 @@ export class SupportCasesService {
       ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
         order: { createdAt: 'ASC' } }) : [];
     const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase);
-    return { ...detail, ...guarantee, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
+    const context = actor ? await readEscalationContext(this.supportCaseRepository.manager, supportCase,
+      await this.moduleRef.get(RbacService, { strict: false }).hasPermission(actor.role, 'user:read_all', actor.id)) : null;
+    return { ...detail, ...guarantee, ...context, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(
