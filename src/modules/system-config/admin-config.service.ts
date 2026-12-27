@@ -430,8 +430,11 @@ export class AdminConfigService {
     this.validateReputationSteps(key, value, all);
 
     const before = { key, value: current.value };
+    // Night 27/12: " 1000 " passed the integer check and was stored with its spaces; numbers are stored trimmed.
+    const ruleType = KEY_VALIDATION[key]?.type ?? current.valueType;
+    const stored = ruleType === 'int' || ruleType === 'bigint' ? value.trim() : value;
 
-    const saved = await this.configService.set(key, value, actorUserId);
+    const saved = await this.configService.set(key, stored, actorUserId);
 
     await this.auditLogService.log({
       actorUserId,
@@ -440,7 +443,7 @@ export class AdminConfigService {
       resourceType: 'system_config',
       resourceId: key,
       before,
-      after: { key, value },
+      after: { key, value: stored },
     });
 
     return this.toMeta(saved);
