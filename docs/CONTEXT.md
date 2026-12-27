@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-27 20:36 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_sm27
+> Cập nhật lần cuối: 2026-12-28 01:56 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/chat-dedupe-race
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-28 01:56 (UTC+7) | ToanAltF4 | fix/chat-dedupe-race | chat: gửi cùng clientMessageId song song chỉ ra 1 tin (khoá advisory trong transaction), tin chỉ ký tự vô hình bị chặn 400
 - 2026-12-27 20:36 (UTC+7) | hoangtruong01 | hoang_sm27 | UAT SM 27/12 (SM-01 đến SM-07): nháp Tới ngay, tranh chấp chi phí phát sinh theo target, ảnh và nhãn trong hội thoại hỗ trợ, kết quả khoản đảm bảo ở ví và đơn hủy, danh sách nghĩa vụ khi dừng hợp tác, ngữ cảnh chuyển Admin. Migration `1799700000000`, `1799800000000`. Finance trace khoản đảm bảo do ToanAltF4 làm. Chưa UAT.
 - 2026-12-27 16:03 (UTC+7) | ToanAltF4 | fix/night2-be | Cấu hình admin: số nguyên lưu dạng đã cắt khoảng trắng (BUG 466)
 - 2026-12-27 15:29 (UTC+7) | hoangtruong01 | hoang_sm_draft_chat | SM soạn đơn nháp hộ khách từ mọi hồ sơ mở (quyền mặc định của vai trò), gửi thành thẻ trong chat; khách chỉnh, xem lại giá rồi xác nhận mới tạo lịch. Migration `1799600000000`. PG/e2e chờ CI.
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-24 09:18 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L08 lượt 2: lọc theo đơn và link tính cả VOUCHER_REFUND qua dòng SUBSIDY_REVERSAL (F6 mở rộng); join link theo khóa chính (ép uuid sau khi kiểm dạng); lọc đơn đi từ phía đơn; mốc ngày phải có múi giờ; asOf làm tròn lên ms; danh sách lỗi đọc → 503. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:13 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 1: migration `1799200000002-SupportCaseScope` (case_scope/support_category/request_fingerprint, CHECK hình dạng, unique appeal mở), entity, dev-release, bước CI, replayExcludedNames, spec migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:07 (UTC+7) | hoangtruong01 | hoang_sm_r4 | Review L08: mốc dateFrom/dateTo đọc một lần thành thời điểm UTC dùng chung cho SQL, so sánh và phản hồi (dạng tuần/ngày-trong-năm → 400, không còn 500/503); serviceOrderId và referenceId kiểu UUID khớp không phân biệt hoa thường. Merge origin/dev af51b52 (L05 bảo hành). Gate tĩnh/unit; PG NOT RUN.
-- 2026-12-24 09:07 (UTC+7) | hoangtruong01 | hoang_sm_r4_warranty | Bảo hành L05 sau review: lý do `legacy_agreed` đổi tên thành `customer_agreed` (code hiện tại vẫn ghi "khách đồng ý" không kèm prompt, sweep tự đóng sau 72 giờ); `needsAction`, `needsActionReason`, `needsActionSince` bỏ khỏi dữ liệu bảo hành trả cho thợ (DTO đánh dấu chỉ dành cho quản lý); ghi vào §7 rằng thứ tự mặc định của hàng đợi giờ là mới nhất trước.

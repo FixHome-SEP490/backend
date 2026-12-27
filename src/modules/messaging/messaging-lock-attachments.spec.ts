@@ -60,6 +60,8 @@ function harness(closedOrderIds: string[] = []) {
     create: vi.fn((value: Partial<Message>) => value),
     save: vi.fn(async (value: Partial<Message>) => ({ id: 'm1', createdAt: new Date('2026-10-18T02:00:00Z'), editedAt: null, deletedAt: null, isAutomated: false, ...value })),
     createQueryBuilder: vi.fn(),
+    // The client-id check and save run under one advisory lock in a transaction.
+    manager: { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ query: vi.fn(async () => []), getRepository: () => messageRepo })) },
   };
   const storage = {
     inspect: vi.fn((file: { buffer: Buffer; mimetype: string; size: number }) => new ChatAttachmentStorage(null).inspect(file)),

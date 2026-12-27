@@ -18,6 +18,12 @@ import { MediaStreamTokens, VideoUnavailableError } from '../../shared/cloudinar
 import type { VideoStream } from '../../shared/cloudinary';
 import type { VideoMimeType } from '../../shared/utils/media-signature';
 
+/** Zero-width and other invisible characters a phone keyboard can insert; trim() keeps them. */
+const INVISIBLE = /[\s\u200B-\u200F\u2060-\u2064\uFEFF\u00AD\u180E]/gu;
+export function hasVisibleText(value: string | null | undefined): boolean {
+  return !!value && value.replace(INVISIBLE, '').length > 0;
+}
+
 export interface ChatActor {
   id: string;
   role: Role | string;
@@ -515,6 +521,27 @@ export class MessagingService {
     return this.toMessageView(saved);
   }
 
+  /**
+   * Saves a message once per (thread, sender, client id). Without a client id it simply saves.
+   * With one, a transaction-scoped advisory lock serialises overlapping tries, so the second
+   * finds the first instead of inserting a twin.
+   */
+  private async saveOnce(
+    conversationId: string,
+    senderId: string,
+    clientMessageId: string | undefined,
+    insert: (repo: Repository<Message>) => Promise<Message>,
+  ): Promise<{ message: Message; replayed: boolean }> {
+    if (!clientMessageId) return { message: await insert(this.messageRepo), replayed: false };
+    return this.messageRepo.manager.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`chat-message:${conversationId}:${senderId}:${clientMessageId}`]);
+      const repo = tx.getRepository(Message);
+      const first = await repo.findOneBy({ conversationId, senderId, clientMessageId });
+      if (first) return { message: first, replayed: true };
+      return { message: await insert(repo), replayed: false };
+    });
+  }
+
   async sendMessage(
     conversationId: string,
     actor: ChatActor,
@@ -522,29 +549,25 @@ export class MessagingService {
   ): Promise<{ message: MessageView; conversation: Conversation }> {
     const conversation = await this.loadWritable(conversationId, actor);
 
-    // Replaying the same client id must not duplicate the bubble after a retry.
-    if (dto.clientMessageId) {
-      const duplicate = await this.messageRepo.findOneBy({
-        conversationId,
-        senderId: actor.id,
-        clientMessageId: dto.clientMessageId,
-      });
-      if (duplicate) {
-        return { message: this.toMessageView(duplicate), conversation };
-      }
-    }
+    if (!hasVisibleText(dto.content)) throw new BadRequestException('Tin nhắn trống.');
 
-    const saved = await this.messageRepo.save(
-      this.messageRepo.create({
-        conversationId,
-        senderId: actor.id,
-        content: dto.content,
-        clientMessageId: dto.clientMessageId ?? null,
-      }),
+    // Replaying the same client id must not duplicate the bubble after a retry, even when the
+    // retry overlaps the first try (double tap, resend on a weak connection).
+    const saved = await this.saveOnce(conversationId, actor.id, dto.clientMessageId, (repo) =>
+      repo.save(
+        repo.create({
+          conversationId,
+          senderId: actor.id,
+          content: dto.content,
+          clientMessageId: dto.clientMessageId ?? null,
+        }),
+      ),
     );
+    if (saved.replayed) return { message: this.toMessageView(saved.message), conversation };
+    const message = saved.message;
 
-    await this.touchConversation(conversation, saved.createdAt, dto.content);
-    return { message: this.toMessageView(saved), conversation };
+    await this.touchConversation(conversation, message.createdAt, dto.content);
+    return { message: this.toMessageView(message), conversation };
   }
 
   /**
@@ -569,14 +592,6 @@ export class MessagingService {
     }
 
     const reference = await this.attachmentStorage.upload(conversation.id, detected.kind, file as ChatAttachmentFile);
-    if (dto.clientMessageId) {
-      // A resend on a weak connection can overlap its first try (the upload takes seconds): the first saved wins.
-      const first = await this.messageRepo.findOneBy({ conversationId, senderId: actor.id, clientMessageId: dto.clientMessageId });
-      if (first) {
-        await this.attachmentStorage.discard(reference, conversation.id);
-        return { message: this.toMessageView(first), conversation };
-      }
-    }
     // The upload takes seconds, long enough for the invitation to end meanwhile.
     try {
       await this.refuseLapsedInvitation(conversation);
@@ -584,18 +599,26 @@ export class MessagingService {
       await this.attachmentStorage.discard(reference, conversation.id);
       throw error;
     }
-    const saved = await this.messageRepo.save(
-      this.messageRepo.create({
-        conversationId,
-        senderId: actor.id,
-        content,
-        clientMessageId: dto.clientMessageId ?? null,
-        attachmentKind: detected.kind,
-        attachmentRef: reference,
-        attachmentMime: detected.mimeType,
-        attachmentSize: (file as ChatAttachmentFile).size,
-      }),
+    // A resend on a weak connection can overlap its first try (the upload takes seconds): the first saved wins.
+    const result = await this.saveOnce(conversationId, actor.id, dto.clientMessageId, (repo) =>
+      repo.save(
+        repo.create({
+          conversationId,
+          senderId: actor.id,
+          content,
+          clientMessageId: dto.clientMessageId ?? null,
+          attachmentKind: detected.kind,
+          attachmentRef: reference,
+          attachmentMime: detected.mimeType,
+          attachmentSize: (file as ChatAttachmentFile).size,
+        }),
+      ),
     );
+    if (result.replayed) {
+      await this.attachmentStorage.discard(reference, conversation.id);
+      return { message: this.toMessageView(result.message), conversation };
+    }
+    const saved = result.message;
     await this.touchConversation(conversation, saved.createdAt, content || ATTACHMENT_PREVIEW[detected.kind]);
     return { message: this.toMessageView(saved), conversation };
   }
