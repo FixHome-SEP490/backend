@@ -212,6 +212,11 @@ async function isReplay(manager: EntityManager, caseId: string, dto: QuoteDisput
  * other two end the proposal, and the technician may send another one.
  */
 async function concludeAdditionalCost(manager: EntityManager, cost: AdditionalCostRequest, decision: QuoteDisputeDecision, now: Date): Promise<void> {
+  // A finding on a cost already decided changes nothing in it; the open order screens still read the conclusion.
+  if (cost.status !== AdditionalCostStatus.PENDING_APPROVAL) {
+    await manager.update(AdditionalCostRequest, { id: cost.id }, { updatedAt: now });
+    return;
+  }
   const waiting = { id: cost.id, status: AdditionalCostStatus.PENDING_APPROVAL };
   if (decision === 'REASONABLE') {
     const window = new Date(cost.expiresAt).getTime() - new Date(cost.createdAt).getTime();

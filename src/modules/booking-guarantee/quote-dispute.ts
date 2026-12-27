@@ -245,6 +245,8 @@ export async function reportAdditionalCost(manager: EntityManager, costId: strin
     serviceOrderId: order.id, supportCaseId: supportCase.id, status: 'OPEN', customerReason: byCustomer ? dto.reason : null, technicianReason: byCustomer ? null : dto.reason,
     customerRequestId: byCustomer ? requestId : null, technicianRequestId: byCustomer ? null : requestId, reportedItemIds: dto.itemIds ?? [] }));
   await auditCostReport(manager, actor, dispute, dto);
+  // The open order screens of both sides follow this row, so they read the lock again.
+  await manager.update(AdditionalCostRequest, { id: costId }, { updatedAt: new Date() });
   if (byCustomer) {
     await tell(manager, [cost.technicianId], 'Khách nhờ quản lý xem chi phí phát sinh', `Khách của đơn #${order.code} thấy chi phí phát sinh chưa hợp lý. Đề xuất tạm chờ quản lý dịch vụ kết luận, bạn tiếp tục phần việc đã chốt.`,
       'QUOTE_DISPUTE_OPENED', 'SERVICE_ORDER', order.id);

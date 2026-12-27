@@ -1080,11 +1080,16 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       for (const decision of ['REASONABLE', 'UNREASONABLE'] as const) {
         const o = await repairing();
         await quotations.decideAdditionalCost(o.cost.id, 'REJECT', o.customer);
+        const touchedAt = async () => new Date((await db.query('SELECT updated_at FROM additional_cost_requests WHERE id=$1', [o.cost.id]))[0].updated_at).getTime();
+        const atRefusal = await touchedAt();
         const { supportCaseId } = await report(o.cost.id, o.technician), before = await untouched(o), manager = await takeCase(supportCaseId);
+        const atReport = await touchedAt();
+        expect(atReport).toBeGreaterThan(atRefusal);
         await expect(decide(supportCaseId, manager, 'REQUEST_REVISION')).rejects.toMatchObject(code('SUPPORT_ACTION_UNAVAILABLE'));
         await decide(supportCaseId, manager, decision);
         expect(await untouched(o)).toEqual(before);
         expect((await costOf(o, o.cost.id)).status).toBe('rejected');
+        expect(await touchedAt()).toBeGreaterThan(atReport);
       }
       const late = await repairing();
       await quotations.decideAdditionalCost(late.cost.id, 'REJECT', late.customer);
