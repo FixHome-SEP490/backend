@@ -363,7 +363,7 @@ export class VisitGroupsService {
     }
     const data = groups.map((group) => {
       const items = byGroup.get(group.id) ?? [];
-      const status = deriveVisitGroupStatus(items as VisitGroupReadItemStatus[]);
+      const status = deriveVisitGroupStatus(items as VisitGroupReadItemStatus[], group.status);
       return {
         id: group.id,
         createdAt: group.createdAt,
