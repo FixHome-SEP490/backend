@@ -8,6 +8,7 @@ import {
   SupportCaseType,
 } from '../../../shared/enums';
 import type { GuaranteeView } from '../../booking-guarantee/booking-guarantee';
+import type { CaseTarget } from '../case-target';
 import type { QuoteDisputeDetail } from '../quote-dispute-decision';
 
 export class SupportCaseBookingContextDto {
@@ -123,6 +124,8 @@ export class SupportCaseSummaryDto {
   scope?: 'ORDER' | 'GENERAL' | 'HISTORICAL_APPEAL';
   @ApiPropertyOptional({ nullable: true, description: 'N01: topic of a general case; null otherwise.' })
   category?: string | null;
+  @ApiPropertyOptional({ nullable: true, description: 'SM-03: what a quote_dispute case is about, { type: INITIAL_QUOTATION | ADDITIONAL_COST, id }; null otherwise.' })
+  target?: CaseTarget | null;
 
   @ApiPropertyOptional({ nullable: true, description: 'Shared logical visit incident; group queue rows by commandId' })
   groupIncident?: { groupId: string; commandId: string; incidentPath: string; childCaseIds: string[]; financialFollowupRequired: true } | null;

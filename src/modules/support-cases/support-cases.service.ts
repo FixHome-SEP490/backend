@@ -850,6 +850,7 @@ export class SupportCasesService {
 
     const [cases, total] = await qb.getManyAndCount();
     const correlations = await groupStopCorrelations(this.supportCaseRepository.manager, cases);
+    const targets = await caseTargets(this.supportCaseRepository.manager, cases);
     const orderIds = [...new Set(cases.map(item => item.serviceOrderId).filter((id): id is string => !!id))];
     // One query for the whole page, not one per row.
     const orders = orderIds.length
@@ -867,6 +868,7 @@ export class SupportCasesService {
     return {
       data: cases.map((supportCase) => ({
         ...this.toSummaryDto(supportCase, supportCase.serviceOrderId ? codes.get(supportCase.serviceOrderId) ?? null : null),
+        target: targets.get(supportCase.id) ?? null,
         groupIncident: correlations.get(supportCase.id) ?? null,
         ...(actor ? { unreadMessageCount: unread.get(supportCase.id) ?? 0 } : {}),
       })),
@@ -934,7 +936,8 @@ export class SupportCasesService {
       ref => (ref.startsWith('cloudinary://') ? this.moduleRef.get(OrderEvidenceStorage, { strict: false }).signedUrl(ref) : Promise.resolve(ref)));
     const context = actor ? await readEscalationContext(this.supportCaseRepository.manager, supportCase,
       await this.moduleRef.get(RbacService, { strict: false }).hasPermission(actor.role, 'user:read_all', actor.id)) : null;
-    return { ...detail, ...guarantee, ...context, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
+    const target = (await caseTargets(this.supportCaseRepository.manager, [supportCase])).get(supportCase.id) ?? null;
+    return { ...detail, ...guarantee, ...context, target, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(

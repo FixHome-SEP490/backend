@@ -630,4 +630,4 @@ Migration `1799700000000-QuoteDisputeTarget`, dev-release `quote-dispute-target-
 - Mỗi khoản phát sinh trả thêm `dispute: { status, supportCaseId, caseCode, conclusionText, … } | null`. Khi `status = OPEN`: duyệt, từ chối, thay thế đều 409 `QUOTATION_UNDER_REVIEW` và khoản không tự hết hạn.
 - Kết luận qua `POST /support/cases/:id/quote-dispute/decision`: `REASONABLE` mở lại khoản đó với đủ thời gian duyệt như lúc gửi; `UNREASONABLE` và `REQUEST_REVISION` hủy đúng khoản đó, thợ gửi bản mới qua `supersedesId`. Khi thợ là người phản ánh thì chỉ có `REASONABLE`, `UNREASONABLE` và chỉ ghi nhận. Đơn, khoản đảm bảo, kết quả lần đến và phần đã duyệt không đổi.
 - `quoteDispute` trong chi tiết ca của SM thêm `targetType`, `additionalCostRequestId`, `targetPending`, `proposalReason`, `proposalPhotoUrls`; `quotationId` và `guarantee` là null với khoản phát sinh.
-- `GET /support/cases/mine`, `mine/:id` và `mine/threads` có thêm `target: { type, id } | null`, giống `subject.target` của inbox.
+- `GET /support/cases`, `:id`, `mine`, `mine/:id` và `mine/threads` có thêm `target: { type, id } | null`, giống `subject.target` của inbox.
