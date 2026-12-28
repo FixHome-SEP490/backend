@@ -1,6 +1,6 @@
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bookingStageSql, orderStageSql, REPAIR_STAGES, REQUEST_STAGES } from '../src/shared/utils/customer-activity-stage';
+import { bookingStageSql, orderActiveRankSql, orderStageSql, REPAIR_STAGES, REQUEST_STAGES } from '../src/shared/utils/customer-activity-stage';
 
 // SELECT-only fixtures: CTEs shadow all production tables. No migrations, DDL,
 // seeds or application startup; refuse remote/shared database connections.
@@ -41,5 +41,13 @@ describe('Customer activity stages PostgreSQL projection', () => {
         ${REQUEST_STAGES.map((s) => `SELECT 'request:${s}' AS stage FROM bookings b WHERE ${bookingStageSql(s)}`).join(' UNION ALL ')}
       ) counted ORDER BY stage`, [booking, order, active, released]);
     expect(result.rows.map((row) => row.stage)).toEqual(stages);
+  });
+
+  it('lists work going on first; an order stopped on site ranks with the closed ones, however new', async () => {
+    const result = await client!.query(`WITH
+      service_orders AS (SELECT * FROM (VALUES ('stopped', 'under_repair'), ('working', 'under_repair'), ('done', 'completed')) t(id, status)),
+      technician_assignments AS (SELECT * FROM (VALUES ('stopped', false, '${STOP}'), ('working', true, NULL), ('done', true, NULL)) t(service_order_id, is_active, unassign_reason))
+      SELECT o.id, ${orderActiveRankSql('o')} AS rank FROM service_orders o ORDER BY o.id`);
+    expect(result.rows).toEqual([{ id: 'done', rank: 1 }, { id: 'stopped', rank: 1 }, { id: 'working', rank: 0 }]);
   });
 });

@@ -63,7 +63,7 @@ describe('customer activity stages', () => {
 describe('active first ranking (PO 19/11)', () => {
   it('ranks waiting and running work 0, the rest 1', async () => {
     const { orderActiveRankSql, bookingActiveRankSql, visitActiveRankSql } = await import('./customer-activity-stage');
-    expect(orderActiveRankSql('o')).toBe("CASE WHEN o.status IN ('accepted', 'en_route', 'under_repair') THEN 0 ELSE 1 END");
+    expect(orderActiveRankSql('o')).toBe(`CASE WHEN o.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${stoppedOrderSql('o')} THEN 0 ELSE 1 END`);
     expect(bookingActiveRankSql('b')).toBe("CASE WHEN b.status IN ('submitted', 'matching', 'closed') THEN 0 ELSE 1 END");
     const visit = visitActiveRankSql('X');
     for (const s of ['submitted', 'matching', 'no_technician', 'accepted', 'en_route', 'under_repair']) expect(visit).toContain(`'${s}'`);

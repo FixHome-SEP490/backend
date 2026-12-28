@@ -59,11 +59,11 @@ export interface CustomerActivityCounts {
 }
 
 // Customer lists put what is still going on first (PO 19/11/2026): 0 for a request still
-// waiting for a technician or an order being worked on, 1 for done or cancelled. Each
+// waiting for a technician or an order being worked on, 1 for done, cancelled or stopped on site. Each
 // group stays newest first; the callers add created_at DESC and id DESC after it.
 export const ACTIVE_RANK_ALIAS = 'active_rank';
 export const orderActiveRankSql = (order = 'o') =>
-  `CASE WHEN ${order}.status IN ('accepted', 'en_route', 'under_repair') THEN 0 ELSE 1 END`;
+  `CASE WHEN ${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${stoppedOrderSql(order)} THEN 0 ELSE 1 END`;
 export const bookingActiveRankSql = (booking = 'b') =>
   `CASE WHEN ${booking}.status IN ('submitted', 'matching', 'closed') THEN 0 ELSE 1 END`;
 export const visitActiveRankSql = (statusSql: string) =>

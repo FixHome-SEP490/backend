@@ -4,6 +4,7 @@ import { validateSync } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { ServiceOrdersService } from './service-orders.service';
 import { Role } from '../../shared/enums';
+import { orderActiveRankSql } from '../../shared/utils/customer-activity-stage';
 import { MyOrderListQueryDto } from './dto/order-list-query.dto';
 
 function harness() {
@@ -41,7 +42,7 @@ describe('service order list group exclusion', () => {
   it('a customer sees orders being worked on first, newest first in each group; a technician keeps newest first', async () => {
     const c = harness();
     await c.service.findMyOrders('customer-1', Role.CUSTOMER, { page: 1, limit: 10 } as never);
-    expect(c.qb.addSelect).toHaveBeenCalledWith("CASE WHEN o.status IN ('accepted', 'en_route', 'under_repair') THEN 0 ELSE 1 END", 'active_rank');
+    expect(c.qb.addSelect).toHaveBeenCalledWith(orderActiveRankSql('o'), 'active_rank');
     expect(c.qb.orderBy).toHaveBeenCalledWith('active_rank', 'ASC');
     expect(c.qb.addOrderBy.mock.calls).toEqual([['o.createdAt', 'DESC'], ['o.id', 'DESC']]);
 
