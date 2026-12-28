@@ -6,9 +6,20 @@ export type RequestStage = (typeof REQUEST_STAGES)[number];
 export const REPAIR_STAGES = ['in_progress', 'completed', 'cancelled'] as const;
 export type RepairStage = (typeof REPAIR_STAGES)[number];
 
-/** An order waiting for a replacement technician: accepted or en route with nobody active on it. */
+const nobodyActive = (order: string) =>
+  `NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = ${order}.id AND ta.is_active = true)`;
+
+/**
+ * Work the technician stopped on site (ONSITE_STOP_ACTION, the spec keeps the two equal): the technician was released
+ * and nobody comes back to it, though the order keeps en_route / under_repair for its history (FH-P08).
+ */
+export function stoppedOrderSql(order = 'o'): string {
+  return `(${order}.status IN ('en_route', 'under_repair') AND ${nobodyActive(order)} AND EXISTS (SELECT 1 FROM technician_assignments sa WHERE sa.service_order_id = ${order}.id AND sa.is_active = false AND sa.unassign_reason = 'TECHNICIAN_ONSITE_STOP_FINALIZED'))`;
+}
+
+/** An order waiting for a replacement technician: accepted or en route with nobody active on it, and not stopped on site. */
 export function replacementOrderSql(order = 'o'): string {
-  return `(${order}.status IN ('accepted', 'en_route') AND NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = ${order}.id AND ta.is_active = true))`;
+  return `(${order}.status IN ('accepted', 'en_route') AND ${nobodyActive(order)} AND NOT ${stoppedOrderSql(order)})`;
 }
 
 const hasReplacementOrder = (booking: string) =>
@@ -36,9 +47,9 @@ export function orderStageSql(stage: RepairStage, order = 'o'): string {
     case 'completed':
       return `${order}.status = 'completed'`;
     case 'cancelled':
-      return `${order}.status = 'cancelled'`;
+      return `(${order}.status = 'cancelled' OR ${stoppedOrderSql(order)})`;
     case 'in_progress':
-      return `(${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${replacementOrderSql(order)})`;
+      return `(${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${replacementOrderSql(order)} AND NOT ${stoppedOrderSql(order)})`;
   }
 }
 
