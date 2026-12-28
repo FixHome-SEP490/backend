@@ -6,8 +6,8 @@ import { assertBoundedDraftJson, parseDraftSubmit } from './booking-draft.dto';
 export type AssistedRequest = { kind: 'booking'; data: CreateBookingDto } | { kind: 'visit_group'; data: CreateVisitGroupDto };
 
 /** DECISIONS_R4 D1: customer-owned uploads, AI sessions, client keys and free time windows are never staff input. */
-// inspectionFeeConsent: a staff-assisted booking never carries the inspection fee (only the customer agrees to it, on their own booking).
-// guaranteeConsent: the customer chooses the guarantee when accepting the draft, never the staff member.
+// inspectionFeeConsent, guaranteeConsent: only the customer agrees to these, when accepting, and beside `request`, never inside it (for
+// either author; a visit's items refuse them as unknown fields). So the draft the staff member reads never holds a consent.
 const FORBIDDEN_DATA_KEYS = ['mediaUrls', 'photoUploadIds', 'aiDiagnosisId', 'aiSessionId', 'idempotencyKey', 'preferredStartAt', 'preferredEndAt', 'inspectionFeeConsent', 'guaranteeConsent'];
 const FORBIDDEN_ITEM_KEYS = ['photoUploadIds', 'mediaUrls'];
 /** The customer may add their own private uploads while confirming; the booking flow checks who uploaded them. */

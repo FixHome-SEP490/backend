@@ -274,7 +274,8 @@ export class AssistedBookingDraftsService {
     const edited = dto.request === undefined ? null : parseAssistedRequest(dto.request, 'customer');
     let changedDraft: AssistedBookingDraft | null = null;
     const fingerprint = sha({ action: 'accept', draftId, version: dto.expectedVersion, quote: dto.quoteFingerprint,
-      ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}), ...(edited ? { request: dto.request } : {}) });
+      ...(dto.guaranteeConsent ? { guarantee: dto.guaranteeConsent.policyVersion } : {}),
+      ...(dto.inspectionFeeConsent ? { inspectionFee: dto.inspectionFeeConsent.policyVersion } : {}), ...(edited ? { request: dto.request } : {}) });
     const outcome = await this.run(async (tx) => {
       await lockPendingVisitCustomer(tx, customer.id);
       const replay = await this.decisionReplay(tx, dto.operationKey, fingerprint, customer.id, 'ASSISTED_DRAFT_ACCEPTED');
@@ -290,13 +291,17 @@ export class AssistedBookingDraftsService {
       let bookingId: string | null = null;
       let visitGroupId: string | null = null;
       let created: Booking[];
-      const guarantee = dto.guaranteeConsent ? { guaranteeConsent: dto.guaranteeConsent } : {};
+      // Both flows read the policies themselves: a guarantee replaces the fee, and only devices to be inspected freeze fee terms.
+      const consents = {
+        ...(dto.guaranteeConsent ? { guaranteeConsent: dto.guaranteeConsent } : {}),
+        ...(dto.inspectionFeeConsent ? { inspectionFeeConsent: dto.inspectionFeeConsent } : {}),
+      };
       if (request.kind === 'booking') {
-        const booking = await this.bookings.create({ ...request.data, ...guarantee }, customer, { manager: tx, visitGroupId: null });
+        const booking = await this.bookings.create({ ...request.data, ...consents }, customer, { manager: tx, visitGroupId: null }, { applyInspectionFee: true });
         bookingId = booking.id;
         created = [booking];
       } else {
-        const group = await this.visitGroups.create({ ...request.data, ...guarantee }, customer, tx);
+        const group = await this.visitGroups.create({ ...request.data, ...consents }, customer, tx, { applyInspectionFee: true });
         visitGroupId = group.id;
         created = await tx.find(Booking, { where: { visitGroupId: group.id } });
       }
