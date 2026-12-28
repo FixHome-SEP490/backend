@@ -6,11 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Role, SupportCaseStatus } from '../../shared/enums';
 import { loginAttempts } from '../security/login-attempts';
 import { securityMonitor } from '../security/security-monitor';
-import { freshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
+import { freshServiceManagerPermissions, hasFreshAdminPermissions } from '../rbac/fresh-account-permissions';
 import { ACCOUNT_HELP_CODES, AccountHelpService, personOfCase } from './account-help.service';
 import { AccountHelpProfileDto } from './dto/account-help.dto';
 
-vi.mock('../rbac/fresh-account-permissions', () => ({ freshServiceManagerPermissions: vi.fn() }));
+vi.mock('../rbac/fresh-account-permissions', () => ({ freshServiceManagerPermissions: vi.fn(), hasFreshAdminPermissions: vi.fn() }));
 
 const OWNER = { id: 'manager-1', role: Role.SERVICE_MANAGER };
 const R1 = '4f0d9c7b-7b99-4b7d-9b7d-4d4e3e4fb055';
@@ -18,7 +18,7 @@ const R2 = '4f0d9c7b-7b99-4b7d-9b7d-4d4e3e4fb056';
 const REASON = 'Khách báo gõ sai tên khi đăng ký';
 type Row = Record<string, any>;
 
-function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | null } = {}) {
+function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | null; admin?: boolean } = {}) {
   const supportCase = { id: 'case-1', status: SupportCaseStatus.IN_REVIEW, assignedManagerId: OWNER.id, customerId: 'customer-1', technicianId: null,
     createdByUserId: 'customer-1', contactSource: null, ...options.supportCase };
   const person: Row = { id: 'customer-1', role: 'customer', status: 'active', isActive: true, fullName: 'Nguyễn Văn A', email: 'khach@example.com',
@@ -55,6 +55,7 @@ function setup(options: { person?: Row; supportCase?: Row; codes?: string[] | nu
   const auth = { forgotPassword: vi.fn(async () => ({ message: 'ok', otp: '123456' })) };
   const granted = options.codes === undefined ? [...ACCOUNT_HELP_CODES, 'technician:verify'] : options.codes;
   vi.mocked(freshServiceManagerPermissions).mockResolvedValue(granted && new Set(granted));
+  vi.mocked(hasFreshAdminPermissions).mockResolvedValue(options.admin ?? true);
   return { service: new AccountHelpService(dataSource as never, auth as never, audit as never), tx, auth, audits, notifications, person, supportCase, otp };
 }
 const code = (value: string) => ({ response: { code: value } });
@@ -175,7 +176,31 @@ describe('FH-12 account help on a support case', () => {
       const h = setup({ codes: ACCOUNT_HELP_CODES.filter((item) => item !== missing) });
       await expect(h.service.read('case-1', OWNER)).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
     }
-    await expect(setup().service.read('case-1', { ...OWNER, role: Role.ADMIN })).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
+  });
+
+  it('lets an admin help only while the case waits for the admin (UAT 27/12), never on any other case', async () => {
+    const ADMIN = { id: 'admin-1', role: Role.ADMIN };
+    // Not escalated: the admin is not the manager in charge and is refused before anything is read or sent.
+    const plain = setup();
+    await expect(plain.service.read('case-1', ADMIN)).rejects.toMatchObject(code('SUPPORT_CASE_NOT_OWNER'));
+    await expect(plain.service.sendPasswordReset('case-1', { requestId: R1 }, ADMIN, 'ip')).rejects.toMatchObject(code('SUPPORT_CASE_NOT_OWNER'));
+    expect(plain.auth.forgotPassword).not.toHaveBeenCalled();
+    // Answered already: out again.
+    await expect(setup({ supportCase: { resolutionCode: 'admin_responded' } }).service.read('case-1', ADMIN)).rejects.toMatchObject(code('SUPPORT_CASE_NOT_OWNER'));
+    // Escalated, but the admin's grants were revoked.
+    await expect(setup({ supportCase: { resolutionCode: 'escalate_admin' }, admin: false }).service.read('case-1', ADMIN))
+      .rejects.toMatchObject(code('RBAC_FORBIDDEN'));
+    // Escalated and waiting: the admin reads the person, sends the code, and the audit names the admin.
+    const waiting = setup({ supportCase: { resolutionCode: 'escalate_admin', assignedManagerId: 'manager-2' } });
+    expect((await waiting.service.read('case-1', ADMIN)).actions.passwordReset.available).toBe(true);
+    await waiting.service.sendPasswordReset('case-1', { requestId: R1 }, ADMIN, 'ip');
+    expect(waiting.auth.forgotPassword).toHaveBeenCalledTimes(1);
+    expect(waiting.audits.at(-1)).toMatchObject({ actorUserId: ADMIN.id, actorRole: Role.ADMIN });
+    // A locked account is the admin's to unlock first; the refusal does not send the admin to the admin.
+    const locked = setup({ supportCase: { resolutionCode: 'escalate_admin' }, person: { isActive: false } });
+    const reason = (await locked.service.read('case-1', ADMIN)).actions.passwordReset.reason;
+    expect(reason).toContain('mở khóa');
+    expect(reason).not.toContain('chuyển quản trị viên');
   });
 
   it('helps whoever asked: the opener or caller, else the customer', () => {

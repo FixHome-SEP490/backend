@@ -10,13 +10,16 @@ import { AccountHelpPasswordResetDto, AccountHelpProfileDto } from './dto/accoun
 
 type AuthedRequest = Request & { user: { id: string; role: string } };
 
-/** FH-12 (UAT 25/12/2026): the service manager in charge of a case helps its person sign in or correct a name. */
+/**
+ * FH-12 (UAT 25/12/2026): the service manager in charge of a case helps its person sign in or correct a name. UAT 27/12/2026:
+ * an admin does the same on a case escalated to the admin; the service checks which case each may act on.
+ */
 @ApiTags('Support account help')
 @ApiBearerAuth()
 @Controller('support/cases/:id/account-help')
 @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
-@Roles(Role.SERVICE_MANAGER)
-@RequirePermission('support:resolve')
+@Roles(Role.SERVICE_MANAGER, Role.ADMIN)
+@RequirePermission('support:resolve', 'support:admin_respond')
 export class AccountHelpController {
   constructor(private readonly accountHelp: AccountHelpService) {}
 

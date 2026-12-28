@@ -6,7 +6,7 @@ import { AccountStatus, OtpPurpose, Role, SupportCaseStatus } from '../../shared
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { AuthService } from '../auth/auth.service';
 import { Notification } from '../notifications/entities/notification.entity';
-import { freshServiceManagerPermissions } from '../rbac/fresh-account-permissions';
+import { freshServiceManagerPermissions, hasFreshAdminPermissions } from '../rbac/fresh-account-permissions';
 import { loginAttempts } from '../security/login-attempts';
 import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { User } from '../users/entities/user.entity';
@@ -15,6 +15,8 @@ import { SupportCase } from './entities/support-case.entity';
 
 /** All of them, read fresh in the transaction. */
 export const ACCOUNT_HELP_CODES = ['support:resolve', 'support:read_all', 'user:read_all'] as const;
+/** An admin helps only on a case a service manager escalated and that still waits for the admin (UAT 27/12/2026). */
+export const ADMIN_ACCOUNT_HELP_CODES = ['support:admin_respond', 'support:read_all', 'user:read_all'] as const;
 const AUDIT = { PASSWORD_RESET_SENT: 'SUPPORT_ACCOUNT_PASSWORD_RESET_SENT', PROFILE_UPDATED: 'SUPPORT_ACCOUNT_PROFILE_UPDATED' } as const;
 type HelpAction = keyof typeof AUDIT;
 const HISTORY_SHOWN = 20;
@@ -64,7 +66,7 @@ export class AccountHelpService {
   async read(caseId: string, actor: Actor): Promise<AccountHelpView> {
     return this.run(async (tx) => {
       const { supportCase, person, granted } = await this.open(tx, caseId, actor, false);
-      return this.view(tx, supportCase, person, granted);
+      return this.view(tx, supportCase, person, granted, actor);
     });
   }
 
@@ -74,7 +76,7 @@ export class AccountHelpService {
       const { supportCase, person } = await this.open(tx, caseId, actor, true);
       const earlier = await this.earlier(tx, dto.requestId, caseId, actor, 'PASSWORD_RESET_SENT');
       if (earlier) return { sentTo: earlier.after.sentTo ?? null, requestedAt: earlier.after.requestedAt, retryAt: await this.retryAt(tx, person.email) };
-      const refusal = this.passwordRefusal(supportCase, person);
+      const refusal = this.passwordRefusal(supportCase, person, actor);
       if (refusal) throw unavailable(refusal);
       const email = person.email!;
       // The same counter as the public flow, so a case cannot be used to send more codes to one person.
@@ -102,9 +104,9 @@ export class AccountHelpService {
       const earlier = await this.earlier(tx, dto.requestId, caseId, actor, 'PROFILE_UPDATED');
       if (earlier) {
         if (earlier.after.fullName !== dto.fullName || earlier.after.reason !== dto.reason) throw reused();
-        return this.view(tx, supportCase, person, granted);
+        return this.view(tx, supportCase, person, granted, actor);
       }
-      const refusal = this.profileRefusal(supportCase, person);
+      const refusal = this.profileRefusal(supportCase, person, actor);
       if (refusal) throw unavailable(refusal);
       if (!dto.fullName || dto.fullName === person.fullName) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Nhập họ tên mới, khác họ tên hiện tại.');
@@ -115,24 +117,33 @@ export class AccountHelpService {
       await tx.insert(Notification, { userId: person.id, title: 'Họ tên tài khoản đã được sửa',
         message: `FixHome đã đổi họ tên trên tài khoản của bạn thành ${dto.fullName} theo yêu cầu hỗ trợ. Nếu chưa đúng, hãy nhắn trong yêu cầu hỗ trợ này.`,
         type: 'SUPPORT_PROFILE_UPDATED', referenceType: 'SUPPORT_CASE', referenceId: caseId, isRead: false });
-      return this.view(tx, supportCase, { ...person, fullName: dto.fullName }, granted);
+      return this.view(tx, supportCase, { ...person, fullName: dto.fullName }, granted, actor);
     });
   }
 
-  /** Permission, the case and its person; only the manager in charge of the case gets past this. */
+  /**
+   * Permission, the case and its person. The manager in charge of the case gets past this; so does an admin while the case
+   * waits for the admin (escalated by its manager): the admin then sees who the case is about and can act, not only answer.
+   */
   private async open(tx: EntityManager, caseId: string, actor: Actor, lock: boolean, lockPerson = false) {
     if (lockPerson) {
       const early = await tx.findOne(SupportCase, { where: { id: caseId } });
       const earlyPerson = early && personOfCase(early);
       if (earlyPerson) await tx.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [earlyPerson]);
     }
-    const granted = actor.role === Role.SERVICE_MANAGER ? await freshServiceManagerPermissions(tx, actor.id, { roleDefaults: true }) : null;
-    if (!granted || !ACCOUNT_HELP_CODES.every((code) => granted.has(code))) {
+    const isAdmin = actor.role === Role.ADMIN;
+    const granted = isAdmin
+      ? (await hasFreshAdminPermissions(tx, actor.id, ADMIN_ACCOUNT_HELP_CODES) ? new Set<string>(ADMIN_ACCOUNT_HELP_CODES) : null)
+      : actor.role === Role.SERVICE_MANAGER ? await freshServiceManagerPermissions(tx, actor.id, { roleDefaults: true }) : null;
+    if (!granted || !(isAdmin ? ADMIN_ACCOUNT_HELP_CODES : ACCOUNT_HELP_CODES).every((code) => granted.has(code))) {
       throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Tài khoản chưa có quyền hỗ trợ tài khoản của khách hàng và kỹ thuật viên.');
     }
     const supportCase = await tx.findOne(SupportCase, { where: { id: caseId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!supportCase) throw new NotFoundException('Không tìm thấy hồ sơ hỗ trợ.');
-    if (supportCase.assignedManagerId !== actor.id) {
+    if (isAdmin && (supportCase.status !== SupportCaseStatus.IN_REVIEW || supportCase.resolutionCode !== 'escalate_admin')) {
+      throw new BusinessException(ErrorCodes.SUPPORT_CASE_NOT_OWNER, 'Quản trị viên chỉ hỗ trợ tài khoản trên hồ sơ đang chờ quản trị viên xử lý.');
+    }
+    if (!isAdmin && supportCase.assignedManagerId !== actor.id) {
       throw new BusinessException(ErrorCodes.SUPPORT_CASE_NOT_OWNER, 'Chỉ quản lý đang phụ trách hồ sơ mới hỗ trợ được tài khoản này.');
     }
     const personId = personOfCase(supportCase);
@@ -170,29 +181,37 @@ export class AccountHelpService {
     return row ?? null;
   }
 
-  private caseRefusal(supportCase: SupportCase, person: PersonRow): string | null {
+  /** What to do next when an action is refused: a manager hands it to the admin, the admin is told where to go. */
+  private nextStep(actor: Actor, forManager: string, forAdmin: string): string {
+    return actor.role === Role.ADMIN ? forAdmin : forManager;
+  }
+
+  private caseRefusal(supportCase: SupportCase, person: PersonRow, actor: Actor): string | null {
     if (![SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW].includes(supportCase.status)) return 'Hồ sơ đã kết thúc nên không thao tác thêm được.';
     if (person.status !== AccountStatus.ACTIVE || person.isActive !== true) {
-      return 'Tài khoản đang bị khóa hoặc chưa kích hoạt. Hãy chuyển quản trị viên xử lý.';
+      return `Tài khoản đang bị khóa hoặc chưa kích hoạt. ${this.nextStep(actor, 'Hãy chuyển quản trị viên xử lý.',
+        'Nếu đã đủ căn cứ, mở khóa trong hồ sơ người dùng rồi quay lại đây.')}`;
     }
     return null;
   }
 
-  private passwordRefusal(supportCase: SupportCase, person: PersonRow): string | null {
-    return this.caseRefusal(supportCase, person) ?? (person.email ? null : 'Tài khoản chưa có email để nhận mã đặt lại mật khẩu. Hãy chuyển quản trị viên xử lý.');
+  private passwordRefusal(supportCase: SupportCase, person: PersonRow, actor: Actor): string | null {
+    return this.caseRefusal(supportCase, person, actor) ?? (person.email ? null : `Tài khoản chưa có email để nhận mã đặt lại mật khẩu. ${
+      this.nextStep(actor, 'Hãy chuyển quản trị viên xử lý.', 'Trả kết quả cho quản lý để hướng dẫn người dùng đăng nhập bằng số điện thoại hoặc Google.')}`);
   }
 
-  private profileRefusal(supportCase: SupportCase, person: PersonRow): string | null {
-    return this.caseRefusal(supportCase, person)
-      ?? (person.identityVerified ? 'Họ tên đã được xác minh theo giấy tờ nên không sửa tại đây. Hãy chuyển quản trị viên nếu thông tin bị sai.' : null);
+  private profileRefusal(supportCase: SupportCase, person: PersonRow, actor: Actor): string | null {
+    return this.caseRefusal(supportCase, person, actor)
+      ?? (person.identityVerified ? `Họ tên đã được xác minh theo giấy tờ nên không sửa tại đây.${
+        this.nextStep(actor, ' Hãy chuyển quản trị viên nếu thông tin bị sai.', ' Người dùng cần nộp lại giấy tờ nếu thông tin bị sai.')}` : null);
   }
 
-  private async view(tx: EntityManager, supportCase: SupportCase, person: PersonRow, granted: Set<string>): Promise<AccountHelpView> {
+  private async view(tx: EntityManager, supportCase: SupportCase, person: PersonRow, granted: Set<string>, actor: Actor): Promise<AccountHelpView> {
     const rows = (await this.auditRows(tx, `l.resource_type = 'support_case' AND l.resource_id = $2`, [supportCase.id]))
       .filter((row) => row.after?.userId === person.id);
     const lastReset = rows.find((row) => row.action === AUDIT.PASSWORD_RESET_SENT);
-    const password = this.passwordRefusal(supportCase, person);
-    const profile = this.profileRefusal(supportCase, person);
+    const password = this.passwordRefusal(supportCase, person, actor);
+    const profile = this.profileRefusal(supportCase, person, actor);
     return {
       person: {
         userId: person.id, role: person.role, fullName: person.fullName, emailMasked: maskEmail(person.email), phoneMasked: maskPhone(person.phone),

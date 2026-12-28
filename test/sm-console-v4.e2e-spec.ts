@@ -488,6 +488,34 @@ describe.skipIf(!enabled)('V4 SM Console isolated PostgreSQL gate', () => {
       createdByUserId: tech.id, assignedManagerId: sm.id, status: SupportCaseStatus.IN_REVIEW, requestId: randomUUID(), requestFingerprint: 'b'.repeat(64) });
     expect((await help.read(techCase.id, actor)).actions.profileUpdate).toMatchObject({ available: false, reason: expect.any(String), fields: [] });
     await expect(help.updateProfile(techCase.id, { ...dto, requestId: randomUUID() }, actor)).rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_ACTION_UNAVAILABLE } });
+
+    // UAT 27/12: an admin acts on the account only while the case waits for the admin, not on any case.
+    const admin = await user(Role.ADMIN, 'fh12-admin');
+    const adminActor = { id: admin.id, role: Role.ADMIN };
+    await expect(help.read(mine.id, adminActor)).rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_CASE_NOT_OWNER } });
+    await dbA.query(`UPDATE support_cases SET resolution_code = 'escalate_admin' WHERE id = $1`, [mine.id]);
+    const adminView = await help.read(mine.id, adminActor);
+    expect(adminView).toMatchObject({ person: { userId: customer.id, fullName: 'Nguyễn Văn An' }, actions: { passwordReset: { available: true } } });
+    expect(JSON.stringify(adminView)).not.toContain(customer.email);
+    const adminSend = await help.sendPasswordReset(mine.id, { requestId: randomUUID() }, adminActor, '10.12.0.2');
+    expect(adminSend.sentTo).toEqual(expect.stringContaining('*'));
+    expect(sent).toEqual([customer.email, customer.email]);
+    const [adminAudit] = await dbA.query(
+      `SELECT actor_role, after FROM audit_logs WHERE action = 'SUPPORT_ACCOUNT_PASSWORD_RESET_SENT' AND actor_user_id = $1`, [admin.id]);
+    expect(adminAudit).toMatchObject({ actor_role: Role.ADMIN, after: { userId: customer.id } });
+    // A locked account is the admin's to open first; the refusal says where, not "hand it to the admin".
+    await dbA.query(`UPDATE users SET is_active = false WHERE id = $1`, [customer.id]);
+    const lockedView = await help.read(mine.id, adminActor);
+    expect(lockedView.actions.passwordReset).toMatchObject({ available: false, reason: expect.stringContaining('mở khóa') });
+    expect(lockedView.actions.passwordReset.reason).not.toContain('chuyển quản trị viên');
+    await dbA.query(`UPDATE users SET is_active = true WHERE id = $1`, [customer.id]);
+    // Once answered (or closed by its manager) the admin is out again.
+    await dbA.query(`UPDATE support_cases SET resolution_code = 'admin_responded' WHERE id = $1`, [mine.id]);
+    await expect(help.sendPasswordReset(mine.id, { requestId: randomUUID() }, adminActor, '10.12.0.2'))
+      .rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_CASE_NOT_OWNER } });
+    // A service manager who is not the owner still cannot use the admin door.
+    await dbA.query(`UPDATE support_cases SET resolution_code = 'escalate_admin' WHERE id = $1`, [mine.id]);
+    await expect(help.read(mine.id, { id: otherSm.id, role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: ErrorCodes.SUPPORT_CASE_NOT_OWNER } });
   }, 120000);
 
   it('L07: exact contact lookup, its audit, and the parent of support and warranty refs on real SQL', async () => {
