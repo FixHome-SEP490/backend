@@ -760,6 +760,90 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body).some((c: any) => c.serviceOrderId === order.id)).toBe(false);
     }, 60000);
 
+    it('SM-05 28/12: the finance trace tells where the guarantee of a cancelled order went, to staff who may read it, and reading moves nothing', async () => {
+      const db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const wanted: Record<string, string> = { 'booking_guarantee.enabled': 'true', 'booking_guarantee.cohort': 'all', 'booking_guarantee.amount_vnd': '50000', 'booking_guarantee.technician_share_bps': '9000' };
+      const seeded: Array<{ key: string; value: string }> = await db.query('SELECT key, value FROM system_configs WHERE key = ANY($1)', [Object.keys(wanted)]);
+      expect(seeded).toHaveLength(4);
+      const configure = async (values: Array<{ key: string; value: string }>) => {
+        for (const { key, value } of values) await db.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      const staff = async (role: string) => {
+        const session = await context().register();
+        await db.query('UPDATE users SET role = $1 WHERE id = $2', [role, session.user.id]);
+        return session;
+      };
+      /** A real request up to the quotation the customer refuses; the technician's visit is over HTTP like any other. */
+      const refused = async (f: Awaited<ReturnType<typeof fixture>>, consent: object) => {
+        const booked = await post('/bookings', f.owner, { ...f.body, ...consent });
+        expect(booked.status, JSON.stringify(booked.body)).toBe(201);
+        const { order } = await accept(f, unwrap(booked.body));
+        await arrived(order.id, f.tech);
+        const quote = unwrap((await post(`/service-orders/${order.id}/quotations`, f.tech, { items: [{ type: 'labor', description: 'Diagnosis and repair', quantity: 1, unitPrice: 300000, warrantyDays: 30 }] }).expect(201)).body);
+        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'REJECT', reason: 'Giá cao hơn dự kiến' }).expect(200);
+        return order.id as string;
+      };
+      try {
+        await configure(Object.entries(wanted).map(([key, value]) => ({ key, value })));
+        const f = await fixture('inspection_required');
+        await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 50000]);
+        const policy = unwrap((await get('/booking-guarantee/policy', f.owner).expect(200)).body);
+        expect(policy).toMatchObject({ offered: true, amountVnd: 50000 });
+        const orderId = await refused(f, { guaranteeConsent: { policyVersion: policy.policyVersion } });
+        clearThrottles();
+        const manager = await staff('service_manager'), narrowed = await staff('service_manager'), admin = await staff('admin');
+        const path = `/service-orders/${orderId}/finance-trace`;
+        const trace = async (session: Session, of = path) => unwrap((await get(of, session).expect(200)).body);
+
+        const waiting = await trace(manager);
+        expect(waiting).toMatchObject({ orderStatus: 'cancelled', invoice: null, dataAvailability: { guaranteeAvailable: true } });
+        expect(waiting.guarantee).toMatchObject({ scope: 'BOOKING', status: 'REVIEW_PENDING', amountVnd: 50000, settledAt: null, releasedVnd: 0, retainedVnd: 0, supportCaseId: expect.any(String) });
+        expect(waiting.guarantee.ledger).toEqual([expect.objectContaining({ side: 'CUSTOMER', kind: 'HOLD', amountVnd: 50000 })]);
+        const caseId = waiting.guarantee.supportCaseId as string;
+        await post(`/support/cases/${caseId}/review`, manager, {}).expect(200);
+        await post(`/support/cases/${caseId}/quote-dispute/decision`, manager, { requestId: randomUUID(), decision: 'REASONABLE', reason: 'Báo giá đúng với tình trạng thiết bị' }).expect(200);
+
+        // Only this customer, technician, order and case: background jobs may touch other fixtures meanwhile.
+        const money = async () => (await db.query(`SELECT (SELECT count(*) FROM customer_wallet_transactions t WHERE t.wallet_id = cw.id)::int AS customer_entries, cw.balance::text AS customer_balance,
+          (SELECT count(*) FROM wallet_transactions t WHERE t.wallet_id = tw.id)::int AS technician_entries, tw.balance::text AS technician_balance,
+          (SELECT count(*) FROM invoices i WHERE i.service_order_id = $1)::int AS invoices, (SELECT row_to_json(g)::text FROM booking_guarantees g WHERE g.support_case_id = $2) AS guarantee,
+          (SELECT row_to_json(o)::text FROM service_orders o WHERE o.id = $1) AS "order", (SELECT row_to_json(c)::text FROM support_cases c WHERE c.id = $2) AS "case"
+          FROM customer_wallets cw, wallets tw WHERE cw.user_id = $3 AND tw.technician_id = $4`, [orderId, caseId, f.owner.user.id, f.tech.user.id]))[0];
+        const before = await money(), kept = await trace(manager);
+        expect(before).toMatchObject({ customer_entries: 1, customer_balance: '0', technician_entries: 1, technician_balance: '1045000', invoices: 0, guarantee: expect.any(String) });
+        expect(kept.invoice).toBeNull();
+        expect(kept.guarantee).toMatchObject({ status: 'RETAINED', amountVnd: 50000, retainedVnd: 50000, releasedVnd: 0, appliedVnd: 0, technicianShareVnd: 45000, platformShareVnd: 5000,
+          technicianShareBps: 9000, reasonText: 'Báo giá đúng với tình trạng thiết bị', supportCaseId: caseId, settledAt: expect.any(String) });
+        expect(kept.guarantee.ledger.map((e: any) => [e.side, e.kind, e.amountVnd])).toEqual([['CUSTOMER', 'HOLD', 50000], ['TECHNICIAN', 'COMPENSATION', 45000]]);
+        for (let i = 0; i < 3; i += 1) expect((await trace(manager)).guarantee).toEqual(kept.guarantee);
+        expect((await trace(admin)).guarantee).toEqual(kept.guarantee);
+
+        // Who may not read it learns nothing, and one account loses the case, not the money, with support:read_all off.
+        await request(context().app.getHttpServer()).get(`/api/v1${path}`).expect(401);
+        for (const session of [f.owner, f.tech, f.outsider]) {
+          const refusal = await get(path, session);
+          expect(refusal.status).toBe(403);
+          expect(JSON.stringify(refusal.body)).not.toMatch(/guarantee|50000|45000/);
+        }
+        await request(context().app.getHttpServer()).put(`/api/v1/admin/rbac/service-manager/accounts/${narrowed.user.id}/permissions/support:read_all`)
+          .set('Authorization', `Bearer ${admin.accessToken}`).send({ granted: false }).expect(200);
+        const plain = await trace(narrowed);
+        expect(plain.guarantee).toEqual({ ...kept.guarantee, supportCaseId: null });
+        expect(plain.refunds).toMatchObject({ supportCasesAvailable: false, supportCases: [] });
+        expect(JSON.stringify(plain)).not.toContain(caseId);
+        expect((await trace(manager)).guarantee).toEqual(kept.guarantee);
+        expect(await money()).toEqual(before);
+
+        // Never chosen: null, and said to be read.
+        const none = await trace(manager, `/service-orders/${await refused(await fixture('inspection_required'), {})}/finance-trace`);
+        expect(none).toMatchObject({ orderStatus: 'cancelled', invoice: null, guarantee: null, dataAvailability: { guaranteeAvailable: true } });
+      } finally {
+        await configure(seeded);
+      }
+    }, 120000);
+
     it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
       const f = await fixture(), db = context().db;
       const manager = await context().register();
