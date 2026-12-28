@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -24,6 +24,7 @@ import {
 import { SKILL_LEVELS, SkillLevel } from '../../../shared/enums';
 import { Trim } from '../../../shared/validation/input.transforms';
 import { OfficeVisitStatus } from '../entities/office-visit.entity';
+import { QueueDateField, QueueSearchField } from '../../../shared/dto/queue-filter.dto';
 
 const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -156,4 +157,52 @@ export class SetProfileReviewModeDto {
   @ApiProperty()
   @IsString() @MinLength(1) @MaxLength(100)
   expectedReviewToken: string;
+}
+
+/** V6 WEB-02: the review queue filtered by the stage the cards use (same value as `stage` on each row). */
+export const PROFILE_REVIEW_STAGES = ['identity_review', 'visit_required', 'visit_scheduled', 'visit_blocked', 'profile_review',
+  'approved', 'identity_rejected', 'profile_rejected'] as const;
+export class ProfileReviewListQueryDto {
+  @ApiPropertyOptional({ enum: PROFILE_REVIEW_STAGES, description: 'Only rows of this stage, read past the first 200 candidates (max 200 rows)' })
+  @IsOptional()
+  @IsIn(PROFILE_REVIEW_STAGES)
+  stage?: typeof PROFILE_REVIEW_STAGES[number];
+
+  /** FINAL F09: with page or limit the answer is `{ data, meta: { total, page, limit } }`; without, the old array. */
+  @ApiPropertyOptional({ minimum: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1000000)
+  page?: number;
+
+  @ApiPropertyOptional({ minimum: 1, maximum: 200 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+
+  @QueueSearchField()
+  search?: string;
+
+  /** Identity confirmed at or after (ISO instant). */
+  @QueueDateField('from')
+  dateFrom?: string;
+
+  /** Identity confirmed before (ISO instant). */
+  @QueueDateField('to')
+  dateTo?: string;
+
+  /**
+   * FINAL F09: true = the row has an office visit (`visit` is not null: scheduled or attended, current review attempt);
+   * false = it has none. Only with page or limit; not sent = no condition.
+   */
+  @ApiPropertyOptional({ type: Boolean, description: 'Only with page/limit. true: has an office visit (row.visit not null); false: none' })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  hasVisit?: boolean;
 }

@@ -3,8 +3,7 @@ import { ReviewCancellationDto } from './dto/review-cancellation.dto';
 import { RepairFailedDto } from './dto/repair-failed.dto';
 import { DelayDecisionDto, DelayNoticeDto, DelayReportDto } from './dto/delay-notice.dto';
 import { isValidIctCalendarDate } from './dto/order-list-query.dto';
-import { MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, StrikeListQueryDto } from './dto/order-list-query.dto';
-import { PageSizeQueryDto } from '../../shared/dto/page-size-query.dto';
+import { CancellationListQueryDto, MyOrderListQueryDto, MyOrdersQueryDto, OrderBoardQueryDto, OrderListQueryDto, OrderPhoneLookupDto, StrikeListQueryDto } from './dto/order-list-query.dto';
 import {
   Controller,
   ParseUUIDPipe,
@@ -20,6 +19,7 @@ import {
   Req,
   HttpCode,
   HttpStatus,
+  Header,
   Optional,
   ForbiddenException,
   BadRequestException,
@@ -50,7 +50,7 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Role, EvidenceType } from '../../shared/enums';
 import { TravelStatsQueryDto } from './dto/travel-stats-query.dto';
-import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
+import { CheckInDto, UpdateLocationDto, EvidenceDto, CompletionRequestDto, CompletionConfirmationDto, HandoverUpdateRequestDto, ReasonDto, CancelOrderDto, TrackOrderDto } from './order-command.dto';
 import { ServiceOrdersService } from './service-orders.service';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
@@ -128,6 +128,31 @@ export class ServiceOrdersController {
       dateTo: query.dateTo,
     });
     return { data: result.data, meta: { total: result.total } };
+  }
+
+  @Post('service-orders/board/phone-lookup')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @RateClassOf('heavy')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'V4 B2: staff board, read-only exact lookup by the customer or current technician phone number' })
+  async phoneLookup(@Body() dto: OrderPhoneLookupDto) {
+    const result = await this.serviceOrdersService.phoneLookup({
+      phone: dto.phone,
+      match: dto.match,
+      page: dto.page,
+      limit: dto.pageSize,
+      status: dto.status,
+      statuses: dto.statuses,
+      serviceId: dto.serviceId,
+      dateField: dto.dateField,
+      dateFrom: dto.dateFrom,
+      dateTo: dto.dateTo,
+    });
+    return { data: result.data, meta: { total: result.total, page: result.page, pageSize: result.pageSize } };
   }
 
   @Get('service-orders/my/travel-stats')
@@ -457,6 +482,23 @@ export class ServiceOrdersController {
     return { data: order };
   }
 
+  @Post('service-orders/:id/handover/request-update')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Customer asks the technician to update the declared parts before paying',
+    description: 'Needs a handover not yet paid and no payment started. Reopens the handover; the technician updates the parts and hands over again, which reissues the invoice.',
+  })
+  async requestHandoverUpdate(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: HandoverUpdateRequestDto,
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    return { data: await this.serviceOrdersService.requestHandoverUpdate(id, body.note, req.user) };
+  }
+
   @Post('service-orders/:id/confirm-completion')
   @UseGuards(JwtAuthGuard, PermissionGuard)
   @RequirePermission('order:read_related')
@@ -498,6 +540,25 @@ export class ServiceOrdersController {
       req.user,
     );
     return { data: order };
+  }
+
+  @Get('service-orders/:id/cancel-preview')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @RequirePermission('order:cancel')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'What cancelling this order would do for the caller (L02)', description: 'Read only, no lock or write. allowed/blockedReason, the technician holding it, the reputation points (before, delta, after, consequence; penaltyKnown false means unknown, never 0), the delay-notice waiver, the staff snapshot, and a previewToken to send with POST cancel.' })
+  async cancelPreview(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.serviceOrdersService.cancelPreview(id, req.user) };
+  }
+
+  @Get('service-orders/:id/assignment-history')
+  @Roles(Role.ADMIN, Role.SERVICE_MANAGER)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
+  @RequirePermission('order:read_related')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Technicians who held the order and the one each cancellation ended (SM/Admin, L02)', description: 'Oldest first. Names and ids only. assignmentAtCancel.status: recorded, mismatch, none_at_cancel, not_recorded (older rows: no history, never inferred).' })
+  async assignmentHistory(@Param('id', ParseUUIDPipe) id: string) {
+    return { data: await this.serviceOrdersService.assignmentHistory(id) };
   }
 
   @Post('service-orders/:id/cancel')
@@ -776,13 +837,15 @@ export class ServiceOrdersController {
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionGuard)
   @RequirePermission('order:read_related')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'List cancellations for SM/Admin review' })
-  async getCancellations(@Query() query: PageSizeQueryDto) {
+  @ApiOperation({ summary: 'List cancellations for SM/Admin review', description: 'Each row carries technicianAtCancel (L02). meta.total counts the filtered list; meta.counts covers the whole list for the mini cards (all, byActor, boostReviewPending).' })
+  async getCancellations(@Query() query: CancellationListQueryDto) {
     const result = await this.serviceOrdersService.getCancellations({
       page: query.page,
       limit: query.pageSize,
+      actor: query.actor,
+      boostPending: query.boostPending,
     });
-    return { data: result.data, meta: { total: result.total } };
+    return { data: result.data, meta: { total: result.total, counts: result.counts } };
   }
 
   @Post('cancellations/:id/review')

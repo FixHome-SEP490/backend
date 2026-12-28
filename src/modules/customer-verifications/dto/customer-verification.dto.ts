@@ -19,6 +19,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { PaginationDto } from '../../../shared/dto';
+import { QueueDateField } from '../../../shared/dto/queue-filter.dto';
 import { Gender, VerificationStatus } from '../../../shared/enums';
 import { Trim } from '../../../shared/validation/input.transforms';
 import {
@@ -142,4 +143,12 @@ export class QueryCustomerVerificationsDto extends PaginationDto {
   @MaxLength(100)
   @NoUnsafeText()
   search?: string;
+
+  /** FINAL F09: submitted at or after (ISO instant). */
+  @QueueDateField('from')
+  dateFrom?: string;
+
+  /** FINAL F09: submitted before (ISO instant). */
+  @QueueDateField('to')
+  dateTo?: string;
 }

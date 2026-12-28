@@ -19,6 +19,7 @@ import {
   CashSettlementStatus,
   CommissionDueStatus,
   CostItemType,
+  InvoiceKind,
   PaymentAttemptStatus,
   PaymentMode,
   PaymentPurpose,
@@ -111,6 +112,16 @@ export class PlatformDueQueryDto extends PaginationDto {
   @IsOptional()
   @IsEnum(PlatformDueStatus)
   status?: PlatformDueStatus;
+
+  @ApiPropertyOptional({ description: 'Từ ngày, giờ Việt Nam (YYYY-MM-DD), PO 23/12/2026', example: '2026-12-01' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from?: string;
+
+  @ApiPropertyOptional({ description: 'Đến ngày (tính cả ngày này), giờ Việt Nam (YYYY-MM-DD)', example: '2026-12-31' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to?: string;
 }
 
 export class InvoiceItemResponseDto {
@@ -180,6 +191,9 @@ export class InvoiceResponseDto {
 
   @ApiProperty({ format: 'uuid' })
   serviceOrderId: string;
+
+  @ApiProperty({ enum: InvoiceKind, description: 'REPAIR: hóa đơn sửa chữa. INSPECTION: phí kiểm tra của đơn đã hủy vì khách từ chối báo giá.' })
+  kind: InvoiceKind;
 
   @ApiProperty()
   laborTotal: number;
@@ -257,6 +271,14 @@ export class InvoiceResponseDto {
   /** What the customer actually pays: grandTotal minus voucherDiscount. */
   @ApiPropertyOptional()
   amountDue?: number;
+
+  /** Part of this invoice the booking guarantee pays (will pay, while it is held); 0 when there is none. */
+  @ApiProperty()
+  guaranteeAppliedVnd: number;
+
+  /** What is left for the customer after the voucher and then the booking guarantee. */
+  @ApiProperty()
+  amountDueVnd: number;
 }
 
 export class PaymentResponseDto {
@@ -380,6 +402,18 @@ export class PlatformDueResponseDto {
   @ApiProperty({ format: 'uuid' })
   id: string;
 
+  @ApiProperty({ type: String, nullable: true, required: false, example: 'FH-20261222-ABCD1234', description: 'Order code (admin list only).' })
+  orderCode?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: 'Bug 431: the technician who held the order (admin list only).' })
+  technicianId?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: 'Bug 431: that technician\'s name (admin list only).' })
+  technicianName?: string | null;
+
+  @ApiPropertyOptional({ description: 'Bug 431: the parts warranty-operations fee frozen on the invoice, part of dueAmount (admin list only).' })
+  partsFeeSnapshot?: number;
+
   @ApiProperty({ format: 'uuid' })
   invoiceId: string;
 
@@ -420,9 +454,10 @@ export const toInvoiceItemResponse = (item: InvoiceItem): InvoiceItemResponseDto
   warrantyDaysSnapshot: Number(item.warrantyDaysSnapshot),
 });
 
-export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0): InvoiceResponseDto => ({
+export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0, guaranteeAppliedVnd = 0): InvoiceResponseDto => ({
   id: invoice.id,
   serviceOrderId: invoice.serviceOrderId,
+  kind: invoice.kind ?? InvoiceKind.REPAIR,
   laborTotal: Number(invoice.laborTotal),
   partsTotal: Number(invoice.partsTotal),
   fixHomePartsTotal: Number(invoice.fixHomePartsTotal ?? 0),
@@ -466,6 +501,8 @@ export const toInvoiceResponse = (invoice: Invoice, voucherDiscount = 0): Invoic
   items: (invoice.items ?? []).map(toInvoiceItemResponse),
   voucherDiscount,
   amountDue: Math.max(0, Number(invoice.grandTotal) - voucherDiscount),
+  guaranteeAppliedVnd,
+  amountDueVnd: Math.max(0, Number(invoice.grandTotal) - voucherDiscount - guaranteeAppliedVnd),
 });
 
 export const toPaymentResponse = (payment: Payment): PaymentResponseDto => ({

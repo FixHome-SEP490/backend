@@ -50,6 +50,41 @@ jobs:
         run: npx vitest run src/modules/vouchers/voucher-campaign.postgres.spec.ts
         env:
           VOUCHER_CAMPAIGN_ISOLATED_PG: '1'
+      - name: Isolated customer-risk PostgreSQL gate
+        # Fresh database with every migration: declared-cash NOT EXISTS (cash_settlements, visit_group_payments jsonb), excluded cancel reasons, audit fromStatus.
+        run: npx vitest run src/modules/customer-risk/customer-risk.postgres.spec.ts
+        env:
+          CUSTOMER_RISK_ISOLATED_PG: '1'
+      - name: Isolated quote refusal report PostgreSQL gate
+        # Fresh database with every migration: per-order quotation counting, window, paid inspection fees, thresholds, paging.
+        run: npx vitest run src/modules/quote-report/quote-report.postgres.spec.ts
+        env:
+          QUOTE_REPORT_ISOLATED_PG: '1'
+      - name: Isolated refund approval PostgreSQL gate
+        # Fresh database with every migration, real refund and wallet services: two admins at once, replay, approve against reject, the cap across cases, an old manager setting, a revoke while deciding, the closed generic path.
+        run: npx vitest run src/modules/support-cases/refund-admin-approval.postgres.spec.ts
+        env:
+          REFUND_APPROVAL_ISOLATED_PG: '1'
+      - name: Isolated contact reveal PostgreSQL gate
+        # Fresh database with every migration: off by default, one code per target role, a revoke while revealing, wrong-role 404, the audit row without the contact, no value without the audit.
+        run: npx vitest run src/modules/technicians/contact-reveal.postgres.spec.ts
+        env:
+          CONTACT_REVEAL_ISOLATED_PG: '1'
+      - name: Isolated booking guarantee PostgreSQL gate
+        # Fresh database with every migration, real booking, wallet, quotation, cancel and finance code: hold with the booking, one terminal settlement, invoice application, quote disputes, two-connection races.
+        run: npx vitest run src/modules/booking-guarantee/booking-guarantee.postgres.spec.ts
+        env:
+          BOOKING_GUARANTEE_ISOLATED_PG: '1'
+      - name: Isolated assisted draft inspection fee PostgreSQL gate
+        # Fresh database with every migration, real draft, booking, visit and wallet code: fee OFF, missing and old consent, frozen terms without an invoice or wallet entry, guarantee instead of the fee, whole-visit rollback, two accepts at once.
+        run: npx vitest run src/modules/booking-drafts/assisted-booking-drafts.postgres.spec.ts
+        env:
+          ASSISTED_DRAFT_FEE_ISOLATED_PG: '1'
+      - name: Isolated invitation contact PostgreSQL gate
+        # Fresh database with every migration: only the invited technician with a live invitation reads the phone or writes in the chat; expired, declined, reassigned, cancelled and flag OFF are refused; the audit row without the phone.
+        run: npx vitest run src/modules/bookings/invitation-contact.postgres.spec.ts
+        env:
+          INVITATION_CONTACT_ISOLATED_PG: '1'
       - name: Isolated cash and reputation PostgreSQL migration gate
         run: npx vitest run src/database/cash-reputation.postgres.spec.ts
         env:
@@ -67,6 +102,46 @@ jobs:
         run: npx vitest run --config ./vitest.config.e2e.ts test/sm-r2.e2e-spec.ts
         env:
           SM_R2_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
+      - name: Isolated V3 C technician cooperation PostgreSQL gate
+        # Fresh database with every migration; real services on two pools: exit vs work in both orders, receipt replay, two managers deciding.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/technician-cooperation.e2e-spec.ts
+        env:
+          TECHNICIAN_COOPERATION_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
+      - name: Isolated FINAL UAT fixtures PostgreSQL gate
+        # Throwaway database with every migration: seed every alias, log in, reset (accounts kept) twice; the gates refuse an unmarked database.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/uat-final-fixtures.e2e-spec.ts
+        env:
+          UAT_FIXTURES_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
+      - name: Isolated V4 SM Console PostgreSQL gate
+        # Fresh database with every migration: inbox rows and paging, unread and work summary, exact phone lookup, two managers taking one case.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/sm-console-v4.e2e-spec.ts
+        env:
+          SM_CONSOLE_V4_ISOLATED_PG: '1'
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5432
+          DATABASE_USER: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_NAME: fixhome
+      - name: Isolated L08 wallet ledger PostgreSQL gate
+        # Fresh database with every migration: ledger paging with tied timestamps, period opening/closing, order links, snapshot isolation, integrity.
+        run: npx vitest run --config ./vitest.config.e2e.ts test/wallet-ledger.e2e-spec.ts
+        env:
+          WALLET_LEDGER_ISOLATED_PG: '1'
           DATABASE_HOST: 127.0.0.1
           DATABASE_PORT: 5432
           DATABASE_USER: postgres
@@ -168,6 +243,45 @@ jobs:
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SAFETY_PAUSES_DEV_RELEASE=1 backend node dist/database/support-case-safety-pauses-dev-release.js
             # D02 admin responses: one new table (RLS on, Data API roles revoked) and the support:admin_respond grant to admin.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_ADMIN_RESPONSES_DEV_RELEASE=1 backend node dist/database/support-case-admin-responses-dev-release.js
+            # F07 support case change notices: one trigger function + seven AFTER triggers (NOTIFY after commit, ids only); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CHANGE_NOTIFY_DEV_RELEASE=1 backend node dist/database/support-case-change-notify-dev-release.js
+            # V3 C technician cooperation: five new tables (RLS on, Data API roles revoked), three config keys (exit off, reserve 0, no real hold) and two permissions; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_COOPERATION_DEV_RELEASE=1 backend node dist/database/technician-cooperation-dev-release.js
+            # V6 CHAT-01: support_case_chat_reads.last_read_message_id (additive nullable uuid; read cursor = (time, id)); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CHAT_READ_MESSAGE_DEV_RELEASE=1 backend node dist/database/support-chat-read-message-dev-release.js
+            # FINAL F11: technician_security_holds + sandbox ledger + hold_id on reserves + sandbox key (off); no wallet change; same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_SECURITY_HOLDS_DEV_RELEASE=1 backend node dist/database/technician-security-holds-dev-release.js
+            # Reputation penalty steps (PO 23/12/2026): six system_configs rows only, no schema change; applied before the KYC/cash gates.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e REPUTATION_PENALTY_STEPS_DEV_RELEASE=1 backend node dist/database/reputation-penalty-steps-dev-release.js
+            # L02 (SM UAT closure 23/12/2026): cancellations.assignment_recorded (additive boolean, default false, no backfill); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CANCELLATION_ASSIGNMENT_RECORDED_DEV_RELEASE=1 backend node dist/database/cancellation-assignment-recorded-dev-release.js
+            # N01 + L03 (SM UAT closure 23/12/2026): support_cases case_scope/support_category/request_fingerprint (additive, no new table or permission); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_SCOPE_DEV_RELEASE=1 backend node dist/database/support-case-scope-dev-release.js
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_REFUND_PROPOSALS_DEV_RELEASE=1 backend node dist/database/support-case-refund-proposals-dev-release.js
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSISTED_BOOKING_DRAFTS_DEV_RELEASE=1 backend node dist/database/assisted-booking-drafts-dev-release.js
+            # Phần A customer risk (PO 24/12/2026): customer_risk_overrides + customer_risk_unmatched_notices + two permission codes (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CUSTOMER_RISK_OVERRIDES_DEV_RELEASE=1 backend node dist/database/customer-risk-overrides-dev-release.js
+            # Phần B quote refusal report (PO 24/12/2026): one permission code for service managers and admins (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e QUOTE_REPORT_PERMISSION_DEV_RELEASE=1 backend node dist/database/quote-report-permission-dev-release.js
+            # Refunds (PO 24/12/2026): refund:approve becomes a permission of the admin role only (additive; user_scopes untouched).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e REFUND_ADMIN_APPROVAL_DEV_RELEASE=1 backend node dist/database/refund-admin-approval-dev-release.js
+            # D4 contact reveal (SM UAT closure 23/12/2026): two permission codes granted per account only (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e CONTACT_REVEAL_PERMISSIONS_DEV_RELEASE=1 backend node dist/database/contact-reveal-permissions-dev-release.js
+            # Booking guarantee + quote disputes (PO 24/12/2026): two tables, two quotation columns, enum/ledger types, five config rows seeded OFF (additive).
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e BOOKING_GUARANTEE_DEV_RELEASE=1 backend node dist/database/booking-guarantee-dev-release.js
+            # FH-13 live security hold (PO 25/12/2026): the one-HELD-hold unique index becomes per technician and ledger (no row changed); same reason as above.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_LIVE_SECURITY_HOLD_DEV_RELEASE=1 backend node dist/database/technician-live-security-hold-dev-release.js
+            # Admin finance insights (PO 23/12/2026): payments notify on change; the AI keys the code now reads.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ADMIN_FINANCE_INSIGHTS_DEV_RELEASE=1 backend node dist/database/admin-finance-insights-dev-release.js
+            # Inspection fee: invoices.kind + bookings.inspection_fee_terms + guard triggers + two config keys seeded OFF; applied here because the KYC/cash gates refuse any other pending migration.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e INSPECTION_FEE_DEV_RELEASE=1 backend node dist/database/inspection-fee-dev-release.js
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e WALLET_MINIMUM_CONFIG_DEV_RELEASE=1 backend node dist/database/wallet-minimum-config-dev-release.js
+            # Booking draft cards in the support chat: one nullable column + booking:draft_assist as a service manager default.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e ASSISTED_DRAFT_CHAT_DEV_RELEASE=1 backend node dist/database/assisted-draft-chat-dev-release.js
+            # SM-03 (27/12/2026): quote_disputes gains its target (initial quotation or additional cost); existing rows keep their quotation.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e QUOTE_DISPUTE_TARGET_DEV_RELEASE=1 backend node dist/database/quote-dispute-target-dev-release.js
+            # SM-04 photos in the support chat (SM UAT 27/12/2026): four nullable columns and one CHECK on support_case_messages.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SUPPORT_CASE_CHAT_IMAGES_DEV_RELEASE=1 backend node dist/database/support-case-chat-images-dev-release.js
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e SM_KYC_PROFILE_REVIEW_DEV_RELEASE=1 backend node dist/database/kyc-profile-review-dev-release.js "$@"
             # Office visits for technician review (additive); applied here so the W3/cash gates do not see an unknown pending migration.
             docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e TECHNICIAN_OFFICE_VISITS_DEV_RELEASE=1 backend node dist/database/technician-office-visits-dev-release.js
@@ -199,4 +313,6 @@ jobs:
             fi
             printf '%s\n' "$runtime_flags" | grep -Fxq 'TECHNICIAN_ONLINE_REVIEW_ENABLED=false'
             echo "DEV cash-first overlay verified; finance custody remains disabled"
+            # PO 25/12/2026: switch the finished features on for DEV, once (audit row = marker; later admin edits stay). After "up" on purpose: the previous image must never run with live holds on.
+            docker compose -f docker-compose.prod.yml -f docker-compose.part-returns.dev.yml run --rm --no-deps -e UAT25_DEV_ACTIVATION=1 backend node dist/database/uat25-activation-dev-release.js
             docker image prune -f

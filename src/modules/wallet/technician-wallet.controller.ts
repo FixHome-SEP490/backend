@@ -3,6 +3,7 @@ import {
   Controller,
   forwardRef,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Inject,
@@ -33,6 +34,7 @@ import {
   BankOptionDto,
   CreateWithdrawalDto,
   SaveBankAccountDto,
+  QueryWalletLedgerSummaryDto,
   QueryWalletTransactionsDto,
   QueryWithdrawalsDto,
   TopUpRequestDto,
@@ -42,6 +44,7 @@ import {
   WithdrawalResponseDto,
 } from './dto';
 import { BankAccountService } from './bank-account.service';
+import { ledgerLinkMeta } from './wallet-ledger';
 import { WalletService } from './wallet.service';
 import { payoutMessage, toWithdrawalResponse } from './withdrawal.mapper';
 import { RiskLimit } from '../../common/rate-limit/risk-rate-limit';
@@ -85,7 +88,8 @@ export class TechnicianWalletController {
     @Query() query: QueryWalletTransactionsDto,
   ) {
     const summary = await this.walletService.getWalletSummary(user.id);
-    const result = await this.walletService.listTransactions(summary.id, query);
+    const viewer = await this.walletService.ledgerViewer(user.id);
+    const result = await this.walletService.listTransactions(summary.id, query, viewer);
     return {
       data: result.data,
       meta: {
@@ -93,8 +97,24 @@ export class TechnicianWalletController {
         limit: query.limit || 20,
         total: result.total,
         totalPages: Math.ceil(result.total / (query.limit || 20)),
+        ...ledgerLinkMeta(viewer),
       },
     };
+  }
+
+  @Get('transactions/summary')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Kỹ thuật viên (L08): Số dư đầu kỳ, tổng cộng, tổng trừ, cuối kỳ của ví mình, kèm tổng theo bộ lọc',
+  })
+  async getMyLedgerSummary(
+    @CurrentUser() user: User,
+    @Query() query: QueryWalletLedgerSummaryDto,
+  ) {
+    // Own wallet only: the wallet is always the signed-in technician's.
+    const summary = await this.walletService.getWalletSummary(user.id);
+    const viewer = await this.walletService.ledgerViewer(user.id);
+    return { data: await this.walletService.getLedgerSummary(summary.id, user.id, query, viewer) };
   }
 
   @Post('top-up')

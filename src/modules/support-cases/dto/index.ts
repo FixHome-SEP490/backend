@@ -4,6 +4,7 @@ export { OpenCaseFromOrderDto } from './open-case-from-order.dto';
 export { QuerySupportCasesDto } from './query-support-cases.dto';
 export { ResolveSupportCaseDto } from './resolve-support-case.dto';
 export { SetSupportCaseHoldDto } from './set-support-case-hold.dto';
+export { StartReviewDto } from './start-review.dto';
 export {
   SupportCaseBookingContextDto,
   SupportCaseCashSettlementContextDto,

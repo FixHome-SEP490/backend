@@ -252,7 +252,13 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       'SmProactiveInvitationMarkers1797100000000', 'ServiceOrderTravelRoute1797200000000',
       'AssignmentScopedDecisions1797400000000', 'WarrantyUnavailableAndRemind1797300000000',
       'WarrantyHandover1797500000000', 'SupportCaseManagerIntake1797600000000', 'SupportCaseChat1797700000000',
-      'SupportCaseIntakeReceipts1797800000000', 'SupportCaseRebookProposals1797900000000', 'SupportCaseContactAttempts1798200000000', 'SupportCaseParent1798300000000', 'SupportCaseSafetyPauses1798400000000', 'SupportCaseAdminResponses1798500000000',
+      'SupportCaseIntakeReceipts1797800000000', 'SupportCaseRebookProposals1797900000000', 'SupportCaseContactAttempts1798200000000', 'SupportCaseParent1798300000000', 'SupportCaseSafetyPauses1798400000000', 'SupportCaseAdminResponses1798500000000', 'SupportCaseChangeNotify1798600000000', 'WarrantyPartReplacement1798600000000', 'WarrantyFaultyParts1798700000000',
+      'TechnicianCooperation1798800000000', 'TechnicianCooperationConfig1798800000001', 'TechnicianCooperationPermissions1798800000002', 'PartsInInvoice1798800000003', 'DeclineBanAndPartWarrantyDays1798800000004', 'SupportChatReadMessageId1798900000000',
+      'TechnicianSecurityHolds1799000000000', 'WarrantyLineFindings1799000000001', 'WarrantyLineCompletions1799000000002', 'ReputationPenaltySteps1799100000000',
+      'CancellationAssignmentRecorded1799200000001', 'SupportCaseScope1799200000002', 'SupportCaseRefundProposals1799200000003', 'AssistedBookingDrafts1799200000004', 'CustomerRiskOverrides1799200000005', 'QuoteReportPermission1799200000006', 'RefundAdminApproval1799200000007', 'ContactRevealPermissions1799200000008', 'BookingGuarantee1799200000009', 'TechnicianLiveSecurityHold1799200000010', 'AdminFinanceInsights1799300000000',
+      // Its CHECK reads invoices.shipping_shipments, added by the excluded W3InvoicePaymentEnable;
+      // covered on a full schema by src/modules/finance/inspection-fee.postgres.spec.ts.
+      'InspectionFee1799400000000', 'WalletMinimumConfig1799500000000', 'AssistedDraftChat1799600000000', 'QuoteDisputeTarget1799700000000', 'SupportCaseChatImages1799800000000',
     ]);
     replayDb.migrations.splice(0, replayDb.migrations.length, ...replayDb.migrations.filter(migration => {
       const name = migration.name ?? migration.constructor.name;
@@ -306,7 +312,9 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       subsidy_vnd bigint,
       customer_due_vnd bigint,
       allocation_snapshot jsonb,
-      allocation_sha256 char(64)
+      allocation_sha256 char(64),
+      guarantee_vnd bigint NOT NULL DEFAULT 0,
+      guarantee_allocations jsonb NOT NULL DEFAULT '[]'::jsonb
     )`);
     const { seedRbac } = runtimeRequire('./dist/database/seeds/seed-rbac.js');
     await seedRbac(db);
@@ -357,6 +365,76 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
     const schedule = await getAsAdmin(`${directory}/${id}/schedule?fromDate=2026-12-13&days=7`).expect(200);
     expect(schedule.body.data).toMatchObject({ technicianId: id, timeZone: 'Asia/Ho_Chi_Minh' });
     await http().get(directory).set('Authorization', bearer(customer)).expect(403);
+    // FH-10: every card says how many rows the list shows for it, over all pages.
+    const customers = '/api/v1/service-manager/customers', cooperation = '/api/v1/service-manager/technician-cooperation';
+    for (const [path, group] of [[directory, 'availability'], [directory, 'verificationStatus'], [customers, 'status'], [customers, 'identityStatus'],
+      [cooperation, 'state'], [cooperation, 'returnStatus']] as const) {
+      const { all, ...cards } = (await getAsAdmin(`${path}/counts`).expect(200)).body.data[group] as Record<string, number>;
+      expect((await getAsAdmin(path).expect(200)).body.meta.total, `${path} ${group}`).toBe(all);
+      for (const [value, count] of Object.entries(cards)) {
+        expect((await getAsAdmin(`${path}?${group}=${value}`).expect(200)).body.meta.total, `${path} ${group}=${value}`).toBe(count);
+      }
+      await http().get(`${path}/counts`).set('Authorization', bearer(customer)).expect(403);
+    }
+  });
+
+  it('L07: the exact contact lookup and the matching counts over HTTP: POST body only, uncached, staff only', async () => {
+    const lookup = '/api/v1/service-manager/customers/contact-lookup';
+    const asManager = (body: object) => http().post(lookup).set('Authorization', bearer(reviewer)).send(body);
+    const target = await register();
+    const phone = `09${String(Date.now()).slice(-8)}`;
+    await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', [phone, target.user.id]);
+    const found = await asManager({ phone: `+84 ${phone.slice(1)}` }).expect(200);
+    expect(found.headers['cache-control']).toBe('no-store');
+    expect(found.body.data.map((row: { id: string }) => row.id)).toEqual([target.user.id]);
+    expect(found.body.meta).toMatchObject({ page: 1, total: 1, match: 'phone' });
+    expect(JSON.stringify(found.body)).not.toContain(phone.slice(1));
+    // Exactly one whole phone number or one email, nothing else in the body.
+    for (const body of [{}, { phone, email: 'someone@example.test' }, { phone: phone.slice(0, 6) }, { email: 'not-an-email' }, { phone, search: phone }]) {
+      const refused = await asManager(body);
+      expect(refused.status, JSON.stringify(body)).toBe(400);
+      expect(refused.body.data ?? null).toBeNull();
+    }
+    // Staff only.
+    await http().post(lookup).set('Authorization', bearer(customer)).send({ phone }).expect(403);
+    await http().post('/api/v1/service-manager/technicians/contact-lookup').set('Authorization', bearer(technician)).send({ phone }).expect(403);
+    // There is no GET lookup: the path falls to GET customers/:id, whose UUID pipe refuses it, so no row comes back.
+    const viaGet = await http().get(`${lookup}?phone=${phone}`).set('Authorization', bearer(reviewer));
+    expect(viaGet.status).toBe(400);
+    expect(viaGet.body.data ?? null).toBeNull();
+    expect(JSON.stringify(viaGet.body)).toMatch(/uuid/i);
+    expect(JSON.stringify(viaGet.body)).not.toContain(phone.slice(1));
+
+    // D4: opening the full number is off until the account itself is given the code.
+    const revealPath = `/api/v1/service-manager/customers/${target.user.id}/contact-reveal`;
+    const revealBody = { requestId: randomUUID(), field: 'phone', reason: 'Khách nhờ gọi lại về lịch hẹn' };
+    const openContact = (path = revealPath, body: object = revealBody) => http().post(path).set('Authorization', bearer(reviewer)).send(body);
+    await openContact().expect(403);
+    const { RbacService } = createRequire(resolve('package.json'))('./dist/modules/rbac/rbac.service.js');
+    const [scope] = await db.query('SELECT permission_overrides FROM user_scopes WHERE user_id = $1', [reviewer.user.id]);
+    await db.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, $2::jsonb)
+      ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`,
+    [reviewer.user.id, JSON.stringify({ ...scope?.permission_overrides, 'user:reveal_customer_contact': true })]);
+    app.get(RbacService).invalidateCache();
+    const opened = await openContact().expect(200);
+    expect(opened.headers['cache-control']).toBe('no-store');
+    expect(opened.body.data).toEqual({ field: 'phone', value: phone, revealedAt: expect.any(String) });
+    await openContact(revealPath, { ...revealBody, field: 'all' }).expect(400);
+    await openContact(revealPath.replace('customers', 'technicians')).expect(403);
+    await openContact(`/api/v1/service-manager/customers/${reviewer.user.id}/contact-reveal`).expect(404);
+    const reveals = await db.query("SELECT * FROM audit_logs WHERE action = 'SM_CONTACT_REVEAL' AND resource_id = $1", [target.user.id]);
+    expect(reveals).toHaveLength(1);
+    expect(JSON.stringify(reveals)).not.toContain(phone);
+    await db.query('UPDATE user_scopes SET permission_overrides = $2::jsonb WHERE user_id = $1', [reviewer.user.id, scope?.permission_overrides ? JSON.stringify(scope.permission_overrides) : null]);
+    app.get(RbacService).invalidateCache();
+
+    const counted = await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(reviewer)).expect(200);
+    expect(counted.headers['cache-control']).toBe('no-store');
+    expect(counted.body.data).toMatchObject({ unit: 'dispatch_unit' });
+    expect(Object.keys(counted.body.data.counts).sort()).toEqual(['active_matching', 'all', 'closed_other', 'exhausted', 'high_risk', 'overdue', 'waiting']);
+    const listed = await http().get('/api/v1/service-manager/matching/queue?bucket=all&pageSize=1').set('Authorization', bearer(reviewer)).expect(200);
+    expect(listed.body.meta.total).toBe(counted.body.data.counts.all);
+    await http().get('/api/v1/service-manager/matching/queue/counts').set('Authorization', bearer(customer)).expect(403);
   });
 
   registerDev1Cases(() => ({ app, db, register, provisionTechnician }));
@@ -805,7 +883,12 @@ describe('Member 1 HTTP, PostgreSQL and migration gates', () => {
       .expect(200);
     expect(filtered.body.meta.total).toBe(1);
     expect(filtered.body.data).toHaveLength(1);
-    expect(filtered.body.data[0]).toMatchObject({ actorUserId: legacyId, resourceId: 'legacy-actor-check' });
+    expect(filtered.body.data[0]).toMatchObject({ actorUserId: legacyId, resourceId: 'legacy-actor-check', actorName: 'Seed Admin Legacy' });
+    expect(filtered.body.data[0].actorEmail).toMatch(/@example\.test$/);
+    expect(filtered.body.data[0]).not.toHaveProperty('actor');
+    expect(JSON.stringify(filtered.body)).not.toContain('unused-hash');
+    const unknownActor = await http().get('/api/v1/admin/audit-logs').query({ actorUserId: otherId }).set('Authorization', bearer(admin)).expect(200);
+    expect(unknownActor.body.data[0]).toMatchObject({ actorUserId: otherId, actorName: null, actorEmail: null });
     await http()
       .get('/api/v1/admin/audit-logs')
       .query({ actorUserId: legacyId.toUpperCase() })

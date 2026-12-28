@@ -31,10 +31,14 @@ import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { HealthModule } from './modules/health/health.module';
 import { TechnicianVerificationsModule } from './modules/technician-verifications/technician-verifications.module';
 import { TechnicianOfficeVisitsModule } from './modules/technician-office-visits/technician-office-visits.module';
+import { TechnicianCooperationModule } from './modules/technician-cooperation/technician-cooperation.module';
 import { CustomerVerificationsModule } from './modules/customer-verifications/customer-verifications.module';
 import { TechnicianSkillVerificationsModule } from './modules/technician-skill-verifications/technician-skill-verifications.module';
 import { SupportCasesModule } from './modules/support-cases/support-cases.module';
+import { CustomerRiskModule } from './modules/customer-risk/customer-risk.module';
+import { QuoteReportModule } from './modules/quote-report/quote-report.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { BookingGuaranteeModule } from './modules/booking-guarantee/booking-guarantee.controller';
 import { MailModule } from './modules/mail/mail.module';
 import { SmsModule } from './modules/sms/sms.module';
 import { GeoModule } from './modules/geo/geo.module';
@@ -91,10 +95,14 @@ import { FinanceTraceModule } from './modules/service-order-finance-trace/financ
     HealthModule,
     TechnicianVerificationsModule,
     TechnicianOfficeVisitsModule,
+    TechnicianCooperationModule,
     CustomerVerificationsModule,
     TechnicianSkillVerificationsModule,
     SupportCasesModule,
+    CustomerRiskModule,
+    QuoteReportModule,
     FinanceModule,
+    BookingGuaranteeModule,
     WalletModule,
     VouchersModule,
     MailModule,

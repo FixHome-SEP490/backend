@@ -1,0 +1,610 @@
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { randomUUID } from 'crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Role, WarrantyStatus } from '../../shared/enums';
+import { cooperationWalletState, listObligations, readObligations } from './cooperation-reads';
+import { ServiceManagerTechnicianCooperationController } from './technician-cooperation.controllers';
+import { TechnicianCooperationService } from './technician-cooperation.service';
+import { COOPERATION_POLICY_VERSION } from './cooperation.types';
+import { ObligationListQueryDto, ReturnRequestDto } from './cooperation.dto';
+
+type Row = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+const TECH = '11111111-1111-4111-8111-111111111111';
+const SM = { id: '22222222-2222-4222-8222-222222222222', role: Role.SERVICE_MANAGER };
+const SM2 = { id: '33333333-3333-4333-8333-333333333333', role: Role.SERVICE_MANAGER };
+
+/**
+ * In-memory stand-in for the EntityManager: rows per entity name, `where` matched by equality (In() by its value list),
+ * and the raw SQL the service runs answered by what it asks for (config, obligations, wallet, receipt sequence).
+ */
+function harness() {
+  const tables: Record<string, Row[]> = {
+    User: [{ id: TECH, role: Role.TECHNICIAN, fullName: 'Kỹ thuật viên A' }],
+    Wallet: [], TechnicianCooperation: [], TechnicianExitPreview: [], TechnicianExitEpisode: [],
+    TechnicianSecurityReserve: [], TechnicianReturnRequest: [], AuditLog: [],
+    TechnicianSecurityHold: [], TechnicianSandboxLedgerEntry: [],
+  };
+  const state = {
+    config: { 'technician.cooperation_exit_enabled': 'on', 'wallet.technician_cooperation_security_reserve_vnd': '0', 'technician.cooperation_reserve_live': 'off' } as Record<string, string>,
+    obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 },
+    obligationFails: false,
+    /** V6: per technician and exit cutoff (params[3]); falls back to `obligations`. */
+    obligationsFor: null as null | ((technicianId: string, cutoff: Date | null) => { activeOrders: number; activeWarranties: number; openClaims: number }),
+    obligationCutoffs: [] as Array<Date | null>,
+    listRows: [] as Row[], listParams: [] as unknown[][], isolation: [] as string[],
+    pendingWithdrawal: 0, minimum: 200000, seq: 122,
+    locks: [] as string[],
+  };
+  const name = (entity: any) => entity?.name ?? String(entity); // eslint-disable-line @typescript-eslint/no-explicit-any
+  const matches = (row: Row, where: Row = {}) => Object.entries(where).every(([k, v]) => {
+    if (v && typeof v === 'object' && '_type' in v) {
+      if (v._type === 'in') return (v._value as unknown[]).includes(row[k]);
+      if (v._type === 'isNull') return row[k] == null;
+    }
+    return row[k] === v;
+  });
+  const manager: Row = {
+    query: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM system_configs WHERE key = ANY')) {
+        return Object.entries(state.config).map(([key, value]) => ({ key, value, updatedAt: new Date('2026-12-21T00:00:00Z') }));
+      }
+      if (sql.includes('WITH items AS')) {
+        state.listParams.push(params);
+        return state.listRows;
+      }
+      if (sql.includes('"activeOrders"')) {
+        if (state.obligationFails) throw new Error('timeout');
+        state.obligationCutoffs.push((params[3] as Date | null) ?? null);
+        return [{ ...(state.obligationsFor ? state.obligationsFor(params[0] as string, (params[3] as Date | null) ?? null) : state.obligations) }];
+      }
+      if (sql.includes('FROM technician_exit_episodes') && sql.includes('obligations_cleared_at IS NULL')) {
+        const key = (r: Row) => [+new Date(r.confirmedAt), String(r.id)] as const;
+        const after = params[0] ? [+new Date(params[0] as Date), String(params[1])] as const : null;
+        return tables.TechnicianExitEpisode.filter((r) => r.obligationsClearedAt == null)
+          .sort((a, b) => key(a)[0] - key(b)[0] || key(a)[1].localeCompare(key(b)[1]))
+          .filter((r) => !after || key(r)[0] > after[0] || (key(r)[0] === after[0] && key(r)[1] > after[1]))
+          .slice(0, params[2] as number).map((r) => ({ id: r.id, confirmedAt: r.confirmedAt }));
+      }
+      if (sql.includes('FROM technician_security_holds h')) {
+        // FINAL F11: HELD holds none of whose exits is still pending.
+        return tables.TechnicianSecurityHold.filter((h) => h.state === 'HELD' && !tables.TechnicianSecurityReserve
+          .some((r) => r.holdId === h.id && tables.TechnicianExitEpisode.some((e) => e.id === r.episodeId && e.obligationsClearedAt == null)))
+          .slice(0, params[0] as number).map((h) => ({ id: h.id }));
+      }
+      if (sql.includes('FROM withdrawal_requests')) return [{ total: state.pendingWithdrawal }];
+      if (sql.includes("key = 'wallet.minimum_balance'")) return [{ value: String(state.minimum) }];
+      if (sql.includes('technician_exit_receipt_seq')) return [{ seq: String(++state.seq) }];
+      if (sql.startsWith('INSERT INTO technician_cooperations')) {
+        if (!tables.TechnicianCooperation.some((r) => r.technicianId === params[0])) {
+          tables.TechnicianCooperation.push({ technicianId: params[0], state: 'ACTIVE', currentEpisodeId: null, version: 0 });
+        }
+        return [];
+      }
+      throw new Error(`unexpected SQL ${sql.slice(0, 60)}`);
+    }),
+    findOne: vi.fn(async (entity: unknown, opts: Row) => {
+      if (opts.lock) state.locks.push(name(entity));
+      const rows = tables[name(entity)].filter((r) => matches(r, opts.where));
+      if (opts.order?.createdAt === 'DESC') rows.sort((a, b) => +b.createdAt - +a.createdAt);
+      return rows[0] ? { ...rows[0] } : null;
+    }),
+    findOneBy: vi.fn(async (entity: unknown, where: Row) => {
+      const row = tables[name(entity)].find((r) => matches(r, where));
+      return row ? { ...row } : null;
+    }),
+    find: vi.fn(async (entity: unknown, opts: Row = {}) => tables[name(entity)].filter((r) => matches(r, opts.where)).map((r) => ({ ...r }))),
+    create: (_entity: unknown, data: Row) => ({ ...data }),
+    save: vi.fn(async (entity: unknown, data: Row) => {
+      const row = { id: data.id ?? randomUUID(), createdAt: new Date(), updatedAt: new Date(), ...data };
+      tables[name(entity)].push(row);
+      return { ...row };
+    }),
+    update: vi.fn(async (entity: unknown, where: Row, patch: Row) => {
+      let affected = 0;
+      for (const row of tables[name(entity)].filter((r) => matches(r, where))) { Object.assign(row, patch); affected += 1; }
+      return { affected };
+    }),
+    insert: vi.fn(async (entity: unknown, data: Row) => { tables[name(entity)].push({ ...data }); }),
+  };
+  const dataSource: Row = { manager, transaction: vi.fn(async (...args: unknown[]) => {
+    if (typeof args[0] === 'string') state.isolation.push(args[0]);
+    return (args.at(-1) as (m: Row) => unknown)(manager);
+  }), query: manager.query };
+  const audit = { logWithManagerStrict: vi.fn(async (_m: unknown, entry: Row) => { tables.AuditLog.push(entry); }) };
+  const notifications = { createNotification: vi.fn(async () => ({})) };
+  const service = new TechnicianCooperationService(dataSource as never, audit as never, notifications as never);
+  return { service, tables, state, audit, notifications, manager };
+}
+
+async function exit(h: ReturnType<typeof harness>, requestId = randomUUID()) {
+  const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+  return h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId });
+}
+
+describe('V3 C technician cooperation: exit', () => {
+  let h: ReturnType<typeof harness>;
+  beforeEach(() => { h = harness(); });
+
+  it('is closed while technician.cooperation_exit_enabled is off, but reading still works', async () => {
+    h.state.config['technician.cooperation_exit_enabled'] = 'off';
+    await expect(h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' })).rejects.toMatchObject({ response: { code: 'COOPERATION_EXIT_DISABLED' } });
+    await expect(h.service.getMine(TECH)).resolves.toMatchObject({ state: 'ACTIVE', exitEnabled: false, canStartExit: false, currentReceipt: null });
+  });
+
+  it('previews without any effect, then confirms with a receipt; the reserve is display only (off, amount 0)', async () => {
+    const preview = await h.service.preview(TECH, { reasonCode: 'OTHER', reasonText: '  Về quê chăm con  ' });
+    expect(preview).toMatchObject({ policyVersion: COOPERATION_POLICY_VERSION, reasonText: 'Về quê chăm con',
+      obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 } });
+    expect(preview.reserve).toEqual({ status: 'NOT_APPLIED', amountVnd: 0, live: false, sufficient: null, sandbox: false, sharedHold: null });
+    expect(h.tables.TechnicianCooperation).toHaveLength(0);
+    const { receipt, replayed } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
+    expect(replayed).toBe(false);
+    expect(receipt).toMatchObject({ receiptNo: `EXIT-${new Date().getUTCFullYear()}-000123`, reasonCode: 'OTHER',
+      obligationsAtConfirm: { activeOrders: 2 }, reserve: { state: 'NONE', amountVnd: 0, live: false, quoteStatus: 'NOT_APPLIED' } });
+    expect(h.tables.TechnicianCooperation[0]).toMatchObject({ state: 'EXITED', currentEpisodeId: receipt.episodeId, version: 1 });
+    expect(h.state.locks.slice(0, 2)).toEqual(['User', 'TechnicianCooperation']);
+    expect(h.audit.logWithManagerStrict).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'TECHNICIAN_COOPERATION_EXITED' }));
+    await expect(h.service.getMine(TECH)).resolves.toMatchObject({ state: 'EXITED', canStartExit: false, canRequestReturn: true,
+      currentReceipt: { episodeId: receipt.episodeId }, currentObligations: { activeOrders: 2 } });
+  });
+
+  it('V5: the terms text and its version come from the server; an old version must be read again', async () => {
+    expect(COOPERATION_POLICY_VERSION).toBe('cooperation-exit-dev-v2');
+    const mine = await h.service.getMine(TECH);
+    expect(mine.terms).toMatchObject({ version: 'cooperation-exit-dev-v2', environmentLabel: 'Môi trường kiểm thử' });
+    expect(mine.terms.sections.map((s) => s.title)).toEqual(['Ngừng nhận đơn mới', 'Giữ các đơn đã nhận', 'Số dư tối thiểu trong ví', 'Xin quay lại']);
+    expect(mine.terms.confirmStatement).toBe('Tôi đã đọc điều khoản và hiểu rằng tôi sẽ ngừng nhận đơn mới. Các đơn đã nhận vẫn cần hoàn thành.');
+    const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    expect(preview.terms.version).toBe(preview.policyVersion);
+    await expect(h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: '2026-12', requestId: randomUUID() }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE', message: 'Điều khoản đã được cập nhật. Vui lòng đọc lại trước khi xác nhận.' } });
+    expect(h.tables.TechnicianExitEpisode).toHaveLength(0);
+    const { receipt } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: preview.policyVersion, requestId: randomUUID() });
+    expect(receipt.policyVersion).toBe('cooperation-exit-dev-v2');
+  });
+
+  it('one requestId is one receipt; reused for something else is refused', async () => {
+    const requestId = randomUUID();
+    const first = await exit(h, requestId);
+    const again = await h.service.confirm(TECH, { previewId: h.tables.TechnicianExitPreview[0].id, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId });
+    expect(again).toEqual({ replayed: true, receipt: first.receipt });
+    expect(h.tables.TechnicianExitEpisode).toHaveLength(1);
+    await expect(h.service.confirm(TECH, { previewId: randomUUID(), acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+  });
+
+  it('refuses a stale preview: expired, another policy, or obligations that changed (a job accepted in between)', async () => {
+    const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+    const confirm = (over: Row = {}) => h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID(), ...over });
+    await expect(confirm({ acceptedPolicyVersion: '2020-01' })).rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE' } });
+    h.state.obligations.activeOrders = 3;
+    await expect(confirm()).rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE' } });
+    h.state.obligations.activeOrders = 2;
+    h.tables.TechnicianExitPreview[0].expiresAt = new Date(Date.now() - 1);
+    await expect(confirm()).rejects.toMatchObject({ response: { code: 'COOPERATION_PREVIEW_STALE' } });
+    expect(h.tables.TechnicianExitEpisode).toHaveLength(0);
+    expect(h.tables.TechnicianCooperation[0]?.state ?? 'ACTIVE').toBe('ACTIVE');
+  });
+
+  it('never treats an obligation read failure as clear, and a second exit is refused', async () => {
+    h.state.obligationFails = true;
+    await expect(h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' })).rejects.toThrow('timeout');
+    h.state.obligationFails = false;
+    await exit(h);
+    await expect(h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' })).rejects.toMatchObject({ response: { code: 'COOPERATION_ALREADY_EXITED' } });
+  });
+
+  it('PO 26/12/2026: the security reserve is gone; old rows saying live, sandbox or an amount hold nothing and never lock the wallet', async () => {
+    h.state.config['technician.cooperation_reserve_live'] = 'on';
+    h.state.config['technician.cooperation_reserve_sandbox'] = 'on';
+    h.state.config['wallet.technician_cooperation_security_reserve_vnd'] = '500000';
+    process.env.COOPERATION_RESERVE_SANDBOX = '1';
+    try {
+      h.tables.Wallet.push({ id: 'wallet-1', technicianId: TECH, balance: '1200000' });
+      const preview = await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' });
+      expect(preview.reserve).toMatchObject({ status: 'NOT_APPLIED', amountVnd: 0, live: false, sandbox: false });
+      const { receipt } = await h.service.confirm(TECH, { previewId: preview.previewId, acceptedPolicyVersion: COOPERATION_POLICY_VERSION, requestId: randomUUID() });
+      expect(receipt.reserve).toMatchObject({ state: 'NONE', amountVnd: 0, live: false, quoteStatus: 'NOT_APPLIED' });
+      expect(h.tables.TechnicianSecurityHold).toHaveLength(0);
+      expect(h.state.locks).not.toContain('Wallet');
+    } finally { delete process.env.COOPERATION_RESERVE_SANDBOX; }
+  });
+
+  it('only the owner reads a receipt', async () => {
+    const { receipt } = await exit(h);
+    await expect(h.service.receipt(TECH, receipt.episodeId)).resolves.toMatchObject({ receiptNo: receipt.receiptNo });
+    await expect(h.service.receipt(SM.id, receipt.episodeId)).rejects.toThrow('Không tìm thấy biên nhận');
+  });
+});
+
+describe('V3 C technician cooperation: return', () => {
+  let h: ReturnType<typeof harness>;
+  beforeEach(() => { h = harness(); });
+  const ask = (reason = 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId = randomUUID()) =>
+    h.service.requestReturn(TECH, { reason, requestId });
+
+  it('needs an exit, allows one open request, and replays the same requestId', async () => {
+    await expect(ask()).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+    await exit(h);
+    const requestId = randomUUID();
+    const first = await ask(undefined, requestId);
+    expect(first).toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+    await expect(ask(undefined, requestId)).resolves.toMatchObject({ replayed: true, request: { id: first.request.id } });
+    await expect(ask('Một lý do khác hẳn, đủ dài.', requestId)).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+    await expect(ask()).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+  });
+
+  it('approve ends the exit and makes the technician ACTIVE; the reserve keeps its state; the technician is told', async () => {
+    await exit(h);
+    const { request } = await ask();
+    const decided = await h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 0, commandId: randomUUID() }, SM);
+    expect(decided.request).toMatchObject({ status: 'APPROVED', version: 1 });
+    expect(h.tables.TechnicianCooperation[0]).toMatchObject({ state: 'ACTIVE', currentEpisodeId: null, version: 2 });
+    expect(h.tables.TechnicianExitEpisode[0]).toMatchObject({ endedByReturnRequestId: request.id });
+    expect(h.tables.TechnicianExitEpisode[0].endedAt).toBeInstanceOf(Date);
+    expect(h.tables.TechnicianSecurityReserve[0].state).toBe('NONE');
+    expect(h.notifications.createNotification).toHaveBeenCalledWith(expect.objectContaining({ userId: TECH, type: 'TECHNICIAN_RETURN_DECIDED' }));
+  });
+
+  it('NEEDS_INFO is answered by sending again; a stale version or a decided request is refused; a command replays', async () => {
+    await exit(h);
+    const { request } = await ask();
+    const commandId = randomUUID();
+    const needs = await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId }, SM);
+    expect(needs.request.status).toBe('NEEDS_INFO');
+    await expect(h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId }, SM))
+      .resolves.toMatchObject({ replayed: true });
+    await expect(h.service.getMine(TECH)).resolves.toMatchObject({ canRequestReturn: true, returnRequest: { status: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.' } });
+    const resent = await ask('Đã bổ sung giấy khám sức khỏe theo yêu cầu.');
+    expect(resent.request).toMatchObject({ id: request.id, status: 'REQUESTED', version: 2 });
+    await expect(h.service.decide(request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    await h.service.decide(request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 2, commandId: randomUUID() }, SM2);
+    expect(h.tables.TechnicianCooperation[0].state).toBe('EXITED');
+    await expect(h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 3, commandId: randomUUID() }, SM))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    // After a rejection a new request may be sent.
+    await expect(ask()).resolves.toMatchObject({ request: { status: 'REQUESTED', version: 0 } });
+  });
+
+  it('L06 (b): an answer typed while a manager decided is refused (409, nothing written) when the app sends what it showed', async () => {
+    await exit(h);
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const shown = await h.service.getMine(TECH);
+    const episodeId = shown.currentReceipt!.episodeId;
+    expect(shown.returnRequest).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    // Another manager rejects while the technician is typing the answer.
+    await h.service.decide(request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answer)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest).toHaveLength(1);
+    expect(h.tables.TechnicianReturnRequest[0]).toMatchObject({ status: 'REJECTED', version: 2 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(1);
+    // Another exit, or a version for a request that is not there: refused too.
+    await expect(h.service.requestReturn(TECH, { ...answer, requestId: randomUUID(), episodeId: randomUUID(), expectedVersion: 2 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    // After reloading, the technician asks again knowingly: a new request.
+    const again = await h.service.requestReturn(TECH, { ...answer, requestId: randomUUID(), expectedVersion: 2 });
+    expect(again.request).toMatchObject({ status: 'REQUESTED', version: 0 });
+    expect(again.request.id).not.toBe(request.id);
+  });
+
+  it('L06 (b): the right version answers NEEDS_INFO as before; resends replay, and an older app without the fields is unchanged', async () => {
+    await exit(h);
+    const fresh = randomUUID();
+    await expect(h.service.requestReturn(TECH, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: fresh, expectedVersion: 0 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, expectedVersion: 1 };
+    const sent = await h.service.requestReturn(TECH, answer);
+    expect(sent).toMatchObject({ replayed: false, request: { id: request.id, status: 'REQUESTED', version: 2 } });
+    // The same command resent (version moved by itself) replays; the same requestId with another version is another command.
+    await expect(h.service.requestReturn(TECH, answer)).resolves.toMatchObject({ replayed: true, request: { id: request.id } });
+    await expect(h.service.requestReturn(TECH, { ...answer, expectedVersion: 2 })).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+    // An older app (no fields) gets the old answers: one open request at a time.
+    await expect(ask()).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+  });
+
+  it('L06 (b) review: a version alone could match another request; the shown request id keeps the answer on it', async () => {
+    await exit(h);
+    const a = (await ask()).request;
+    await h.service.decide(a.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    // The web shows A (NEEDS_INFO, v1). Meanwhile A is rejected, an older app sends B, and B gets NEEDS_INFO: also v1.
+    await h.service.decide(a.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    // A was sent well before B (the in-memory store would otherwise tie both on the same millisecond).
+    h.tables.TechnicianReturnRequest.find((r) => r.id === a.id)!.createdAt = new Date(Date.now() - 60_000);
+    const b = (await ask('Tôi gửi lại yêu cầu từ ứng dụng cũ, đủ dài.')).request;
+    await h.service.decide(b.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy tờ mới.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const answerForA = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, returnRequestId: a.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answerForA)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest.find((r) => r.id === b.id)).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(2);
+    // The id with a version from the other request is refused as well; the request really shown is answered.
+    await expect(h.service.requestReturn(TECH, { ...answerForA, requestId: randomUUID(), returnRequestId: b.id, expectedVersion: 2 }))
+      .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    const answerForB = { ...answerForA, requestId: randomUUID(), returnRequestId: b.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answerForB)).resolves.toMatchObject({ replayed: false, request: { id: b.id, status: 'REQUESTED', version: 2 } });
+    // The id is part of the command: resent, it replays; the same requestId naming another request is another command.
+    await expect(h.service.requestReturn(TECH, answerForB)).resolves.toMatchObject({ replayed: true });
+    await expect(h.service.requestReturn(TECH, { ...answerForB, returnRequestId: a.id })).rejects.toMatchObject({ response: { code: 'COOPERATION_COMMAND_REUSED' } });
+  });
+
+  it('L06 (b) review: an exit approved while the technician typed is a 409 for a guarded call; an older app keeps its answer', async () => {
+    await exit(h);
+    const { request } = await ask();
+    await h.service.decide(request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    await h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    expect(h.tables.TechnicianCooperation[0]).toMatchObject({ state: 'ACTIVE', currentEpisodeId: null });
+    const answer = { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId, returnRequestId: request.id, expectedVersion: 1 };
+    await expect(h.service.requestReturn(TECH, answer)).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    for (const only of [{ episodeId }, { expectedVersion: 1 }, { returnRequestId: request.id }]) {
+      await expect(h.service.requestReturn(TECH, { reason: answer.reason, requestId: randomUUID(), ...only }))
+        .rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    }
+    await expect(ask('Đã bổ sung giấy khám sức khỏe theo yêu cầu.')).rejects.toMatchObject({ response: { code: 'COOPERATION_RETURN_OPEN' } });
+    expect(h.tables.TechnicianReturnRequest).toHaveLength(1);
+    expect(h.tables.TechnicianReturnRequest[0]).toMatchObject({ status: 'APPROVED', version: 2 });
+  });
+
+  it('review L06-1: episodeId alone means no request was shown, so an open request is never reopened or overwritten', async () => {
+    await exit(h);
+    const episodeId = (await h.service.getMine(TECH)).currentReceipt!.episodeId;
+    // Nothing yet: the first request of the exit goes through with episodeId only.
+    const first = await h.service.requestReturn(TECH, { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID(), episodeId });
+    expect(first).toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+    // Another screen still showing "no request": refused while it is REQUESTED and while it is NEEDS_INFO.
+    const stale = () => h.service.requestReturn(TECH, { reason: 'Gửi từ màn hình cũ chưa thấy yêu cầu nào.', requestId: randomUUID(), episodeId });
+    await expect(stale()).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    await h.service.decide(first.request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    await expect(stale()).rejects.toMatchObject({ response: { code: 'COOPERATION_VERSION_CHANGED' } });
+    expect(h.tables.TechnicianReturnRequest.find((r) => r.id === first.request.id)).toMatchObject({ status: 'NEEDS_INFO', version: 1 });
+    expect(h.tables.AuditLog.filter((e) => e.action === 'TECHNICIAN_RETURN_REQUESTED')).toHaveLength(1);
+    // Once it is rejected nothing is open: a new request with episodeId only is fine.
+    await h.service.decide(first.request.id, { decision: 'REJECT', publicNote: 'Chưa đạt yêu cầu.', expectedVersion: 1, commandId: randomUUID() }, SM2);
+    await expect(h.service.requestReturn(TECH, { reason: 'Tôi gửi lại yêu cầu mới sau khi bị từ chối.', requestId: randomUUID(), episodeId }))
+      .resolves.toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+  });
+
+  it('L06 (b) review: null guards count as not sent, so they never turn into a permanent 409', async () => {
+    await exit(h);
+    const requestId = randomUUID();
+    const reason = 'Tôi đã sắp xếp được thời gian, muốn quay lại.';
+    const sent = await h.service.requestReturn(TECH, { reason, requestId, episodeId: null, expectedVersion: null, returnRequestId: null });
+    expect(sent).toMatchObject({ replayed: false, request: { status: 'REQUESTED', version: 0 } });
+    // Same command as an older app without the fields: it replays.
+    await expect(h.service.requestReturn(TECH, { reason, requestId })).resolves.toMatchObject({ replayed: true, request: { id: sent.request.id } });
+    await h.service.decide(sent.request.id, { decision: 'NEEDS_INFO', publicNote: 'Cần bổ sung giấy khám sức khỏe.', expectedVersion: 0, commandId: randomUUID() }, SM);
+    await expect(h.service.requestReturn(TECH, { reason: 'Đã bổ sung giấy khám sức khỏe theo yêu cầu.', requestId: randomUUID(), episodeId: null, expectedVersion: null, returnRequestId: null }))
+      .resolves.toMatchObject({ replayed: false, request: { id: sent.request.id, status: 'REQUESTED', version: 2 } });
+  });
+
+  it('L06 (b) review: the body lets null guards through (handled as not sent) and refuses a malformed request id', async () => {
+    const options = { whitelist: true, forbidNonWhitelisted: true };
+    const base = { reason: 'Tôi đã sắp xếp được thời gian, muốn quay lại.', requestId: randomUUID() };
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, episodeId: null, expectedVersion: null, returnRequestId: null }), options)).toHaveLength(0);
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, returnRequestId: randomUUID(), expectedVersion: 1 }), options)).toHaveLength(0);
+    expect(await validate(plainToInstance(ReturnRequestDto, { ...base, returnRequestId: 'not-a-uuid' }), options)).not.toHaveLength(0);
+  });
+
+  it('only a service manager decides', async () => {
+    await exit(h);
+    const { request } = await ask();
+    await expect(h.service.decide(request.id, { decision: 'APPROVE', expectedVersion: 0, commandId: randomUUID() }, { id: 'admin', role: Role.ADMIN }))
+      .rejects.toThrow('Service manager required');
+  });
+});
+
+describe('V3 C04 reconcile', () => {
+  it('marks an exit clear only when every obligation reads 0, and is idempotent (PO 26/12/2026: nothing is held, so nothing to release)', async () => {
+    const h = harness();
+    await exit(h);
+    expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    h.state.obligationFails = true;
+    expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
+    h.state.obligationFails = false;
+    expect(await h.service.reconcile()).toEqual({ cleared: 1, released: 0 });
+    expect(h.tables.TechnicianExitEpisode[0].obligationsClearedAt).toBeInstanceOf(Date);
+    expect(await h.service.reconcile()).toEqual({ cleared: 0, released: 0 });
+  });
+});
+
+describe('V6 COOP-02/03 reconcile queue and scope', () => {
+  const episode = (h: ReturnType<typeof harness>, i: number, technicianId = `t-${i}`) => {
+    const row = { id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, technicianId,
+      confirmedAt: new Date(Date.UTC(2026, 11, 1, 0, i)), obligationsClearedAt: null };
+    h.tables.TechnicianExitEpisode.push(row);
+    return row;
+  };
+
+  it('60 exits, the 50 oldest still busy: the newer ready ones are cleared on a later run, each exactly once', async () => {
+    const h = harness();
+    for (let i = 1; i <= 60; i += 1) episode(h, i);
+    // Only exits 51..60 have nothing left.
+    h.state.obligationsFor = (technicianId) => Number(technicianId.slice(2)) > 50
+      ? { activeOrders: 0, activeWarranties: 0, openClaims: 0 } : { activeOrders: 1, activeWarranties: 0, openClaims: 0 };
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 0, released: 0 }); // 1..50, all busy
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 10, released: 0 }); // 51..60, then wraps to the oldest
+    const cleared = h.tables.TechnicianExitEpisode.filter((r) => r.obligationsClearedAt);
+    expect(cleared.map((r) => r.technicianId).sort()).toEqual(Array.from({ length: 10 }, (_, k) => `t-${51 + k}`).sort());
+    expect(await h.service.reconcile(50)).toEqual({ cleared: 0, released: 0 });
+    expect(h.audit.logWithManagerStrict.mock.calls.filter(([, e]) => e.action === 'TECHNICIAN_EXIT_OBLIGATIONS_CLEARED')).toHaveLength(10);
+  });
+
+  it('a failed read keeps the exit pending and the queue moves on', async () => {
+    const h = harness();
+    for (let i = 1; i <= 3; i += 1) episode(h, i);
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    h.state.obligationFails = true;
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 0, released: 0 });
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 0, released: 0 });
+    expect(h.tables.TechnicianExitEpisode.every((r) => r.obligationsClearedAt == null)).toBe(true);
+    h.state.obligationFails = false;
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 2, released: 0 });
+    expect(await h.service.reconcile(2)).toEqual({ cleared: 1, released: 0 });
+  });
+
+  it('each exit is read with its own confirmation as the cutoff; the preview reads everything up to now', async () => {
+    const h = harness();
+    const e = episode(h, 7, TECH);
+    h.state.obligations = { activeOrders: 0, activeWarranties: 0, openClaims: 0 };
+    await h.service.reconcile(50);
+    expect(h.state.obligationCutoffs.at(-1)).toEqual(e.confirmedAt);
+    await h.service.preview(TECH, { reasonCode: 'TEMPORARY_BREAK' }).catch(() => undefined);
+    expect(h.state.obligationCutoffs.at(-1)).toBeNull();
+  });
+});
+
+describe('V3 C manager list', () => {
+  it('puts paging in meta (the response envelope keeps only data and meta) and filters safely', async () => {
+    const h = harness();
+    h.manager.query.mockImplementationOnce(async () => [{ total: 21 }])
+      .mockImplementationOnce(async () => [{ technicianId: TECH, reserveAmountVnd: '0', returnVersion: 2, returnStatus: 'REQUESTED' }]);
+    const result = await h.service.list({ state: 'EXITED', returnStatus: 'REQUESTED', search: '50%_a', page: 2, limit: 20 });
+    expect(result).toEqual({ data: [{ technicianId: TECH, reserveAmountVnd: 0, returnVersion: 2, returnStatus: 'REQUESTED' }],
+      meta: { total: 21, page: 2, limit: 20, totalPages: 2 } });
+    const [sql, params] = h.manager.query.mock.calls[1];
+    expect(sql).toContain('e.ended_at IS NULL');
+    expect(params).toEqual(['REQUESTED', '%50\\%\\_a%', 20, 20]);
+  });
+
+  it('FH-10: the cards use the list\'s own source; a group leaves out only its own filter', async () => {
+    const h = harness();
+    h.manager.query.mockImplementationOnce(async () => [{ all: 3, EXITED: 2, RETURNED: 1 }]).mockImplementationOnce(async () => [{ all: 2, NONE: 1, REQUESTED: 1 }]);
+    expect(await h.service.counts({ state: 'EXITED', returnStatus: 'REQUESTED' })).toEqual({ data: { state: { all: 3, EXITED: 2, RETURNED: 1 },
+      returnStatus: { all: 2, NONE: 1, REQUESTED: 1, NEEDS_INFO: 0, APPROVED: 0, REJECTED: 0 } } });
+    const [states, returns] = h.manager.query.mock.calls;
+    expect(states[0]).toMatch(/WHERE r\.status = \$1$/);
+    expect(states[1]).toEqual(['REQUESTED']);
+    expect(returns[0]).toMatch(/WHERE e\.ended_at IS NULL$/);
+  });
+
+  it('D4: the search matches the name only; phone and email are for an admin', async () => {
+    const sqlFor = async (options?: { contactSearch?: boolean }) => {
+      const h = harness();
+      h.manager.query.mockImplementationOnce(async () => [{ total: 0 }]).mockImplementationOnce(async () => []);
+      await h.service.list({ search: '0901112233' }, options);
+      return h.manager.query.mock.calls.map((call: unknown[]) => String(call[0])).join('\n');
+    };
+    for (const sql of [await sqlFor(), await sqlFor({ contactSearch: false })]) {
+      expect(sql).toContain('u.full_name ILIKE');
+      expect(sql).not.toMatch(/u\.(email|phone_number)/);
+    }
+    expect(await sqlFor({ contactSearch: true })).toMatch(/u\.full_name ILIKE \$1 OR u\.email ILIKE \$1 OR u\.phone_number ILIKE \$1/);
+    const list = vi.fn(async () => ({ data: [] }));
+    const controller = new ServiceManagerTechnicianCooperationController({ list } as never);
+    await controller.list({}, { user: { id: 'sm', role: 'service_manager' } });
+    await controller.list({}, { user: { id: 'admin', role: 'admin' } });
+    expect(list.mock.calls.map((call: unknown[]) => call[1])).toEqual([{ contactSearch: false }, { contactSearch: true }]);
+  });
+});
+
+describe('FINAL F11 obligation reads (decision 2)', () => {
+  it('counts pending and active warranties, and open claims by the original order whoever holds them now', async () => {
+    const query = vi.fn(async () => [{ activeOrders: 0, activeWarranties: 0, openClaims: 0 }]);
+    const cutoff = new Date('2026-12-01T00:00:00Z');
+    await readObligations({ query } as never, TECH, new Date(), cutoff);
+    const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(params[4]).toEqual([WarrantyStatus.PENDING, WarrantyStatus.ACTIVE]);
+    expect(sql).toContain('c.status::text = ANY($5::text[])');
+    expect(sql).not.toContain("c.status::text = 'active'");
+    expect(sql).toMatch(/warranty_claims w WHERE w\.status::text = ANY\(\$3::text\[\]\)\s+AND \(EXISTS/);
+    expect(params[3]).toBe(cutoff);
+  });
+});
+
+describe('SM-07: the list of obligations behind the counts', () => {
+  const claim = (over: Row = {}) => ({ kind: 'CLAIM', orderId: 'o-1', orderCode: 'FH-1', claimId: 'c-1', status: 'accepted', dueAt: null, coverages: null,
+    held: true, holder: true, handedAway: false, ...over });
+
+  it('uses the very same conditions and parameters as the counts', async () => {
+    const calls: Array<[string, unknown[]]> = [];
+    const query = vi.fn(async (sql: string, params: unknown[]) => { calls.push([sql, params]); return sql.includes('WITH items') ? [] : [{ activeOrders: 0, activeWarranties: 0, openClaims: 0 }]; });
+    const now = new Date('2026-12-27T00:00:00Z');
+    const cutoff = new Date('2026-12-01T00:00:00Z');
+    await readObligations({ query } as never, TECH, now, cutoff);
+    await listObligations({ query } as never, TECH, now, cutoff, { kind: 'WARRANTY', page: 3, limit: 20 });
+    const [[countSql, countParams], [listSql, listParams]] = calls;
+    // Every condition of the counts, word for word, is a condition of the list.
+    const conditions = [...countSql.matchAll(/WHERE (a\.technician_id = \$1 AND a\.is_active[\s\S]*?)\) AS "activeOrders"|WHERE (c\.status::text[\s\S]*?)\) AS "activeWarranties"|WHERE (w\.status::text[\s\S]*?)\) AS "openClaims"/g)]
+      .map((m) => m[1] ?? m[2] ?? m[3]);
+    expect(conditions).toHaveLength(3);
+    for (const condition of conditions) expect(listSql).toContain(condition);
+    expect(listParams.slice(0, 5)).toEqual(countParams);
+    expect(listParams.slice(5)).toEqual(['WARRANTY', 20, 40]);
+  });
+
+  it('gives counts and page from one snapshot, scoped to the current exit; totals follow the counts', async () => {
+    const h = harness();
+    const { receipt } = await exit(h);
+    h.state.obligationCutoffs.length = 0;
+    h.state.listRows = [{ kind: 'WARRANTY', orderId: 'o-9', orderCode: 'FH-9', claimId: null, status: 'active', dueAt: new Date('2027-03-01T00:00:00Z'),
+      coverages: [{ id: 'cv-1', label: 'Thay block', status: 'active', expiresAt: '2027-03-01T00:00:00+00:00' }, { id: 'cv-2', label: null, status: 'pending', expiresAt: '2027-02-01T00:00:00+00:00' }],
+      held: true, holder: true, handedAway: false }];
+    const all = await h.service.obligations(TECH, {});
+    expect(h.state.isolation).toContain('REPEATABLE READ');
+    expect(all.meta).toMatchObject({ total: 8, page: 1, limit: 10, totalPages: 1, episodeId: receipt.episodeId, obligationsClearedAt: null,
+      obligations: { activeOrders: 2, activeWarranties: 5, openClaims: 1 } });
+    expect(all.data[0]).toEqual({ kind: 'WARRANTY', orderId: 'o-9', orderCode: 'FH-9', claimId: null, status: 'active', dueAt: '2027-03-01T00:00:00.000Z',
+      coverages: [{ id: 'cv-1', label: 'Thay block', status: 'active', expiresAt: '2027-03-01T00:00:00.000Z' }, { id: 'cv-2', label: 'Bảo hành dịch vụ', status: 'pending', expiresAt: '2027-02-01T00:00:00.000Z' }],
+      canOpen: true, readOnly: false, blockedReason: null });
+    const warranties = await h.service.obligations(TECH, { kind: 'WARRANTY', page: 2, limit: 2 });
+    expect(warranties.meta).toMatchObject({ total: 5, page: 2, totalPages: 3 });
+    // Same cutoff for counts and list: the confirmation of this exit.
+    expect(h.state.obligationCutoffs.map(String)).toEqual(h.state.listParams.map((p) => String(p[3])));
+    expect((h.state.listParams[0][3] as Date).toISOString()).toBe(receipt.confirmedAt);
+    // The observed time of the counts is the one the list used.
+    expect((h.state.listParams[0][1] as Date).toISOString()).toBe(all.meta.obligations.observedAt);
+  });
+
+  it('a technician who works again is not scoped to the old exit', async () => {
+    const h = harness();
+    await exit(h);
+    Object.assign(h.tables.TechnicianCooperation[0], { state: 'ACTIVE', currentEpisodeId: null });
+    const res = await h.service.obligations(TECH, {});
+    expect(res.meta.episodeId).toBeNull();
+    expect(h.state.listParams[0][3]).toBeNull();
+  });
+
+  it('a claim someone else holds is listed read only; it opens only where the warranty screen already lets the technician read it', async () => {
+    const query = vi.fn(async () => [claim(), claim({ claimId: 'c-2', holder: false, handedAway: true }), claim({ claimId: 'c-3', holder: false }),
+      claim({ claimId: 'c-4', holder: false, held: false })]);
+    const items = await listObligations({ query } as never, TECH, new Date(), null, { page: 1, limit: 10 });
+    expect(items.map((i) => [i.canOpen, i.readOnly])).toEqual([[true, false], [true, true], [false, true], [false, true]]);
+    expect(items[0].blockedReason).toBeNull();
+    expect(items[1].blockedReason).toContain('đã giao cho kỹ thuật viên khác');
+    expect(items[2].blockedReason).toContain('liên hệ hỗ trợ');
+    expect(items[3].blockedReason).toContain('đang chờ FixHome giao kỹ thuật viên');
+    // Nothing about the other technician leaves the server.
+    expect(JSON.stringify(items)).not.toMatch(/holder|handedAway|technicianId/);
+  });
+
+  it('a failed read is an error, never an empty list', async () => {
+    const h = harness();
+    await exit(h);
+    h.state.obligationFails = true;
+    await expect(h.service.obligations(TECH, {})).rejects.toThrow('timeout');
+  });
+
+  it('refuses an unknown kind and a page size over 50', async () => {
+    for (const body of [{ kind: 'REFUND' }, { limit: '51' }, { page: '0' }]) {
+      expect(await validate(plainToInstance(ObligationListQueryDto, body))).not.toHaveLength(0);
+    }
+    expect(await validate(plainToInstance(ObligationListQueryDto, { kind: 'CLAIM', page: '2', limit: '50' }))).toHaveLength(0);
+  });
+
+  it('the cleared time for the wallet only exists once the exit is in force', async () => {
+    const at = new Date('2026-12-26T03:00:00Z');
+    const state = (row: Row | undefined) => cooperationWalletState({ query: vi.fn(async () => (row ? [row] : [])) } as never, TECH);
+    expect(await state({ exited: true, released: true, clearedAt: at })).toEqual({ exited: true, minimumReleased: true, obligationsClearedAt: at.toISOString() });
+    expect(await state({ exited: true, released: false, clearedAt: null })).toEqual({ exited: true, minimumReleased: false, obligationsClearedAt: null });
+    expect(await state({ exited: false, released: false, clearedAt: at })).toEqual({ exited: false, minimumReleased: false, obligationsClearedAt: null });
+    expect(await state(undefined)).toEqual({ exited: false, minimumReleased: false, obligationsClearedAt: null });
+  });
+});

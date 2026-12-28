@@ -11,7 +11,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
-import { DataSource, In, Repository } from 'typeorm';
+import { DataSource, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { Role, WithdrawalStatus } from '../../shared/enums';
@@ -32,6 +32,8 @@ import {
 import { CustomerBankAccount, CustomerWithdrawalRequest } from './entities';
 import { User } from '../users/entities/user.entity';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { canonicalLookupPhone, rawStoredPhoneForms } from '../service-orders/order-phone-lookup';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import {
   PAYOUT_PROVIDER,
   PayoutInstruction,
@@ -160,9 +162,11 @@ export class CustomerWithdrawalPayoutService implements OnModuleInit, OnModuleDe
   /**
    * What Service Managers and Admins see (PO 16/10/2026): customer withdrawals
    * only, from their own table, so they never mix with technicians'. Search
-   * covers the customer's name (accents ignored), email and phone.
+   * covers the customer's name (accents ignored), email and phone. C01 (PO 24/12/2026):
+   * anyone but an admin gets phone and email masked, and finds them only by the whole
+   * number or address, so a manager cannot guess one piece by piece.
    */
-  async listForStaff(query: QueryWithdrawalsDto & { search?: string }): Promise<{
+  async listForStaff(query: QueryWithdrawalsDto & { search?: string }, callerRole: Role | null | undefined): Promise<{
     data: CustomerStaffWithdrawal[];
     meta: { page: number; limit: number; total: number; totalPages: number };
   }> {
@@ -170,7 +174,8 @@ export class CustomerWithdrawalPayoutService implements OnModuleInit, OnModuleDe
     const limit = query.limit || 20;
     const qb = this.withdrawalRepo.createQueryBuilder('w').innerJoin(User, 'u', 'u.id = w.customer_id');
     if (query.status) qb.andWhere('w.status = :status', { status: query.status });
-    andWhereTextMatches(qb, ['u.full_name', 'u.email', 'u.phone_number'], query.search);
+    if (callerRole === Role.ADMIN) andWhereTextMatches(qb, ['u.full_name', 'u.email', 'u.phone_number'], query.search);
+    else andWhereNameOrWholeContact(qb, query.search);
     const [rows, total] = await qb
       .orderBy('w.requestedAt', 'DESC')
       .addOrderBy('w.id', 'ASC')
@@ -186,7 +191,7 @@ export class CustomerWithdrawalPayoutService implements OnModuleInit, OnModuleDe
       : [];
     const byId = new Map(users.map((u) => [u.id, u]));
     return {
-      data: rows.map((w) => toStaffCustomerWithdrawalResponse(w, byId.get(w.customerId))),
+      data: rows.map((w) => toStaffCustomerWithdrawalResponse(w, byId.get(w.customerId), callerRole)),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -214,13 +219,13 @@ export class CustomerWithdrawalPayoutService implements OnModuleInit, OnModuleDe
     };
   }
 
-  /** One withdrawal for staff after a reconcile, with the customer's contact. */
-  async staffView(withdrawal: CustomerWithdrawalRequest): Promise<CustomerStaffWithdrawal> {
+  /** One withdrawal for staff after a reconcile, with the customer's contact (masked unless an admin asks). */
+  async staffView(withdrawal: CustomerWithdrawalRequest, callerRole: Role | null | undefined): Promise<CustomerStaffWithdrawal> {
     const user = await this.dataSource.getRepository(User).findOne({
       where: { id: withdrawal.customerId },
       select: { id: true, fullName: true, email: true, phoneNumber: true },
     });
-    return toStaffCustomerWithdrawalResponse(withdrawal, user ?? undefined);
+    return toStaffCustomerWithdrawalResponse(withdrawal, user ?? undefined, callerRole);
   }
 
   // ----------------------------------------------------------------- withdraw
@@ -552,6 +557,15 @@ export class CustomerWithdrawalPayoutService implements OnModuleInit, OnModuleDe
 }
 
 /** Derived from the id, never random, so a lost response can be found again. */
+/** C01: a whole email or a whole phone number is matched exactly; any other text, a piece of a number included, is a name. */
+function andWhereNameOrWholeContact(qb: SelectQueryBuilder<CustomerWithdrawalRequest>, search: string | undefined): void {
+  const text = (search ?? '').trim();
+  const phone = canonicalLookupPhone(text);
+  if (phone) qb.andWhere('u.phone_number IN (:...wholePhones)', { wholePhones: rawStoredPhoneForms(phone) });
+  else if (/^[^\s@]+@[^\s@]+$/.test(text)) qb.andWhere('lower(u.email) = :wholeEmail', { wholeEmail: text.toLowerCase() });
+  else andWhereTextMatches(qb, ['u.full_name'], search);
+}
+
 function referenceIdFor(withdrawalId: string): string {
   return withdrawalId.replace(/-/g, '');
 }
@@ -577,21 +591,25 @@ export function toCustomerWithdrawalResponse(w: CustomerWithdrawalRequest): Cust
 
 export type CustomerStaffWithdrawal = CustomerWithdrawalResponseDto & {
   payoutState: string | null;
-  customer: { id: string; fullName: string; email: string; phoneNumber: string | null } | null;
+  customer: { id: string; fullName: string; email: string | null; phoneNumber: string | null } | null;
 };
 
 /**
  * The staff view keeps the provider's raw reason even while PROCESSING (support
  * needs it); the customer view hides it until the payout has really failed.
+ * C01: phone and email in full for an admin only, the SM directory masks for anyone else.
  */
 export function toStaffCustomerWithdrawalResponse(
   w: CustomerWithdrawalRequest,
-  user?: Pick<User, 'id' | 'fullName' | 'email' | 'phoneNumber'>,
+  user: Pick<User, 'id' | 'fullName' | 'email' | 'phoneNumber'> | undefined,
+  callerRole: Role | null | undefined,
 ): CustomerStaffWithdrawal {
+  const phoneNumber = user?.phoneNumber ?? null;
+  const fullContact = callerRole === Role.ADMIN;
   return {
     ...toCustomerWithdrawalResponse(w),
     failureReason: w.failureReason ?? null,
     payoutState: w.payoutState ?? null,
-    customer: user ? { id: user.id, fullName: user.fullName, email: user.email, phoneNumber: user.phoneNumber ?? null } : null,
+    customer: user ? { id: user.id, fullName: user.fullName, email: fullContact ? user.email : maskEmail(user.email), phoneNumber: fullContact ? phoneNumber : maskPhone(phoneNumber) } : null,
   };
 }

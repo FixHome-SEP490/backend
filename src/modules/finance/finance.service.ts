@@ -1,12 +1,13 @@
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { User } from '../users/entities/user.entity';
-import { forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { BadRequestException, forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { vnDayRange } from '../../shared/utils/vn-time';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
 import { firstValueFrom, timeout } from 'rxjs';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
@@ -61,9 +62,12 @@ import { PaymentVerificationPort, PAYMENT_VERIFICATION_PORT } from './payment-ve
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import {
   buildPaymentUrl, buildQueryDrRequest, isAbandonedVnpayAttempt, verifyQueryDrResponse, verifySignature, vnpayExpiry, withWebOrigin,
-  VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED,
+  VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED, VNPAY_PAID_AFTER_CLOSE, VNPAY_LINK_OPEN_MESSAGE,
+  isHeldVnpayCode, reusableVnpayAttempt, vnpayLinkStillPayable,
 } from './vnpay/vnpay.util';
 import { loadVisitCharge, sameAllocations, type VisitCharge } from './visit-charge';
+import { inspectionInvoiceBasis, isPayableInspectionInvoice } from './inspection-invoice-guard';
+import { inspectionFeeBasis, issueInspectionInvoice, type InspectionFeeBasis } from './inspection-fee';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
@@ -75,7 +79,7 @@ import { Quotation } from '../quotations/entities/quotation.entity';
 import { AdditionalCostRequest } from '../service-orders/entities/additional-cost-request.entity';
 import { InvoiceItem } from '../service-orders/entities/invoice-item.entity';
 import { RepairEvidence } from '../service-orders/entities/repair-evidence.entity';
-import { AdditionalCostStatus, CostItemType, EvidenceType, PartSource, QuotationStatus, ServicePricingMode } from '../../shared/enums';
+import { AdditionalCostStatus, CostItemType, EvidenceType, InvoiceKind, PartSource, QuotationStatus, ServicePricingMode } from '../../shared/enums';
 import { NoChargeInvoiceResponseDto } from './dto';
 import { bindVoucherPaymentLink } from '../vouchers/voucher-payment-link';
 import { VoucherPaymentLink, type VoucherFundingRail, type VoucherFundingScopeKind } from '../vouchers/entities/voucher-funding.entity';
@@ -90,14 +94,21 @@ import { allocateFundedVisitCharge } from './visit-charge';
 import { recordSignedVoucherVnpayOutcome } from '../vouchers/voucher-provider-ledger';
 import { commitConfirmedCashVoucherFunding } from '../vouchers/voucher-cash-credit';
 import { assertVoucherFundingSchemaReady } from '../vouchers/voucher-funding-readiness';
+import { collectibleAfterVoucher, heldByLink, linkCollected, linkCollection } from '../vouchers/voucher-collectible';
+import { appliedTo, applyGuarantee, collectible, guaranteeOf, lockGuaranteeCustomer, settleEndedGuarantee, visitScope, type Collectible, type GuaranteeSettler } from '../booking-guarantee/booking-guarantee';
 
 export interface FinanceActor {
   id: string;
   role: string;
 }
 
+/** A voucher quote whose amounts due are already net of the booking guarantee `held` pays with. */
+export type VoucherRailQuote = VoucherFundingAllocation & { held?: Collectible['held'] };
+
+const GUARANTEE_COVERS_ALL = 'Khoản đảm bảo đã chi trả đủ hóa đơn này. Hệ thống đang ghi nhận, bạn không cần thanh toán thêm.';
+
 @Injectable()
-export class FinanceService {
+export class FinanceService implements GuaranteeSettler {
   private readonly logger = new Logger(FinanceService.name);
 
   private cashFirstEnabled(): boolean {
@@ -158,7 +169,16 @@ export class FinanceService {
   }
 
   /** New initiation only; existing cash/provider confirmation keeps its original guards. */
+  /** The customer reopened the handover: the invoice on file is about to be reissued, so paying it would strand the order. */
+  private async assertNotAwaitingHandoverUpdate(manager: EntityManager, orderId: string): Promise<void> {
+    const order = await manager.findOne(ServiceOrder, { where: { id: orderId } });
+    if (order?.handoverUpdateRequestedAt && !order.completionRequestedAt) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Đơn đang chờ kỹ thuật viên cập nhật linh kiện. Bạn thanh toán sau khi có bàn giao mới.');
+    }
+  }
+
   private async assertNewCollectionAllowed(manager: EntityManager, scopeId: string, scopeKind: CashIntentScope = 'SOLO'): Promise<void> {
+    if (scopeKind === 'SOLO') await this.assertNotAwaitingHandoverUpdate(manager, scopeId);
     await this.assertNoStoppedCollection(manager, scopeId, scopeKind);
     await this.assertLegacyCollectionAllowed(manager, scopeId);
   }
@@ -179,6 +199,32 @@ export class FinanceService {
     if (await manager.findOne(CashPaymentIntent, { where: { scopeKind, scopeId, status: 'pending' } })) {
       throw new BusinessException(ErrorCodes.CONFLICT, 'Khách đã chọn tiền mặt. Vui lòng hủy lựa chọn đó trước khi đổi phương thức.');
     }
+  }
+
+  /**
+   * FIN-01: a VNPay link still inside its time (or its IPN grace) can still take the customer's
+   * money. While one is open no other rail may pay the same invoices, otherwise the customer could
+   * be charged twice. Links past expiry + grace are closed first, exactly as cash intents do.
+   */
+  private async assertNoLiveVnpayAttempt(manager: EntityManager, invoiceIds: string[], visitGroupId: string | null,
+    actor: FinanceActor): Promise<void> {
+    // An attempt with no stored expiry predates vnp_ExpireDate (before 01/11/2026) and can no longer be paid.
+    const anyOpen = async () => (invoiceIds.length > 0 && await manager.exists(Payment, { where: {
+      invoiceId: In(invoiceIds), purpose: PaymentPurpose.INVOICE, provider: 'vnpay', status: PaymentAttemptStatus.PENDING,
+      expiresAt: Not(IsNull()),
+    } })) || (!!visitGroupId && await manager.exists(VisitGroupPayment, { where: {
+      visitGroupId, rail: 'vnpay', status: 'pending', expiresAt: Not(IsNull()),
+    } }));
+    // One cheap read in the usual case; the expiry sweep only runs when a link is actually open.
+    if (!await anyOpen()) return;
+    await this.closeAbandonedVnpayAttempts(manager, invoiceIds, actor);
+    if (visitGroupId) await this.closeAbandonedVisitVnpayAttempts(manager, visitGroupId, actor);
+    if (await anyOpen()) throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+  }
+
+  /** Invoice ids of one order, for the VNPay guard of a cash declaration. */
+  private async orderInvoiceIds(manager: EntityManager, orderId: string): Promise<string[]> {
+    return (await manager.find(Invoice, { where: { serviceOrderId: orderId }, select: { id: true } })).map(row => row.id);
   }
 
   /** A customer selection is durable, but it never proves that physical cash changed hands. */
@@ -203,11 +249,13 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.CONFLICT, 'Mã thao tác đã được dùng.');
     }
     return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, scopeKind === 'SOLO' ? { serviceOrderId: scopeId } : { visitGroupId: scopeId });
       let customerId: string;
       let technicianId: string;
       let gross: number;
       let due: number;
       let allocations: CashIntentAllocation[];
+      let orderCode: string | null = null;
       if (scopeKind === 'SOLO') {
         const reference = await manager.findOneBy(Invoice, { serviceOrderId: scopeId });
         if (!reference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy hóa đơn.');
@@ -223,6 +271,7 @@ export class FinanceService {
           throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Không tìm thấy đơn sửa chữa.');
         }
         await this.assertNoStoppedCollection(manager, scopeId, scopeKind);
+        orderCode = order.code ?? null;
         const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: scopeId, isActive: true } });
         if (!assignment || !order.completionRequestedAt ||
             ![ServiceOrderStatus.UNDER_REPAIR, ServiceOrderStatus.COMPLETED].includes(order.status) ||
@@ -232,7 +281,7 @@ export class FinanceService {
         customerId = booking.customerId;
         technicianId = assignment.technicianId;
         gross = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
-        due = quote?.total.customerDueVnd ?? gross;
+        due = quote?.total.customerDueVnd ?? (await this.dueForInvoice(manager, booking, invoice)).dueVnd;
         if (quote && quote.total.originalGrossVnd !== gross) {
           throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn đã thay đổi.');
         }
@@ -254,11 +303,12 @@ export class FinanceService {
         const charge = await this.readyVisitCharge(manager, scopeId);
         const funded = quote ? allocateFundedVisitCharge(charge, quote) : null;
         gross = charge.total;
-        due = funded?.customerDue ?? gross;
+        const share = funded ? null : await this.dueForVisit(manager, scopeId, charge);
+        due = funded?.customerDue ?? share!.dueVnd;
         allocations = charge.allocations.map(item => ({
           invoiceId: item.invoiceId, serviceOrderId: item.serviceOrderId,
           originalGrossVnd: item.amount,
-          customerDueVnd: funded?.allocations.find(a => a.invoiceId === item.invoiceId)?.amount ?? item.amount,
+          customerDueVnd: (funded ?? share!).allocations.find(a => a.invoiceId === item.invoiceId)?.amount ?? item.amount,
         }));
         customerId = reference.customerId;
         const assignments: string[] = [];
@@ -283,6 +333,7 @@ export class FinanceService {
           throw new BusinessException(ErrorCodes.CONFLICT, 'Lượt sửa có thanh toán đang xử lý.');
         }
       }
+      if (due <= 0 && gross > 0 && !input.voucherReservationId) throw new BusinessException(ErrorCodes.CONFLICT, GUARANTEE_COVERS_ALL);
       if (due <= 0 || gross <= 0 || !Number.isSafeInteger(due) || !Number.isSafeInteger(gross)) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Khoản 0 ₫ dùng bước xác nhận miễn phí.');
       }
@@ -317,7 +368,7 @@ export class FinanceService {
         after: { scopeKind, scopeId, amount: due, voucherReservationId: input.voucherReservationId ?? null } });
       await manager.insert(Notification, { userId: technicianId,
         title: 'Khách đã chọn thanh toán tiền mặt',
-        message: `Khách đã chọn trả ${due.toLocaleString('vi-VN')} ₫ bằng tiền mặt. Chỉ xác nhận sau khi đã thực nhận đủ tiền.`,
+        message: `${cashIntentScopeLabel(scopeKind, orderCode)}: khách đã chọn trả ${due.toLocaleString('vi-VN')} ₫ bằng tiền mặt. Chỉ xác nhận sau khi đã thực nhận đủ tiền.`,
         type: 'CASH_INTENT_CREATED', referenceType: scopeKind, referenceId: scopeId, isRead: false });
       return intent;
     });
@@ -351,6 +402,7 @@ export class FinanceService {
     if (reference.voucherReservationId) await this.assertFundedCollectionReady();
     try {
       return await this.dataSource.transaction(async manager => {
+        await lockGuaranteeCustomer(manager, scopeKind === 'SOLO' ? { serviceOrderId: scopeId } : { visitGroupId: scopeId });
         // Voucher rails take campaign and reservation locks before invoice locks.
         const quote = reference.voucherReservationId ? await this.quoteVoucherRail(manager, {
           reservationId: reference.voucherReservationId, customerId: reference.customerId,
@@ -358,6 +410,7 @@ export class FinanceService {
           invoiceId: scopeKind === 'SOLO' ? reference.allocations[0]?.invoiceId : undefined,
         }) : null;
         let allocations: CashIntentAllocation[];
+        let held: Collectible['held'] = quote?.held ?? null;
         let group: VisitGroup | null = null;
         if (scopeKind === 'SOLO') {
           const invoice = await manager.findOne(Invoice, { where: { id: reference.allocations[0]?.invoiceId }, lock: { mode: 'pessimistic_write' } });
@@ -373,18 +426,22 @@ export class FinanceService {
             throw new BusinessException(ErrorCodes.CONFLICT, 'Đơn hoặc kỹ thuật viên đã thay đổi.');
           }
           const gross = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+          const share = quote ? null : await this.dueForInvoice(manager, booking, invoice);
+          held ??= share?.held ?? null;
           allocations = [{ invoiceId: invoice.id, serviceOrderId: scopeId,
-            originalGrossVnd: gross, customerDueVnd: quote?.total.customerDueVnd ?? gross }];
+            originalGrossVnd: gross, customerDueVnd: quote?.total.customerDueVnd ?? share!.dueVnd }];
         } else {
           group = await this.visitAccess(manager, scopeId, actor, true);
           if (group.customerId !== reference.customerId) {
             throw new BusinessException(ErrorCodes.CONFLICT, 'Chủ lượt sửa đã thay đổi.');
           }
           const charge = await this.readyVisitCharge(manager, scopeId);
-          const funded = quote ? allocateFundedVisitCharge(charge, quote) : null;
+          const share = quote ? null : await this.dueForVisit(manager, scopeId, charge);
+          held ??= share?.held ?? null;
+          const funded = quote ? allocateFundedVisitCharge(charge, quote) : share!;
           allocations = charge.allocations.map(item => ({ invoiceId: item.invoiceId,
             serviceOrderId: item.serviceOrderId, originalGrossVnd: item.amount,
-            customerDueVnd: funded?.allocations.find(a => a.invoiceId === item.invoiceId)?.amount ?? item.amount }));
+            customerDueVnd: funded.allocations.find(a => a.invoiceId === item.invoiceId)?.amount ?? item.amount }));
         }
         const intent = await manager.findOne(CashPaymentIntent, { where: { id: input.intentId }, lock: { mode: 'pessimistic_write' } });
         if (!intent || intent.scopeKind !== scopeKind || intent.scopeId !== scopeId ||
@@ -432,6 +489,9 @@ export class FinanceService {
           }
         }
         const now = new Date();
+        // The technician holds only the rest in cash: the part the guarantee paid goes to their wallet. After the
+        // voucher is bound (binding reads what the held guarantee pays), before the first invoice is marked paid.
+        const applyHeld = () => applyGuarantee(manager, held, { cashTechnicians: new Map(allocations.map(item => [item.invoiceId, actor.id])), actor });
         if (scopeKind === 'SOLO') {
           const allocation = allocations[0];
           const order = await manager.findOneOrFail(ServiceOrder, { where: { id: scopeId } });
@@ -447,6 +507,7 @@ export class FinanceService {
               rail: 'CASH', sourceId: settlement.id, customerId: intent.customerId,
               scopeId, scopeKind: 'SOLO' });
           }
+          await applyHeld();
           settlement.status = CashSettlementStatus.CONFIRMED;
           // The customer confirmed the intent before this receipt; there is no later approval.
           settlement.confirmedByCustomerId = intent.customerId;
@@ -469,6 +530,7 @@ export class FinanceService {
               rail: 'CASH', sourceId: payment.id, customerId: intent.customerId,
               scopeId, scopeKind: 'VISIT_GROUP' });
           }
+          await applyHeld();
           for (const allocation of allocations) {
             const locked = groupOrders.get(allocation.serviceOrderId);
             if (!locked || locked.invoice.id !== allocation.invoiceId) {
@@ -623,6 +685,13 @@ export class FinanceService {
       await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role,
         action: 'CASH_INTENT_CANCELLED', resourceType: 'cash_payment_intent', resourceId: intent.id,
         after: { scopeKind, scopeId } });
+      // Bug 448: the technician saw only the "customer chose cash" notice and could still collect cash
+      // after the customer switched to wallet/VNPay. Tell them in the same transaction.
+      const order = scopeKind === 'SOLO' ? await manager.findOne(ServiceOrder, { where: { id: scopeId } }) : null;
+      await manager.insert(Notification, { userId: intent.technicianId,
+        title: 'Khách đã hủy thanh toán tiền mặt',
+        message: `${cashIntentScopeLabel(scopeKind, order?.code ?? null)}: khách đã hủy lựa chọn trả ${Number(intent.customerDueVnd).toLocaleString('vi-VN')} ₫ bằng tiền mặt. Không thu tiền mặt cho yêu cầu này.`,
+        type: 'CASH_INTENT_CANCELLED', referenceType: scopeKind, referenceId: scopeId, isRead: false });
       return saved;
     });
   }
@@ -725,7 +794,7 @@ export class FinanceService {
       rail: VoucherFundingRail;
       invoiceId?: string;
     },
-  ): Promise<VoucherFundingAllocation> {
+  ): Promise<VoucherRailQuote> {
     const unavailable = (): never => {
       throw new BusinessException(ErrorCodes.CONFLICT, 'Ưu đãi chưa sẵn sàng thanh toán.');
     };
@@ -740,8 +809,18 @@ export class FinanceService {
     const group = await manager.findOneBy(VisitGroup, { id: input.scopeId });
     if ((input.scopeKind === 'VISIT_GROUP') !== !!group ||
         (group && group.customerId !== input.customerId)) unavailable();
+    // PO: no voucher ever reduces an inspection fee. A visit's fee invoice belongs to a CANCELLED
+    // order, which loadVoucherPreviewInvoices below already refuses for every allocation.
+    if (!group && input.invoiceId && (await manager.findOneBy(Invoice, { id: input.invoiceId }))?.kind === InvoiceKind.INSPECTION) {
+      throw new BusinessException(ErrorCodes.VOUCHER_NOT_APPLICABLE_INSPECTION_FEE, 'Ưu đãi không áp dụng cho phí kiểm tra.');
+    }
     const facts = await loadVoucherPreviewInvoices(manager, input.customerId, input.scopeId, true);
-    const quote = allocateVoucherFunding({ policy: reservation.policySnapshot, invoices: facts.invoices });
+    const priced = allocateVoucherFunding({ policy: reservation.policySnapshot, invoices: facts.invoices });
+    // Voucher first, then the booking guarantee; every rail below collects what is left after both.
+    const due = await collectibleAfterVoucher(manager, input.scopeId, !!group, priced.invoices, true);
+    const quote: VoucherRailQuote = !due.held ? priced : { held: due.held,
+      invoices: priced.invoices.map(invoice => ({ ...invoice, customerDueVnd: invoice.customerDueVnd - appliedTo(due.held!.allocations, invoice.invoiceId) })),
+      total: { ...priced.total, customerDueVnd: due.dueVnd } };
     if (quote.total.eligibleBaseVnd !== reservation.checkoutSnapshot.eligibleSubtotalVnd ||
         (input.scopeKind === 'SOLO' &&
           (quote.invoices.length !== 1 || quote.invoices[0].invoiceId !== input.invoiceId)) ||
@@ -827,7 +906,21 @@ export class FinanceService {
       relations: ['items'],
     });
     if (!invoice) return null;
-    return toInvoiceResponse(invoice, await this.committedVoucherDiscount(invoice.id));
+    const voucher = await this.committedVoucherDiscount(invoice.id);
+    return toInvoiceResponse(invoice, voucher, await this.guaranteeShareOf(order, invoice, voucher));
+  }
+
+  /** What the booking guarantee paid of an invoice, or will pay while it is held. */
+  private async guaranteeShareOf(order: ServiceOrder, invoice: Invoice, voucherDiscount: number): Promise<number> {
+    if (invoice.kind === InvoiceKind.INSPECTION) return 0;
+    const booking = await this.bookingRepository.findOneBy({ id: order.bookingId });
+    const manager = this.dataSource.manager;
+    const guarantee = booking && await guaranteeOf(manager, booking);
+    if (!guarantee) return 0;
+    if (guarantee.status !== 'HELD' || invoice.paymentStatus === PaymentStatus.PAID) return appliedTo(guarantee.allocations, invoice.id);
+    if (!booking.visitGroupId) return Math.min(guarantee.amountVnd, Math.max(0, Number(invoice.grandTotal) - voucherDiscount));
+    const due = await this.dueForVisit(manager, booking.visitGroupId, await loadVisitCharge(manager, booking.visitGroupId), false);
+    return appliedTo(due.held?.allocations, invoice.id);
   }
 
   /** One aggregate over the voucher ledger. Frozen money rows are only read, never changed. */
@@ -862,6 +955,7 @@ export class FinanceService {
 
     const mode = await this.getPaymentMode();
     const payment = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { invoiceId });
       const invoiceRepository = manager.getRepository(Invoice);
       const paymentRepository = manager.getRepository(Payment);
       const invoice = await invoiceRepository.findOne({
@@ -903,7 +997,8 @@ export class FinanceService {
       if (!order) {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Service order not found');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
       const booking = await manager.findOne(Booking, {
@@ -917,6 +1012,8 @@ export class FinanceService {
       if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được xác nhận miễn phí.');
       }
+      const due = await this.dueForInvoice(manager, booking, invoice);
+      this.assertSomethingToPay(due);
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
 
@@ -924,7 +1021,7 @@ export class FinanceService {
         invoiceId: invoice.id,
         commissionDueId: null,
         purpose: PaymentPurpose.INVOICE,
-        amount: this.requireWholeVnd(invoice.grandTotal, 'Invoice amount'),
+        amount: due.dueVnd,
         currency: 'VND',
         mode,
         provider: null,
@@ -987,6 +1084,7 @@ export class FinanceService {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Invoice not found');
       }
       const scopeId = invoiceReference?.serviceOrderId ?? scopeOrInvoiceId;
+      await lockGuaranteeCustomer(manager, scopeKind === 'SOLO' ? { serviceOrderId: scopeId } : { visitGroupId: scopeId });
       const quote = await this.quoteVoucherRail(manager, { reservationId,
         customerId: actor.id, scopeId, scopeKind, rail: 'VNPAY',
         invoiceId: invoiceReference?.id });
@@ -1069,6 +1167,7 @@ export class FinanceService {
     }
 
     const payment = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { invoiceId });
       const invoiceRepository = manager.getRepository(Invoice);
       const paymentRepository = manager.getRepository(Payment);
       const invoice = await invoiceRepository.findOne({
@@ -1087,7 +1186,8 @@ export class FinanceService {
       if (!order) {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Service order not found');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
       const booking = await manager.findOne(Booking, {
@@ -1098,18 +1198,29 @@ export class FinanceService {
       }
       this.refuseVisitInvoice(booking);
 
-      if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') < 5000) {
+      const due = await this.dueForInvoice(manager, booking, invoice);
+      this.assertSomethingToPay(due);
+      if (due.dueVnd < 5000) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'VNPay chỉ áp dụng cho hóa đơn từ 5.000 ₫. Vui lòng chọn ví hoặc tiền mặt.');
       }
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
+      await this.closeAbandonedVnpayAttempts(manager, [invoice.id], actor);
+      const open = await manager.find(Payment, { where: {
+        invoiceId: invoice.id, purpose: PaymentPurpose.INVOICE, provider: 'vnpay', status: PaymentAttemptStatus.PENDING,
+      }, order: { requestedAt: 'DESC' } });
+      const live = open.find(row => reusableVnpayAttempt(row, actor.id, due.dueVnd));
+      if (live) return live;
+      if (open.some(row => vnpayLinkStillPayable(row.expiresAt))) {
+        throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+      }
       const txnRef = randomUUID().replace(/-/g, '');
       const requestedAt = new Date();
       const created = paymentRepository.create({
         invoiceId: invoice.id,
         commissionDueId: null,
         purpose: PaymentPurpose.INVOICE,
-        amount: this.requireWholeVnd(invoice.grandTotal, 'Invoice amount'),
+        amount: due.dueVnd,
         currency: 'VND',
         mode: PaymentMode.LIVE,
         provider: 'vnpay',
@@ -1266,7 +1377,7 @@ export class FinanceService {
     }
     const fundedLink = await this.findOptionalVoucherPaymentLink({ paymentId: payment.id });
     if (fundedLink) return this.handleVoucherVnpayIpn(fundedLink.reservationId, query);
-    if (payment.status !== PaymentAttemptStatus.PENDING && this.closedAsExpired(payment.failureCode)) {
+    if (payment.status === PaymentAttemptStatus.CANCELLED) {
       return this.holdLateVnpayPayment('payment', payment.id, query);
     }
     if (payment.status !== PaymentAttemptStatus.PENDING) {
@@ -1278,7 +1389,7 @@ export class FinanceService {
     }
 
     if (query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
-      await this.applyVerification(
+      const applied = await this.applyVerification(
         payment,
         {
           outcome: 'verified',
@@ -1288,6 +1399,9 @@ export class FinanceService {
         },
         PaymentMode.LIVE,
       );
+      if (applied?.status === PaymentAttemptStatus.CANCELLED && applied.failureCode === 'INVOICE_ALREADY_PAID') {
+        await this.holdLateVnpayPayment('payment', payment.id, query);
+      }
     } else {
       await this.dataSource.transaction(async (manager) => {
         const repository = manager.getRepository(Payment);
@@ -1303,6 +1417,12 @@ export class FinanceService {
       });
     }
     return { RspCode: '00', Message: 'Confirm Success' };
+  }
+
+  /** The customer's row of a voucher payment, before its reservation (see lockGuaranteeCustomer). */
+  private async lockLinkCustomer(manager: EntityManager, reservationId: string): Promise<void> {
+    const link = await manager.findOneBy(VoucherPaymentLink, { reservationId });
+    if (link) await lockGuaranteeCustomer(manager, link.scopeKind === 'VISIT_GROUP' ? { visitGroupId: link.scopeId } : { serviceOrderId: link.scopeId });
   }
 
   /** Persist signed provider proof first so an invoice conflict cannot erase a paid callback. */
@@ -1325,15 +1445,27 @@ export class FinanceService {
       }
       return decision;
     });
+    if (outcome.decision === 'QUARANTINE' && query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
+      // FIN-03: a success for a link already closed as abandoned keeps the evidence and goes to staff with a case.
+      const link = await this.dataSource.getRepository(VoucherPaymentLink).findOneBy({ reservationId });
+      if (link?.paymentId) {
+        const attempt = await this.dataSource.getRepository(Payment).findOneBy({ id: link.paymentId });
+        if (attempt?.status === PaymentAttemptStatus.CANCELLED) return this.holdLateVnpayPayment('payment', attempt.id, query);
+      } else if (link?.visitGroupPaymentId) {
+        const attempt = await this.dataSource.getRepository(VisitGroupPayment).findOneBy({ id: link.visitGroupPaymentId });
+        if (attempt?.status === 'cancelled') return this.holdLateVnpayPayment('visit_group_payment', attempt.id, query);
+      }
+    }
     if (outcome.decision !== 'SETTLE' || !outcome.providerPaidAt || !outcome.providerReference) {
       return { RspCode: '00', Message: 'Evidence retained' };
     }
     try {
       await this.dataSource.transaction(async manager => {
+        await this.lockLinkCustomer(manager, reservationId);
         await lockVoucherFundingReservation(manager, reservationId);
         const link = await manager.findOne(VoucherPaymentLink, { where: { reservationId }, lock: { mode: 'pessimistic_write' } });
         if (!link || link.rail !== 'VNPAY' || link.providerTxnRef !== query.vnp_TxnRef ||
-            link.customerDueVnd !== Number(query.vnp_Amount) / 100) {
+            linkCollected(link) !== Number(query.vnp_Amount) / 100) {
           throw new BusinessException(ErrorCodes.CONFLICT, 'Thanh toán ưu đãi không khớp.');
         }
         const paidAt = outcome.providerPaidAt!;
@@ -1353,6 +1485,7 @@ export class FinanceService {
           payment.providerReference = providerReference;
           payment.verifiedAt = paidAt;
           await manager.save(Payment, payment);
+          await applyGuarantee(manager, await heldByLink(manager, link));
           await this.markInvoicePaidOnline(manager, invoice, payment.requestedByUserId, paidAt);
           await commitVerifiedVoucherFunding(manager, payment.id);
           await this.vouchersService!.redeemSettled(payment.id, manager);
@@ -1362,7 +1495,8 @@ export class FinanceService {
           if (payment.status !== 'pending' || payment.allocations.length !== link.allocationSnapshot.length) {
             throw new BusinessException(ErrorCodes.CONFLICT, 'Visit payment changed.');
           }
-          const due = new Map(link.allocationSnapshot.map(item => [item.invoiceId, item.customerDueVnd]));
+          const due = new Map(linkCollection(link).invoices.map(item => [item.invoiceId, item.customerDueVnd]));
+          await applyGuarantee(manager, await heldByLink(manager, link));
           for (const allocation of payment.allocations) {
             const snapshot = link.allocationSnapshot.find(item => item.invoiceId === allocation.invoiceId);
             const invoice = await manager.findOne(Invoice, { where: { id: allocation.invoiceId }, lock: { mode: 'pessimistic_write' } });
@@ -1510,6 +1644,7 @@ export class FinanceService {
       }
       const invoiceReference = await manager.findOneBy(Invoice, { serviceOrderId: orderId });
       if (!invoiceReference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Invoice not found');
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       const quote = await this.quoteVoucherRail(manager, { reservationId,
         customerId: booking.customerId, scopeId: orderId, scopeKind: 'SOLO',
         rail: 'CASH', invoiceId: invoiceReference.id });
@@ -1530,6 +1665,7 @@ export class FinanceService {
       }
       await this.assertNoStoppedCollection(manager, orderId);
       await this.assertLegacyCashCompatibility(manager, 'SOLO', orderId);
+      await this.assertNoLiveVnpayAttempt(manager, await this.orderInvoiceIds(manager, orderId), null, actor);
       const existing = await manager.findOne(CashSettlement, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
       if (existing) {
         if (existing.status !== CashSettlementStatus.PENDING_CONFIRMATION ||
@@ -1557,12 +1693,14 @@ export class FinanceService {
     return this.dataSource.transaction(async manager => {
       const group = await manager.findOneBy(VisitGroup, { id: groupId });
       if (!group) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Visit not found');
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       const quote = await this.quoteVoucherRail(manager, { reservationId,
         customerId: group.customerId, scopeId: groupId, scopeKind: 'VISIT_GROUP', rail: 'CASH' });
       await this.visitAccess(manager, groupId, actor, true);
       const funded = allocateFundedVisitCharge(await this.readyVisitCharge(manager, groupId), quote);
       await this.assertNoStoppedCollection(manager, groupId, 'VISIT_GROUP');
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       if (this.requireWholeVnd(dto.declaredAmount, 'Declared amount') !== funded.customerDue) {
         throw new BusinessException(ErrorCodes.CASH_SETTLEMENT_MISMATCH, 'Số tiền mặt không khớp với số tiền khách cần trả.');
       }
@@ -1613,6 +1751,7 @@ export class FinanceService {
     if (voucherReservationId !== undefined) return this.declareVoucherCash(orderId, dto, actor, voucherReservationId);
 
     const result = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       const orderRepository = manager.getRepository(ServiceOrder);
       const invoiceRepository = manager.getRepository(Invoice);
       const settlementRepository = manager.getRepository(CashSettlement);
@@ -1626,12 +1765,18 @@ export class FinanceService {
       const assignment = await manager.findOne(TechnicianAssignment, {
         where: { serviceOrderId: orderId, technicianId: actor.id, isActive: true },
       });
-      if (!assignment) {
+      // A cancelled order's due inspection fee is collected by the technician who quoted it, never another one.
+      const inspection = order.status === ServiceOrderStatus.CANCELLED
+        ? await this.payableInspection(manager, orderId)
+        : null;
+      if (!assignment && inspection?.technicianId !== actor.id) {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
       }
-      this.refuseVisitInvoice(await manager.findOne(Booking, { where: { id: order.bookingId } }));
+      const cashBooking = await manager.findOne(Booking, { where: { id: order.bookingId } });
+      this.refuseVisitInvoice(cashBooking);
       // Serializes CASH-COLLECTED self-declaration with new jobs and withdrawal writes.
       if (
+        !inspection &&
         ![ServiceOrderStatus.UNDER_REPAIR, ServiceOrderStatus.COMPLETED].includes(order.status)
       ) {
         throw new BusinessException(
@@ -1651,10 +1796,13 @@ export class FinanceService {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Invoice is already paid');
       }
       await this.assertLegacyCashCompatibility(manager, 'SOLO', orderId);
+      await this.assertNoLiveVnpayAttempt(manager, await this.orderInvoiceIds(manager, orderId), null, actor);
 
       if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
         throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được khách hàng xác nhận miễn phí.');
       }
+      const due = await this.dueForInvoice(manager, cashBooking, invoice);
+      this.assertSomethingToPay(due);
       await this.assertNewCollectionAllowed(manager, order.id);
 
       let settlement = await settlementRepository.findOne({
@@ -1690,9 +1838,7 @@ export class FinanceService {
       settlement.disputedByCustomerId = null;
       settlement.disputedAt = null;
 
-      const mismatch =
-        settlement.declaredAmount !==
-        this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+      const mismatch = settlement.declaredAmount !== due.dueVnd;
       if (mismatch) {
         const now = new Date();
         settlement.status = CashSettlementStatus.DISPUTED;
@@ -1711,6 +1857,7 @@ export class FinanceService {
           actor,
           booking?.customerId ?? null,
           null,
+          due.dueVnd,
         );
         await this.auditLogService.logWithManager(manager, {
           actorUserId: actor.id,
@@ -1720,7 +1867,7 @@ export class FinanceService {
           resourceId: savedSettlement.id,
           after: {
             status: savedSettlement.status,
-            expectedAmount: Number(invoice.grandTotal),
+            expectedAmount: due.dueVnd,
             declaredAmount: Number(savedSettlement.declaredAmount),
           },
         });
@@ -1758,12 +1905,14 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.PAYMENT_PROVIDER_UNAVAILABLE, 'Thanh toán ưu đãi chưa sẵn sàng.');
     }
     return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       await lockVoucherFundingReservation(manager, reservationId);
       const link = await manager.findOneBy(VoucherPaymentLink, { reservationId });
       if (!link || link.rail !== 'CASH' || link.scopeKind !== 'SOLO' ||
           link.scopeId !== orderId || link.customerId !== actor.id || !link.cashSettlementId) {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Cash settlement not found');
       }
+      const due = linkCollected(link);
       const order = await manager.findOne(ServiceOrder, { where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
       const booking = order && await manager.findOneBy(Booking, { id: order.bookingId });
       const invoice = order && await manager.findOne(Invoice, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
@@ -1771,7 +1920,7 @@ export class FinanceService {
       if (!order || !booking || booking.customerId !== actor.id || booking.visitGroupId ||
           !invoice || !settlement || settlement.serviceOrderId !== orderId ||
           Number(invoice.grandTotal) !== link.originalGrossVnd ||
-          Number(settlement.declaredAmount) !== link.customerDueVnd) {
+          Number(settlement.declaredAmount) !== due) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Cash settlement changed.');
       }
       if (settlement.status === CashSettlementStatus.CONFIRMED) return toCashSettlementResponse(settlement);
@@ -1781,7 +1930,7 @@ export class FinanceService {
       }
       const agreed = dto.agreed === true &&
         (dto.confirmedAmount === undefined ||
-          this.requireWholeVnd(dto.confirmedAmount, 'Confirmed amount') === link.customerDueVnd);
+          this.requireWholeVnd(dto.confirmedAmount, 'Confirmed amount') === due);
       if (!agreed) {
         settlement.status = CashSettlementStatus.DISPUTED;
         settlement.confirmedByCustomerId = null;
@@ -1795,7 +1944,7 @@ export class FinanceService {
         await this.supportCasesService.openCase({
           caseType: SupportCaseType.CASH_MISMATCH,
           reason: 'Tiền mặt sau ưu đãi chưa khớp',
-          description: [`Đơn ${orderId}: cần thu ${link.customerDueVnd} VND`,
+          description: [`Đơn ${orderId}: cần thu ${due} VND`,
             `thợ báo ${settlement.declaredAmount} VND`,
             dto.confirmedAmount === undefined ? null : `khách xác nhận ${dto.confirmedAmount} VND`,
             dto.disputeReason ?? null].filter(Boolean).join('; '),
@@ -1810,12 +1959,13 @@ export class FinanceService {
       const now = new Date();
       settlement.status = CashSettlementStatus.CONFIRMED;
       settlement.confirmedByCustomerId = actor.id;
-      settlement.confirmedAmount = link.customerDueVnd;
+      settlement.confirmedAmount = due;
       settlement.confirmedAt = now;
       settlement.disputeReason = null;
       await manager.save(CashSettlement, settlement);
+      await applyGuarantee(manager, await heldByLink(manager, link), { cashTechnicians: new Map([[invoice.id, settlement.declaredByTechnicianId]]), actor });
       await this.applyConfirmedCash(manager, { order, invoice, settlement, actor, now,
-        collectedAmount: link.customerDueVnd });
+        collectedAmount: due });
       await commitConfirmedCashVoucherFunding(manager, reservationId, this.walletService!);
       await this.vouchersService!.redeemSettled(settlement.id, manager);
       return toCashSettlementResponse(settlement);
@@ -1841,32 +1991,31 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.PAYMENT_PROVIDER_UNAVAILABLE, 'Thanh toán ưu đãi chưa sẵn sàng.');
     }
     return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       await lockVoucherFundingReservation(manager, reservationId);
       const link = await manager.findOneBy(VoucherPaymentLink, { reservationId });
       if (!link || link.rail !== 'CASH' || link.scopeKind !== 'VISIT_GROUP' ||
           link.scopeId !== groupId || link.customerId !== actor.id || !link.visitGroupPaymentId) {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit cash settlement not found');
       }
+      const due = linkCollected(link);
       await this.visitAccess(manager, groupId, actor, true);
       const payment = await manager.findOne(VisitGroupPayment, {
         where: { id: link.visitGroupPaymentId }, lock: { mode: 'pessimistic_write' },
       });
       if (!payment || payment.visitGroupId !== groupId || payment.rail !== 'cash' ||
-          Number(payment.amount) !== link.customerDueVnd) {
+          Number(payment.amount) !== due) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Visit cash settlement changed.');
       }
       if (payment.status === 'verified') return { id: payment.id, status: payment.status, amount: Number(payment.amount) };
       if (payment.status !== 'pending_confirmation') {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Visit cash settlement is no longer pending.');
       }
-      const funded = allocateFundedVisitCharge(await this.readyVisitCharge(manager, groupId), {
-        invoices: link.allocationSnapshot, total: { originalGrossVnd: link.originalGrossVnd,
-          customerDueVnd: link.customerDueVnd } as VoucherFundingAllocation['total'],
-      });
+      const funded = allocateFundedVisitCharge(await this.readyVisitCharge(manager, groupId), linkCollection(link));
       if (!sameAllocations(payment.allocations, funded.allocations) ||
           dto.agreed !== true ||
           (dto.confirmedAmount !== undefined &&
-            this.requireWholeVnd(dto.confirmedAmount, 'Confirmed amount') !== link.customerDueVnd)) {
+            this.requireWholeVnd(dto.confirmedAmount, 'Confirmed amount') !== due)) {
         payment.status = 'disputed';
         payment.failureCode = 'CUSTOMER_DISPUTED';
         await manager.save(VisitGroupPayment, payment);
@@ -1875,7 +2024,7 @@ export class FinanceService {
         await this.supportCasesService.openCase({
           caseType: SupportCaseType.CASH_MISMATCH,
           reason: 'Tiền mặt của lượt sửa nhiều máy chưa khớp',
-          description: [`Lượt ${groupId}: thợ báo ${link.customerDueVnd} VND`,
+          description: [`Lượt ${groupId}: thợ báo ${due} VND`,
             dto.confirmedAmount === undefined ? null : `khách xác nhận ${dto.confirmedAmount} VND`,
             dto.disputeReason ?? null].filter(Boolean).join('; '),
           bookingId: order?.bookingId ?? null,
@@ -1887,6 +2036,8 @@ export class FinanceService {
         return { id: payment.id, status: payment.status, amount: Number(payment.amount) };
       }
       const now = new Date();
+      await applyGuarantee(manager, await heldByLink(manager, link), {
+        cashTechnicians: new Map(payment.allocations.map(item => [item.invoiceId, payment.requestedByUserId])), actor });
       for (const allocation of payment.allocations) {
         const order = await manager.findOneOrFail(ServiceOrder, { where: { id: allocation.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
@@ -1948,6 +2099,7 @@ export class FinanceService {
     }
 
     const result = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
       const orderRepository = manager.getRepository(ServiceOrder);
       const invoiceRepository = manager.getRepository(Invoice);
       const settlementRepository = manager.getRepository(CashSettlement);
@@ -1995,7 +2147,9 @@ export class FinanceService {
         );
       }
 
-      const invoiceAmount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+      const due = await this.dueForInvoice(manager, booking, invoice);
+      const invoiceAmount = due.dueVnd;
+      await this.assertNotAwaitingHandoverUpdate(manager, order.id);
       await this.assertLegacyCollectionAllowed(manager, order.id);
       const declaredAmount = this.requireWholeVnd(
         settlement.declaredAmount,
@@ -2029,6 +2183,7 @@ export class FinanceService {
           actor,
           booking.customerId,
           dto.confirmedAmount ?? null,
+          invoiceAmount,
         );
         await this.auditLogService.logWithManager(manager, {
           actorUserId: actor.id,
@@ -2055,7 +2210,8 @@ export class FinanceService {
       settlement.disputedByCustomerId = null;
       settlement.disputedAt = null;
       const savedSettlement = await settlementRepository.save(settlement);
-      await this.applyConfirmedCash(manager, { order, invoice, settlement: savedSettlement, actor, now });
+      await applyGuarantee(manager, due.held, { cashTechnicians: new Map([[invoice.id, savedSettlement.declaredByTechnicianId]]), actor });
+      await this.applyConfirmedCash(manager, { order, invoice, settlement: savedSettlement, actor, now, collectedAmount: invoiceAmount });
       await this.auditLogService.logWithManager(manager, {
         actorUserId: actor.id,
         actorRole: actor.role,
@@ -2203,13 +2359,56 @@ export class FinanceService {
   async listPlatformDues(
     query: PlatformDueQueryDto,
   ): Promise<{ data: PlatformDueResponseDto[]; total: number }> {
-    const [dues, total] = await this.platformDueRepository.findAndCount({
-      where: query.status ? { status: query.status } : {},
-      order: { createdAt: 'DESC' },
-      skip: query.skip,
-      take: query.limit,
-    });
-    return { data: dues.map(toPlatformDueResponse), total };
+    // The order code comes from the same query (the console showed only "Xem đơn"). One order per due, so
+    // offset/limit pages correctly without the extra DISTINCT query skip/take would add.
+    const qb = this.platformDueRepository
+      .createQueryBuilder('due')
+      .leftJoinAndMapOne('due.serviceOrder', ServiceOrder, 'so', 'so.id = due.serviceOrderId')
+      .select(['due', 'so.id', 'so.code'])
+      .orderBy('due.createdAt', 'DESC')
+      .offset(query.skip)
+      .limit(query.limit);
+    // By the day the due was raised, Vietnam time (PO 23/12/2026: the admin exports a period).
+    const days = vnDayRange(query.from, query.to);
+    if (!days) throw new BadRequestException('Khoảng ngày không hợp lệ.');
+    const conditions: string[] = [];
+    if (query.status) conditions.push('due.status = :status');
+    if (days.from) conditions.push('due.createdAt >= :fromDay');
+    if (days.toExclusive) conditions.push('due.createdAt < :toDay');
+    if (conditions.length) {
+      qb.where(conditions.join(' AND '), {
+        ...(query.status ? { status: query.status } : {}),
+        ...(days.from ? { fromDay: days.from } : {}),
+        ...(days.toExclusive ? { toDay: days.toExclusive } : {}),
+      });
+    }
+    const [dues, total] = await qb.getManyAndCount();
+    // Bug 431: whose due it is and the parts fee inside it, read once for the page.
+    const extra = new Map<string, { technician_id: string | null; technician_name: string | null; parts_fee: string | null }>();
+    if (dues.length) {
+      const rows: Array<{ invoice_id: string; technician_id: string | null; technician_name: string | null; parts_fee: string | null }> = await this.dataSource.query(
+        `SELECT i.id AS invoice_id, i.parts_warranty_ops_fee AS parts_fee, tu.id AS technician_id, tu.full_name AS technician_name
+           FROM invoices i
+           LEFT JOIN technician_assignments ta ON ta.service_order_id = i.service_order_id AND ta.is_active = true
+           LEFT JOIN users tu ON tu.id = ta.technician_id
+          WHERE i.id = ANY($1::uuid[])`,
+        [[...new Set(dues.map((d) => d.invoiceId))]],
+      );
+      for (const r of rows) extra.set(r.invoice_id, r);
+    }
+    return {
+      data: dues.map((due) => {
+        const more = extra.get(due.invoiceId);
+        return {
+          ...toPlatformDueResponse(due),
+          orderCode: (due as PlatformDue & { serviceOrder?: Pick<ServiceOrder, 'code'> | null }).serviceOrder?.code ?? null,
+          technicianId: more?.technician_id ?? null,
+          technicianName: more?.technician_name ?? null,
+          partsFeeSnapshot: Number(more?.parts_fee ?? 0),
+        };
+      }),
+      total,
+    };
   }
 
   /**
@@ -2304,6 +2503,9 @@ export class FinanceService {
         where: { serviceOrderId: order.id, technicianId: actor.id, isActive: true },
       });
       if (assignment) return;
+      // The quoting technician still reads a cancelled order's inspection invoice to collect it.
+      if (order.status === ServiceOrderStatus.CANCELLED &&
+          (await this.payableInspection(manager ?? this.dataSource.manager, order.id))?.technicianId === actor.id) return;
     }
     throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
   }
@@ -2384,6 +2586,7 @@ export class FinanceService {
     }
 
     return this.dataSource.transaction(async (manager) => {
+      if (payment.purpose === PaymentPurpose.INVOICE) await lockGuaranteeCustomer(manager, { invoiceId: payment.invoiceId });
       const paymentRepository = manager.getRepository(Payment);
       const current = await paymentRepository.findOne({
         where: { id: payment.id },
@@ -2405,11 +2608,14 @@ export class FinanceService {
           current.failureCode = 'INVOICE_ALREADY_PAID';
           return paymentRepository.save(current);
         }
-        if (Number(invoice.grandTotal) !== Number(current.amount)) {
+        const order = await manager.findOne(ServiceOrder, { where: { id: invoice.serviceOrderId } });
+        const due = await this.dueForInvoice(manager, order ? { id: order.bookingId } : null, invoice);
+        if (due.dueVnd !== Number(current.amount)) {
           current.status = PaymentAttemptStatus.FAILED;
           current.failureCode = ErrorCodes.PAYMENT_AMOUNT_MISMATCH;
           return paymentRepository.save(current);
         }
+        await applyGuarantee(manager, due.held);
         await this.markInvoicePaidOnline(manager, invoice, current.requestedByUserId, now);
       } else if (current.purpose === PaymentPurpose.COMMISSION_DUE && current.commissionDueId) {
         const dueRepository = manager.getRepository(CommissionDue);
@@ -2483,6 +2689,7 @@ export class FinanceService {
     if (this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') <= 0) {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được xác nhận miễn phí.');
     }
+    await this.assertInspectionStillPayable(manager, invoice);
     const invoiceRepository = manager.getRepository(Invoice);
     const orderRepository = manager.getRepository(ServiceOrder);
     invoice.paymentStatus = PaymentStatus.PAID;
@@ -2520,7 +2727,7 @@ export class FinanceService {
         await applyOrderCompletionEffects(manager, order, invoice.id, now);
       }
     }
-    if (this.settlementService && order.status === ServiceOrderStatus.COMPLETED) {
+    if (this.settlementService && (order.status === ServiceOrderStatus.COMPLETED || invoice.kind === InvoiceKind.INSPECTION)) {
       await this.settlementService.trySettleOrder(order.id, manager);
     }
   }
@@ -2529,7 +2736,7 @@ export class FinanceService {
   private async assertNoChargeIntegrity(manager: EntityManager, invoice: Invoice, order: ServiceOrder, booking: Booking): Promise<void> {
     const fail = () => { throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn chưa khớp chi phí đã duyệt. Vui lòng liên hệ FixHome để kiểm tra.'); };
     for (const value of [invoice.grandTotal, invoice.laborTotal, invoice.partsTotal, invoice.fixHomePartsTotal,
-      invoice.technicianPartsTotal, invoice.technicianPartWarrantyFeeTotal, invoice.shippingFee, invoice.commissionAmount]) {
+      invoice.technicianPartsTotal, invoice.technicianPartWarrantyFeeTotal, invoice.shippingFee, invoice.commissionAmount, invoice.partsWarrantyOpsFee ?? 0]) {
       if (value == null || this.requireWholeVnd(value, 'Invoice snapshot') !== 0) fail();
     }
     const persistedItems = await manager.find(InvoiceItem, { where: { invoiceId: invoice.id } });
@@ -2568,6 +2775,127 @@ export class FinanceService {
         await manager.count(AdditionalCostRequest, { where: { serviceOrderId: order.id, status: AdditionalCostStatus.PENDING_APPROVAL } })) fail();
   }
 
+  /** The free close itself, shared by the customer's confirmation and the booking guarantee. The caller holds the order and invoice locks. */
+  private async closeNoCharge(manager: EntityManager, invoice: Invoice, order: ServiceOrder, booking: Booking, actor: { id: string | null; role: string }): Promise<void> {
+    await this.assertNoChargeIntegrity(manager, invoice, order, booking);
+    const required = await this.configService.getInt('evidence.after.min_count', 1);
+    if (await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }) < required) {
+      throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_AFTER, 'Cần ảnh sau sửa chữa trước khi hoàn tất đơn.');
+    }
+    await assertPartRecordsComplete(manager, order.id);
+    const now = new Date();
+    invoice.paymentStatus = PaymentStatus.PAID;
+    invoice.paidAt = now;
+    await manager.save(Invoice, invoice);
+    order.paymentStatus = PaymentStatus.PAID;
+    // D01: a safety pause keeps the free confirmation but withholds the completion, like a case hold.
+    if (!await isCompletionHeld(manager, order.id) && !await isSafetyPaused(manager, order.id)) {
+      if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.COMPLETED)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Không thể hoàn tất đơn sửa chữa.');
+      order.status = ServiceOrderStatus.COMPLETED;
+      order.completedAt = now;
+      await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: ServiceOrderStatus.UNDER_REPAIR, toStatus: order.status,
+        actorUserId: actor.id, actorRole: actor.role, reason: actor.id ? 'Customer confirmed NO_CHARGE invoice' : 'NO_CHARGE invoice closed with the booking guarantee' });
+      await applyOrderCompletionEffects(manager, order, invoice.id, now);
+    }
+    await manager.save(ServiceOrder, order);
+    await manager.update(Payment, { invoiceId: invoice.id, status: PaymentAttemptStatus.PENDING }, { status: PaymentAttemptStatus.CANCELLED, failureCode: 'NO_CHARGE_CONFIRMED' });
+    await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INVOICE_NO_CHARGE_CONFIRMED',
+      resourceType: 'invoice', resourceId: invoice.id, after: { serviceOrderId: order.id, amount: 0, method: 'NO_CHARGE', orderStatus: order.status } });
+  }
+
+  /**
+   * Contract 09B section 9: when the guarantee leaves nothing to pay, the invoice closes by itself and nobody is asked to
+   * pay 0đ. Called after the commands that can lead there (handover, a device ending, a voucher applied) and by the
+   * sweep; orders without a held guarantee are left exactly as before. Refusals mean "not yet" and stay quiet.
+   */
+  async settleCoveredByGuarantee(scopeId: string): Promise<boolean> {
+    try {
+      const reader = this.dataSource.manager;
+      let group = await reader.findOneBy(VisitGroup, { id: scopeId });
+      const order = group ? null : await reader.findOneBy(ServiceOrder, { id: scopeId });
+      const booking = order && await reader.findOneBy(Booking, { id: order.bookingId });
+      // A device of a visit is paid with its visit.
+      if (booking?.visitGroupId) group = await reader.findOneBy(VisitGroup, { id: booking.visitGroupId });
+      if (!group && !booking) return false;
+      const guarantee = await guaranteeOf(reader, group ? visitScope(group.id) : booking);
+      if (guarantee?.status !== 'HELD') return false;
+      const scope = group?.id ?? order!.id;
+      const reservation = await reader.findOneBy(VoucherReservation, { scopeId: scope, state: ReservationState.RESERVED });
+      if (reservation && +reservation.expiresAt > Date.now()) {
+        const invoice = group ? null : await reader.findOneBy(Invoice, { serviceOrderId: scope });
+        if (!group && !invoice) return false;
+        await this.closeVoucherZeroDue(group ? 'VISIT_GROUP' : 'SOLO', group?.id ?? invoice!.id, { id: guarantee.customerId, role: Role.CUSTOMER }, reservation.id);
+        return true;
+      }
+      return await this.dataSource.transaction(manager => group ? this.closeCoveredVisit(manager, group.id) : this.closeCoveredOrder(manager, scope));
+    } catch (error) {
+      if (!(error instanceof BusinessException)) this.logger.warn(`Invoice of ${scopeId} not closed with its guarantee: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
+  private async closeCoveredOrder(manager: EntityManager, orderId: string): Promise<boolean> {
+    await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
+    const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId }, lock: { mode: 'pessimistic_write' } });
+    if (!invoice || invoice.kind === InvoiceKind.INSPECTION || invoice.paymentStatus !== PaymentStatus.UNPAID) return false;
+    const order = await manager.findOneOrFail(ServiceOrder, { where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
+    const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
+    if (order.status !== ServiceOrderStatus.UNDER_REPAIR || !order.completionRequestedAt) return false;
+    const due = await this.dueForInvoice(manager, booking, invoice);
+    if (!due.held || due.dueVnd > 0) return false;
+    await this.assertNothingElsePaying(manager, 'SOLO', orderId, [invoice]);
+    await this.closeCoveredInvoices(manager, due, [{ invoice, order, booking }]);
+    return true;
+  }
+
+  private async closeCoveredVisit(manager: EntityManager, groupId: string): Promise<boolean> {
+    await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
+    await manager.findOneOrFail(VisitGroup, { where: { id: groupId }, lock: { mode: 'pessimistic_write' } });
+    const charge = await loadVisitCharge(manager, groupId, true);
+    if (charge.waiting > 0 || charge.financialFollowupRequired || charge.inspectionToIssue) return false;
+    const due = await this.dueForVisit(manager, groupId, charge);
+    if (!due.held || due.dueVnd > 0) return false;
+    const repaired = charge.devices.filter(device => device.state === 'succeeded' && !device.paid && device.invoiceId && device.serviceOrderId);
+    if (!repaired.length) return false;
+    const rows: Array<{ invoice: Invoice; order: ServiceOrder; booking: Booking }> = [];
+    for (const device of repaired) {
+      const order = await manager.findOneOrFail(ServiceOrder, { where: { id: device.serviceOrderId! }, lock: { mode: 'pessimistic_write' } });
+      if (order.status !== ServiceOrderStatus.UNDER_REPAIR) return false;
+      rows.push({ order, invoice: await manager.findOneByOrFail(Invoice, { id: device.invoiceId! }), booking: await manager.findOneByOrFail(Booking, { id: device.bookingId }) });
+    }
+    await this.assertNothingElsePaying(manager, 'VISIT_GROUP', groupId, rows.map(row => row.invoice));
+    await this.closeCoveredInvoices(manager, due, rows);
+    return true;
+  }
+
+  /** An attempt still open could collect money for an invoice about to close: leave it to that attempt. */
+  private async assertNothingElsePaying(manager: EntityManager, scopeKind: CashIntentScope, scopeId: string, invoices: Invoice[]): Promise<void> {
+    const actor: FinanceActor = { id: null as unknown as string, role: 'system' };
+    await this.assertNoActiveCashIntent(manager, scopeKind, scopeId);
+    await this.assertNewCollectionAllowed(manager, scopeId, scopeKind);
+    await this.closeAbandonedVnpayAttempts(manager, invoices.map(invoice => invoice.id), actor);
+    if (scopeKind === 'VISIT_GROUP') await this.closeAbandonedVisitVnpayAttempts(manager, scopeId, actor);
+    const busy = await manager.exists(Payment, { where: { invoiceId: In(invoices.map(invoice => invoice.id)), status: PaymentAttemptStatus.PENDING } })
+      || await manager.exists(CashSettlement, { where: { serviceOrderId: In(invoices.map(invoice => invoice.serviceOrderId)) } })
+      || (scopeKind === 'VISIT_GROUP' && await manager.exists(VisitGroupPayment, { where: { visitGroupId: scopeId, status: In(['pending', 'pending_confirmation']) } }));
+    if (busy) throw new BusinessException(ErrorCodes.CONFLICT, 'Đơn có thanh toán đang xử lý.');
+  }
+
+  private async closeCoveredInvoices(manager: EntityManager, due: Collectible, rows: Array<{ invoice: Invoice; order: ServiceOrder; booking: Booking }>): Promise<void> {
+    const system = { id: null, role: 'system' };
+    const now = new Date();
+    await applyGuarantee(manager, due.held, { actor: system });
+    for (const { invoice, order, booking } of rows) {
+      if (Number(invoice.grandTotal) === 0) {
+        await this.closeNoCharge(manager, invoice, order, booking, system);
+        continue;
+      }
+      await this.markInvoicePaidOnline(manager, invoice, booking.customerId, now);
+      await this.auditLogService.logWithManagerStrict(manager, { actorUserId: null, actorRole: 'system', action: 'INVOICE_COVERED_BY_GUARANTEE',
+        resourceType: 'invoice', resourceId: invoice.id, after: { serviceOrderId: order.id, amount: Number(invoice.grandTotal), collected: 0, guaranteeId: due.held!.guarantee.id } });
+    }
+  }
+
   /** Customer-authorized zero confirmation: no provider success, Payment row or wallet/settlement entry. */
   async confirmNoChargeInvoice(invoiceId: string, actor: FinanceActor): Promise<NoChargeInvoiceResponseDto> {
     if (actor.role !== Role.CUSTOMER) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Chỉ khách hàng được xác nhận hóa đơn.');
@@ -2583,6 +2911,7 @@ export class FinanceService {
       if (this.requireWholeVnd(reference.grandTotal, 'Invoice amount') !== 0) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn còn số tiền cần thanh toán.');
       }
+      await lockGuaranteeCustomer(manager, { invoiceId });
       // Match parts/completion lock order, then serialize zero confirmation and replay.
       order = await manager.findOneOrFail(ServiceOrder, { where: { id: order.id }, lock: { mode: 'pessimistic_write' } });
       const invoice = await manager.findOneOrFail(Invoice, { where: { id: invoiceId, serviceOrderId: order.id }, lock: { mode: 'pessimistic_write' } });
@@ -2595,30 +2924,9 @@ export class FinanceService {
       if (invoice.paymentStatus !== PaymentStatus.UNPAID || order.status !== ServiceOrderStatus.UNDER_REPAIR || !order.completionRequestedAt) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn sửa chữa chưa sẵn sàng để xác nhận miễn phí.');
       }
-      await this.assertNoChargeIntegrity(manager, invoice, order, booking);
-      const required = await this.configService.getInt('evidence.after.min_count', 1);
-      if (await manager.count(RepairEvidence, { where: { serviceOrderId: order.id, type: EvidenceType.AFTER } }) < required) {
-        throw new BusinessException(ErrorCodes.EVIDENCE_REQUIRED_AFTER, 'Cần ảnh sau sửa chữa trước khi hoàn tất đơn.');
-      }
-      await assertPartRecordsComplete(manager, order.id);
-      const now = new Date();
-      invoice.paymentStatus = PaymentStatus.PAID;
-      invoice.paidAt = now;
-      await manager.save(Invoice, invoice);
-      order.paymentStatus = PaymentStatus.PAID;
-      // D01: a safety pause keeps the free confirmation but withholds the completion, like a case hold.
-      if (!await isCompletionHeld(manager, order.id) && !await isSafetyPaused(manager, order.id)) {
-        if (!ServiceOrderStateMachine.canTransition(order.status, ServiceOrderStatus.COMPLETED)) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Không thể hoàn tất đơn sửa chữa.');
-        order.status = ServiceOrderStatus.COMPLETED;
-        order.completedAt = now;
-        await manager.insert(OrderStatusHistory, { serviceOrderId: order.id, fromStatus: ServiceOrderStatus.UNDER_REPAIR, toStatus: order.status,
-          actorUserId: actor.id, actorRole: actor.role, reason: 'Customer confirmed NO_CHARGE invoice' });
-        await applyOrderCompletionEffects(manager, order, invoice.id, now);
-      }
-      await manager.save(ServiceOrder, order);
-      await manager.update(Payment, { invoiceId: invoice.id, status: PaymentAttemptStatus.PENDING }, { status: PaymentAttemptStatus.CANCELLED, failureCode: 'NO_CHARGE_CONFIRMED' });
-      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'INVOICE_NO_CHARGE_CONFIRMED',
-        resourceType: 'invoice', resourceId: invoice.id, after: { serviceOrderId: order.id, amount: 0, method: 'NO_CHARGE', orderStatus: order.status } });
+      await this.closeNoCharge(manager, invoice, order, booking, actor);
+      // A 0đ invoice uses none of the guarantee: it goes back once every device has its result.
+      await settleEndedGuarantee(manager, booking, actor);
       return response();
     });
   }
@@ -2644,6 +2952,7 @@ export class FinanceService {
         throw new BusinessException(ErrorCodes.NOT_FOUND, 'Invoice not found');
       }
       const scopeId = reference?.serviceOrderId ?? scopeOrInvoiceId;
+      await lockGuaranteeCustomer(manager, scopeKind === 'SOLO' ? { serviceOrderId: scopeId } : { visitGroupId: scopeId });
       const quote = await this.quoteVoucherRail(manager, { reservationId,
         customerId: actor.id, scopeId, scopeKind, rail: 'ZERO', invoiceId: reference?.id });
       if (scopeKind === 'SOLO') {
@@ -2664,13 +2973,14 @@ export class FinanceService {
       await this.assertNoActiveCashIntent(manager, scopeKind, scopeId);
       const link = await bindVoucherPaymentLink(manager, reservationId, 'ZERO');
       if (link.customerId !== actor.id || link.scopeId !== scopeId ||
-          link.scopeKind !== scopeKind || link.customerDueVnd !== 0) {
+          link.scopeKind !== scopeKind || linkCollected(link) !== 0) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Voucher closeout changed.');
       }
       const now = new Date((await manager.query('SELECT clock_timestamp() AS now'))[0]?.now);
       if (!Number.isFinite(+now) || +now < +link.createdAt) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Voucher closeout time is invalid.');
       }
+      await applyGuarantee(manager, quote.held ?? null, { actor });
       for (const allocation of quote.invoices) {
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
         if (Number(invoice.grandTotal) !== allocation.originalGrossVnd ||
@@ -2692,6 +3002,7 @@ export class FinanceService {
     return this.dataSource.transaction(async manager => {
       const reference = await manager.findOneBy(Invoice, { id: invoiceId });
       if (!reference) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Invoice not found');
+      await lockGuaranteeCustomer(manager, { invoiceId });
       const quote = await this.quoteVoucherRail(manager, { reservationId, customerId: actor.id,
         scopeId: reference.serviceOrderId, scopeKind: 'SOLO', rail: 'WALLET', invoiceId });
       const invoice = await manager.findOne(Invoice, { where: { id: invoiceId }, lock: { mode: 'pessimistic_write' } });
@@ -2707,6 +3018,7 @@ export class FinanceService {
       }
       await this.assertNoStoppedCollection(manager, order.id);
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
+      await this.assertNoLiveVnpayAttempt(manager, [invoiceId], null, actor);
       const amount = quote.total.customerDueVnd;
       const now = new Date();
       const debit = await this.customerWalletService!.apply(manager, { userId: actor.id,
@@ -2724,6 +3036,7 @@ export class FinanceService {
         customerId: actor.id, scopeId: order.id, scopeKind: 'SOLO' });
       await manager.update(Payment, { invoiceId, status: PaymentAttemptStatus.PENDING },
         { status: PaymentAttemptStatus.CANCELLED, failureCode: 'PAID_FROM_WALLET' });
+      await applyGuarantee(manager, quote.held ?? null, { actor });
       await this.markInvoicePaidOnline(manager, invoice, actor.id, now);
       await commitVerifiedVoucherFunding(manager, payment.id);
       await this.vouchersService!.redeemSettled(payment.id, manager);
@@ -2736,6 +3049,7 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.PAYMENT_PROVIDER_UNAVAILABLE, 'Thanh toán ưu đãi chưa sẵn sàng.');
     }
     return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       const quote = await this.quoteVoucherRail(manager, { reservationId, customerId: actor.id,
         scopeId: groupId, scopeKind: 'VISIT_GROUP', rail: 'WALLET' });
       await this.visitAccess(manager, groupId, actor, true);
@@ -2743,6 +3057,7 @@ export class FinanceService {
       const funded = allocateFundedVisitCharge(charge, quote);
       await this.assertNoStoppedCollection(manager, groupId, 'VISIT_GROUP');
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       const amount = funded.customerDue;
       const now = new Date();
       const debit = await this.customerWalletService!.apply(manager, { userId: actor.id,
@@ -2758,6 +3073,7 @@ export class FinanceService {
       await this.bindVoucherPaymentAfterRecord(manager, { reservationId, rail: 'WALLET', sourceId: payment.id,
         customerId: actor.id, scopeId: groupId, scopeKind: 'VISIT_GROUP' });
       await this.cancelOpenVisitPayments(manager, groupId, 'PAID_FROM_WALLET', payment.id);
+      await applyGuarantee(manager, quote.held ?? null, { actor });
       for (const allocation of funded.allocations) {
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
         await manager.update(Payment, { invoiceId: invoice.id, status: PaymentAttemptStatus.PENDING },
@@ -2789,6 +3105,7 @@ export class FinanceService {
     }
     const wallet = this.customerWalletService;
     return this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { invoiceId });
       const invoice = await manager.findOne(Invoice, { where: { id: invoiceId }, lock: { mode: 'pessimistic_write' } });
       if (!invoice) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Invoice not found');
       const order = await manager.findOne(ServiceOrder, { where: { id: invoice.serviceOrderId } });
@@ -2801,13 +3118,17 @@ export class FinanceService {
       if (invoice.paymentStatus === PaymentStatus.PAID) {
         throw new BusinessException(ErrorCodes.CONFLICT, 'Hoá đơn đã được thanh toán');
       }
-      if (order.status === ServiceOrderStatus.CANCELLED) {
+      // Only a valid INSPECTION invoice is payable on a cancelled order; REPAIR stays refused.
+      if (order.status === ServiceOrderStatus.CANCELLED && !(await isPayableInspectionInvoice(manager, invoice))) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Đơn đã huỷ, không thanh toán hoá đơn này được');
       }
-      const amount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+      const due = await this.dueForInvoice(manager, booking, invoice);
+      this.assertSomethingToPay(due);
+      const amount = due.dueVnd;
       if (amount <= 0) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hoá đơn không có số tiền cần thanh toán');
       await this.assertNoActiveCashIntent(manager, 'SOLO', order.id);
       await this.assertNewCollectionAllowed(manager, order.id);
+      await this.assertNoLiveVnpayAttempt(manager, [invoice.id], null, actor);
       const now = new Date();
       const tx = await wallet.apply(manager, {
         userId: actor.id,
@@ -2836,6 +3157,7 @@ export class FinanceService {
         requestedAt: now,
         verifiedAt: now,
       }));
+      await applyGuarantee(manager, due.held, { actor });
       await this.markInvoicePaidOnline(manager, invoice, actor.id, now);
       await this.auditLogService.logWithManager(manager, {
         actorUserId: actor.id,
@@ -2863,6 +3185,7 @@ export class FinanceService {
       throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Hóa đơn 0 ₫ cần được khách hàng xác nhận miễn phí.');
     }
     const { order, invoice, settlement: savedSettlement, actor, now } = params;
+    await this.assertInspectionStillPayable(manager, invoice);
     const orderRepository = manager.getRepository(ServiceOrder);
     const invoiceRepository = manager.getRepository(Invoice);
       invoice.paymentStatus = PaymentStatus.PAID;
@@ -2904,6 +3227,21 @@ export class FinanceService {
       if (this.settlementService) {
         await this.settlementService.trySettleOrder(order.id, manager);
       }
+  }
+
+  /** The basis of a cancelled order's unpaid, valid INSPECTION invoice; null otherwise. */
+  private async payableInspection(manager: EntityManager, orderId: string): Promise<InspectionFeeBasis | null> {
+    const invoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId } });
+    if (!invoice || invoice.kind !== InvoiceKind.INSPECTION || invoice.paymentStatus !== PaymentStatus.UNPAID) return null;
+    return inspectionInvoiceBasis(manager, invoice);
+  }
+
+  /** Every money path re-checks an INSPECTION invoice right before marking it paid. REPAIR passes through. */
+  private async assertInspectionStillPayable(manager: EntityManager, invoice: Invoice): Promise<void> {
+    if (invoice.kind !== InvoiceKind.INSPECTION) return;
+    if (!(await isPayableInspectionInvoice(manager, invoice))) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn phí kiểm tra không còn hợp lệ để thanh toán');
+    }
   }
 
   private async ensureCashPayment(
@@ -2979,10 +3317,18 @@ export class FinanceService {
     // commission is collected at payment and nothing is owed afterwards.
     // PlatformDue exists only for cash (spec 8.18, BRX-030).
     const paidOnline = settlement === null;
-    const assignment = await manager.findOne(TechnicianAssignment, {
-      where: { serviceOrderId: order.id, isActive: true },
-    });
-    const technicianId = assignment?.technicianId ?? settlement?.declaredByTechnicianId;
+    // An inspection fee is earned by the technician who quoted it; the order has no active assignment.
+    let technicianId: string | undefined;
+    if (invoice.kind === InvoiceKind.INSPECTION) {
+      const basis = await inspectionInvoiceBasis(manager, invoice);
+      if (!basis) throw new BusinessException(ErrorCodes.CONFLICT, 'Hóa đơn phí kiểm tra không còn hợp lệ');
+      technicianId = basis.technicianId;
+    } else {
+      const assignment = await manager.findOne(TechnicianAssignment, {
+        where: { serviceOrderId: order.id, isActive: true },
+      });
+      technicianId = assignment?.technicianId ?? settlement?.declaredByTechnicianId;
+    }
 
     if (technicianId && commissionAmount > 0) {
       const existing = await commissionDueRepository.findOne({
@@ -3064,13 +3410,19 @@ export class FinanceService {
       where: { visitGroupId: groupId, rail: 'cash', status: 'pending_confirmation' },
       order: { createdAt: 'DESC' },
     });
+    // The guarantee pays once, from the whole visit's total: held, it is what it will pay; settled, what it paid.
+    const guarantee = await guaranteeOf(this.dataSource.manager, visitScope(groupId));
+    const guaranteeAppliedVnd = guarantee?.status === 'HELD' ? Math.min(guarantee.amountVnd, charge.total) : guarantee?.appliedVnd ?? 0;
     return {
       visitGroupId: groupId,
       devices: charge.devices,
       total: charge.total,
+      guaranteeAppliedVnd,
+      amountDueVnd: guarantee?.status === 'HELD' ? charge.total - guaranteeAppliedVnd : charge.total,
       waiting: charge.waiting,
       ready: charge.ready,
       paid: charge.paid,
+      inspectionFee: charge.inspectionFee ?? null,
       pendingCash: pendingCash ? { id: pendingCash.id, amount: Number(pendingCash.amount), declaredAt: pendingCash.requestedAt } : null,
     };
   }
@@ -3082,22 +3434,26 @@ export class FinanceService {
     if (!this.customerWalletService) throw new BusinessException(ErrorCodes.PAYMENT_PROVIDER_UNAVAILABLE, 'Ví chưa sẵn sàng, vui lòng thử lại sau');
     const wallet = this.customerWalletService;
     return this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       await this.visitAccess(manager, groupId, actor, true);
-      const charge = await this.readyVisitCharge(manager, groupId);
+      const due = await this.dueForVisit(manager, groupId, await this.readyVisitCharge(manager, groupId));
+      this.assertSomethingToPay(due);
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       const now = new Date();
       const tx = await wallet.apply(manager, {
         userId: actor.id,
         type: 'invoice_payment',
-        amount: charge.total,
+        amount: due.dueVnd,
         idempotencyKey: `VISIT:${groupId}`,
         referenceType: 'VISIT_GROUP',
         referenceId: groupId,
-        description: `Thanh toán lượt sửa ${charge.allocations.length} thiết bị`,
+        description: `Thanh toán lượt sửa ${due.allocations.length} thiết bị`,
       });
       await this.cancelOpenVisitPayments(manager, groupId, 'PAID_FROM_WALLET');
-      for (const allocation of charge.allocations) {
+      await applyGuarantee(manager, due.held, { actor });
+      for (const allocation of due.allocations) {
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
         await manager.update(Payment, { invoiceId: invoice.id, status: PaymentAttemptStatus.PENDING }, { status: PaymentAttemptStatus.CANCELLED, failureCode: 'PAID_FROM_WALLET' });
         await manager.save(Payment, manager.create(Payment, {
@@ -3108,11 +3464,11 @@ export class FinanceService {
         await this.markInvoicePaidOnline(manager, invoice, actor.id, now);
       }
       const payment = await manager.save(VisitGroupPayment, manager.create(VisitGroupPayment, {
-        visitGroupId: groupId, rail: 'wallet', status: 'verified', amount: charge.total, allocations: charge.allocations,
+        visitGroupId: groupId, rail: 'wallet', status: 'verified', amount: due.dueVnd, allocations: due.allocations,
         idempotencyKey: `WALLET:${groupId}`, providerReference: `WALLET_TX:${tx.id}`, requestedByUserId: actor.id, requestedAt: now, verifiedAt: now,
       }));
-      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: Role.CUSTOMER, action: 'VISIT_PAYMENT_VERIFIED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { rail: 'wallet', amount: charge.total, invoices: charge.allocations.length } });
-      return { visitGroupId: groupId, paid: true as const, amount: charge.total, balance: tx.balanceAfter };
+      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: Role.CUSTOMER, action: 'VISIT_PAYMENT_VERIFIED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { rail: 'wallet', amount: due.dueVnd, invoices: due.allocations.length } });
+      return { visitGroupId: groupId, paid: true as const, amount: due.dueVnd, balance: tx.balanceAfter };
     });
   }
 
@@ -3127,14 +3483,24 @@ export class FinanceService {
     const returnUrl = this.config.get<string>('VNPAY_RETURN_URL');
     if (!tmnCode || !hashSecret || !vnpayPaymentUrl || !returnUrl) throw new BusinessException(ErrorCodes.PAYMENT_PROVIDER_UNAVAILABLE, 'VNPay is not configured');
     const payment = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       await this.visitAccess(manager, groupId, actor, true);
-      const charge = await this.readyVisitCharge(manager, groupId);
+      const due = await this.dueForVisit(manager, groupId, await this.readyVisitCharge(manager, groupId));
+      this.assertSomethingToPay(due);
       await this.assertNoActiveCashIntent(manager, 'VISIT_GROUP', groupId);
-      if (charge.total < 5000) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'VNPay chỉ áp dụng từ 5.000 ₫. Vui lòng chọn ví hoặc tiền mặt.');
+      if (due.dueVnd < 5000) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'VNPay chỉ áp dụng từ 5.000 ₫. Vui lòng chọn ví hoặc tiền mặt.');
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
+      await this.closeAbandonedVisitVnpayAttempts(manager, groupId, actor);
+      const open = await manager.find(VisitGroupPayment, { where: { visitGroupId: groupId, rail: 'vnpay', status: 'pending' },
+        order: { requestedAt: 'DESC' } });
+      const live = open.find(row => reusableVnpayAttempt(row, actor.id, due.dueVnd) && sameAllocations(row.allocations, due.allocations));
+      if (live) return live;
+      if (open.some(row => vnpayLinkStillPayable(row.expiresAt))) {
+        throw new BusinessException(ErrorCodes.CONFLICT, VNPAY_LINK_OPEN_MESSAGE);
+      }
       const requestedAt = new Date();
       return manager.save(VisitGroupPayment, manager.create(VisitGroupPayment, {
-        visitGroupId: groupId, rail: 'vnpay', status: 'pending', amount: charge.total, allocations: charge.allocations,
+        visitGroupId: groupId, rail: 'vnpay', status: 'pending', amount: due.dueVnd, allocations: due.allocations,
         idempotencyKey: randomUUID().replace(/-/g, ''), requestedByUserId: actor.id, requestedAt,
         expiresAt: vnpayExpiry(requestedAt),
       }));
@@ -3163,12 +3529,15 @@ export class FinanceService {
     if (actor.role !== Role.TECHNICIAN) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Only the assigned technician can declare cash received');
     if (voucherReservationId !== undefined) return this.declareVoucherVisitCash(groupId, dto, actor, voucherReservationId);
     return this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       const group = await this.visitAccess(manager, groupId, actor, true);
-      const charge = await this.readyVisitCharge(manager, groupId);
+      const due = await this.dueForVisit(manager, groupId, await this.readyVisitCharge(manager, groupId));
+      this.assertSomethingToPay(due);
       await this.assertLegacyCashCompatibility(manager, 'VISIT_GROUP', groupId);
+      await this.assertNoLiveVnpayAttempt(manager, [], groupId, actor);
       await this.assertNewCollectionAllowed(manager, groupId, 'VISIT_GROUP');
-      if (this.requireWholeVnd(dto.declaredAmount, 'Declared amount') !== charge.total) {
-        throw new BusinessException(ErrorCodes.CASH_SETTLEMENT_MISMATCH, `Tiền mặt của cả lượt là ${charge.total.toLocaleString('vi-VN')}đ, vui lòng kiểm lại số tiền đã nhận.`);
+      if (this.requireWholeVnd(dto.declaredAmount, 'Declared amount') !== due.dueVnd) {
+        throw new BusinessException(ErrorCodes.CASH_SETTLEMENT_MISMATCH, `Tiền mặt của cả lượt là ${due.dueVnd.toLocaleString('vi-VN')}đ, vui lòng kiểm lại số tiền đã nhận.`);
       }
       const notes = dto.technicianNotes?.slice(0, 255) ?? null;
       const pending = await manager.findOne(VisitGroupPayment, {
@@ -3177,17 +3546,17 @@ export class FinanceService {
       });
       // The group lock serializes retries. Reuse the same declaration rather than
       // replacing it and sending the customer another notification.
-      if (pending && pending.requestedByUserId === actor.id && Number(pending.amount) === charge.total
-          && pending.providerReference === notes && sameAllocations(pending.allocations, charge.allocations)) {
+      if (pending && pending.requestedByUserId === actor.id && Number(pending.amount) === due.dueVnd
+          && pending.providerReference === notes && sameAllocations(pending.allocations, due.allocations)) {
         return { id: pending.id, status: pending.status, amount: Number(pending.amount) };
       }
       await manager.update(VisitGroupPayment, { visitGroupId: groupId, rail: 'cash', status: 'pending_confirmation' }, { status: 'cancelled', failureCode: 'REDECLARED' });
       const payment = await manager.save(VisitGroupPayment, manager.create(VisitGroupPayment, {
-        visitGroupId: groupId, rail: 'cash', status: 'pending_confirmation', amount: charge.total, allocations: charge.allocations,
+        visitGroupId: groupId, rail: 'cash', status: 'pending_confirmation', amount: due.dueVnd, allocations: due.allocations,
         idempotencyKey: `CASH:${groupId}:${randomUUID()}`, requestedByUserId: actor.id, requestedAt: new Date(),
         providerReference: notes,
       }));
-      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'VISIT_CASH_DECLARED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { amount: charge.total } });
+      await this.auditLogService.logWithManager(manager, { actorUserId: actor.id, actorRole: actor.role, action: 'VISIT_CASH_DECLARED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { amount: due.dueVnd } });
       // The existing notification trigger publishes to this customer's socket
       // only after commit. Notification failure must roll back the declaration.
       await manager.insert(Notification, {
@@ -3222,14 +3591,15 @@ export class FinanceService {
       if (link) return this.confirmVoucherVisitCash(groupId, dto, actor, link.reservationId);
     }
     const result = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       await this.visitAccess(manager, groupId, actor, true);
       const payment = await manager.findOne(VisitGroupPayment, { where: { visitGroupId: groupId, rail: 'cash', status: 'pending_confirmation' }, order: { createdAt: 'DESC' }, lock: { mode: 'pessimistic_write' } });
       if (!payment) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Thợ chưa báo nhận tiền mặt cho lượt này');
-      const charge = await loadVisitCharge(manager, groupId, true);
+      const due = await this.dueForVisit(manager, groupId, await loadVisitCharge(manager, groupId, true));
       await this.assertLegacyCollectionAllowed(manager, groupId);
       const amount = Number(payment.amount);
       const agreed = dto.agreed === true && (dto.confirmedAmount === undefined || this.requireWholeVnd(dto.confirmedAmount, 'Confirmed amount') === amount);
-      if (!agreed || !sameAllocations(payment.allocations, charge.allocations)) {
+      if (!agreed || !sameAllocations(payment.allocations, due.allocations)) {
         payment.status = 'disputed';
         payment.failureCode = agreed ? 'ALLOCATION_CHANGED' : 'CUSTOMER_DISPUTED';
         await manager.save(payment);
@@ -3249,6 +3619,7 @@ export class FinanceService {
         return { payment, mismatch: true };
       }
       const now = new Date();
+      await applyGuarantee(manager, due.held, { cashTechnicians: new Map(payment.allocations.map(item => [item.invoiceId, payment.requestedByUserId])), actor });
       for (const allocation of payment.allocations) {
         const order = await manager.findOneOrFail(ServiceOrder, { where: { id: allocation.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
@@ -3257,7 +3628,7 @@ export class FinanceService {
           status: CashSettlementStatus.CONFIRMED, confirmedByCustomerId: actor.id, confirmedAmount: allocation.amount, confirmedAt: now,
           technicianNotes: `Thu chung lượt sửa ${groupId}`,
         }));
-        await this.applyConfirmedCash(manager, { order, invoice, settlement, actor, now });
+        await this.applyConfirmedCash(manager, { order, invoice, settlement, actor, now, collectedAmount: Number(allocation.amount) });
       }
       await this.cancelOpenVisitPayments(manager, groupId, 'CASH_CONFIRMED');
       payment.status = 'verified';
@@ -3276,14 +3647,17 @@ export class FinanceService {
     if (!payment) return { RspCode: '01', Message: 'Order not found' };
     const fundedLink = await this.findOptionalVoucherPaymentLink({ visitGroupPaymentId: payment.id });
     if (fundedLink) return this.handleVoucherVnpayIpn(fundedLink.reservationId, query);
-    if (payment.status !== 'pending' && this.closedAsExpired(payment.failureCode)) {
+    if (payment.status === 'cancelled') {
       return this.holdLateVnpayPayment('visit_group_payment', payment.id, query);
     }
     if (payment.status !== 'pending') return { RspCode: '02', Message: 'Order already confirmed' };
     const vnpAmount = Number(query.vnp_Amount) / 100;
     if (!Number.isSafeInteger(vnpAmount) || vnpAmount !== Number(payment.amount)) return { RspCode: '04', Message: 'Invalid amount' };
     if (query.vnp_ResponseCode === '00' && query.vnp_TransactionStatus === '00') {
-      await this.applyVisitVnpay(payment.id, query.vnp_TransactionNo || query.vnp_TxnRef);
+      // FIN-04: money arrived for a split that no longer matches: hold it with a case, never drop it.
+      if (await this.applyVisitVnpay(payment.id, query.vnp_TransactionNo || query.vnp_TxnRef) === 'held') {
+        return this.holdLateVnpayPayment('visit_group_payment', payment.id, query);
+      }
     } else {
       await this.dataSource.getRepository(VisitGroupPayment).update({ id: payment.id, status: 'pending' }, { status: 'failed', failureCode: `VNPAY_${query.vnp_ResponseCode ?? 'UNKNOWN'}` });
     }
@@ -3293,27 +3667,30 @@ export class FinanceService {
   /**
    * A verified VNPay visit payment pays every invoice it froze, in one
    * transaction. When the split no longer matches (an invoice was paid some
-   * other way meanwhile) nothing is applied and the payment is held as failed
-   * with ALLOCATION_CHANGED for the managers to reconcile; never a double payment.
+   * other way meanwhile) nothing is applied: the attempt is closed as cancelled
+   * with ALLOCATION_CHANGED and 'held' is returned, so the caller opens a support
+   * case through holdLateVnpayPayment (FIN-04); never a double payment.
    */
-  private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<void> {
-    await this.dataSource.transaction(async (manager) => {
+  private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<'applied' | 'held' | 'skipped'> {
+    return this.dataSource.transaction(async (manager): Promise<'applied' | 'held' | 'skipped'> => {
       // The visit row first, as every visit payment takes it, then the attempt.
       const ref = await manager.findOneBy(VisitGroupPayment, { id: paymentId });
-      if (!ref) return;
+      if (!ref) return 'skipped';
+      await lockGuaranteeCustomer(manager, { visitGroupId: ref.visitGroupId });
       await manager.findOne(VisitGroup, { where: { id: ref.visitGroupId }, lock: { mode: 'pessimistic_write' } });
       const payment = await manager.findOne(VisitGroupPayment, { where: { id: paymentId }, lock: { mode: 'pessimistic_write' } });
-      if (!payment || payment.status !== 'pending') return;
-      const charge = await loadVisitCharge(manager, payment.visitGroupId, true);
-      if (!sameAllocations(payment.allocations, charge.allocations)) {
-        payment.status = 'failed';
+      if (!payment || payment.status !== 'pending') return 'skipped';
+      const due = await this.dueForVisit(manager, payment.visitGroupId, await loadVisitCharge(manager, payment.visitGroupId, true));
+      if (!sameAllocations(payment.allocations, due.allocations)) {
+        payment.status = 'cancelled';
         payment.failureCode = 'ALLOCATION_CHANGED';
         payment.providerReference = providerReference.slice(0, 255);
         await manager.save(payment);
         this.logger.warn(`VNPay visit payment ${payment.id} verified but its invoices changed; held for reconciliation`);
-        return;
+        return 'held';
       }
       const now = new Date();
+      await applyGuarantee(manager, due.held);
       for (const allocation of payment.allocations) {
         const invoice = await manager.findOneOrFail(Invoice, { where: { id: allocation.invoiceId } });
         await manager.update(Payment, { invoiceId: invoice.id, status: PaymentAttemptStatus.PENDING }, { status: PaymentAttemptStatus.CANCELLED, failureCode: 'PAID_BY_VISIT' });
@@ -3330,6 +3707,7 @@ export class FinanceService {
       payment.providerReference = providerReference.slice(0, 255);
       await manager.save(payment);
       await this.auditLogService.logWithManager(manager, { actorUserId: payment.requestedByUserId, actorRole: Role.CUSTOMER, action: 'VISIT_PAYMENT_VERIFIED', resourceType: 'visit_group_payment', resourceId: payment.id, after: { rail: 'vnpay', amount: Number(payment.amount), invoices: payment.allocations.length } });
+      return 'applied';
     });
   }
 
@@ -3367,7 +3745,9 @@ export class FinanceService {
         await this.handleVnpayIpn(data);
         return;
       }
-      await this.applyVisitVnpay(payment.id, data.vnp_TransactionNo || payment.idempotencyKey);
+      if (await this.applyVisitVnpay(payment.id, data.vnp_TransactionNo || payment.idempotencyKey) === 'held') {
+        await this.holdLateVnpayPayment('visit_group_payment', payment.id, { ...data, vnp_TxnRef: payment.idempotencyKey });
+      }
     }
   }
 
@@ -3382,21 +3762,31 @@ export class FinanceService {
         .where('a.technician_id = :technicianId AND a.is_active = true AND b.visit_group_id = :groupId', { technicianId: actor.id, groupId })
         .getCount();
       if (held) return group;
+      // After a declined quote the order has no active assignment: the quoting technician keeps access to collect the fee.
+      const fee = (await loadVisitCharge(manager, groupId)).inspectionFee;
+      if (group && fee?.status === 'due' && (await inspectionFeeBasis(manager, fee.serviceOrderId))?.technicianId === actor.id) return group;
     }
     throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
   }
 
   /** The visit's charge, refused while a device is still being worked on or when nothing is owed. */
   private async readyVisitCharge(manager: EntityManager, groupId: string): Promise<VisitCharge> {
-    const charge = await loadVisitCharge(manager, groupId, true);
+    let charge = await loadVisitCharge(manager, groupId, true);
+    if (charge.inspectionToIssue) {
+      // Issued at the first payment attempt, under the VisitGroup lock the caller holds; the unique scope index refuses a second.
+      const basis = charge.inspectionToIssue;
+      try {
+        await issueInspectionInvoice(manager, basis, await this.configService.getInt('commission.rate_bps', 1000));
+      } catch (error) {
+        this.logger.warn(`Inspection invoice for visit ${groupId} was not issued: ${(error as Error)?.message}`);
+        throw new BusinessException(ErrorCodes.CONFLICT, 'Chưa lập được hóa đơn phí kiểm tra. Vui lòng liên hệ FixHome.');
+      }
+      charge = await loadVisitCharge(manager, groupId, true);
+    }
     if (charge.paid) throw new BusinessException(ErrorCodes.CONFLICT, 'Lượt sửa này đã thanh toán');
     if (charge.waiting > 0) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Còn thiết bị đang sửa, thanh toán khi mọi thiết bị đã có kết quả.');
     if (!charge.ready) throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Lượt sửa này không có khoản nào cần thanh toán.');
     return charge;
-  }
-
-  private closedAsExpired(code: string | null | undefined): boolean {
-    return code === VNPAY_URL_EXPIRED || code === VNPAY_PAID_AFTER_EXPIRY;
   }
 
   /**
@@ -3466,7 +3856,9 @@ export class FinanceService {
       const current = kind === 'payment'
         ? await manager.findOne(Payment, { where: { id: attemptId }, lock: { mode: 'pessimistic_write' } })
         : await manager.findOne(VisitGroupPayment, { where: { id: attemptId }, lock: { mode: 'pessimistic_write' } });
-      if (!current || current.failureCode !== VNPAY_URL_EXPIRED) return already;
+      const closedAs = current?.failureCode ?? null;
+      if (!current || String(current.status).toLowerCase() !== 'cancelled' || isHeldVnpayCode(closedAs)) return already;
+      const heldCode = closedAs === VNPAY_URL_EXPIRED ? VNPAY_PAID_AFTER_EXPIRY : VNPAY_PAID_AFTER_CLOSE;
       if (!Number.isSafeInteger(vnpAmount) || vnpAmount !== Number(current.amount)) {
         return { RspCode: '04', Message: 'Invalid amount' };
       }
@@ -3475,23 +3867,25 @@ export class FinanceService {
       if (kind === 'visit_group_payment') {
         const visit = current as VisitGroupPayment;
         serviceOrderId = visit.allocations?.[0]?.serviceOrderId ?? null;
-        await manager.update(VisitGroupPayment, { id: visit.id }, { failureCode: VNPAY_PAID_AFTER_EXPIRY, providerReference });
+        await manager.update(VisitGroupPayment, { id: visit.id }, { failureCode: heldCode, providerReference });
       } else {
         const payment = current as Payment;
         const invoice = payment.invoiceId ? await manager.findOne(Invoice, { where: { id: payment.invoiceId } }) : null;
         serviceOrderId = invoice?.serviceOrderId ?? null;
         invoicePaid = invoice?.paymentStatus ?? null;
-        await manager.update(Payment, { id: payment.id }, { failureCode: VNPAY_PAID_AFTER_EXPIRY, providerReference });
+        await manager.update(Payment, { id: payment.id }, { failureCode: heldCode, providerReference });
       }
       const order = serviceOrderId ? await manager.findOne(ServiceOrder, { where: { id: serviceOrderId } }) : null;
       const booking = order ? await manager.findOne(Booking, { where: { id: order.bookingId } }) : null;
       const assignment = order ? await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: order.id, isActive: true } }) : null;
       await this.supportCasesService.openCase({
         caseType: SupportCaseType.OTHER,
-        reason: 'VNPay reported a successful payment for a payment link that had already expired and was closed',
+        reason: closedAs === VNPAY_URL_EXPIRED
+          ? 'VNPay reported a successful payment for a payment link that had already expired and was closed'
+          : 'VNPay reported a successful payment for a payment link that was closed because the order was paid or changed another way',
         description: [
           `VNPay transaction ${providerReference}, reference ${query.vnp_TxnRef}, amount ${vnpAmount} VND`,
-          `attempt ${kind} ${current.id} closed as ${VNPAY_URL_EXPIRED} after its link expired`,
+          `attempt ${kind} ${current.id} closed as ${closedAs}`,
           invoicePaid ? `invoice payment status at callback: ${invoicePaid}` : null,
           'The invoice was not marked paid by this callback. Check the order and refund or apply the money.',
         ].filter(Boolean).join('. '),
@@ -3502,9 +3896,9 @@ export class FinanceService {
         createdByUserId: null,
       }, manager);
       await this.auditLogService.logWithManager(manager, { actorUserId: current.requestedByUserId, actorRole: Role.CUSTOMER,
-        action: 'VNPAY_PAID_AFTER_EXPIRY', resourceType: kind, resourceId: current.id,
-        after: { amount: vnpAmount, providerReference, serviceOrderId: order?.id ?? null } });
-      this.logger.warn(`VNPay success for expired ${kind} ${current.id}; held for staff reconciliation`);
+        action: heldCode, resourceType: kind, resourceId: current.id,
+        after: { amount: vnpAmount, providerReference, closedAs, serviceOrderId: order?.id ?? null } });
+      this.logger.warn(`VNPay success for closed ${kind} ${current.id} (${closedAs}); held for staff reconciliation`);
       return already;
     });
   }
@@ -3532,13 +3926,15 @@ export class FinanceService {
     actor: FinanceActor,
     customerId: string | null,
     customerAmount: number | null,
+    expectedAmount: number,
   ): Promise<void> {
     await this.supportCasesService.openCase(
       {
         caseType: SupportCaseType.CASH_MISMATCH,
         reason: 'Cash settlement amount does not match the server invoice',
         description: [
-          `Invoice ${invoice.id} expected ${Number(invoice.grandTotal)} VND`,
+          `Invoice ${invoice.id} expected ${expectedAmount} VND`,
+          expectedAmount === Number(invoice.grandTotal) ? null : `${Number(invoice.grandTotal) - expectedAmount} VND paid by the booking guarantee`,
           `technician declared ${Number(settlement.declaredAmount)} VND`,
           customerAmount === null ? null : `customer confirmed ${customerAmount} VND`,
         ]
@@ -3555,6 +3951,21 @@ export class FinanceService {
       },
       manager,
     );
+  }
+
+  /** What the customer still pays of a single order's invoice once the booking guarantee has paid its part. */
+  private async dueForInvoice(manager: EntityManager, booking: { id: string; visitGroupId?: string | null } | null, invoice: Invoice, lock = true): Promise<Collectible> {
+    return collectible(manager, booking, [{ invoiceId: invoice.id, serviceOrderId: invoice.serviceOrderId,
+      amount: this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') }], lock);
+  }
+
+  /** The same for a visit's one payment, over the split it charges now. */
+  private async dueForVisit(manager: EntityManager, groupId: string, charge: VisitCharge, lock = true): Promise<Collectible> {
+    return collectible(manager, visitScope(groupId), charge.allocations, lock);
+  }
+
+  private assertSomethingToPay(due: Collectible): void {
+    if (due.held && due.dueVnd <= 0) throw new BusinessException(ErrorCodes.CONFLICT, GUARANTEE_COVERS_ALL);
   }
 
   private requireWholeVnd(value: unknown, field: string): number {
@@ -3579,4 +3990,10 @@ export class FinanceService {
     const constraint = failure?.driverError?.constraint ?? failure?.constraint;
     return code === '23505' && constraint === 'uq_payments_provider_reference';
   }
+}
+
+/** Short label naming which job a cash notice is about (bug 448: technicians with several jobs could not tell). */
+function cashIntentScopeLabel(scopeKind: CashIntentScope, orderCode: string | null): string {
+  if (scopeKind === 'SOLO') return orderCode ? `Đơn ${orderCode}` : 'Đơn sửa chữa';
+  return 'Lượt sửa nhiều thiết bị';
 }

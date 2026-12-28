@@ -1,15 +1,21 @@
+import { cooperationWalletState } from '../technician-cooperation/cooperation-reads';
 import {
+  BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { maskAccountNumbersInText } from '../../shared/utils/bank-account-mask';
+import { vnDayRange } from '../../shared/utils/vn-time';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
+  AccountStatus,
   Role,
   WalletTransactionType,
   WithdrawalStatus,
@@ -22,6 +28,7 @@ import {
   AdminWalletAdjustmentDto,
   AdjustmentType,
   QueryWalletsDto,
+  QueryWalletLedgerSummaryDto,
   QueryWalletTransactionsDto,
   QueryWithdrawalsDto,
   MIN_WITHDRAWAL_AMOUNT,
@@ -32,7 +39,33 @@ import {
   WalletTransaction,
   WithdrawalRequest,
 } from './entities';
+import { postWalletEntry } from './wallet-entry';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { effectivePermissions } from '../rbac/rbac.service';
+import {
+  applyLedgerFilters,
+  assertLedgerFilters,
+  hasOrderFilter,
+  hasSubsetFilter,
+  LEDGER_LINK_PERMISSIONS,
+  LEDGER_LINK_SQL,
+  LEDGER_PERIOD_SQL,
+  LEDGER_SUBSET_SELECT,
+  LEDGER_VIEWER_SQL,
+  ledgerLink,
+  ledgerMovement,
+  ledgerPeriod,
+  ledgerSubset,
+  NO_LINK_VIEWER,
+  normaliseLedgerFilters,
+  type LedgerFilters,
+  type LedgerLink,
+  type LedgerLinkRow,
+  type LedgerPeriodRow,
+  type LedgerSummary,
+  type LedgerViewer,
+} from './wallet-ledger';
 
 @Injectable()
 export class WalletService {
@@ -120,8 +153,12 @@ export class WalletService {
     );
     const balance = Number(wallet.balance);
     const availableBalance = balance - pendingWithdrawal;
-    const withdrawableBalance = Math.max(availableBalance - minimumBalance, 0);
-    const eligibleForJobs = balance >= minimumBalance;
+    // PO 26/12/2026: no security reserve any more. The minimum is kept back until a confirmed exit is in force; a
+    // technician who confirmed an exit is never eligible for jobs, whatever the balance.
+    const coop = await cooperationWalletState(this.walletRepo.manager, technicianId);
+    const securityReserveHeld = 0;
+    const withdrawableBalance = Math.max(availableBalance - (coop.minimumReleased ? 0 : minimumBalance), 0);
+    const eligibleForJobs = !coop.exited && balance >= minimumBalance;
 
     return {
       id: wallet.id,
@@ -132,8 +169,14 @@ export class WalletService {
       minimumBalance,
       minimumWithdrawal: MIN_WITHDRAWAL_AMOUNT,
       availableBalance,
+      securityReserveHeld,
+      securityHold: null,
       withdrawableBalance,
       eligibleForJobs,
+      cooperationState: coop.exited ? 'EXITED' : 'ACTIVE',
+      minimumReleased: coop.minimumReleased,
+      retainedBalance: Math.max(availableBalance, 0) - withdrawableBalance,
+      obligationsClearedAt: coop.obligationsClearedAt,
     };
   }
 
@@ -190,20 +233,9 @@ export class WalletService {
     debit?: boolean;
     manager?: EntityManager;
   }): Promise<{ wallet: Wallet; transaction: WalletTransaction }> {
-    const {
-      walletId,
-      type,
-      amount,
-      referenceType,
-      referenceId,
-      idempotencyKey,
-      description,
-      allowNegative = false,
-      debit = false,
-      manager: externalManager,
-    } = params;
+    const { manager: externalManager, ...entry } = params;
 
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
+    if (!Number.isSafeInteger(entry.amount) || entry.amount <= 0) {
       throw new BusinessException(
         ErrorCodes.VALIDATION_FAILED,
         'Giao dịch ví yêu cầu số tiền nguyên dương hợp lệ',
@@ -211,76 +243,13 @@ export class WalletService {
     }
 
     const runInManager = async (manager: EntityManager) => {
-      const walletRepo = manager.getRepository(Wallet);
-      const txRepo = manager.getRepository(WalletTransaction);
-
-      // 1. Check idempotency
-      const existingTx = await txRepo.findOne({
-        where: { idempotencyKey },
-      });
-      if (existingTx) {
+      const { wallet, transaction: savedTx, duplicate, balanceBefore, balanceAfter } = await postWalletEntry(manager, entry);
+      if (duplicate) {
         this.logger.warn(
-          `Idempotent duplicate ignored: ${idempotencyKey} already posted`,
+          `Idempotent duplicate ignored: ${entry.idempotencyKey} already posted`,
         );
-        const currentWallet = await walletRepo.findOneByOrFail({ id: walletId });
-        return { wallet: currentWallet, transaction: existingTx };
+        return { wallet, transaction: savedTx };
       }
-
-      // 2. Lock wallet row exclusively
-      const wallet = await walletRepo.findOne({
-        where: { id: walletId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!wallet) {
-        throw new NotFoundException('Ví không tồn tại');
-      }
-
-      const balanceBefore = Number(wallet.balance);
-      let balanceAfter = balanceBefore;
-
-      switch (type) {
-        case WalletTransactionType.TOP_UP:
-        case WalletTransactionType.ONLINE_EARNING:
-        case WalletTransactionType.WITHDRAW_REFUND:
-          balanceAfter = balanceBefore + amount;
-          break;
-        case WalletTransactionType.WITHDRAW:
-        case WalletTransactionType.PLATFORM_FEE:
-          balanceAfter = balanceBefore - amount;
-          break;
-        case WalletTransactionType.ADJUSTMENT:
-          // The amount is always positive; the direction shows in balanceBefore/After.
-          balanceAfter = debit ? balanceBefore - amount : balanceBefore + amount;
-          break;
-        default:
-          throw new BusinessException(
-            ErrorCodes.VALIDATION_FAILED,
-            'Loại giao dịch ví không được hỗ trợ',
-          );
-      }
-
-      if (!allowNegative && balanceAfter < 0) {
-        throw new BusinessException(
-          ErrorCodes.VALIDATION_FAILED,
-          'Số dư ví không đủ để thực hiện giao dịch này',
-        );
-      }
-
-      wallet.balance = balanceAfter;
-      const updatedWallet = await walletRepo.save(wallet);
-
-      const transaction = txRepo.create({
-        walletId: wallet.id,
-        type,
-        amount,
-        balanceBefore,
-        balanceAfter,
-        referenceType: referenceType ?? null,
-        referenceId: referenceId ?? null,
-        idempotencyKey,
-        description: description ?? null,
-      });
-      const savedTx = await txRepo.save(transaction);
 
       // Threshold crossing notification
       const minimumBalance = await this.getMinimumBalance();
@@ -309,7 +278,7 @@ export class WalletService {
         }
       }
 
-      return { wallet: updatedWallet, transaction: savedTx };
+      return { wallet, transaction: savedTx };
     };
 
     if (externalManager) {
@@ -418,39 +387,126 @@ export class WalletService {
   }
 
   /**
-   * List paginated transactions for a wallet.
+   * L08 (F7): whether this account may see order links, order codes and filter by order: both codes, read fresh from the
+   * database (role permissions plus a service manager's own overrides), never from the token or a cache.
+   */
+  async ledgerViewer(userId: string): Promise<LedgerViewer> {
+    let rows: Array<{ role: string; permissions: unknown; permissionOverrides: unknown }>;
+    try {
+      rows = await this.dataSource.query(LEDGER_VIEWER_SQL, [userId, [...LEDGER_LINK_PERMISSIONS], AccountStatus.ACTIVE]);
+    } catch {
+      throw new ServiceUnavailableException('Không kiểm tra được quyền xem liên kết giao dịch, vui lòng thử lại.');
+    }
+    const row = rows[0];
+    if (!row) return NO_LINK_VIEWER;
+    let overrides = row.permissionOverrides as Record<string, boolean> | string | null;
+    if (typeof overrides === 'string') {
+      try { overrides = JSON.parse(overrides) as Record<string, boolean>; } catch { overrides = null; }
+    }
+    const granted = effectivePermissions(
+      String(row.role),
+      new Set(Array.isArray(row.permissions) ? row.permissions.map(String) : []),
+      overrides as Record<string, boolean> | null,
+    );
+    const missing = LEDGER_LINK_PERMISSIONS.filter((code) => !granted.has(code));
+    return { canLink: missing.length === 0, missing };
+  }
+
+  private ledgerFilters(query: LedgerFilters, viewer: LedgerViewer): LedgerFilters {
+    const filters = normaliseLedgerFilters(query);
+    assertLedgerFilters(filters);
+    if (hasOrderFilter(filters) && !viewer.canLink) {
+      throw new BusinessException(ErrorCodes.RBAC_FORBIDDEN, 'Bạn cần quyền xem đơn và hoá đơn để lọc giao dịch theo đơn.');
+    }
+    return filters;
+  }
+
+  /**
+   * List paginated transactions for a wallet. L08: filters by period, order (through the real links), reference;
+   * newest first with the id as tie-break; every row carries its signed movement and its link.
    */
   async listTransactions(
     walletId: string,
     query: QueryWalletTransactionsDto,
-  ): Promise<{ data: WalletTransaction[]; total: number }> {
+    viewer: LedgerViewer = NO_LINK_VIEWER,
+  ): Promise<{ data: Array<WalletTransaction & { direction: 'credit' | 'debit' | null; signedAmount: number | null; link: LedgerLink }>; total: number; linksAvailable: boolean }> {
     const page = query.page || 1;
     const limit = query.limit || 20;
+    const filters = this.ledgerFilters(query, viewer);
 
-    const qb = this.transactionRepo
-      .createQueryBuilder('tx')
-      .where('tx.wallet_id = :walletId', { walletId });
-
-    if (query.type) {
-      qb.andWhere('tx.type = :type', { type: query.type });
-    }
-
+    const qb = applyLedgerFilters(this.transactionRepo.createQueryBuilder('tx'), walletId, filters);
     qb.orderBy('tx.createdAt', 'DESC')
+      .addOrderBy('tx.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
-    const [rows, total] = await qb.getManyAndCount();
+    let rows: WalletTransaction[];
+    let total: number;
+    try {
+      [rows, total] = await qb.getManyAndCount();
+    } catch {
+      // Same as the summary: a ledger the database could not read is a retry, never an empty page or a 500.
+      throw new ServiceUnavailableException('Không đọc được sổ giao dịch ví, vui lòng thử lại.');
+    }
+    const links = rows.length
+      ? await this.ledgerLinks(walletId, rows.map((row) => row.id))
+      : new Map<string, LedgerLinkRow>();
     const data = rows.map((row) => Object.assign(Object.create(Object.getPrototypeOf(row) as object) as WalletTransaction, row, {
       description: maskAccountNumbersInText(row.description),
+      ...ledgerMovement(row.balanceBefore, row.balanceAfter),
+      link: ledgerLink(row.referenceType, links.get(row.id), viewer),
     }));
-    return { data, total };
+    return { data, total, linksAvailable: viewer.canLink };
+  }
+
+  private async ledgerLinks(walletId: string, ids: string[]): Promise<Map<string, LedgerLinkRow>> {
+    let rows: LedgerLinkRow[];
+    try {
+      rows = await this.dataSource.query(LEDGER_LINK_SQL, [walletId, ids]);
+    } catch {
+      throw new ServiceUnavailableException('Không đọc được liên kết của giao dịch, vui lòng thử lại.');
+    }
+    return new Map(rows.map((row) => [row.id, row]));
   }
 
   /**
-   * List technician wallets for Service Manager & Admin.
+   * L08: the period of one wallet (opening, credits, debits, net, closing, from one REPEATABLE READ snapshot) and, when a
+   * type/order/reference filter is sent, that subset apart. A database failure is 503, never zeros.
+   */
+  async getLedgerSummary(
+    walletId: string,
+    technicianId: string,
+    query: QueryWalletLedgerSummaryDto,
+    viewer: LedgerViewer = NO_LINK_VIEWER,
+  ): Promise<LedgerSummary> {
+    const filters = this.ledgerFilters(query, viewer);
+    try {
+      return await this.dataSource.transaction('REPEATABLE READ', async (manager) => {
+        const [periodRow] = (await manager.query(LEDGER_PERIOD_SQL, [walletId, filters.dateFrom ?? null, filters.dateTo ?? null])) as LedgerPeriodRow[];
+        const period = ledgerPeriod(periodRow, filters);
+        let filtered: LedgerSummary['filtered'] = null;
+        if (hasSubsetFilter(filters)) {
+          const qb = applyLedgerFilters(manager.getRepository(WalletTransaction).createQueryBuilder('tx'), walletId, filters);
+          qb.select(LEDGER_SUBSET_SELECT[0][0], LEDGER_SUBSET_SELECT[0][1]);
+          for (const [expression, alias] of LEDGER_SUBSET_SELECT.slice(1)) qb.addSelect(expression, alias);
+          filtered = ledgerSubset(await qb.getRawOne(), filters);
+        }
+        return { walletId, technicianId, ...period, filtered };
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      this.logger.warn('Wallet ledger summary read failed');
+      throw new ServiceUnavailableException('Không đọc được tổng hợp sổ ví, vui lòng thử lại.');
+    }
+  }
+
+  /**
+   * List technician wallets for Service Manager & Admin. D4 (DECISIONS_R4): without `fullContact` (every caller but an
+   * admin) phone and email come back masked and the search matches the name only, so a number cannot be guessed piece by piece.
    */
   async listWallets(
     query: QueryWalletsDto,
+    options: { fullContact?: boolean } = {},
   ): Promise<{ data: any[]; total: number }> {
     const page = query.page || 1;
     const limit = query.limit || 20;
@@ -461,7 +517,7 @@ export class WalletService {
       .leftJoinAndSelect('w.technician', 'u')
       .where('u.role = :role', { role: Role.TECHNICIAN });
 
-    andWhereTextMatches(qb, ['u.fullName', 'u.phoneNumber', 'u.email'], query.search);
+    andWhereTextMatches(qb, options.fullContact ? ['u.fullName', 'u.phoneNumber', 'u.email'] : ['u.fullName'], query.search);
 
     if (query.eligible === 'true') {
       qb.andWhere('w.balance >= :min', { min: minimumBalance });
@@ -487,8 +543,8 @@ export class WalletService {
           ? {
               id: w.technician.id,
               fullName: w.technician.fullName,
-              phoneNumber: w.technician.phoneNumber,
-              email: w.technician.email,
+              phoneNumber: options.fullContact ? w.technician.phoneNumber : maskPhone(w.technician.phoneNumber ?? null),
+              email: options.fullContact ? w.technician.email : maskEmail(w.technician.email ?? null),
               avatarUrl: w.technician.avatarUrl,
             }
           : null,
@@ -516,6 +572,11 @@ export class WalletService {
     if (query.status) {
       qb.andWhere('w.status = :status', { status: query.status });
     }
+    // By the day it was asked for, Vietnam time (PO 23/12/2026: the admin exports a period).
+    const days = vnDayRange(query.from, query.to);
+    if (!days) throw new BadRequestException('Khoảng ngày không hợp lệ.');
+    if (days.from) qb.andWhere('w.requestedAt >= :fromDay', { fromDay: days.from });
+    if (days.toExclusive) qb.andWhere('w.requestedAt < :toDay', { toDay: days.toExclusive });
 
     qb.orderBy('w.requestedAt', 'DESC')
       .skip((page - 1) * limit)

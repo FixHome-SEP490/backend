@@ -125,3 +125,12 @@ export function resolveServiceArea(input: {
     districtAliasCodes: aliases,
   };
 }
+
+const CANONICAL_AREAS = new Set(
+  VIETNAM_ADMINISTRATIVE_AREAS.flatMap((p) => p.districts.map((d) => `${p.code}|${d.code}`)),
+);
+
+/** Whether a (province, ward) pair is a code of the current administrative list (FINAL F05). */
+export function isCanonicalArea(provinceCode: string | null | undefined, districtCode: string | null | undefined): boolean {
+  return !!provinceCode && !!districtCode && CANONICAL_AREAS.has(`${provinceCode}|${districtCode}`);
+}

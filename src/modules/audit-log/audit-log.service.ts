@@ -3,6 +3,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { AuditLog } from './entities/audit-log.entity';
+import { User } from '../users/entities/user.entity';
+
+/** An audit row as the admin list returns it: the actor's name and email come from the same query. */
+export type AuditLogListItem = AuditLog & { actorName: string | null; actorEmail: string | null };
 
 export interface AuditEntry {
   actorUserId: string | null;
@@ -131,8 +135,12 @@ export class AuditLogService {
     resourceType?: string;
     actorUserId?: string;
     action?: string;
-  }): Promise<{ data: AuditLog[]; total: number }> {
-    const qb = this.auditRepo.createQueryBuilder('log');
+  }): Promise<{ data: AuditLogListItem[]; total: number }> {
+    // One query: the actor's name and email are joined in, only those two columns (never the password hash).
+    const qb = this.auditRepo
+      .createQueryBuilder('log')
+      .leftJoinAndMapOne('log.actor', User, 'actor', 'actor.id = log.actorUserId')
+      .select(['log', 'actor.id', 'actor.fullName', 'actor.email']);
     // Physical legacy observations are SM-only, including their notes/evidence.
     // The official readback is the guarded legacy part-return API.
     qb.andWhere('log.action <> :privateAction', { privateAction: 'SM_LEGACY_PARTS_MANUAL_REVIEW' });
@@ -152,10 +160,14 @@ export class AuditLogService {
     }
 
     qb.orderBy('log.createdAt', 'DESC')
-      .skip((options.page - 1) * options.limit)
-      .take(options.limit);
+      .offset((options.page - 1) * options.limit)
+      .limit(options.limit);
 
-    const [data, total] = await qb.getManyAndCount();
+    const [rows, total] = await qb.getManyAndCount();
+    const data = rows.map((row) => {
+      const { actor, ...log } = row as AuditLog & { actor?: Pick<User, 'fullName' | 'email'> | null };
+      return { ...log, actorName: actor?.fullName ?? null, actorEmail: actor?.email ?? null } as AuditLogListItem;
+    });
     return { data, total };
   }
 

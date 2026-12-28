@@ -1,3 +1,4 @@
+import { applyDateRange } from '../../shared/utils/queue-filters';
 import {
   BadRequestException,
   ConflictException,
@@ -333,6 +334,9 @@ export class CustomerVerificationsService {
         }),
       );
     }
+
+    // FINAL F09: by the day the request was sent.
+    applyDateRange(qb, 'v.submitted_at', query);
 
     // Newest first; the reviewer filters on status=pending for the queue.
     qb.orderBy('v.submittedAt', 'DESC')

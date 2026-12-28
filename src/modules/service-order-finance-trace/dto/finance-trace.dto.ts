@@ -1,4 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { GuaranteeStatus } from '../../booking-guarantee/entities/booking-guarantee.entity';
 import type { CostItemType, PartSource, PartWarrantyOption, PaymentAttemptStatus, PaymentPurpose, PaymentStatus, ServiceOrderStatus, CashSettlementStatus, WalletTransactionType, CommissionDueStatus, PlatformDueStatus, SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
 
 export type FinanceTraceScope = 'SOLO' | 'VISIT_GROUP';
@@ -27,6 +28,9 @@ export interface FinanceTraceInvoiceDto {
   fixHomePartsTotal: NullableVnd;
   technicianPartsTotal: NullableVnd;
   technicianPartWarrantyFeeTotal: NullableVnd;
+  /** Withheld from the technician's payout, never part of grandTotal (PO 21/12/2026). */
+  partsWarrantyOpsFee: NullableVnd;
+  partsWarrantyOpsRateSnapshot: number | null;
   shippingFee: NullableVnd;
   shippingPolicyVersion: 'LEGACY_100_0' | 'W3_70_30_V1' | null;
   customerShippingShare: NullableVnd;
@@ -122,10 +126,14 @@ export interface FinanceTracePlatformDueDto {
 }
 
 export interface FinanceTraceWalletTransactionDto {
+  /** L08: the wallet the row was written to; a trace that spans a reassignment holds rows of several wallets. */
+  walletId: string | null;
   id: string;
   type: WalletTransactionType | null;
   amount: NullableVnd;
   source: 'service_order' | 'voucher_funding';
+  /** From the balance before and after: the amount itself is always positive. */
+  direction: 'credit' | 'debit' | null;
   referenceType?: 'SERVICE_ORDER' | 'VOUCHER_FUNDING';
   referenceId?: string;
   createdAt: NullableIsoDate;
@@ -134,7 +142,34 @@ export interface FinanceTraceWalletTransactionDto {
 export interface FinanceTraceRefundWalletDto {
   id: string;
   amount: NullableVnd;
+  /** Set when the refund came from a warranty claim that could not be fixed. */
+  warrantyClaimId: string | null;
   createdAt: NullableIsoDate;
+}
+
+export type FinanceTraceWarrantyMoneyKind = 'handover_advance' | 'handover_refund' | 'replacement_payout' | 'replacement_visit' | 'unfixed_charge' | 'parts_charge';
+
+export interface FinanceTraceWarrantyDto {
+  claims: Array<{
+    id: string;
+    status: string | null;
+    handoverCount: number | null;
+    refundAmount: NullableVnd;
+    handovers: Array<{ sequence: number | null; advanceAmount: NullableVnd; charged: boolean; refundedAt: NullableIsoDate; /** What FixHome bore of the replacement technician's pay. */ platformCoveredAmount: NullableVnd }>;
+    walletTransactions: Array<{ id: string; walletId: string | null; kind: FinanceTraceWarrantyMoneyKind | null; direction: 'credit' | 'debit' | null; amount: NullableVnd; createdAt: NullableIsoDate }>;
+  }>;
+}
+
+/** A declared part and whether its price is in the invoice total. */
+export interface FinanceTracePartDto {
+  id: string;
+  name: string;
+  status: string | null;
+  referencePriceVnd: NullableVnd;
+  billed: boolean;
+  warrantyClaimId: string | null;
+  /** Days the technician promises for the part (evidence only; FixHome warrants labour). */
+  warrantyDays: number | null;
 }
 
 export interface FinanceTraceSupportRefundDto {
@@ -168,6 +203,38 @@ export interface FinanceTraceVoucherEntryDto {
   createdAt: NullableIsoDate;
 }
 
+/** A wallet entry the guarantee really caused. APPLY exists on the technician's side only: a cash order, where the guarantee paid part of what they would have collected. */
+export interface FinanceTraceGuaranteeEntryDto {
+  id: string;
+  side: 'CUSTOMER' | 'TECHNICIAN';
+  kind: 'HOLD' | 'RELEASE' | 'APPLY' | 'COMPENSATION';
+  amountVnd: NullableVnd;
+  createdAt: NullableIsoDate;
+}
+
+/** The customer's booking guarantee as stored; independent of the invoice, which a cancelled order does not have. */
+export interface FinanceTraceGuaranteeDto {
+  id: string;
+  /** VISIT_GROUP: one guarantee for the whole visit. Every order of the visit shows the same amounts; never add them up. */
+  scope: 'BOOKING' | 'VISIT_GROUP';
+  status: GuaranteeStatus | null;
+  amountVnd: NullableVnd;
+  heldAt: NullableIsoDate;
+  settledAt: NullableIsoDate;
+  releasedVnd: NullableVnd;
+  appliedVnd: NullableVnd;
+  /** The part of appliedVnd that paid this order's invoice. */
+  appliedToOrderVnd: NullableVnd;
+  retainedVnd: NullableVnd;
+  technicianShareVnd: NullableVnd;
+  platformShareVnd: NullableVnd;
+  technicianShareBps: number | null;
+  reasonText: string | null;
+  /** Null without support:read_all. */
+  supportCaseId: string | null;
+  ledger: FinanceTraceGuaranteeEntryDto[];
+}
+
 export class FinanceTraceDto {
   @ApiProperty() orderId: string;
   @ApiProperty() orderCode: string;
@@ -183,6 +250,10 @@ export class FinanceTraceDto {
   @ApiProperty() dues: { commissionDues: FinanceTraceCommissionDueDto[]; platformDues: FinanceTracePlatformDueDto[] };
   @ApiProperty() technicianWalletTransactions: FinanceTraceWalletTransactionDto[];
   @ApiProperty() refunds: { totalRefundedVnd: null; customerWalletTransactions: FinanceTraceRefundWalletDto[]; supportCasesAvailable: boolean; supportCases: FinanceTraceSupportRefundDto[] };
+  @ApiProperty() warranty: FinanceTraceWarrantyDto;
+  @ApiProperty() parts: FinanceTracePartDto[];
   @ApiProperty() voucherFunding: { available: boolean; link: FinanceTraceVoucherLinkDto | null; entries: FinanceTraceVoucherEntryDto[] };
-  @ApiProperty() dataAvailability: { voucherLedgerAvailable: boolean };
+  @ApiPropertyOptional({ nullable: true, description: 'null: đơn không có khoản đảm bảo. Vắng mặt (guaranteeAvailable=false): chưa đọc được, không được hiểu là không có.' })
+  guarantee?: FinanceTraceGuaranteeDto | null;
+  @ApiProperty() dataAvailability: { voucherLedgerAvailable: boolean; guaranteeAvailable: boolean };
 }

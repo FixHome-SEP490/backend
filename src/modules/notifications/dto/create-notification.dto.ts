@@ -1,5 +1,5 @@
 // src/modules/notifications/dto/create-notification.dto.ts
-import { IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 
@@ -20,20 +20,10 @@ export class CreateNotificationDto {
   @MaxLength(2000)
   message: string;
 
-  @ApiPropertyOptional({ description: 'Notification category or type', example: 'INFO' })
+  // ADM-03: a message from staff is always an ADMIN_MESSAGE. It can no longer pose as a system
+  // notification (a payment, an order link), so neither another type nor a reference is accepted.
+  @ApiPropertyOptional({ description: 'Always ADMIN_MESSAGE', enum: ['ADMIN_MESSAGE'] })
   @IsOptional()
-  @IsString()
-  @MaxLength(50)
-  type?: string;
-
-  @ApiPropertyOptional({ description: 'Optional reference entity ID (order, booking, etc.)' })
-  @IsOptional()
-  @IsUUID()
-  referenceId?: string;
-
-  @ApiPropertyOptional({ description: 'Optional reference entity type (e.g. SERVICE_ORDER)' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(50)
-  referenceType?: string;
+  @IsIn(['ADMIN_MESSAGE'])
+  type?: 'ADMIN_MESSAGE';
 }

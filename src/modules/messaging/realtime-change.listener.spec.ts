@@ -58,6 +58,50 @@ function setup(rows: Record<string, unknown[]> = {}) {
 const ORDER_ROW = { id: ORDER, status: 'en_route', booking_id: BOOKING, customer_id: CUSTOMER, technician_ids: [TECH] };
 
 describe('groupChanges', () => {
+  it('coalesces case-only changes separately from orders and notifications', () => {
+    const batch = groupChanges([{ t: 'support_cases', id: 'case-1' }, { t: 'support_cases', id: 'case-1' }]);
+    expect([...batch.supportCases]).toEqual(['case-1']);
+    expect(batch.orders.size).toBe(0);
+    expect(batch.notifications.size).toBe(0);
+  });
+
+  it('sends only a case identifier/version to permitted readers, excluding parties on internal delay cases', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn() };
+    const dataSource = { query: vi.fn(async (sql: string) => sql.includes('FROM support_cases')
+      ? [
+        { id: 'public-case', customer_id: 'customer', technician_id: 'old-technician', case_type: 'other', workflow_version: 2 },
+        { id: 'internal-case', customer_id: 'customer', technician_id: 'old-technician', case_type: 'technician_delay', workflow_version: 3 },
+      ] : [{ id: 'allowed', role: 'service_manager' }, { id: 'denied', role: 'service_manager' }]) };
+    const rbac = { hasPermission: vi.fn(async (_role: string, _permission: string, id: string) => id === 'allowed') };
+    const listener = new RealtimeChangeListener(dataSource as never, gateway as never, undefined, rbac as never);
+    await listener.publish(groupChanges([{ t: 'support_cases', id: 'public-case' }, { t: 'support_cases', id: 'internal-case' }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(2);
+    const [publicCall, internalCall] = gateway.emitToUsers.mock.calls;
+    expect([...publicCall[0]]).toEqual(['allowed', 'customer', 'old-technician']);
+    expect([...internalCall[0]]).toEqual(['allowed']);
+    expect(publicCall[1]).toBe(CHAT_EVENTS.SUPPORT_CASE_UPDATED);
+    expect(Object.keys(publicCall[2]).sort()).toEqual(['at', 'caseId', 'version']);
+  });
+
+  it('reaches every permitted staff reader on a case nobody has taken yet (first chat message before claim, V3 A03)', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn() };
+    const query = vi.fn(async (sql: string) => sql.includes('FROM support_cases')
+      ? [{ id: 'unowned-case', customer_id: 'customer', technician_id: null, case_type: 'quality', workflow_version: 0, assigned_manager_id: null }]
+      : [{ id: 'sm-a', role: 'service_manager' }, { id: 'sm-b', role: 'service_manager' }, { id: 'admin-1', role: 'admin' }]);
+    const rbac = { hasPermission: vi.fn(async () => true) };
+    const listener = new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never);
+    // The message trigger sends the case id (NEW.case_id), the same notice as a change of the case row.
+    await listener.publish(groupChanges([{ t: 'support_cases', id: 'unowned-case' }]));
+    expect(gateway.emitToUsers).toHaveBeenCalledTimes(1);
+    const [recipients, event, payload] = gateway.emitToUsers.mock.calls[0];
+    expect([...recipients]).toEqual(['sm-a', 'sm-b', 'admin-1', 'customer']);
+    expect(event).toBe(CHAT_EVENTS.SUPPORT_CASE_UPDATED);
+    expect(payload).toMatchObject({ caseId: 'unowned-case', version: 0 });
+    // Recipients never depend on the case owner: the case query does not read the assigned manager at all.
+    const caseSql = query.mock.calls.map(([sql]) => sql).find((sql) => sql.includes('FROM support_cases'))!;
+    expect(caseSql).not.toContain('assigned_manager');
+  });
+
   it('turns rows into one entry per order with the kinds of change, and keeps a position move apart', () => {
     const batch = groupChanges([
       { t: 'order_status_history', op: 'insert', id: 'h1', so: ORDER },
@@ -184,8 +228,8 @@ describe('RealtimeChangeListener', () => {
     });
   });
 
-  it('sends booking, invitation, notification and wallet events only to their owners', async () => {
-    const { listener, emitToUsers } = setup({
+  it('sends booking, invitation, notification and wallet events to their owners, wallet moves also to staff', async () => {
+    const { listener, emitToUsers, emitToStaff } = setup({
       'FROM bookings b': [{ id: BOOKING, status: 'matched', customer_id: CUSTOMER, service_order_id: ORDER }],
       'FROM booking_invitations': [{ id: 'i1', booking_id: BOOKING, status: 'accepted', technician_id: TECH }],
       'FROM notifications': [{ id: 'n1', user_id: TECH, title: 'T', message: 'M', type: 'INFO', reference_id: null, reference_type: null, is_read: false, created_at: new Date('2026-10-18T00:00:00Z') }],
@@ -205,6 +249,67 @@ describe('RealtimeChangeListener', () => {
     expect(sent).toContainEqual({ users: [TECH], event: CHAT_EVENTS.NOTIFICATION_NEW, payload: { id: 'n1', title: 'T', message: 'M', type: 'INFO', referenceId: null, referenceType: null, isRead: false, createdAt: '2026-10-18T00:00:00.000Z' } });
     expect(sent).toContainEqual({ users: [TECH], event: CHAT_EVENTS.WALLET_UPDATED, payload: expect.objectContaining({ scope: 'technician' }) });
     expect(sent).toContainEqual({ users: [CUSTOMER], event: CHAT_EVENTS.WALLET_UPDATED, payload: expect.objectContaining({ scope: 'customer' }) });
+    // Admin finance screens follow wallet moves too (PO 23/12/2026).
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'technician' }));
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.WALLET_UPDATED, expect.objectContaining({ scope: 'customer' }));
+    // Booking moves never go to the whole staff room (L01 sends them to permitted readers only).
+    expect(emitToStaff).not.toHaveBeenCalledWith(CHAT_EVENTS.BOOKING_UPDATED, expect.anything());
+  });
+
+  it('L01: a booking move reaches the customer and every active staff reader of bookings, ids and status only', async () => {
+    const gateway = { server: {}, emitToUsers: vi.fn(), emitToStaff: vi.fn() };
+    const query = vi.fn(async (sql: string) => sql.includes('FROM bookings b')
+      ? [{ id: BOOKING, status: 'matching', customer_id: CUSTOMER, service_order_id: null }]
+      : sql.includes('FROM booking_invitations') ? [{ id: 'i1', booking_id: BOOKING, status: 'pending', technician_id: TECH }]
+        : sql.includes('FROM users') ? [{ id: 'sm-reader', role: 'service_manager' }, { id: 'sm-revoked', role: 'service_manager' }, { id: 'admin-1', role: 'admin' }] : []);
+    const rbac = { hasPermission: vi.fn(async (_role: string, permission: string, id: string) => permission === 'booking:read_all' && id !== 'sm-revoked') };
+    const listener = new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never);
+    await listener.publish(groupChanges([{ t: 'booking_invitations', op: 'insert', id: 'i1', b: BOOKING, tech: TECH } as any]));
+    const calls = gateway.emitToUsers.mock.calls.filter(([, event]) => event === CHAT_EVENTS.BOOKING_UPDATED);
+    expect(calls).toHaveLength(2);
+    const [customerCall, staffCall] = calls;
+    expect(customerCall[0]).toEqual([CUSTOMER]);
+    expect([...staffCall[0]]).toEqual(['sm-reader', 'admin-1']);
+    expect(Object.keys(staffCall[2]).sort()).toEqual(['at', 'bookingId', 'status']);
+    expect(staffCall[2]).toMatchObject({ bookingId: BOOKING, status: 'matching' });
+    expect(gateway.emitToUsers).toHaveBeenCalledWith([TECH], CHAT_EVENTS.INVITATION_UPDATED, expect.objectContaining({ status: 'pending' }));
+    expect(gateway.emitToStaff).not.toHaveBeenCalled();
+  });
+
+  it('L01: a visit group sends one staff event per child booking; none without readers, rbac or a readable booking', async () => {
+    const make = (bookings: unknown[], staff: unknown[], allow: boolean | null) => {
+      const gateway = { server: {}, emitToUsers: vi.fn(), emitToStaff: vi.fn() };
+      const query = vi.fn(async (sql: string) => sql.includes('FROM bookings b') ? bookings : sql.includes('FROM users') ? staff : []);
+      const rbac = allow === null ? undefined : { hasPermission: vi.fn(async () => allow) };
+      return { gateway, query, listener: new RealtimeChangeListener({ query } as never, gateway as never, undefined, rbac as never) };
+    };
+    const two = [
+      { id: BOOKING, status: 'matched', customer_id: CUSTOMER, service_order_id: ORDER },
+      { id: 'b2', status: 'matched', customer_id: CUSTOMER, service_order_id: 'o2' },
+    ];
+    const changes = groupChanges([{ t: 'bookings', op: 'update', id: BOOKING }, { t: 'bookings', op: 'update', id: 'b2' }]);
+    const group = make(two, [{ id: 'sm-reader', role: 'service_manager' }], true);
+    await group.listener.publish(changes);
+    const staffCalls = group.gateway.emitToUsers.mock.calls.filter(([users]) => [...users].includes('sm-reader'));
+    expect(staffCalls.map(([, , payload]) => payload.bookingId)).toEqual([BOOKING, 'b2']);
+    expect(staffCalls.every(([, , payload]) => !('serviceOrderId' in payload))).toBe(true);
+    for (const [bookings, staff, allow] of [[two, [{ id: 'sm', role: 'service_manager' }], false], [two, [], true], [two, [{ id: 'sm', role: 'service_manager' }], null], [[], [{ id: 'sm', role: 'service_manager' }], true]] as const) {
+      const quiet = make([...bookings], [...staff], allow);
+      await quiet.listener.publish(changes);
+      expect(quiet.gateway.emitToUsers.mock.calls.filter(([users]) => [...users].includes('sm'))).toHaveLength(0);
+      expect(quiet.gateway.emitToStaff).not.toHaveBeenCalled();
+    }
+  });
+
+  it('tells staff only, once per burst, that payment attempts changed, with no id or amount (PO 23/12/2026)', async () => {
+    const { listener, emitToUsers, emitToStaff, query } = setup({});
+    const batch = groupChanges([{ t: 'payments', op: 'update', id: 'p1' }, { t: 'payments', op: 'insert', id: 'p2' }]);
+    expect([...batch.payments]).toEqual(['p1', 'p2']);
+    await listener.publish(batch);
+    expect(emitToStaff).toHaveBeenCalledTimes(1);
+    expect(emitToStaff).toHaveBeenCalledWith(CHAT_EVENTS.PAYMENT_UPDATED, { at: expect.any(String) });
+    expect(emitToUsers).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('keeps going when one kind of record cannot be read', async () => {

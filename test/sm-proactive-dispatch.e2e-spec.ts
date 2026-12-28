@@ -600,4 +600,83 @@ describe('R4.42 native two-connection PostgreSQL concurrency & VisitGroup races'
     ).rejects.toMatchObject({ status: 409, response: { code: ErrorCodes.CONFLICT } });
     expect(await dbA!.getRepository(Entities.BookingInvitation).countBy({ bookingId: f2.booking.id })).toBe(0);
   }, 30000);
+
+  it('FINAL F08: with phone verification required, the SM candidate list and the confirm step agree; requestId replays by booking', async () => {
+    const f = await seedScenario();
+    const userRepo = dbA!.getRepository(Entities.User);
+    // The customer gate runs first under the strict rule; only the technician side is under test here.
+    await userRepo.update({ id: f.customer.id }, { isPhoneVerified: true });
+    await userRepo.update({ id: f.tech1.user.id }, { isPhoneVerified: true });
+    await userRepo.update({ id: f.tech2.user.id }, { isPhoneVerified: false });
+    const strictConfig = {
+      getInt: async (key: string, fallback: number) =>
+        key === 'auth.require_phone_verified' ? 1 : key === 'matching.invitation_ttl_minutes' ? 30 : key === 'matching.gps_fresh_minutes' ? 15 : fallback,
+    };
+    const { BookingsService } = runtimeRequire('./dist/modules/bookings/bookings.service.js');
+    const bookings = Object.assign(Object.create(BookingsService.prototype), {
+      bookingRepo: dbA!.getRepository(Entities.Booking),
+      techProfileRepo: dbA!.getRepository(Entities.TechnicianProfile),
+      addressRepo: dbA!.getRepository(Entities.Address),
+      dataSource: dbA,
+      configService: strictConfig,
+    });
+    const { AuditLogService } = runtimeRequire('./dist/modules/audit-log/audit-log.service.js');
+    const { ServiceManagerMatchingService } = runtimeRequire('./dist/modules/service-manager-matching/service-manager-matching.service.js');
+    const strict = new ServiceManagerMatchingService(
+      dbA, bookings, strictConfig, new AuditLogService(dbA!.getRepository(Entities.AuditLog)),
+      {
+        ensureConversation: (manager: EntityManager, booking: unknown, technicianId: string) =>
+          runtimeRequire('./dist/modules/messaging/ensure-conversation.js').ensureBookingConversation(manager, booking, technicianId),
+        attachToServiceOrder: async () => undefined,
+      },
+      { createNotification: vi.fn(async () => undefined) },
+    );
+
+    const diagnostics = await strict.candidateDiagnostics(f.sm1.id, Role.SERVICE_MANAGER, f.booking.id);
+    const offered = diagnostics.candidates.map((c: { userId: string }) => c.userId);
+    expect(offered).toContain(f.tech1.user.id);
+    expect(offered).not.toContain(f.tech2.user.id);
+
+    // Every offered technician passes the confirm step; the one left out is refused there with the same rule.
+    await expect(strict.createProactiveInvitation(f.sm1.id, f.booking.id, {
+      technicianId: f.tech2.user.id, reason: 'KTV chưa xác thực số điện thoại', requestId: randomUUID(),
+    })).rejects.toMatchObject({ response: { code: ErrorCodes.TECHNICIAN_NOT_ELIGIBLE } });
+    const requestId = randomUUID();
+    const dto = { technicianId: f.tech1.user.id, reason: 'KTV có trong danh sách ứng viên', requestId };
+    const first = await strict.createProactiveInvitation(f.sm1.id, f.booking.id, dto);
+    expect(first).toMatchObject({ invitationId: requestId, technicianId: f.tech1.user.id, status: InvitationStatus.PENDING });
+
+    // The web re-checks "đang kiểm tra" by resending the same booking + requestId: no second row, same answer.
+    const replay = await strict.createProactiveInvitation(f.sm1.id, f.booking.id, dto);
+    expect(replay).toEqual(first);
+    expect(await dbA!.getRepository(Entities.BookingInvitation).countBy({ bookingId: f.booking.id })).toBe(1);
+    expect((await dbA!.getRepository(Entities.BookingInvitation).findOneByOrFail({ id: requestId })).manualAcceptOnly).toBe(true);
+  }, 30000);
+
+  it('L07(c): a visit group of several devices is one dispatch unit in the counts and in the queue total, bucket by bucket', async () => {
+    const group = await seedScenario({ withVisitGroup: true });
+    const solo = await seedScenario();
+    const buckets = ['waiting', 'active_matching', 'exhausted', 'closed_other', 'overdue', 'high_risk', 'all'] as const;
+    const agree = async (search: string) => {
+      const counted = await matchingA.queueCounts(group.sm1.id, { search } as never);
+      expect(counted.unit).toBe('dispatch_unit');
+      for (const bucket of buckets) {
+        const listed = await matchingA.queue(group.sm1.id, { search, bucket, page: 1, pageSize: 20 } as never);
+        expect(listed.meta.total, bucket).toBe(counted.counts[bucket]);
+      }
+      return counted.counts;
+    };
+    // Two devices, one unit: found by the group id and by the lead booking id, waiting to be matched.
+    expect(await agree(group.visitGroup!.id)).toMatchObject({ all: 1, waiting: 1, active_matching: 0, exhausted: 0, closed_other: 0, high_risk: 0 });
+    expect(await agree(group.booking.id)).toMatchObject({ all: 1, waiting: 1 });
+    expect((await agree(group.sibling!.id)).all).toBe(0);
+    expect(await agree(solo.booking.id)).toMatchObject({ all: 1, waiting: 1 });
+    // Once matching starts the devices move from submitted to matching (the group status is read from them): still one unit.
+    await dbA!.query(`UPDATE bookings SET status = 'matching' WHERE visit_group_id = $1`, [group.visitGroup!.id]);
+    expect(await agree(group.visitGroup!.id)).toMatchObject({ all: 1, waiting: 1, active_matching: 1 });
+    // Without booking:read_all the counts are refused, like the queue.
+    await dbA!.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"booking:read_all": false}'::jsonb)
+      ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`, [solo.sm2.id]);
+    await expect(matchingA.queueCounts(solo.sm2.id, {} as never)).rejects.toMatchObject({ response: { code: ErrorCodes.RBAC_FORBIDDEN } });
+  }, 30000);
 });

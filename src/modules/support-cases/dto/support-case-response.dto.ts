@@ -7,6 +7,9 @@ import {
   SupportCaseStatus,
   SupportCaseType,
 } from '../../../shared/enums';
+import type { GuaranteeView } from '../../booking-guarantee/booking-guarantee';
+import type { CaseTarget } from '../case-target';
+import type { QuoteDisputeDetail } from '../quote-dispute-decision';
 
 export class SupportCaseBookingContextDto {
   @ApiProperty({ format: 'uuid' })
@@ -113,8 +116,16 @@ export class SupportCaseCashSettlementContextDto {
 }
 
 export class SupportCaseSummaryDto {
+  @ApiPropertyOptional({ description: 'Unread participant messages for the authenticated staff reader across both case channels.' })
+  unreadMessageCount?: number;
   @ApiPropertyOptional({ format: 'uuid', nullable: true, description: 'C06: the closed case this follow-up continues; null otherwise.' })
   parentCaseId?: string | null;
+  @ApiPropertyOptional({ enum: ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'], description: 'N01/L03: general case or historical appeal; ORDER for every order-flow case.' })
+  scope?: 'ORDER' | 'GENERAL' | 'HISTORICAL_APPEAL';
+  @ApiPropertyOptional({ nullable: true, description: 'N01: topic of a general case; null otherwise.' })
+  category?: string | null;
+  @ApiPropertyOptional({ nullable: true, description: 'SM-03: what a quote_dispute case is about, { type: INITIAL_QUOTATION | ADDITIONAL_COST, id }; null otherwise.' })
+  target?: CaseTarget | null;
 
   @ApiPropertyOptional({ nullable: true, description: 'Shared logical visit incident; group queue rows by commandId' })
   groupIncident?: { groupId: string; commandId: string; incidentPath: string; childCaseIds: string[]; financialFollowupRequired: true } | null;
@@ -241,6 +252,39 @@ export class SupportCaseTechnicianDelayDto {
   @ApiProperty({ nullable: true }) currentOrderCode: string | null;
 }
 
+/** SM-06: a member of staff by name. */
+export class SupportCasePersonDto {
+  @ApiProperty({ format: 'uuid' }) id: string;
+  @ApiProperty({ nullable: true }) fullName: string | null;
+}
+
+/** SM-06: who the case is about. Name, status and masked contact are null when the reader lacks user:read_all. */
+export class SupportCaseRequesterDto {
+  @ApiProperty({ format: 'uuid' }) userId: string;
+  @ApiProperty({ description: 'customer | technician' }) role: string;
+  @ApiProperty({ nullable: true }) fullName: string | null;
+  @ApiProperty({ nullable: true, description: 'Account status, e.g. active or locked' }) status: string | null;
+  @ApiProperty({ nullable: true }) emailMasked: string | null;
+  @ApiProperty({ nullable: true }) phoneMasked: string | null;
+}
+
+export class SupportCaseEscalationAnswerDto {
+  @ApiProperty({ enum: ['SUPPORT_MANAGER_PLAN', 'REJECT_REQUEST', 'NEED_MORE_INFO'] }) conclusion: string;
+  @ApiProperty() note: string;
+  @ApiProperty() respondedAt: Date;
+  @ApiProperty({ nullable: true }) adminName: string | null;
+}
+
+/** SM-06: the latest escalation to an admin. The service manager stays in charge of the case throughout. */
+export class SupportCaseEscalationDto {
+  @ApiProperty({ enum: ['WAITING_ADMIN', 'ANSWERED', 'CLOSED'], description: 'CLOSED: the case ended or moved on before an answer' }) state: 'WAITING_ADMIN' | 'ANSWERED' | 'CLOSED';
+  @ApiProperty() escalatedAt: Date;
+  @ApiProperty({ type: SupportCasePersonDto, nullable: true }) escalatedBy: SupportCasePersonDto | null;
+  @ApiProperty({ nullable: true }) reason: string | null;
+  @ApiProperty({ type: [String], description: 'Internal evidence ids given with the escalation; the evidence of the case itself is in evidenceRefs.' }) evidenceRefs: string[];
+  @ApiProperty({ type: SupportCaseEscalationAnswerDto, nullable: true }) adminResponse: SupportCaseEscalationAnswerDto | null;
+}
+
 export class SupportCaseDetailDto extends SupportCaseSummaryDto {
   @ApiPropertyOptional({ type: SupportCaseBookingContextDto, nullable: true })
   booking: SupportCaseBookingContextDto | null;
@@ -265,6 +309,24 @@ export class SupportCaseDetailDto extends SupportCaseSummaryDto {
 
   @ApiPropertyOptional({ type: [String], description: 'C06: follow-up cases opened on this case, oldest first.' })
   followUpCaseIds?: string[];
+
+  @ApiPropertyOptional({ nullable: true, description: 'Khoản đảm bảo của đơn hoặc lượt sửa; null khi không có.' })
+  guarantee?: GuaranteeView | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Hồ sơ quote_dispute: báo giá, dòng bị báo cáo, lý do hai bên và các kết luận được phép.' })
+  quoteDispute?: QuoteDisputeDetail | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Hủy sau khi kỹ thuật viên xuất phát: khoản đảm bảo chờ kết luận.' })
+  guaranteeReview?: { guarantee: GuaranteeView | null; allowedDecisions: string[] } | null;
+
+  @ApiPropertyOptional({ type: SupportCaseRequesterDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the customer or technician the case is about.' })
+  requester?: SupportCaseRequesterDto | null;
+
+  @ApiPropertyOptional({ type: SupportCasePersonDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the service manager in charge.' })
+  assignedManager?: SupportCasePersonDto | null;
+
+  @ApiPropertyOptional({ type: SupportCaseEscalationDto, nullable: true, description: 'SM-06, GET /support/cases/:id only: the latest escalation to an admin; null when never escalated.' })
+  escalation?: SupportCaseEscalationDto | null;
 }
 
 export { SupportCaseDetailDto as SupportCaseResponseDto };

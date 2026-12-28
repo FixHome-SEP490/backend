@@ -22,6 +22,14 @@ import { CurrentUser, RequirePermission, Roles } from '../../common/decorators';
 import { Role } from '../../shared/enums';
 import { UserProfileDto } from '../auth/dto';
 import { User } from './entities/user.entity';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
+
+/** D4 B1: a service manager sees users' phone and email masked here (the same masks as the SM directory); an admin sees them in full. */
+function profileFor(user: User, callerRole: Role | null | undefined): UserProfileDto {
+  const profile = UserProfileDto.fromUser(user);
+  if (callerRole !== Role.SERVICE_MANAGER) return profile;
+  return { ...profile, phoneNumber: maskPhone(profile.phoneNumber ?? null) as typeof profile.phoneNumber, email: maskEmail(profile.email ?? null) as typeof profile.email };
+}
 
 @ApiTags('Users')
 @Controller('users')
@@ -71,10 +79,11 @@ export class UsersController {
     status: 200,
     description: 'Paginated user list fetched successfully',
   })
-  async findUsers(@Query() query: QueryUsersDto) {
-    const { data, meta } = await this.usersService.findUsers(query);
+  async findUsers(@Query() query: QueryUsersDto, @CurrentUser('role') callerRole: Role) {
+    const sm = callerRole === Role.SERVICE_MANAGER;
+    const { data, meta } = await this.usersService.findUsers(query, { contactSearch: !sm });
     return {
-      data: data.map((u) => UserProfileDto.fromUser(u)),
+      data: data.map((u) => profileFor(u, callerRole)),
       meta,
     };
   }
@@ -88,9 +97,9 @@ export class UsersController {
     description: 'User details fetched successfully',
     type: UserProfileDto,
   })
-  async getUserById(@Param('id', ParseUUIDPipe) id: string) {
+  async getUserById(@Param('id', ParseUUIDPipe) id: string, @CurrentUser('role') callerRole: Role) {
     const user = await this.usersService.getUserById(id);
-    return UserProfileDto.fromUser(user);
+    return profileFor(user, callerRole);
   }
 
   @Patch(':id/status')

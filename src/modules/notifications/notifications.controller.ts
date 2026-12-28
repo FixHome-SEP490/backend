@@ -75,8 +75,24 @@ export class NotificationsController {
   @ApiOperation({ summary: 'Send notification to a user (Admin, SM)' })
   async sendNotification(
     @Body() body: CreateNotificationDto,
+    @CurrentUser() user: User,
   ) {
-    return this.notificationsService.createNotification(body);
+    // ADM-03: fixed type, no reference, and the sender is on the audit log.
+    const notification = await this.notificationsService.createNotification({
+      userId: body.userId,
+      title: body.title,
+      message: body.message,
+      type: 'ADMIN_MESSAGE',
+    });
+    await this.auditLogService.log({
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: 'NOTIFICATION_SENT',
+      resourceType: 'NOTIFICATION',
+      resourceId: notification.id,
+      after: { userId: body.userId, title: body.title },
+    });
+    return notification;
   }
 
   @Post('broadcast')

@@ -174,7 +174,7 @@ export class WarrantyVisitProofService {
       'Kỹ thuật viên đang di chuyển',
       'Kỹ thuật viên đang trên đường đến kiểm tra bảo hành cho bạn.',
       'WARRANTY_TECH_EN_ROUTE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     return { enRouteAt: now.toISOString() };
   }
@@ -287,7 +287,7 @@ export class WarrantyVisitProofService {
         'Kỹ thuật viên đã đến nơi',
         'Kỹ thuật viên đã có mặt tại điểm hẹn để kiểm tra bảo hành.',
         'WARRANTY_TECH_ARRIVED',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     } else if (evaluated.result === CheckInResult.OUT_OF_GEOFENCE || evaluated.result === CheckInResult.LOW_ACCURACY) {
       const reason =
@@ -298,7 +298,7 @@ export class WarrantyVisitProofService {
         'Check-in bảo hành bất thường',
         `Kỹ thuật viên xác nhận đến nơi cho yêu cầu bảo hành nhưng ${reason}.`,
         'WARRANTY_ARRIVAL_ANOMALY',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     }
 
@@ -648,14 +648,15 @@ export class WarrantyVisitProofService {
       if (found.type === WarrantyEvidenceType.CHECKIN_FACE) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Ảnh khuôn mặt check-in không xoá được.');
       }
-      if (
-        found.type !== WarrantyEvidenceType.BEFORE ||
-        claim.status !== WarrantyClaimStatus.ACCEPTED ||
-        visit.status !== WarrantyVisitStatus.CHECKED_IN
-      ) {
+      // A photo can go until its step is sent: the before photos until the proposal, the after photos until the re-service is reported done.
+      const removableBefore = found.type === WarrantyEvidenceType.BEFORE
+        && claim.status === WarrantyClaimStatus.ACCEPTED && visit.status === WarrantyVisitStatus.CHECKED_IN;
+      const removableAfter = found.type === WarrantyEvidenceType.AFTER
+        && claim.status === WarrantyClaimStatus.IN_PROGRESS && visit.status === WarrantyVisitStatus.INSPECTED;
+      if (!removableBefore && !removableAfter) {
         throw new BusinessException(
           ErrorCodes.ORDER_INVALID_TRANSITION,
-          'Ảnh chỉ được xoá khi là ảnh trước xử lý và chưa gửi đề xuất.',
+          'Ảnh chỉ được xoá khi bước của ảnh đó chưa được gửi.',
         );
       }
 

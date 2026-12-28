@@ -52,7 +52,7 @@ const makeController = () => {
       total: 1,
     }),
   };
-  const controller = new SupportCasesController(supportCasesService as any, {} as any);
+  const controller = new SupportCasesController(supportCasesService as any, {} as any, {} as any, {} as any);
   return { controller, supportCasesService };
 };
 
@@ -67,8 +67,11 @@ describe('Support case single-resource envelope', () => {
     expect(supportCasesService.findMineById).toHaveBeenCalledWith(detail.id, actor);
     expect(supportCasesService.findById).not.toHaveBeenCalled();
 
-    const found = await controller.findOne(detail.id);
+    const reader = { id: 'admin-1', role: 'admin' };
+    const found = await controller.findOne(detail.id, reader);
     expect(found).toBe(detail);
+    // SM-06: the reader goes along, so the detail can say who the case is about and why it was escalated.
+    expect(supportCasesService.findById).toHaveBeenCalledWith(detail.id, reader);
     expect(found).not.toHaveProperty('data');
 
     const resolved = await controller.resolve(detail.id, {} as any, {
@@ -81,7 +84,7 @@ describe('Support case single-resource envelope', () => {
 
   it('keeps the paginated list shape unchanged', async () => {
     const { controller } = makeController();
-    const result = await controller.findAll({ page: 1, limit: 20 } as any);
+    const result = await controller.findAll({ page: 1, limit: 20 } as any, { id: 'manager-1', role: 'service_manager' });
     expect(result).toHaveProperty('data');
     expect(result).toHaveProperty('meta');
     expect(Array.isArray(result.data)).toBe(true);

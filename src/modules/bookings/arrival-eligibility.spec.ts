@@ -16,7 +16,7 @@ function fixture() {
   } as Booking;
   const user = { id: 'tech-1', role: Role.TECHNICIAN, status: AccountStatus.ACTIVE };
   const profile = { id: 'profile-1', verificationStatus: VerificationStatus.VERIFIED,
-    isAvailable: true, workSuspendedUntil: null as Date | null, serviceRadiusKm: 10 };
+    isAvailable: true, workSuspendedUntil: null as Date | null, newJobBannedUntil: null as Date | null, serviceRadiusKm: 10 };
   const schedules = [{ dayOfWeek: 2, startTime: '08:00', endTime: '18:00' }];
   let verifiedSkill = true;
   let unpaidDues = false;
@@ -113,6 +113,15 @@ describe('ARRIVAL: actual shared technicianEligibility permits a valid arrival s
     expect(await allowed(f)).toBe(false);
     const d = fixture(); d.setDues(); expect(await allowed(d)).toBe(false);
     const a = fixture(); a.removeAddress(); expect(await allowed(a)).toBe(false);
+  });
+  it('bars NEW jobs after an unjustified warranty decline but not the technician’s existing order or warranty visit', async () => {
+    const f = fixture();
+    f.profile.newJobBannedUntil = new Date('2031-01-01T00:00:00Z');
+    expect(await allowed(f)).toBe(false);
+    // the warranty calendar and moving an order already held ask with keepingExistingOrder
+    expect((await technicianEligibility(f.manager, 'tech-1', f.booking, undefined, { keepingExistingOrder: true })).eligible).toBe(true);
+    f.profile.newJobBannedUntil = new Date('2020-01-01T00:00:00Z');
+    expect(await allowed(f)).toBe(true);
   });
   it('rejects an expired window and a window with no technician schedule', async () => {
     const expired = fixture();

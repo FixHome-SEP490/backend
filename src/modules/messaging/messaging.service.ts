@@ -9,7 +9,7 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { ConversationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
+import { BookingStatus, ConversationStatus, InvitationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
 import { EditMessageDto, ListMessagesQueryDto, SendAttachmentDto, SendMessageDto } from './messaging.dto';
 import { Service } from '../services/entities/service.entity';
 import { buildAcceptGreeting } from './accept-greeting';
@@ -17,6 +17,12 @@ import { ChatAttachmentContent, ChatAttachmentFile, ChatAttachmentStorage } from
 import { MediaStreamTokens, VideoUnavailableError } from '../../shared/cloudinary';
 import type { VideoStream } from '../../shared/cloudinary';
 import type { VideoMimeType } from '../../shared/utils/media-signature';
+
+/** Zero-width and other invisible characters a phone keyboard can insert; trim() keeps them. */
+const INVISIBLE = /[\s\u200B-\u200F\u2060-\u2064\uFEFF\u00AD\u180E]/gu;
+export function hasVisibleText(value: string | null | undefined): boolean {
+  return !!value && value.replace(INVISIBLE, '').length > 0;
+}
 
 export interface ChatActor {
   id: string;
@@ -204,7 +210,44 @@ export class MessagingService {
         'The order is completed; the chat opens again while a warranty claim is in progress',
       );
     }
+    await this.refuseLapsedInvitation(conversation);
     return conversation;
+  }
+
+  private async refuseLapsedInvitation(conversation: Conversation): Promise<void> {
+    if (await this.isInvitationLapsed(conversation)) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'This conversation is read-only');
+    }
+  }
+
+  /**
+   * PO 24/12/2026 (S5): before an order exists the thread belongs to the invitation. Neither side writes or calls once
+   * that invitation is answered, expired or replaced, or the booking stops matching, unless this technician got the job.
+   * Worked out each time, because an invitation expires on the clock with no row changing. Returns the lapsed threads.
+   */
+  private async lapsedInvitations(conversations: Array<Pick<Conversation, 'id' | 'serviceOrderId'>>): Promise<Set<string>> {
+    const ids = conversations.filter((conversation) => !conversation.serviceOrderId).map((conversation) => conversation.id);
+    if (ids.length === 0) return new Set();
+    const rows: Array<{ id: string }> | undefined = await this.conversationRepo.manager.query(
+      `SELECT c.id
+         FROM conversations c
+         JOIN bookings b ON b.id = c.booking_id
+        WHERE c.id = ANY($1::uuid[])
+          AND NOT (b.status::text = $2 AND EXISTS (
+                SELECT 1 FROM booking_invitations i
+                 WHERE i.booking_id = c.booking_id AND i.technician_id = c.technician_id
+                   AND i.status::text = $3 AND i.expires_at > now()))
+          AND NOT EXISTS (
+                SELECT 1 FROM technician_assignments ta
+                  JOIN service_orders o ON o.id = ta.service_order_id
+                 WHERE o.booking_id = c.booking_id AND ta.technician_id = c.technician_id AND ta.is_active)`,
+      [ids, BookingStatus.MATCHING, InvitationStatus.PENDING],
+    );
+    return new Set((rows ?? []).map((row) => row.id));
+  }
+
+  private async isInvitationLapsed(conversation: Pick<Conversation, 'id' | 'serviceOrderId'>): Promise<boolean> {
+    return (await this.lapsedInvitations([conversation])).has(conversation.id);
   }
 
   /**
@@ -286,9 +329,15 @@ export class MessagingService {
     if (!conversation) return null;
     if (conversation.status !== ConversationStatus.ACTIVE) return null;
     if (await this.isClosedByCompletion(conversation.serviceOrderId)) return null;
+    if (await this.isInvitationLapsed(conversation)) return null;
     if (conversation.customerId === userId) return conversation.technicianId;
     if (conversation.technicianId === userId) return conversation.customerId;
     return null;
+  }
+
+  /** The same rule as a message or a call, for socket hints such as typing. */
+  async canWrite(conversationId: string, userId: string): Promise<boolean> {
+    return (await this.resolveCallPeer(conversationId, userId)) !== null;
   }
 
   // ------------------------------------------------------------------ queries
@@ -312,10 +361,11 @@ export class MessagingService {
     if (conversations.length === 0) return [];
 
     const orderIds = conversations.map((conversation) => conversation.serviceOrderId);
-    const [unread, closed, codes] = await Promise.all([
+    const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
       this.closedByCompletion(orderIds),
       this.orderCodes(orderIds),
+      this.lapsedInvitations(conversations),
     ]);
     return conversations.map((conversation) =>
       this.toConversationView(
@@ -324,6 +374,7 @@ export class MessagingService {
         unread.get(conversation.id) ?? 0,
         !!conversation.serviceOrderId && closed.has(conversation.serviceOrderId),
         conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
+        lapsed.has(conversation.id),
       ),
     );
   }
@@ -333,10 +384,11 @@ export class MessagingService {
     actor: ChatActor,
   ): Promise<ConversationView> {
     const conversation = await this.loadReadable(conversationId, actor);
-    const [unread, closed, codes] = await Promise.all([
+    const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
       this.isClosedByCompletion(conversation.serviceOrderId),
       this.orderCodes([conversation.serviceOrderId]),
+      this.isInvitationLapsed(conversation),
     ]);
     return this.toConversationView(
       conversation,
@@ -344,6 +396,7 @@ export class MessagingService {
       unread.get(conversation.id) ?? 0,
       closed,
       conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
+      lapsed,
     );
   }
 
@@ -468,6 +521,27 @@ export class MessagingService {
     return this.toMessageView(saved);
   }
 
+  /**
+   * Saves a message once per (thread, sender, client id). Without a client id it simply saves.
+   * With one, a transaction-scoped advisory lock serialises overlapping tries, so the second
+   * finds the first instead of inserting a twin.
+   */
+  private async saveOnce(
+    conversationId: string,
+    senderId: string,
+    clientMessageId: string | undefined,
+    insert: (repo: Repository<Message>) => Promise<Message>,
+  ): Promise<{ message: Message; replayed: boolean }> {
+    if (!clientMessageId) return { message: await insert(this.messageRepo), replayed: false };
+    return this.messageRepo.manager.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`chat-message:${conversationId}:${senderId}:${clientMessageId}`]);
+      const repo = tx.getRepository(Message);
+      const first = await repo.findOneBy({ conversationId, senderId, clientMessageId });
+      if (first) return { message: first, replayed: true };
+      return { message: await insert(repo), replayed: false };
+    });
+  }
+
   async sendMessage(
     conversationId: string,
     actor: ChatActor,
@@ -475,29 +549,25 @@ export class MessagingService {
   ): Promise<{ message: MessageView; conversation: Conversation }> {
     const conversation = await this.loadWritable(conversationId, actor);
 
-    // Replaying the same client id must not duplicate the bubble after a retry.
-    if (dto.clientMessageId) {
-      const duplicate = await this.messageRepo.findOneBy({
-        conversationId,
-        senderId: actor.id,
-        clientMessageId: dto.clientMessageId,
-      });
-      if (duplicate) {
-        return { message: this.toMessageView(duplicate), conversation };
-      }
-    }
+    if (!hasVisibleText(dto.content)) throw new BadRequestException('Tin nhắn trống.');
 
-    const saved = await this.messageRepo.save(
-      this.messageRepo.create({
-        conversationId,
-        senderId: actor.id,
-        content: dto.content,
-        clientMessageId: dto.clientMessageId ?? null,
-      }),
+    // Replaying the same client id must not duplicate the bubble after a retry, even when the
+    // retry overlaps the first try (double tap, resend on a weak connection).
+    const saved = await this.saveOnce(conversationId, actor.id, dto.clientMessageId, (repo) =>
+      repo.save(
+        repo.create({
+          conversationId,
+          senderId: actor.id,
+          content: dto.content,
+          clientMessageId: dto.clientMessageId ?? null,
+        }),
+      ),
     );
+    if (saved.replayed) return { message: this.toMessageView(saved.message), conversation };
+    const message = saved.message;
 
-    await this.touchConversation(conversation, saved.createdAt, dto.content);
-    return { message: this.toMessageView(saved), conversation };
+    await this.touchConversation(conversation, message.createdAt, dto.content);
+    return { message: this.toMessageView(message), conversation };
   }
 
   /**
@@ -522,26 +592,33 @@ export class MessagingService {
     }
 
     const reference = await this.attachmentStorage.upload(conversation.id, detected.kind, file as ChatAttachmentFile);
-    if (dto.clientMessageId) {
-      // A resend on a weak connection can overlap its first try (the upload takes seconds): the first saved wins.
-      const first = await this.messageRepo.findOneBy({ conversationId, senderId: actor.id, clientMessageId: dto.clientMessageId });
-      if (first) {
-        await this.attachmentStorage.discard(reference, conversation.id);
-        return { message: this.toMessageView(first), conversation };
-      }
+    // The upload takes seconds, long enough for the invitation to end meanwhile.
+    try {
+      await this.refuseLapsedInvitation(conversation);
+    } catch (error) {
+      await this.attachmentStorage.discard(reference, conversation.id);
+      throw error;
     }
-    const saved = await this.messageRepo.save(
-      this.messageRepo.create({
-        conversationId,
-        senderId: actor.id,
-        content,
-        clientMessageId: dto.clientMessageId ?? null,
-        attachmentKind: detected.kind,
-        attachmentRef: reference,
-        attachmentMime: detected.mimeType,
-        attachmentSize: (file as ChatAttachmentFile).size,
-      }),
+    // A resend on a weak connection can overlap its first try (the upload takes seconds): the first saved wins.
+    const result = await this.saveOnce(conversationId, actor.id, dto.clientMessageId, (repo) =>
+      repo.save(
+        repo.create({
+          conversationId,
+          senderId: actor.id,
+          content,
+          clientMessageId: dto.clientMessageId ?? null,
+          attachmentKind: detected.kind,
+          attachmentRef: reference,
+          attachmentMime: detected.mimeType,
+          attachmentSize: (file as ChatAttachmentFile).size,
+        }),
+      ),
     );
+    if (result.replayed) {
+      await this.attachmentStorage.discard(reference, conversation.id);
+      return { message: this.toMessageView(result.message), conversation };
+    }
+    const saved = result.message;
     await this.touchConversation(conversation, saved.createdAt, content || ATTACHMENT_PREVIEW[detected.kind]);
     return { message: this.toMessageView(saved), conversation };
   }
@@ -768,6 +845,7 @@ export class MessagingService {
     unreadCount: number,
     closedByCompletion = false,
     orderCode: string | null = null,
+    invitationLapsed = false,
   ): ConversationView {
     const viewerIsCustomer = conversation.customerId === actor.id;
     const counterpart = viewerIsCustomer
@@ -788,7 +866,8 @@ export class MessagingService {
       canSend:
         conversation.status === ConversationStatus.ACTIVE &&
         this.isParticipant(conversation, actor) &&
-        !closedByCompletion,
+        !closedByCompletion &&
+        !invitationLapsed,
       closedReason:
         conversation.status === ConversationStatus.ACTIVE && closedByCompletion ? 'order_completed' : null,
     };

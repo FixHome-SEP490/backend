@@ -34,6 +34,7 @@ import {
   PartSealStatus,
 } from '../../../shared/enums';
 import type { PartCheck, PartDeclarationView } from '../part-records';
+import { WARRANTY_NEEDS_ACTION_REASONS, type WarrantyNeedsActionReason } from '../warranty-needs-action';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 import { HasLetterOrDigit, NoUnsafeText } from '../../../shared/validation/text.validators';
 
@@ -58,8 +59,8 @@ export class CreateWarrantyClaimDto {
   @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   @NoUnsafeText({ message: 'Mô tả không được chứa ký tự điều khiển hay ký tự vô hình.' })
   @HasLetterOrDigit({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   description: string;
@@ -102,8 +103,8 @@ export class RespondWarrantyClaimDto {
   @ValidateIf((o: RespondWarrantyClaimDto) => o.decision === 'dispute' || o.note !== undefined)
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'note must contain at least 10 characters' })
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note?: string;
 }
 
@@ -134,6 +135,15 @@ export class WarrantyInspectionResultDto {
 
   @ApiPropertyOptional({ type: [String], nullable: true })
   reServiceEvidenceRefs: string[] | null;
+
+  @ApiPropertyOptional({ type: [String], nullable: true, description: 'Installed parts the technician named as faulty' })
+  faultyPartIds: string[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true, description: 'Reason and photos for each faulty labour line and part; null on older visits' })
+  lineFindings?: WarrantyLineFindingDto[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, nullable: true, description: 'What was redone for each faulty labour line, with photos; null on older visits' })
+  lineCompletions?: WarrantyLineCompletionDto[] | null;
 
   @ApiPropertyOptional({ format: 'date-time', nullable: true })
   checkedInAt: Date | null;
@@ -255,6 +265,15 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
 
+  @ApiPropertyOptional({ description: 'Customer-facing views only: how many times a manager handed the claim to another technician' })
+  handoverCount?: number;
+
+  @ApiPropertyOptional({ description: 'Customer-facing views only: the technician reported the item cannot be fixed and a manager decides next' })
+  unfixableReview?: boolean;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Customer-facing views only: when a claim waiting for the customer answer closes by itself' })
+  customerResponseDeadline?: Date | null;
+
   @ApiPropertyOptional({ type: WarrantyCustomerProofDto, nullable: true })
   proof?: WarrantyCustomerProofDto | null;
 
@@ -285,6 +304,9 @@ export class WarrantyClaimViewDto {
   @ApiPropertyOptional({ description: 'Parts installed on the original job (serial, photos, seal), the evidence the claim is judged against.' })
   originalPartRecords?: PartDeclarationView[];
 
+  @ApiPropertyOptional({ description: 'Parts swapped during warranty visits: kept as history, marked replaced and linked to the part that replaced them.' })
+  replacedPartRecords?: PartDeclarationView[];
+
   @ApiPropertyOptional({ nullable: true, description: 'Seal and serial the technician saw at the inspection. Customers read it once the claim is decided.' })
   partChecks?: PartCheck[] | null;
 
@@ -309,11 +331,29 @@ export class ReportWarrantyUnavailableDto {
   @ApiProperty({ description: 'What happened, at least 10 characters' })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note: string;
 
   @ApiProperty({ type: [String], description: 'One to three photos or documents backing the reason (medical note, leave request, the other job...)' })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(3)
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
+}
+
+export class ReportWarrantyUnfixableDto {
+  @ApiProperty({ description: 'Why the item cannot be fixed, at least 10 characters' })
+  @IsString()
+  @Transform(trim)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  note: string;
+
+  @ApiProperty({ type: [String], description: 'One to three photos backing the report' })
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(3)
@@ -393,9 +433,35 @@ export class WarrantyPartCheckDto {
   @Transform(trim) @IsString() @MinLength(1) @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH) photoRef: string;
 }
 
+export class WarrantyLineFindingDto {
+  @ApiProperty({ enum: ['labor', 'part'] })
+  @IsIn(['labor', 'part'])
+  kind: 'labor' | 'part';
+
+  @ApiProperty({ format: 'uuid', description: 'The warranty coverage (labor) or the installed part record (part) this finding is about.' })
+  @IsCanonicalUuid()
+  id: string;
+
+  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @IsString()
+  @Transform(trim)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  reason: string;
+
+  @ApiPropertyOptional({ type: [String], maxItems: 3, description: 'Photos proving this line is faulty. A labour line: 0 to 3, optional (absent is stored as []). A part: 1 to 3, required. Whichever photos are sent must each be a real uploaded link.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(3, { message: 'Tối đa 3 ảnh cho mỗi hạng mục.' })
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs?: string[];
+}
+
 export class ProposeWarrantyInspectionDto {
-  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers workmanship only; spare parts are settled between customer and technician.' })
-  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
+  @ApiProperty({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Warranty covers labour. covered_part: the fault is in a part, not caused by the customer; the technician names the parts and replaces them at no charge to the customer. FixHome warrants labour only, not parts.' })
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
   result: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Required when the result is not_covered' })
@@ -403,14 +469,15 @@ export class ProposeWarrantyInspectionDto {
   @IsEnum(WarrantyNotCoveredReason)
   notCoveredReasonCode?: WarrantyNotCoveredReason;
 
-  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @ApiPropertyOptional({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH, description: 'General finding. Optional when lineFindings carry a reason for every faulty line (then they are joined into it).' })
+  @ValidateIf((o: ProposeWarrantyInspectionDto) => o.result === WarrantyInspectionResult.NOT_COVERED || !o.lineFindings?.length)
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
-  findings: string;
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  findings?: string;
 
-  @ApiPropertyOptional({ type: [String], description: 'At least one item is required for not_covered and covered_part (FixHome pays the part)' })
+  @ApiPropertyOptional({ type: [String], description: 'Photo links; whether they are required is decided by the service (not_covered without field proof).' })
   // Whether photos are required is decided by the service (field-proof visits use private photos instead of these links).
   @ValidateIf((o: ProposeWarrantyInspectionDto) => o.evidenceRefs !== undefined)
   @IsArray()
@@ -428,6 +495,13 @@ export class ProposeWarrantyInspectionDto {
   @IsCanonicalUuid({ each: true })
   coveredCoverageIds?: string[];
 
+  @ApiPropertyOptional({ type: [String], description: 'Required for covered_part: the installed part records of the original job that are faulty.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsCanonicalUuid({ each: true })
+  faultyPartIds?: string[];
+
   @ApiPropertyOptional({ type: () => WarrantyPartCheckDto, isArray: true, description: 'Required, one entry for every part installed on the original job, when the order has any.' })
   @IsOptional()
   @IsArray()
@@ -435,15 +509,54 @@ export class ProposeWarrantyInspectionDto {
   @ValidateNested({ each: true })
   @Type(() => WarrantyPartCheckDto)
   partChecks?: WarrantyPartCheckDto[];
+
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, description: 'Required for a covered conclusion: one entry (reason and 1-3 photos) for every labour line in coveredCoverageIds and every part in faultyPartIds.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => WarrantyLineFindingDto)
+  lineFindings?: WarrantyLineFindingDto[];
+}
+
+export class WarrantyLineCompletionDto {
+  @ApiProperty({ format: 'uuid', description: 'The warranty coverage (labour line) named faulty at the conclusion.' })
+  @IsCanonicalUuid()
+  id: string;
+
+  @ApiProperty({ minLength: 5, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @IsString()
+  @Transform(trim)
+  @MinLength(5, { message: 'Cần nhập ít nhất 5 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  notes: string;
+
+  @ApiProperty({ type: [String], description: '1 to 3 photos after the line was redone.' })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Cần ít nhất một ảnh sau bảo hành cho mỗi hạng mục.' })
+  @ArrayMaxSize(3, { message: 'Tối đa 3 ảnh cho mỗi hạng mục.' })
+  @IsString({ each: true })
+  @MaxLength(WARRANTY_CLAIM_MAX_EVIDENCE_REF_LENGTH, { each: true })
+  @Transform(trimEach)
+  evidenceRefs: string[];
 }
 
 export class CompleteWarrantyReServiceDto {
-  @ApiProperty({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH })
+  @ApiPropertyOptional({ minLength: WARRANTY_CLAIM_MIN_TEXT_LENGTH, maxLength: WARRANTY_CLAIM_MAX_TEXT_LENGTH, description: 'General note. Optional when lineCompletions cover every faulty labour line (then they are joined into it).' })
+  @ValidateIf((o: CompleteWarrantyReServiceDto) => !o.lineCompletions?.length)
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
-  notes: string;
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
+  notes?: string;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, description: 'Required when the conclusion named faulty labour lines: one entry per line.' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => WarrantyLineCompletionDto)
+  lineCompletions?: WarrantyLineCompletionDto[];
 
   @ApiPropertyOptional({ type: [String] })
   @IsOptional()
@@ -502,6 +615,14 @@ export class WarrantyVisitViewDto {
 
   @ApiPropertyOptional({ type: 'object', additionalProperties: { type: 'integer' }, nullable: true })
   faultyQuantities: Record<string, number> | null;
+  /** covered_part: the part records of the original job the technician found faulty. */
+  faultyPartIds: string[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineFindingDto, isArray: true, nullable: true })
+  lineFindings?: WarrantyLineFindingDto[] | null;
+
+  @ApiPropertyOptional({ type: () => WarrantyLineCompletionDto, isArray: true, nullable: true })
+  lineCompletions?: WarrantyLineCompletionDto[] | null;
 
   @ApiPropertyOptional({ nullable: true })
   reServiceNotes: string | null;
@@ -552,6 +673,15 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'What the technician wrote when reporting they cannot come' })
   declineNote?: string | null;
 
+  @ApiPropertyOptional({ nullable: true, description: 'When the technician reported the item cannot be fixed; the manager should hand the claim to another technician' })
+  unfixableReportedAt?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  unfixableNote?: string | null;
+
+  @ApiPropertyOptional({ type: [String], nullable: true })
+  unfixableEvidenceRefs?: string[] | null;
+
   @ApiPropertyOptional({ type: [String], nullable: true, description: 'Photos or documents attached to that reason' })
   declineEvidenceRefs?: string[] | null;
 
@@ -567,16 +697,44 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
   @ApiPropertyOptional({ nullable: true, description: 'Whole VND refunded to the customer wallet when the item could not be fixed' })
   refundAmount?: number | null;
 
+  @ApiPropertyOptional({ description: 'Technician reads only: the claim was handed to another technician; read-only' })
+  reassignedAway?: boolean;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Whole VND charged to the technician who did the order when the item could not be fixed (their net share of the refund)' })
+  technicianDebit?: number | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Managers: what closing as "unfixed" would refund (open claims after a handover only)' })
+  refundPreview?: { paid: number; refunded: number; maxRefund: number; technicianDebitIfAll: number } | null;
+
+  @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'Since when the claim waits for the customer (answer or new session)' })
+  awaitingSince?: Date | null;
+
   @ApiPropertyOptional({ format: 'date-time', nullable: true, description: 'The technician accepted but did not check in by the deadline' })
   noShowFlaggedAt?: Date | null;
 
   @ApiPropertyOptional({ description: 'A workmanship fault without parts, approved by the system instead of a manager' })
   autoApproved?: boolean;
 
+  @ApiPropertyOptional({ description: 'Managers only (left out of technician reads): the claim waits for a service manager (the same rule as the needs_action view and the inbox badge)' })
+  needsAction?: boolean;
+
+  @ApiPropertyOptional({ enum: WARRANTY_NEEDS_ACTION_REASONS, nullable: true, description: 'Managers only: why it waits for a manager (first matching rule); null when it does not' })
+  needsActionReason?: WarrantyNeedsActionReason | null;
+
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true, description:
+      'Managers only: when the wait for a manager began; null when it does not wait. For no_technician and technician_locked it is the claim\'s '
+      + 'submission (the lock time is not stored): label it "since submission", not "since the step began". For inspected it is the '
+      + 'latest inspection report. Only a claim from before these times were kept falls back to its last change.' })
+  needsActionSince?: string | null;
 }
 
 const boolFromQuery = ({ value }: { value: unknown }): unknown =>
   value === 'true' || value === true ? true : value === 'false' || value === false ? false : value;
+
+export const WARRANTY_QUEUE_VIEWS = ['all', 'needs_action', 'following', 'closed'] as const;
+export type WarrantyQueueView = (typeof WARRANTY_QUEUE_VIEWS)[number];
+/** How many claims each view holds in the same filter and search scope: all = needs_action + following + closed. */
+export type WarrantyQueueCounts = Record<WarrantyQueueView, number>;
 
 export class QueryWarrantyClaimsDto extends PaginationDto {
   @ApiPropertyOptional({ maxLength: 100, description: 'Literal search across the order code, claim ID, customer, service snapshot, and assigned technician' })
@@ -602,6 +760,21 @@ export class QueryWarrantyClaimsDto extends PaginationDto {
   @IsCanonicalUuid()
   technicianId?: string;
 
+  @ApiPropertyOptional({ description: 'Old alias of view=needs_action, used only when view is not given' })
+  @IsOptional()
+  @Transform(boolFromQuery)
+  @IsBoolean()
+  needsAction?: boolean;
+
+  @ApiPropertyOptional({
+    enum: WARRANTY_QUEUE_VIEWS,
+    default: 'all',
+    description: 'all: newest first; needs_action: waits for a manager, longest wait first; following: open, waits for the technician or the customer, newest first; closed: resolved or rejected, most recently closed first',
+  })
+  @IsOptional()
+  @IsIn(WARRANTY_QUEUE_VIEWS)
+  view?: WarrantyQueueView;
+
   @ApiPropertyOptional({ enum: ['pending'], description: 'Only claims whose decline or missed response still waits for a manager' })
   @IsOptional()
   @IsIn(['pending'])
@@ -622,15 +795,15 @@ export class ReviewWarrantyDeclineDto {
   @ApiProperty()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note: string;
 }
 
 export class ApproveWarrantyProposalDto {
-  @ApiPropertyOptional({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED], description: 'Overrides the technician proposal' })
+  @ApiPropertyOptional({ enum: [WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED], description: 'Overrides the technician proposal' })
   @IsOptional()
-  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.NOT_COVERED])
+  @IsIn([WarrantyInspectionResult.COVERED_WORKMANSHIP, WarrantyInspectionResult.COVERED_PART, WarrantyInspectionResult.NOT_COVERED])
   result?: WarrantyInspectionResult;
 
   @ApiPropertyOptional({ enum: WarrantyNotCoveredReason, description: 'Final reason when not covered' })
@@ -642,16 +815,16 @@ export class ApproveWarrantyProposalDto {
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   customerNote?: string;
 
   @ApiPropertyOptional({ description: 'Required when the manager changes the technician proposal' })
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   overrideReason?: string;
 
   @ApiPropertyOptional({ type: [String], description: 'The warranty lines the claim covers; defaults to what the technician proposed' })
@@ -671,8 +844,8 @@ export class RejectWarrantyClaimDto {
   @ApiProperty({ description: 'Explanation shown to the customer' })
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   customerNote: string;
 }
 
@@ -692,8 +865,8 @@ export class CloseWarrantyClaimDto {
   @IsOptional()
   @IsString()
   @Transform(trim)
-  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH)
-  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH)
+  @MinLength(WARRANTY_CLAIM_MIN_TEXT_LENGTH, { message: 'Cần nhập ít nhất 10 ký tự.' })
+  @MaxLength(WARRANTY_CLAIM_MAX_TEXT_LENGTH, { message: 'Nội dung quá dài.' })
   note?: string;
 }
 
@@ -712,6 +885,8 @@ export class TechnicianWarrantyStatDto {
   fullName: string;
   ordersWithWarranty: number;
   claims: number;
+  /** Orders with warranty in the window that got at least one claim (claimRate = claimedOrders / ordersWithWarranty). */
+  claimedOrders: number;
   claimRate: number | null;
   covered: number;
   notCovered: number;

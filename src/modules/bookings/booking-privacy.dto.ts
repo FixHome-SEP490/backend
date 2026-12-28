@@ -1,6 +1,8 @@
 import type { Booking } from './entities/booking.entity';
 import type { BookingMedia } from './entities/booking-media.entity';
 import type { BookingInvitation } from './entities/booking-invitation.entity';
+import type { TechnicianGuarantee } from '../booking-guarantee/booking-guarantee';
+import type { InvitedTechnicianView } from './invited-technician';
 import { toDistanceBand, type DistanceBand } from './technician-distance';
 
 export interface BookingMediaResponseDto {
@@ -49,7 +51,9 @@ export function toBookingMediaResponse(media: BookingMedia | BookingMediaRespons
 }
 
 // Preserve the existing shortlist contract; never serialize entity relations or group state.
-export function toBookingInvitationResponse(invitation: BookingInvitation) {
+// `technician` is present only on the customer's own booking (invited-technician.ts); the relation of that name never leaves.
+export function toBookingInvitationResponse(invitation: BookingInvitation & { invitedTechnician?: InvitedTechnicianView | null }) {
+  const technician: { technician?: InvitedTechnicianView | null } = invitation.invitedTechnician === undefined ? {} : { technician: invitation.invitedTechnician };
   return {
     id: invitation.id,
     createdAt: invitation.createdAt,
@@ -61,6 +65,7 @@ export function toBookingInvitationResponse(invitation: BookingInvitation) {
     invitedAt: invitation.invitedAt,
     respondedAt: invitation.respondedAt ?? null,
     expiresAt: invitation.expiresAt ?? null,
+    ...technician,
   };
 }
 
@@ -116,6 +121,14 @@ export interface TechnicianBookingPreviewDto {
    * address, or recent GPS for come-now jobs); null when unknown.
    */
   distanceBand: DistanceBand | null;
+  /**
+   * PO 24/12/2026: one label for the invited technician ("Khách có rủi ro cao"), never the reason
+   * or any count. Only on the technician's own reads; absent for every other actor.
+   */
+  customerHighRisk?: boolean;
+  /** Contract 09B: whether a guarantee is held for this request, and how much; UNKNOWN when it could not be read, absent while the feature is off. */
+  guaranteeStatus?: TechnicianGuarantee['guaranteeStatus'];
+  guaranteeAmountVnd?: number;
 }
 
 /** Phone numbers and e-mail addresses typed into free text, hidden from the pre-accept preview. */
@@ -158,6 +171,13 @@ export interface TechnicianInvitationPreviewDto {
    * with the same pre-accept masking as the booking above.
    */
   visitDevices?: TechnicianVisitDevicePreviewDto[];
+  /** PO 24/12/2026: see TechnicianBookingPreviewDto.customerHighRisk. */
+  customerHighRisk?: boolean;
+  /** See TechnicianBookingPreviewDto.guaranteeStatus. */
+  guaranteeStatus?: TechnicianGuarantee['guaranteeStatus'];
+  guaranteeAmountVnd?: number;
+  /** PO 24/12/2026 (S5): the technician may open the customer's phone and chat for this invitation. Never the number itself. */
+  contactAvailable: boolean;
 }
 
 export interface TechnicianVisitDevicePreviewDto {
@@ -168,7 +188,7 @@ export interface TechnicianVisitDevicePreviewDto {
 
 export function toTechnicianBookingPreview(
   booking: Booking,
-  extras: { distanceKm?: number | null } = {},
+  extras: { distanceKm?: number | null; customerHighRisk?: boolean; guarantee?: TechnicianGuarantee } = {},
 ): TechnicianBookingPreviewDto {
   const fixedPrice = booking.fixedUnitPriceSnapshot;
   const description = maskContactDetails(booking.description);
@@ -189,14 +209,16 @@ export function toTechnicianBookingPreview(
     pricingMode: booking.pricingModeSnapshot ?? null,
     fixedUnitPrice: fixedPrice == null || !Number.isFinite(Number(fixedPrice)) ? null : Number(fixedPrice),
     distanceBand: toDistanceBand(extras.distanceKm),
+    ...(typeof extras.customerHighRisk === 'boolean' ? { customerHighRisk: extras.customerHighRisk } : {}),
+    ...extras.guarantee,
   };
 }
 
 export function toTechnicianInvitationPreview(
   invitation: BookingInvitation,
-  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }> } = {},
+  extras: { distanceKm?: number | null; visitDevices?: Array<{ sequence: number; deviceLabel: string | null; booking: Booking }>; customerHighRisk?: boolean; guarantee?: TechnicianGuarantee; contactAvailable?: boolean } = {},
 ): TechnicianInvitationPreviewDto {
-  const { visitDevices, ...bookingExtras } = extras;
+  const { visitDevices, customerHighRisk, guarantee, contactAvailable, ...bookingExtras } = extras;
   return {
     id: invitation.id,
     bookingId: invitation.bookingId,
@@ -212,5 +234,8 @@ export function toTechnicianInvitationPreview(
         booking: toTechnicianBookingPreview(device.booking, bookingExtras),
       })),
     } : {}),
+    ...(typeof customerHighRisk === 'boolean' ? { customerHighRisk } : {}),
+    ...guarantee,
+    contactAvailable: contactAvailable === true,
   };
 }

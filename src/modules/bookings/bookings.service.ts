@@ -1,10 +1,13 @@
 import { initialRating } from '../technicians/initial-rating';
 // src/modules/bookings/bookings.service.ts
 import { andWhereTextMatches } from '../../shared/utils/list-search';
+import { isCustomerHighRisk } from '../customer-risk/customer-risk';
 import { createHash } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { firstEligible } from './first-eligible';
 import { explainEmptyCandidates, type CandidateEmptyReason } from './candidate-empty-reason';
 import { displayRating } from '../technicians/technician-earnings';
+import { withInvitedTechnicians } from './invited-technician';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   Injectable,
@@ -12,7 +15,7 @@ import {
   Logger,
   NotFoundException, Optional, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager, In, Like, SelectQueryBuilder } from 'typeorm';
+import { Repository, DataSource, EntityManager, In, Like, MoreThan, SelectQueryBuilder } from 'typeorm';
 import { isUUID } from 'class-validator';
 import { Booking } from './entities/booking.entity';
 import { BookingMedia } from './entities/booking-media.entity';
@@ -52,8 +55,12 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { BookingInvitation } from './entities/booking-invitation.entity';
 import { InvitationStatus, ServiceOrderStatus } from '../../shared/enums';
 import { resolveServiceArea } from '../../shared/utils/administrative-areas';
+import { assertServiceAreaOpen } from './service-area-gate';
 import { AiDiagnosis } from '../ai-diagnosis/entities/ai-diagnosis.entity';
 import { BusinessConfigService } from '../system-config/business-config.service';
+import { inspectionFeeTermsForBooking, readInspectionFeePolicy, type InspectionFeeConsentInput, type InspectionFeePolicy } from '../finance/inspection-fee-terms';
+
+type BookingInspectionInput = { policy: InspectionFeePolicy; consent?: InspectionFeeConsentInput | null };
 import {
   isLegacyPublicBookingMediaUrl,
   TechnicianBookingPreviewDto,
@@ -81,6 +88,14 @@ import { buildInterruptionDraft } from './interruption-draft';
 import { InterruptionRebook, InterruptionRebookSource } from './entities/interruption-rebook.entity';
 import { InterruptionRebookDto, validInterruptionRebookSchedule } from './dto/interruption-rebook.dto';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
+import {
+  guaranteeOf, guaranteeView, holdGuarantee, lockGuaranteeCustomer, settleEndedGuarantee, technicianGuarantees, UNKNOWN_GUARANTEE,
+} from '../booking-guarantee/booking-guarantee';
+import { BookingGuarantee } from '../booking-guarantee/entities/booking-guarantee.entity';
+import { readGuaranteePolicy } from '../booking-guarantee/guarantee-policy';
+
+/** How long an identical request with a guarantee counts as the same one sent again. */
+const REPEATED_BOOKING_MS = 2 * 60_000;
 
 export interface TechnicianCandidate {
   technicianId: string;
@@ -195,10 +210,16 @@ export class BookingsService {
   async create(
     dto: CreateBookingDto,
     customer: { id: string; role: string },
-    group?: { manager: EntityManager; visitGroupId: string | null },
+    group?: { manager: EntityManager; visitGroupId: string | null; inspection?: BookingInspectionInput },
+    options?: { applyInspectionFee?: boolean },
   ): Promise<Booking> {
     if (customer.role !== Role.CUSTOMER) throw new ForbiddenException('Customer role required');
     this.validateCreateMediaInput(dto);
+    // One guarantee per booking; a visit holds its own once for all devices. Agreeing to it replaces the inspection fee.
+    const guaranteePolicy = dto.guaranteeConsent && !group?.visitGroupId ? await readGuaranteePolicy(this.configService) : null;
+    // Only the public booking endpoints freeze inspection fee terms; internal rebooks never do.
+    const inspection: BookingInspectionInput | undefined = dto.guaranteeConsent ? undefined : group?.inspection
+      ?? (options?.applyInspectionFee ? { policy: await readInspectionFeePolicy(this.configService), consent: dto.inspectionFeeConsent } : undefined);
     const urgentMinutes = dto.mode === 'urgent' ? await this.configService.getInt('booking.urgent_window_minutes', 120) : 0;
     const window = resolveBookingWindow(dto, new Date(), urgentMinutes);
     if ('error' in window) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, window.error);
@@ -293,13 +314,21 @@ export class BookingsService {
 
     const aiSummary = dto.aiSessionId ? await this.aiSummaryFor(dto.aiSessionId, customer.id) : null;
 
+    let repeated = false;
     const inTransaction = <T>(work: (manager: EntityManager) => Promise<T>): Promise<T> =>
       group ? work(group.manager) : this.dataSource.transaction(work);
     const saved = await inTransaction(async (manager) => {
+      // FINAL F05: every new repair order (urgent, scheduled, group child, rebook) passes here.
+      await assertServiceAreaOpen(manager, { provinceCode: provinceSnapshot, districtCode: districtSnapshot, addressId: dto.addressId });
       // Only actual children share the parent's already-checked logical slot.
       // Solo recovery also supplies a manager, but must still take/check quota.
       if (!group?.visitGroupId) {
         await lockPendingVisitCustomer(manager, customer.id);
+        const first = guaranteePolicy && !group ? await this.repeatedGuaranteedBooking(manager, customer.id, dto, window, deviceAttributesSnapshot) : null;
+        if (first) {
+          repeated = true;
+          return first;
+        }
         await checkPendingVisitQuota(manager, customer.id);
       }
       // V2 resolves and locks both rows below; legacy services need the same
@@ -325,6 +354,9 @@ export class BookingsService {
       }
       const bookingRepository = manager.getRepository(Booking);
       const mediaRepository = manager.getRepository(BookingMedia);
+      const pricingModeSnapshot = catalogV2PricingSnapshot
+        ? selectedVariant ? ServicePricingMode.FIXED_PRICE : ServicePricingMode.INSPECTION_REQUIRED
+        : service.pricingMode;
       const booking = bookingRepository.create({
         customerId: customer.id,
         serviceId: dto.serviceId,
@@ -345,9 +377,10 @@ export class BookingsService {
         customerNote: dto.customerNote?.trim() || null,
         deviceAttributesSnapshot,
         catalogV2PricingSnapshot,
-        pricingModeSnapshot: catalogV2PricingSnapshot
-          ? selectedVariant ? ServicePricingMode.FIXED_PRICE : ServicePricingMode.INSPECTION_REQUIRED
-          : service.pricingMode,
+        pricingModeSnapshot,
+        inspectionFeeTerms: inspection
+          ? inspectionFeeTermsForBooking(inspection.policy, pricingModeSnapshot, inspection.consent, new Date())
+          : null,
         fixedUnitPriceSnapshot: selectedVariant ? selectedVariant.laborPriceVnd : isFixed ? service.fixedPrice : null,
         quantity,
         scopeSnapshot: selectedVariant ? selectedVariant.scopeVi : isFixed ? (service.scopeDescription || service.description || null) : null,
@@ -383,8 +416,14 @@ export class BookingsService {
       }
 
       if (media.length > 0) Object.assign(created, { media });
+      // Last write of the transaction: money that cannot be held takes the whole booking back.
+      if (guaranteePolicy) {
+        const held = await holdGuarantee(manager, { customerId: customer.id, policy: guaranteePolicy, consent: dto.guaranteeConsent!, bookingId: created.id });
+        Object.assign(created, { guarantee: guaranteeView(held, false) });
+      }
       return created;
     });
+    if (repeated) return saved;
 
     if (dto.aiDiagnosisId) {
       try {
@@ -409,6 +448,28 @@ export class BookingsService {
     else await this.auditLogService.log(audit);
 
     return saved;
+  }
+
+  /**
+   * The same request sent again (a double tap, a retry after a lost reply) is the booking already made: a second one
+   * would hold the customer's money twice. Any difference makes it a new booking. The caller holds the customer's row.
+   */
+  private async repeatedGuaranteedBooking(manager: EntityManager, customerId: string, dto: CreateBookingDto,
+    window: { mode: string; slot: string | null; start: Date; end: Date }, deviceAttributes: unknown): Promise<Booking | null> {
+    const since = new Date(Date.now() - REPEATED_BOOKING_MS);
+    const held = (await manager.find(BookingGuarantee, { where: { customerId, status: 'HELD', heldAt: MoreThan(since) } })).filter(g => !!g.bookingId);
+    if (!held.length) return null;
+    const bookings = await manager.find(Booking, { where: { id: In(held.map(g => g.bookingId!)) }, relations: { media: true } });
+    // An urgent window, or tonight's once it has begun, starts when the request arrives.
+    const near = (a: Date | null | undefined, b: Date) => !!a && Math.abs(a.getTime() - b.getTime()) <= REPEATED_BOOKING_MS;
+    const photos = [...(dto.photoUploadIds ?? []).map(id => id.toLowerCase()), ...(dto.mediaUrls ?? [])].sort();
+    const same = bookings.find(b => b.serviceId === dto.serviceId && b.addressId === dto.addressId && b.quantity === Math.max(1, dto.quantity || 1)
+      && b.bookingMode === window.mode && (b.slot ?? null) === window.slot && near(b.preferredStartAt, window.start) && near(b.preferredEndAt, window.end)
+      && b.description === (dto.description?.trim() ?? '') && (b.customerNote ?? null) === (dto.customerNote?.trim() || null)
+      && b.urgency === (dto.urgency || UrgencyLevel.MEDIUM) && isDeepStrictEqual(b.deviceAttributesSnapshot ?? null, JSON.parse(JSON.stringify(deviceAttributes ?? null)))
+      && (b.catalogV2PricingSnapshot?.selectedVariant?.variantCode ?? null) === catalogV2SelectedVariantCode(dto)
+      && isDeepStrictEqual((b.media ?? []).map(m => m.privateUploadId ?? m.url).sort(), photos));
+    return same ? Object.assign(same, { guarantee: guaranteeView(held.find(g => g.bookingId === same.id)!, false) }) : null;
   }
 
   private validateCreateMediaInput(dto: CreateBookingDto): void {
@@ -565,11 +626,11 @@ export class BookingsService {
     }
 
     if (actor.role === Role.ADMIN || actor.role === Role.SERVICE_MANAGER) {
-      return this.findFullBooking(id);
+      return this.findFullBooking(id, true);
     }
 
     if (actor.role === Role.CUSTOMER && booking.customerId === actor.id) {
-      return this.findFullBooking(id);
+      return this.findFullBooking(id, false);
     }
 
     if (actor.role !== Role.TECHNICIAN) {
@@ -594,7 +655,8 @@ export class BookingsService {
         // PO 18/10/2026: photos, videos and the description help the technician decide.
         current.media = await manager.find(BookingMedia, { where: { bookingId: id } });
         const distances = await technicianDistances(manager, actor.id, [current]);
-        return toTechnicianBookingPreview(current, { distanceKm: distances.get(id) ?? null });
+        return toTechnicianBookingPreview(current, { distanceKm: distances.get(id) ?? null, customerHighRisk: await isCustomerHighRisk(this.dataSource.manager, current.customerId),
+          guarantee: (await technicianGuarantees(this.dataSource.manager, [current])).get(current.id) ?? UNKNOWN_GUARANTEE });
       }
       // The active assignment below is what proves the technician holds the
       // job; an accepted invitation is not required, because a technician
@@ -620,10 +682,13 @@ export class BookingsService {
         throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
       }
       fullBooking.invitations = (fullBooking.invitations ?? []).filter(item => item.technicianId === actor.id);
-      return this.addBookingReadDetails(fullBooking, order, manager);
+      const detailed = await this.addBookingReadDetails(fullBooking, order, manager);
+      // PO 24/12/2026: the technician holding the job sees the label too (never the reason).
+      return Object.assign(detailed, { customerHighRisk: await isCustomerHighRisk(this.dataSource.manager, fullBooking.customerId),
+        ...((await technicianGuarantees(this.dataSource.manager, [fullBooking])).get(fullBooking.id) ?? UNKNOWN_GUARANTEE) });
     });
   }
-  private async findFullBooking(id: string): Promise<Booking> {
+  private async findFullBooking(id: string, staff: boolean): Promise<Booking> {
     // The booking, its order and its latest diagnosis only need the id, so they are read side by side.
     const [booking, order, diagnosis] = await Promise.all([
       this.bookingRepo.findOne({
@@ -637,7 +702,10 @@ export class BookingsService {
     if (!booking) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Booking not found');
     }
-    return Object.assign(booking, { serviceOrderId: order?.id, diagnosis });
+    const guarantee = guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff);
+    // FH-08: the customer sees whom they are waiting for, also after a reload or when a manager sent the invitation.
+    if (!staff && booking.invitations?.length) booking.invitations = await withInvitedTechnicians(this.dataSource.manager, booking.invitations);
+    return Object.assign(booking, { serviceOrderId: order?.id, diagnosis, guarantee });
   }
 
   private latestDiagnosis(bookingId: string, manager: EntityManager = this.dataSource.manager) {
@@ -733,7 +801,13 @@ export class BookingsService {
       .andWhere('(tp.workSuspendedUntil IS NULL OR tp.workSuspendedUntil < :now)', {
         now: new Date(),
       })
+      .andWhere('(tp.newJobBannedUntil IS NULL OR tp.newJobBannedUntil < :now)')
       .andWhere('user.status = :active', { active: 'active' });
+    // FINAL F08: the confirm step (SM invitation) and ACCEPT both refuse a technician whose phone is not
+    // verified while auth.require_phone_verified=1, so the list must not offer one either.
+    if ((await this.configService.getInt('auth.require_phone_verified', 0)) === 1) {
+      qb.andWhere('user.isPhoneVerified = :phoneVerified', { phoneVerified: true });
+    }
 
     const withSkill = await qb.getMany();
 
@@ -1063,6 +1137,7 @@ export class BookingsService {
     // Technicians holding an open invitation: told after the commit, the invitation just disappears from their list otherwise.
     let invitedTechnicianIds: string[] = [];
     const cancelled = await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { bookingId });
       const booking = await manager.findOne(Booking, {
         where: { id: bookingId, customerId: customer.id },
         lock: { mode: 'pessimistic_write' },
@@ -1092,6 +1167,8 @@ export class BookingsService {
           [bookingId],
         );
       }
+      // fromStatus: a booking the system already closed (no technician) is not counted against the customer (customer-risk).
+      const fromStatus = booking.status;
       booking.status = BookingStatus.CANCELLED;
       await this.auditLogService.logWithManager(manager, {
         actorUserId: customer.id,
@@ -1099,9 +1176,11 @@ export class BookingsService {
         action: 'BOOKING_CANCEL',
         resourceType: 'booking',
         resourceId: bookingId,
-        after: { reason },
+        after: { reason, fromStatus },
       });
-      return manager.save(booking);
+      const closed = await manager.save(booking);
+      await settleEndedGuarantee(manager, booking, { id: customer.id, role: Role.CUSTOMER });
+      return closed;
     });
     if (this.notificationsService) {
       for (const userId of invitedTechnicianIds) {

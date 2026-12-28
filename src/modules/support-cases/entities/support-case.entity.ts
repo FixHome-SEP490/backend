@@ -7,6 +7,7 @@ import {
   SUPPORT_CASE_MAX_RESOLUTION_CODE_LENGTH,
   SUPPORT_CASE_MAX_RESOLUTION_REASON_LENGTH,
 } from '../support-case.constants';
+import type { SupportCaseScope, SupportGeneralCategory } from '../support-case-scope';
 
 @Entity('support_cases')
 @Index('idx_support_cases_status_created_at', ['status', 'createdAt'])
@@ -107,6 +108,21 @@ export class SupportCase extends BaseEntity {
   /** The manager's command id; a retry with the same id returns this case. */
   @Column({ name: 'request_id', type: 'uuid', nullable: true })
   requestId: string | null;
+
+  /**
+   * N01 + L03 (SM UAT closure 23/12/2026): null for every order-flow case; 'general' for help with no booking or order,
+   * 'historical_appeal' for a former technician's appeal of a cancelled order. The database CHECKs each shape.
+   */
+  @Column({ name: 'case_scope', type: 'varchar', length: 24, nullable: true })
+  caseScope?: SupportCaseScope | null;
+
+  /** N01: the topic of a general case; null on every other case. */
+  @Column({ name: 'support_category', type: 'varchar', length: 32, nullable: true })
+  supportCategory?: SupportGeneralCategory | null;
+
+  /** N01 + L03: sha256 of what the creator sent, so a replay of the same requestId is told apart from a reuse. */
+  @Column({ name: 'request_fingerprint', type: 'char', length: 64, nullable: true })
+  requestFingerprint?: string | null;
 
   /** B03: the one new order of a consented rebook, linked when the new technician accepts; the original serviceOrderId stays. */
   /** C06 (SM R2): the closed case this follow-up continues; null for every other case. */

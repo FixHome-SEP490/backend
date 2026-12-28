@@ -24,6 +24,8 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { BookingStatus, Role, ServiceOrderStatus } from '../../shared/enums';
+import { BusinessConfigService } from '../system-config/business-config.service';
+import { AI_TIMEOUT_DEFAULT_MS, AI_TIMEOUT_MAX_MS, AI_TIMEOUT_MIN_MS } from './ai-config-limits';
 import {
   AiFeedbackDto,
   AnalyzeDto,
@@ -58,9 +60,13 @@ export class AiDiagnosisService {
   /**
    * The model's own ceiling is eight seconds; the rest is network to a rented
    * box that may be on another continent. Measured round trips are 0.3 to 2.4
-   * seconds, so thirty is slack, not an expectation.
+   * seconds, so thirty is slack, not an expectation. The admin sets it as
+   * ai.timeout_ms (PO 23/12/2026), kept between 5 and 60 seconds.
    */
-  private readonly requestTimeoutMs = 30000;
+  async requestTimeoutMs(): Promise<number> {
+    const ms = (await this.businessConfig?.getInt('ai.timeout_ms', AI_TIMEOUT_DEFAULT_MS)) ?? AI_TIMEOUT_DEFAULT_MS;
+    return Math.min(AI_TIMEOUT_MAX_MS, Math.max(AI_TIMEOUT_MIN_MS, ms));
+  }
 
   /** code -> service id. The catalogue changes about never; a restart clears it. */
   private serviceIdByCode = new Map<string, string>();
@@ -81,6 +87,7 @@ export class AiDiagnosisService {
     private readonly sessionRepo?: Repository<AiChatSession>,
     @Optional() @InjectRepository(AiChatTurn)
     private readonly turnRepo?: Repository<AiChatTurn>,
+    @Optional() private readonly businessConfig?: BusinessConfigService,
   ) {
     const configured =
       this.configService.get<string>('AI_SERVICE_URL') || 'http://localhost:8000';
@@ -200,11 +207,12 @@ export class AiDiagnosisService {
     body: Record<string, unknown>,
     context: { history?: string[]; pastJobs?: AiPastJob[]; diagnosticState?: Record<string, unknown> | null },
   ): Promise<Record<string, unknown>> {
+    const waitMs = await this.requestTimeoutMs();
     const send = async (payload: Record<string, unknown>) => {
       const response = await firstValueFrom(
         this.httpService
           .post<Record<string, unknown>>(`${this.aiServiceUrl}${path}`, payload)
-          .pipe(timeout(this.requestTimeoutMs)),
+          .pipe(timeout(waitMs)),
       );
       return response.data || {};
     };

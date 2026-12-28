@@ -3,6 +3,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsEnum, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import type { CatalogV2DeviceAttributes } from '../../database/catalog-v2/catalog-v2-device-attributes';
 import { UrgencyLevel } from '../../shared/enums';
+import { GuaranteeConsentDto } from '../booking-guarantee/guarantee-policy';
+import { HasLetterOrDigitIfFilled } from '../../shared/validation/text.validators';
 
 export const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -27,7 +29,7 @@ export class ScheduleBookingDto {
   @IsOptional()
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ maxLength: 5000, description: 'Optional problem-description update when rescheduling.' })
-  @IsString() @MaxLength(5000)
+  @IsString() @MaxLength(5000, { message: 'Mô tả tối đa 5000 ký tự.' }) @HasLetterOrDigitIfFilled({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   description?: string;
 }
 
@@ -58,7 +60,21 @@ export class BookingDeviceAttributesDto implements CatalogV2DeviceAttributes {
   washerHasDryer?: boolean | null;
 }
 
+/** The inspection fee policy version the customer saw and agreed to (GET /inspection-fee/policy). */
+export class InspectionFeeConsentDto {
+  @ApiProperty({ example: 'IF1-50000', description: 'policyVersion trả về từ GET /inspection-fee/policy. Sai phiên bản: 409 INSPECTION_FEE_POLICY_CHANGED.' })
+  @IsString() @Matches(/^IF1-\d{1,7}$/) policyVersion: string;
+}
+
 export class CreateBookingDto extends ScheduleBookingDto {
+  @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Bắt buộc khi phí kiểm tra đang bật và thiết bị cần kiểm tra báo giá (422 INSPECTION_FEE_CONSENT_REQUIRED).' })
+  @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto)
+  inspectionFeeConsent?: InspectionFeeConsentDto;
+
+  @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc. Có: giữ khoản đảm bảo từ ví cùng lúc tạo yêu cầu (GUARANTEE_NOT_OFFERED, GUARANTEE_POLICY_CHANGED, GUARANTEE_INSUFFICIENT_BALANCE thì không tạo gì). Không có: đặt lịch bình thường.' })
+  @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto)
+  guaranteeConsent?: GuaranteeConsentDto;
+
   @ApiPropertyOptional({ description: 'Approved Catalog V2 variant code. Selecting it confirms its named work scope; AC/WM still require sufficient device facts.' })
   @IsOptional() @Matches(/^[A-Z]{2}-\d{2}-\d{2}$/)
   selectedVariantCode?: string | null;
@@ -77,7 +93,7 @@ export class CreateBookingDto extends ScheduleBookingDto {
 
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ maxLength: 5000, example: 'Thiết bị không hoạt động', description: 'What the customer sees. Optional when the price is firm (a fixed-price service or a confirmed catalog tier); required when a technician quotes on site (PO 21/10/2026).' })
-  @IsOptional() @IsString() @MaxLength(5000)
+  @IsOptional() @IsString() @MaxLength(5000, { message: 'Mô tả tối đa 5000 ký tự.' }) @HasLetterOrDigitIfFilled({ message: 'Mô tả cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   description?: string;
 
   @ApiPropertyOptional({ minimum: 1, maximum: 1000, example: 1, description: 'Number of units for this service, especially for fixed-price services.' })
@@ -100,7 +116,7 @@ export class CreateBookingDto extends ScheduleBookingDto {
 
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @ApiPropertyOptional({ maxLength: 1000, example: 'Gọi trước khi đến, nhà trong hẻm', description: 'Note for the technician, apart from the problem description.' })
-  @IsOptional() @IsString() @MaxLength(1000)
+  @IsOptional() @IsString() @MaxLength(1000, { message: 'Ghi chú tối đa 1000 ký tự.' }) @HasLetterOrDigitIfFilled({ message: 'Ghi chú cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   customerNote?: string;
 
   @ApiPropertyOptional({ type: () => BookingDeviceAttributesDto, description: 'Optional customer-reported device facts. The server validates them against the selected service and derives any Catalog V2 preview itself.' })

@@ -12,6 +12,8 @@ import { VoucherClaim, VoucherReservation } from './entities/voucher.entity';
 import { allocateVoucherFunding } from './voucher-funding-allocation';
 import { loadVoucherPreviewInvoices } from './voucher-checkout-preview';
 import { ReservationState } from './voucher.types';
+import { appliedTo } from '../booking-guarantee/booking-guarantee';
+import { collectibleAfterVoucher } from './voucher-collectible';
 import { lockVoucherFundingReservation } from './voucher-funding-lock';
 
 function unavailable(): never {
@@ -77,7 +79,9 @@ export async function bindVoucherPaymentLink(
       (claim.policySnapshot.categoryIds.length > 0 && !claim.policySnapshot.categoryIds.includes(service.categoryId)))) unavailable();
   const funding = allocateVoucherFunding({ policy: reservation.policySnapshot, invoices: facts.invoices });
   if (reservation.checkoutSnapshot.eligibleSubtotalVnd !== funding.total.eligibleBaseVnd) unavailable();
-  const due = funding.total.customerDueVnd;
+  // Voucher first, then the booking guarantee; frozen here so a later callback compares with the same amounts.
+  const cover = await collectibleAfterVoucher(manager, reservation.scopeId, !!group, funding.invoices, true);
+  const due = cover.dueVnd;
   if ((rail === 'ZERO') !== (due === 0) || (rail === 'ZERO') !== (sourceId === undefined)) unavailable();
   let paymentId: string | null = null;
   let cashSettlementId: string | null = null;
@@ -121,7 +125,8 @@ export async function bindVoucherPaymentLink(
         amount(payment.amount) !== due || !withinHold(payment.requestedAt, reservation, now) ||
         (rail !== 'CASH' && payment.requestedByUserId !== reservation.customerId) ||
         !Array.isArray(payment.allocations) || payment.allocations.length !== funding.invoices.length) unavailable();
-    const dueByInvoice = new Map(funding.invoices.map(invoice => [invoice.invoiceId, invoice.customerDueVnd]));
+    const dueByInvoice = new Map(funding.invoices.map(invoice => [invoice.invoiceId,
+      invoice.customerDueVnd - appliedTo(cover.held?.allocations, invoice.invoiceId)]));
     const seen = new Set<string>();
     for (const allocation of payment.allocations) {
       const invoice = await manager.findOneBy(Invoice, { id: allocation.invoiceId });
@@ -146,7 +151,8 @@ export async function bindVoucherPaymentLink(
     originalGrossVnd: funding.total.originalGrossVnd,
     eligibleBaseVnd: funding.total.eligibleBaseVnd,
     subsidyVnd: funding.total.fixHomeDiscountSubsidyVnd,
-    customerDueVnd: due, allocationSnapshot: snapshot, allocationSha256: hash,
+    customerDueVnd: funding.total.customerDueVnd, allocationSnapshot: snapshot, allocationSha256: hash,
+    ...(cover.held ? { guaranteeVnd: cover.held.appliedVnd, guaranteeAllocations: cover.held.allocations } : {}),
   };
   const saved = await manager.save(VoucherPaymentLink, manager.create(VoucherPaymentLink, values));
   if (rail === 'VNPAY') {

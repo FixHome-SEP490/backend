@@ -56,6 +56,8 @@ describe('WithdrawalPayoutService', () => {
   let wallet: { id: string; technicianId: string; balance: number };
   let ledger: any[];
   let withdrawals: any[];
+  let coop: { exited: boolean; released: boolean };
+  let lockOrder: string[];
   let bankAccount: typeof ACCOUNT | null;
   let provider: {
     name: 'mock';
@@ -76,6 +78,8 @@ describe('WithdrawalPayoutService', () => {
     ledger.filter((tx) => tx.type === type);
 
   beforeEach(() => {
+    coop = { exited: false, released: false };
+    lockOrder = [];
     wallet = { id: WALLET_ID, technicianId: TECH_ID, balance: START_BALANCE };
     ledger = [];
     withdrawals = [];
@@ -181,8 +185,10 @@ describe('WithdrawalPayoutService', () => {
     };
 
     const manager = {
+      // V3 C03: the held security reserve read under the wallet lock (none unless a test sets it).
+      query: vi.fn(async (sql: string) => { if (/FROM users .* FOR KEY SHARE/.test(sql)) lockOrder.push('user'); return (/technician_cooperations/.test(sql) ? [coop] : []); }),
       getRepository: (entity: { name?: string }) => {
-        if (entity?.name === 'Wallet') return walletRepo;
+        if (entity?.name === 'Wallet') { lockOrder.push('wallet'); return walletRepo; }
         if (entity?.name === 'WalletTransaction') return txRepo;
         if (entity?.name === 'WithdrawalRequest') return withdrawalRepo;
         throw new Error(`unexpected repository ${entity?.name}`);
@@ -538,6 +544,18 @@ describe('WithdrawalPayoutService', () => {
       expect(result.status).toBe(WithdrawalStatus.SUCCESS);
     });
 
+    it('PO 26/12/2026: a confirmed exit still keeps only the minimum; once in force the whole balance can be withdrawn', async () => {
+      coop = { exited: true, released: false };
+      // 850k − 200k minimum: 650k is the ceiling, the amount above the minimum stays withdrawable.
+      await expect(service.withdraw(TECH_ID, 650_001)).rejects.toThrow('giữ lại tối thiểu 200.000');
+      nothingMoved();
+      coop = { exited: true, released: true };
+      const result = await service.withdraw(TECH_ID, 850_000);
+      expect(result.status).toBe(WithdrawalStatus.SUCCESS);
+      // FH-13: the technician's row is locked before the wallet, in the order an exit confirmation uses.
+      expect(lockOrder.slice(0, 2)).toEqual(['user', 'wallet']);
+    });
+
     it('holds the 10.000 ₫ minimum even when the DTO is bypassed', async () => {
       await expect(service.withdraw(TECH_ID, 9_999)).rejects.toThrow('tối thiểu');
       await expect(service.withdraw(TECH_ID, 10_000.5)).rejects.toThrow(BusinessException);
@@ -568,6 +586,7 @@ describe('WithdrawalPayoutService', () => {
       (service as any).dataSource.transaction = vi.fn(async (fn: any) =>
         original(async (manager: any) =>
           fn({
+            query: manager.query,
             getRepository: (entity: any) => {
               const repo = manager.getRepository(entity);
               if (entity?.name !== 'Wallet') return repo;

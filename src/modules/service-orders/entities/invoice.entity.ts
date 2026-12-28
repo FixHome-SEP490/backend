@@ -2,7 +2,7 @@
 // Spec v1.4: Invoice must separate FIXHOME/TECHNICIAN parts and snapshot commission rate
 import { Entity, Column, OneToMany } from 'typeorm';
 import { BaseEntity } from '../../../database/base.entity';
-import { PaymentStatus } from '../../../shared/enums';
+import { InvoiceKind, PaymentStatus } from '../../../shared/enums';
 import { InvoiceItem } from './invoice-item.entity';
 import type { ShippingPolicyVersion } from '../../finance/shipping-finance.policy';
 
@@ -10,6 +10,10 @@ import type { ShippingPolicyVersion } from '../../finance/shipping-finance.polic
 export class Invoice extends BaseEntity {
   @Column({ name: 'service_order_id', type: 'uuid' })
   serviceOrderId: string;
+
+  /** Immutable (DB trigger). INSPECTION: one inspection fee line on a CANCELLED order. */
+  @Column({ type: 'varchar', length: 16, default: InvoiceKind.REPAIR })
+  kind: InvoiceKind;
 
   @Column({ name: 'labor_total', type: 'bigint', default: 0 })
   laborTotal: number;
@@ -27,6 +31,13 @@ export class Invoice extends BaseEntity {
   // BRX-061: Record warranty fees separately
   @Column({ name: 'technician_part_warranty_fee_total', type: 'bigint', default: 0 })
   technicianPartWarrantyFeeTotal: number;
+
+  // PO 21/12/2026: fee on declared parts, withheld from the technician's payout, never added to grandTotal.
+  @Column({ name: 'parts_warranty_ops_fee', type: 'bigint', default: 0 })
+  partsWarrantyOpsFee: number;
+
+  @Column({ name: 'parts_warranty_ops_rate_snapshot', type: 'numeric', precision: 5, scale: 4, default: 0 })
+  partsWarrantyOpsRateSnapshot: number;
 
   @Column({ name: 'shipping_fee', type: 'bigint', default: 0 })
   shippingFee: number;

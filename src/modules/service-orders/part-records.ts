@@ -1,6 +1,7 @@
 // src/modules/service-orders/part-records.ts
-// Part records (PO 11/12/2026): parts stay paid outside FixHome, but each one is declared, approved by the customer,
-// photographed by the technician and kept as evidence for workmanship warranty. Nothing here touches money.
+// Part records (PO 11/12/2026): each part is declared, approved by the customer, photographed by the technician and kept as
+// evidence for workmanship warranty. Since PO 21/12/2026 a declared part's price is billed with the labour once installed
+// (customer_supplied: price 0, not billed); a part replaced in a warranty claim is not billed. FixHome warrants labour only.
 import { EntityManager, In } from 'typeorm';
 import { ServiceOrder } from './entities/service-order.entity';
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
@@ -19,6 +20,8 @@ export interface PartDeclarationInput {
   source: PartDeclarationSource;
   /** Ignored (stored as 0) for customer_supplied parts: nothing is bought, so there is no price. */
   referencePriceVnd?: number;
+  /** Days the technician promises for the part (0 = none). Evidence only: FixHome warrants labour. Null for customer_supplied. */
+  warrantyDays?: number | null;
   note?: string | null;
 }
 
@@ -65,15 +68,44 @@ export function computeMissing(
   return missing;
 }
 
+export interface PartPatchInput {
+  serial?: string | null;
+  noSerial?: boolean;
+  noOldPart?: boolean;
+  noOldPartReason?: string | null;
+  oldPartDisposition?: OldPartDisposition | null;
+  receiptAmountVnd?: number | null;
+}
+
+/** Applies the technician's serial, old-part and receipt details to a record; shared by the order and warranty flows. */
+export function applyPartPatch(decl: OrderPartDeclaration, input: PartPatchInput): void {
+  if (input.noSerial !== undefined) decl.noSerial = input.noSerial;
+  if (input.serial !== undefined) decl.serial = input.serial?.trim() || null;
+  if (decl.noSerial) decl.serial = null;
+  if (input.noOldPart !== undefined) decl.noOldPart = input.noOldPart;
+  if (input.noOldPartReason !== undefined) decl.noOldPartReason = input.noOldPartReason?.trim() || null;
+  if (input.oldPartDisposition !== undefined) decl.oldPartDisposition = input.oldPartDisposition;
+  if (decl.noOldPart) {
+    decl.oldPartDisposition = null;
+    if (!decl.noOldPartReason) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Cần ghi lý do không có linh kiện cũ');
+  } else decl.noOldPartReason = null;
+  if (input.receiptAmountVnd !== undefined) decl.receiptAmountVnd = input.receiptAmountVnd;
+}
+
 export const normalizeSerial = (s?: string | null): string => (s ?? '').trim().toUpperCase();
 
 export interface PartEvidenceView { id: string; type: string; mediaUrl: string; capturedAt: Date | null; createdAt: Date }
 export interface PartDeclarationView {
   id: string; serviceOrderId: string; quotationId: string | null; additionalCostRequestId: string | null;
   name: string; brandModel: string | null; quantity: number; source: PartDeclarationSource; referencePriceVnd: number; note: string | null;
+  /** Days the technician promises for this part (0 = none, null = not recorded or customer-supplied). Evidence for disputes; FixHome warrants labour only. */
+  warrantyDays: number | null;
   status: PartDeclarationStatus; serial: string | null; noSerial: boolean; noOldPart: boolean; noOldPartReason: string | null;
   oldPartDisposition: OldPartDisposition | null; receiptRequired: boolean; receiptAmountVnd: number | null;
+  /** The price is part of the invoice total (false for records from before 21/12/2026 and warranty replacements). */
+  billed: boolean;
   notUsedReason: string | null; installedAt: Date | null;
+  warrantyClaimId: string | null; replacesId: string | null; replacedById: string | null; replacedAt: Date | null;
   photos: { partOld: PartEvidenceView[]; partNew: PartEvidenceView[]; partInstalled: PartEvidenceView[]; partReceipt: PartEvidenceView[] };
   missing: PartMissing[];
 }
@@ -100,10 +132,12 @@ export async function toPartDeclarationViews(
     const receiptRequired = receiptRequiredFor(d, cfg);
     return {
       id: d.id, serviceOrderId: d.serviceOrderId, quotationId: d.quotationId, additionalCostRequestId: d.additionalCostRequestId,
-      name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note,
+      name: d.name, brandModel: d.brandModel, quantity: d.quantity, source: d.source, referencePriceVnd: Number(d.referencePriceVnd), note: d.note, warrantyDays: d.warrantyDays ?? null,
       status: d.status, serial: d.serial, noSerial: d.noSerial, noOldPart: d.noOldPart, noOldPartReason: d.noOldPartReason,
       oldPartDisposition: d.oldPartDisposition, receiptRequired, receiptAmountVnd: d.receiptAmountVnd == null ? null : Number(d.receiptAmountVnd),
-      notUsedReason: d.notUsedReason, installedAt: d.installedAt, photos,
+      billed: !!d.billed && !d.warrantyClaimId,
+      notUsedReason: d.notUsedReason, installedAt: d.installedAt,
+      warrantyClaimId: d.warrantyClaimId ?? null, replacesId: d.replacesId ?? null, replacedById: d.replacedById ?? null, replacedAt: d.replacedAt ?? null, photos,
       missing: d.status === PartDeclarationStatus.APPROVED
         ? computeMissing(d, { old: photos.partOld.length, new: photos.partNew.length, installed: photos.partInstalled.length, receipt: photos.partReceipt.length }, receiptRequired)
         : [],
@@ -111,7 +145,12 @@ export async function toPartDeclarationViews(
   }));
 }
 
-/** Declares parts next to a quotation or extra-cost request. Reference prices are never added to any total. */
+/** What the customer pays for the declared parts: customer-supplied ones are free (PO 21/12/2026). */
+export function declaredPartsTotal(inputs?: PartDeclarationInput[]): number {
+  return (inputs ?? []).reduce((v, i) => v + (i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0)), 0);
+}
+
+/** Declares parts next to a quotation or extra-cost request. The prices are billed with the labour once the parts are installed (PO 21/12/2026). */
 export async function savePartDeclarations(
   manager: EntityManager, serviceOrderId: string,
   link: { quotationId: string } | { additionalCostRequestId: string },
@@ -123,7 +162,9 @@ export async function savePartDeclarations(
     quotationId: 'quotationId' in link ? link.quotationId : null,
     additionalCostRequestId: 'additionalCostRequestId' in link ? link.additionalCostRequestId : null,
     name: i.name.trim(), brandModel: i.brandModel?.trim() || null, quantity: i.quantity, source: i.source,
-    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0), note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED,
+    referencePriceVnd: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? 0 : (i.referencePriceVnd ?? 0),
+    warrantyDays: i.source === PartDeclarationSource.CUSTOMER_SUPPLIED ? null : (i.warrantyDays ?? null),
+    note: i.note?.trim() || null, status: PartDeclarationStatus.DECLARED, billed: true,
   })));
 }
 

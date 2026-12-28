@@ -1,5 +1,7 @@
+import { unreadAfterCursor } from './chat/read-cursor';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { groupStopCorrelations } from './group-stop-read';
+import { actionableCasesSql } from './support-case-actionable';
 import { publicResolutionReason } from './public-case-text';
 import { casesAwaitingRebook, mineProgress } from './mine-progress';
 import { rebookConsentStates, type RebookConsentState } from './rebook-consent';
@@ -8,9 +10,17 @@ import { AdminResponseService, ADMIN_RESPONDED_CODE } from './admin-response.ser
 import { SafetyPauseService } from './safety-pause.service';
 import { assertNoSafetyPauseOnCase } from './safety-pause';
 import { followUpCaseTypes, followUpFlags, OPEN_CASE_STATUSES } from './follow-up';
+import { GENERAL_RESOLUTION_CODES, scopeView } from './support-case-scope';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import { RebookProposalService } from '../technician-assignment/rebook-proposal.service';
+import { assertGenericRebookClosureAllowed } from './rebook-closure';
+import { assertGenericRefundClosureAllowed, assertNotGenericRefund } from './refund-closure';
+import { caseTargets, type CaseTarget } from './case-target';
+import { assertNoGuaranteeDecisionPending, caseGuaranteeViews, GUARANTEE_DECISION_CODES } from './quote-dispute-decision';
+import { applyGuarantee, collectible, lockGuaranteeCustomer } from '../booking-guarantee/booking-guarantee';
+import { invalidateAssistedDraftsForCase } from '../booking-drafts/assisted-draft-closure';
+import { canCloseAdminIncident } from './admin-closure';
 import { openCaseFromOrder, type CaseIntakeReuse } from './manager-intake';
 import { isUUID } from 'class-validator';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
@@ -27,10 +37,11 @@ import { ModuleRef } from '@nestjs/core';
 import { RbacService } from '../rbac/rbac.service';
 import { OrderEvidenceStorage } from '../media/order-evidence-storage.service';
 import { readCaseEvidencePhoto } from './case-evidence';
+import { readEscalationContext } from './escalation-context';
 import { readCaseWorkbench } from './support-case-workbench';
 import { FinanceService } from '../finance/finance.service';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Equal, In, IsNull, Or, Repository } from 'typeorm';
+import { EntityManager, Equal, In, IsNull, Not, Or, Repository, type SelectQueryBuilder } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
 import { Invoice } from '../service-orders/entities/invoice.entity';
@@ -38,6 +49,7 @@ import { assertNoFundedVoucherRefund } from '../vouchers/voucher-refund-guard';
 import { commitVerifiedVoucherSupportRefund } from '../vouchers/voucher-refund-commit';
 import { VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { WalletService } from '../wallet/wallet.service';
+import { QuoteDispute } from '../booking-guarantee/entities/quote-dispute.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { AuditLogService } from '../audit-log/audit-log.service';
@@ -67,7 +79,7 @@ import {
   allowedCaseTypes,
   isCompletionWindowOpen,
   respondByFor,
-  REFUND_CASE_TYPES,
+  NEW_REFUND_CASE_TYPES,
 } from './support-case-policy';
 import {
   SUPPORT_CASE_MAX_DESCRIPTION_LENGTH,
@@ -200,10 +212,31 @@ export class SupportCasesService {
       const order = await manager.findOne(ServiceOrder, { where: { id: orderId }, lock: { mode: 'pessimistic_write' } });
       if (!order || order.bookingId !== booking.id) throw new ForbiddenException('Order not found or access denied');
       const existing = await manager.findOne(SupportCase, {
-        where: { serviceOrderId: orderId, requestIntent: 'stop_or_replace', status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+        where: [
+          { serviceOrderId: orderId, requestIntent: 'stop_or_replace', status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+          { serviceOrderId: orderId, caseType: SupportCaseType.TECHNICIAN_REPLACEMENT, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) },
+        ],
+        order: { createdAt: 'ASC' },
+        lock: { mode: 'pessimistic_write' },
       });
-      if (existing) return existing;
-      if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt) {
+      if (existing) {
+        if (!existing.holdCompletion) {
+          if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || order.handoverUpdateRequestedAt) {
+            throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
+          }
+          await manager.update(SupportCase, existing.id, {
+            holdCompletion: true, workflowVersion: existing.workflowVersion + 1,
+          });
+          await this.auditLogService.logWithManagerStrict(manager, {
+            actorUserId: actor.id, actorRole: actor.role, action: 'CUSTOMER_STOP_REPLACE_REQUEST',
+            resourceType: 'support_case', resourceId: existing.id,
+            before: { holdCompletion: false }, after: { holdCompletion: true, reused: true },
+          });
+          return { ...existing, holdCompletion: true, workflowVersion: existing.workflowVersion + 1 };
+        }
+        return existing;
+      }
+      if (order.status !== ServiceOrderStatus.UNDER_REPAIR || order.completionRequestedAt || order.handoverUpdateRequestedAt) {
         throw new ConflictException('Đơn không còn ở giai đoạn có thể yêu cầu dừng sửa.');
       }
       const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: orderId, isActive: true } });
@@ -384,6 +417,7 @@ export class SupportCasesService {
           serviceOrderId: contextOrder.id,
           createdByUserId: actor.id,
           status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
+          caseScope: IsNull(), // E3: a historical appeal is bounded by its own index
         },
       });
       if (openCount >= SUPPORT_CASE_MAX_OPEN_PER_ORDER) {
@@ -394,7 +428,7 @@ export class SupportCasesService {
     }
 
     const isUrgent = dto.isUrgent ?? false;
-    const created = await this.openCase({
+    const input: OpenSupportCaseInput = {
       caseType: dto.caseType,
       reason: dto.reason,
       description: dto.description ?? null,
@@ -407,7 +441,32 @@ export class SupportCasesService {
       assignedManagerId: null,
       isUrgent,
       respondBy: respondByFor(orderStatus, isUrgent),
-    });
+    };
+    let reused = false;
+    const created = dto.caseType === SupportCaseType.TECHNICIAN_REPLACEMENT && contextOrder
+      ? await this.supportCaseRepository.manager.transaction(async manager => {
+        // Serialize participant intake with manager intake and customer stop requests.
+        const lockedBooking = await manager.findOne(Booking, { where: { id: contextOrder.bookingId }, lock: { mode: 'pessimistic_write' } });
+        const lockedOrder = await manager.findOne(ServiceOrder, { where: { id: contextOrder.id }, lock: { mode: 'pessimistic_write' } });
+        const assignment = await manager.findOne(TechnicianAssignment, { where: { serviceOrderId: contextOrder.id, isActive: true } });
+        if (!lockedBooking || !lockedOrder || lockedOrder.bookingId !== lockedBooking.id
+          || assignment?.technicianId !== actor.id || lockedOrder.completionRequestedAt || lockedOrder.handoverUpdateRequestedAt
+          || !allowedCaseTypes({ role: Role.TECHNICIAN, orderStatus: lockedOrder.status }).includes(dto.caseType)) {
+          throw new ConflictException('Đơn hoặc người phụ trách đã thay đổi. Vui lòng tải lại.');
+        }
+        const scope = { serviceOrderId: lockedOrder.id, status: In(OPEN_CASE_STATUSES) };
+        const existing = await manager.findOne(SupportCase, { where: [
+          { ...scope, caseType: SupportCaseType.TECHNICIAN_REPLACEMENT },
+          { ...scope, requestIntent: 'stop_or_replace' },
+        ], order: { createdAt: 'ASC' } });
+        if (existing) {
+          if (existing.technicianId !== actor.id) throw new ConflictException('Đơn đã có hồ sơ cần quản lý kiểm tra.');
+          reused = true;
+          return existing;
+        }
+        return this.openCase({ ...input, bookingId: lockedBooking.id }, manager);
+      }) : await this.openCase(input);
+    if (reused) return created;
     await this.notifyManagers(
       isUrgent ? 'Khiếu nại cần xử lý ngay' : 'Có khiếu nại mới',
       isUrgent
@@ -452,17 +511,25 @@ export class SupportCasesService {
         serviceOrderId: query.serviceOrderId,
       });
     }
+    if (query.bookingId) {
+      // Narrows the reader's own cases only (the owner column above stays); never widens to other parties of the booking.
+      qb.andWhere('supportCase.bookingId = :bookingId', { bookingId: query.bookingId });
+    }
     qb.orderBy('supportCase.createdAt', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
     const [cases, total] = await qb.getManyAndCount();
-    // A proposal only shapes an open case in review (contract §1.5); a closed case reads VIEW_RESULT.
+    // Terminal cases retain their authorized new-order link, without reopening proposal actions.
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
-      cases.filter((c) => c.status === SupportCaseStatus.IN_REVIEW));
+      cases);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, cases, actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, cases, actor);
-    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id))), total };
+    const acceptable = await this.acceptableProposals(cases, actor, consent);
+    const technicianPhotos = await this.casesWithTechnicianPhotos(cases, actor);
+    const targets = await caseTargets(this.supportCaseRepository.manager, cases);
+    return { data: cases.map((c) => this.toMineDto(c, actor, awaiting.get(c.id) ?? null, consent.get(c.id) ?? null, followUp.has(c.id),
+      acceptable, technicianPhotos, targets.get(c.id) ?? null)), total };
   }
 
   async findMineById(
@@ -476,11 +543,36 @@ export class SupportCasesService {
       throw new NotFoundException(`Support case ${id} not found`);
     }
     const consent = await rebookConsentStates(this.supportCaseRepository.manager,
-      supportCase.status === SupportCaseStatus.IN_REVIEW ? [supportCase] : []);
+      [supportCase]);
     const awaiting = await casesAwaitingRebook(this.supportCaseRepository.manager, [supportCase], actor.role, actor.id, consent);
     const followUp = await followUpFlags(this.supportCaseRepository.manager, [supportCase], actor);
+    const acceptable = await this.acceptableProposals([supportCase], actor, consent);
     return this.toMineDto(supportCase, actor, awaiting.get(supportCase.id) ?? null, consent.get(supportCase.id) ?? null,
-      followUp.has(supportCase.id));
+      followUp.has(supportCase.id), acceptable, await this.casesWithTechnicianPhotos([supportCase], actor),
+      (await caseTargets(this.supportCaseRepository.manager, [supportCase])).get(supportCase.id) ?? null);
+  }
+
+  /**
+   * Quote disputes the technician joined: the case is the customer's (their refusal opened it), its photos are the
+   * technician's report to the manager. A case whose photos the customer sent is never one of them, because a
+   * technician can only join after a refusal.
+   */
+  private async casesWithTechnicianPhotos(cases: SupportCase[], actor: SupportCaseActor): Promise<Set<string>> {
+    const ids = actor.role === Role.CUSTOMER ? cases.filter(c => c.caseType === SupportCaseType.QUOTE_DISPUTE && c.evidenceRefs?.length).map(c => c.id) : [];
+    if (!ids.length) return new Set();
+    const joined = await this.supportCaseRepository.manager.find(QuoteDispute, { where: { supportCaseId: In(ids), technicianRequestId: Not(IsNull()) } });
+    return new Set(joined.map(dispute => dispute.supportCaseId));
+  }
+
+  /** A01: only for the customer's pending proposals; the same policy the accept command runs (read without locks). */
+  private async acceptableProposals(cases: SupportCase[], actor: SupportCaseActor, consent: Map<string, RebookConsentState>): Promise<Set<string>> {
+    if (actor.role !== Role.CUSTOMER) return new Set();
+    const items = cases.flatMap(supportCase => {
+      const state = consent.get(supportCase.id);
+      return state?.status === 'PENDING' && supportCase.status === SupportCaseStatus.IN_REVIEW ? [{ supportCase, proposal: state.proposal }] : [];
+    });
+    if (!items.length) return new Set();
+    return this.moduleRef.get(RebookProposalService, { strict: false }).acceptableProposalIds(this.supportCaseRepository.manager, items);
   }
 
   /**
@@ -570,7 +662,8 @@ export class SupportCasesService {
 
   /** An actor reads the text of what they wrote; the other party's complaint shows only that it exists and its outcome. */
   private toMineDto(supportCase: SupportCase, actor: SupportCaseActor, rebookBookingId: string | null = null,
-    consent: RebookConsentState | null = null, canFollowUp = false): MySupportCaseDto {
+    consent: RebookConsentState | null = null, canFollowUp = false, acceptable: ReadonlySet<string> = new Set(),
+    technicianPhotos: ReadonlySet<string> = new Set(), target: CaseTarget | null = null): MySupportCaseDto {
     const progress = mineProgress(supportCase, actor.role, !!rebookBookingId, consent);
     const customer = actor.role === Role.CUSTOMER;
     const open = supportCase.status === SupportCaseStatus.IN_REVIEW;
@@ -579,6 +672,7 @@ export class SupportCasesService {
     return {
       id: supportCase.id,
       caseType: supportCase.caseType,
+      target,
       status: supportCase.status,
       requestIntent: supportCase.requestIntent ?? null,
       ...(supportCase.requestIntent === 'stop_or_replace'
@@ -593,7 +687,7 @@ export class SupportCasesService {
       description: writtenByOther ? null : supportCase.description,
       // An open case's resolutionReason is the manager's note to the admin, never the outcome.
       resolutionReason: publicResolutionReason(supportCase),
-      evidenceRefs: writtenByOther ? null : supportCase.evidenceRefs,
+      evidenceRefs: writtenByOther || technicianPhotos.has(supportCase.id) ? null : supportCase.evidenceRefs,
       isUrgent: supportCase.isUrgent,
       respondBy: supportCase.respondBy,
       resolvedAt: supportCase.resolvedAt,
@@ -606,20 +700,40 @@ export class SupportCasesService {
       rebookProposal: customer && consent ? {
         id: consent.proposal.id, status: consent.status, version: consent.proposal.version,
         publicReason: consent.proposal.publicReason, proposedAt: consent.proposal.proposedAt, decidedAt: consent.proposal.decidedAt ?? null,
-        canAccept: open && consent.status === 'PENDING', canDecline: open && consent.status === 'PENDING',
+        canAccept: open && consent.status === 'PENDING' && acceptable.has(consent.proposal.id),
+        canDecline: open && consent.status === 'PENDING',
+        acceptUnavailableReason: open && consent.status === 'PENDING' && !acceptable.has(consent.proposal.id)
+          ? 'FixHome đang kiểm tra lại đơn này. Đơn hiện tại chưa thay đổi; bạn vẫn có thể từ chối phương án.' : null,
       } : null,
       rebookServiceOrderId: customer && progress.nextStep === 'VIEW_NEW_ORDER' ? consent?.rebookServiceOrderId ?? null : null,
       parentCaseId: supportCase.parentCaseId ?? null,
       canFollowUp,
+      scope: scopeView(supportCase.caseScope),
+      category: supportCase.supportCategory ?? null,
     };
   }
 
-  async findAll(
-    query: QuerySupportCasesDto,
-  ): Promise<{ data: SupportCaseSummaryDto[]; total: number }> {
-    const page = query?.page ?? 1;
-    const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
-    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+  /**
+   * The list filters of findAll except status (or statusGroup) and paging, shared with countByStatus so both read the same cases.
+   * Returns whether the "Đến lượt bạn" scope was applied.
+   */
+  private async applyCaseListFilters(
+    qb: SelectQueryBuilder<SupportCase>, query: QuerySupportCasesDto | undefined, actor?: SupportCaseActor,
+  ): Promise<boolean> {
+    if (query?.status !== undefined && query.statusGroup !== undefined) {
+      throw new BadRequestException('Chỉ lọc theo status hoặc statusGroup, không dùng cả hai.');
+    }
+    // V4b B1: the same predicate as the work-summary counter, applied before paging; the actor is the session's.
+    const actionable = query?.actionable === true;
+    if (actionable) {
+      const rbac = this.moduleRef.get(RbacService, { strict: false });
+      const [canRead, canResolve] = actor?.role === Role.SERVICE_MANAGER && actor.id ? await Promise.all([
+        rbac.hasPermission(actor.role, 'support:read_all', actor.id), rbac.hasPermission(actor.role, 'support:resolve', actor.id),
+      ]) : [false, false];
+      if (!canRead || !canResolve) throw new ForbiddenException('Service manager case read and write required');
+      qb.andWhere(`supportCase.id IN (SELECT w.id FROM (${actionableCasesSql(':actionableActor', 'CAST(:actionableNow AS timestamptz)')}) w)`,
+        { actionableActor: actor!.id, actionableNow: new Date().toISOString() });
+    }
 
     if (query?.stopOrReplace === true) {
       qb.andWhere(
@@ -641,8 +755,13 @@ export class SupportCasesService {
         caseType: query.caseType,
       });
     }
-    if (query?.status !== undefined) {
-      qb.andWhere('supportCase.status = :status', { status: query.status });
+    if (query?.scope === 'ORDER') {
+      qb.andWhere('supportCase.caseScope IS NULL');
+    } else if (query?.scope !== undefined) {
+      qb.andWhere('supportCase.caseScope = :caseScope', { caseScope: query.scope.toLowerCase() });
+    }
+    if (query?.category !== undefined) {
+      qb.andWhere('supportCase.supportCategory = :supportCategory', { supportCategory: query.category });
     }
     if (query?.bookingId) {
       qb.andWhere('supportCase.bookingId = :bookingId', {
@@ -678,6 +797,45 @@ export class SupportCasesService {
         { search },
       );
     }
+    return actionable;
+  }
+
+  /**
+   * Hồ sơ tab cards (web wireframe 24/12): total, open, in review and closed (resolved + rejected) for the same filters as
+   * the list, in one statement so the numbers come from one snapshot. `status`, `statusGroup`, paging and sort are ignored.
+   */
+  async countByStatus(query: QuerySupportCasesDto, actor?: SupportCaseActor) {
+    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+    const actionable = await this.applyCaseListFilters(qb, query, actor);
+    const rows: Array<{ status: string; n: string | number }> = await qb
+      .select('supportCase.status', 'status').addSelect('COUNT(*)', 'n').groupBy('supportCase.status').getRawMany();
+    const by = (status: SupportCaseStatus) => Number(rows.find((row) => row.status === status)?.n ?? 0);
+    const open = by(SupportCaseStatus.OPEN);
+    const inReview = by(SupportCaseStatus.IN_REVIEW);
+    const resolved = by(SupportCaseStatus.RESOLVED);
+    const rejected = by(SupportCaseStatus.REJECTED);
+    return {
+      total: open + inReview + resolved + rejected, open, inReview, resolved, rejected,
+      // The statuses the list keeps for statusGroup=closed, so the card and the list behind it agree.
+      closed: SUPPORT_CASE_FINAL_STATUSES.reduce((sum, status) => sum + by(status), 0),
+      ...(actionable ? { appliedScope: 'actionable' as const } : {}),
+    };
+  }
+
+  async findAll(
+    query: QuerySupportCasesDto,
+    actor?: SupportCaseActor,
+  ): Promise<{ data: SupportCaseSummaryDto[]; total: number; appliedScope?: 'actionable' }> {
+    const page = query?.page ?? 1;
+    const limit = Math.min(query?.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    const qb = this.supportCaseRepository.createQueryBuilder('supportCase');
+
+    const actionable = await this.applyCaseListFilters(qb, query, actor);
+    if (query?.status !== undefined) {
+      qb.andWhere('supportCase.status = :status', { status: query.status });
+    } else if (query?.statusGroup === 'closed') {
+      qb.andWhere('supportCase.status IN (:...closedStatuses)', { closedStatuses: [...SUPPORT_CASE_FINAL_STATUSES] });
+    }
 
     if (query?.sort === 'priority') {
       // enum order puts open/in_review before the final statuses
@@ -692,17 +850,30 @@ export class SupportCasesService {
 
     const [cases, total] = await qb.getManyAndCount();
     const correlations = await groupStopCorrelations(this.supportCaseRepository.manager, cases);
+    const targets = await caseTargets(this.supportCaseRepository.manager, cases);
     const orderIds = [...new Set(cases.map(item => item.serviceOrderId).filter((id): id is string => !!id))];
     // One query for the whole page, not one per row.
     const orders = orderIds.length
       ? await this.serviceOrderRepository.find({ where: { id: In(orderIds) }, select: { id: true, code: true } }) : [];
     const codes = new Map(orders.map(order => [order.id, order.code]));
+    // One bounded query for the page, including ownerless cases; never load each chat thread.
+    const unreadRows: Array<{ case_id: string; count: string }> = actor && cases.length
+      ? await this.supportCaseRepository.manager.query(`
+        SELECT m.case_id, count(*)::text AS count FROM support_case_messages m
+        LEFT JOIN support_case_chat_reads r ON r.case_id = m.case_id AND r.channel = m.channel AND r.user_id = $2
+        WHERE m.case_id = ANY($1::uuid[]) AND m.sender_role <> 'manager'
+          AND ${unreadAfterCursor('m', 'r')}
+        GROUP BY m.case_id`, [cases.map(item => item.id), actor.id]) : [];
+    const unread = new Map(unreadRows.map(row => [row.case_id, Number(row.count)]));
     return {
       data: cases.map((supportCase) => ({
         ...this.toSummaryDto(supportCase, supportCase.serviceOrderId ? codes.get(supportCase.serviceOrderId) ?? null : null),
+        target: targets.get(supportCase.id) ?? null,
         groupIncident: correlations.get(supportCase.id) ?? null,
+        ...(actor ? { unreadMessageCount: unread.get(supportCase.id) ?? 0 } : {}),
       })),
       total,
+      ...(actionable ? { appliedScope: 'actionable' as const } : {}),
     };
   }
 
@@ -743,10 +914,13 @@ export class SupportCasesService {
     const safety = await this.moduleRef.get(SafetyPauseService, { strict: false }).workbenchView(manager, item, actor, canResolve);
     // D02: the admin's answer and, for the owner, the step to close or escalate again (contract §2).
     const answer = await this.moduleRef.get(AdminResponseService, { strict: false }).workbenchView(manager, item, actor);
-    return { ...base, ...rebook, ...contact, ...safety, ...answer };
+    const canCloseAfterAdmin = canResolve && canCloseAdminIncident(item, actor.id) && !safety.safetyPause
+      && !['PENDING', 'ACCEPTED'].includes(rebook.rebookProposal?.status ?? '');
+    return { ...base, ...rebook, ...contact, ...safety, ...answer, canCloseAfterAdmin };
   }
 
-  async findById(id: string): Promise<SupportCaseDetailDto> {
+  /** With `actor` (the detail read by staff) the answer also says who the case is about, who is in charge and the escalation (SM-06). */
+  async findById(id: string, actor?: SupportCaseActor): Promise<SupportCaseDetailDto> {
     const supportCase = await this.supportCaseRepository.findOneBy({ id });
     if (!supportCase) {
       throw new NotFoundException(`Support case ${id} not found`);
@@ -758,7 +932,12 @@ export class SupportCasesService {
     const followUps = [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(supportCase.status)
       ? await this.supportCaseRepository.manager.find(SupportCase, { where: { parentCaseId: supportCase.id }, select: ['id', 'createdAt'],
         order: { createdAt: 'ASC' } }) : [];
-    return { ...detail, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
+    const guarantee = await caseGuaranteeViews(this.supportCaseRepository.manager, supportCase,
+      ref => (ref.startsWith('cloudinary://') ? this.moduleRef.get(OrderEvidenceStorage, { strict: false }).signedUrl(ref) : Promise.resolve(ref)));
+    const context = actor ? await readEscalationContext(this.supportCaseRepository.manager, supportCase,
+      await this.moduleRef.get(RbacService, { strict: false }).hasPermission(actor.role, 'user:read_all', actor.id)) : null;
+    const target = (await caseTargets(this.supportCaseRepository.manager, [supportCase])).get(supportCase.id) ?? null;
+    return { ...detail, ...guarantee, ...context, target, groupIncident: correlations.get(supportCase.id) ?? null, followUpCaseIds: followUps.map((item) => item.id) };
   }
 
   async resolveCase(
@@ -785,7 +964,9 @@ export class SupportCasesService {
       10,
       SUPPORT_CASE_MAX_RESOLUTION_REASON_LENGTH,
     );
-    if (dto.grossRefundVnd !== undefined && resolutionCode !== 'refund_to_wallet') {
+    // PO 24/12/2026: refused for every case, before anything is read or locked.
+    assertNotGenericRefund(resolutionCode);
+    if (dto.grossRefundVnd !== undefined) {
       throw new BadRequestException('Gross refund basis is only valid for a wallet refund.');
     }
     const evidenceRefs =
@@ -797,9 +978,10 @@ export class SupportCasesService {
       return this.escalateAdmin(id, dto, actor, reason, evidenceRefs);
     }
 
-    let refunded: { customerId: string; amount: number; orderCode: string } | null = null;
     const resolvedCase = await this.supportCaseRepository.manager.transaction(
       async (manager: EntityManager) => {
+        // A cash dispute settles the invoice, and with it a guarantee: the customer's row comes first there.
+        await lockGuaranteeCustomer(manager, { supportCaseId: id });
         const repository = manager.getRepository(SupportCase);
         const supportCase = await repository.findOne({
           where: { id },
@@ -816,6 +998,26 @@ export class SupportCasesService {
           throw new ConflictException('Support case is already terminal');
         }
         this.assertReviewOwner(supportCase, actor);
+        // N01/L03: a general case or a historical appeal records an outcome only; it never prices, refunds, reassigns or cancels.
+        if (supportCase.caseScope && (!(GENERAL_RESOLUTION_CODES as readonly string[]).includes(resolutionCode)
+          || dto.amount !== undefined || dto.liableParty !== undefined || dto.grossRefundVnd !== undefined)) {
+          throw new BusinessException(ErrorCodes.SUPPORT_ACTION_UNAVAILABLE,
+            `Hồ sơ này chỉ ghi kết quả: ${GENERAL_RESOLUTION_CODES.join(', ')}, không có tiền hay thay đổi đơn.`);
+        }
+        await assertGenericRebookClosureAllowed(manager, id);
+        // D3 (C1, C4): a live refund proposal blocks the generic close. Under the case lock, so a concurrent propose or
+        // approve waits.
+        await assertGenericRefundClosureAllowed(manager, id);
+        await assertNoGuaranteeDecisionPending(manager, id);
+        // D2: a decided case ends its pending booking drafts under this case lock, so none can be accepted afterwards.
+        await invalidateAssistedDraftsForCase(manager, id);
+        if (supportCase.reasonClass || supportCase.interruptionCommandId) {
+          if (!canCloseAdminIncident(supportCase, actor.id) || resolutionCode !== 'no_action'
+            || finalStatus !== SupportCaseStatus.RESOLVED || dto.amount !== undefined || dto.liableParty !== undefined
+            || dto.grossRefundVnd !== undefined || dto.expectedVersion === undefined) {
+            throw new ConflictException('Cần gỡ giữ và ghi kết quả công khai, không thực hiện quyết định tiền hoặc thay đổi đơn từ hồ sơ này.');
+          }
+        }
         if (dto.expectedVersion !== undefined && supportCase.workflowVersion !== dto.expectedVersion) {
           throw new ConflictException('Hồ sơ đã thay đổi. Vui lòng tải lại trước khi kết luận.');
         }
@@ -848,10 +1050,9 @@ export class SupportCasesService {
           resolvedAt: new Date(),
           holdCompletion: false,
           workflowVersion: (supportCase.workflowVersion ?? 0) + 1,
-          // A refund into the wallet is FixHome's to bear unless the manager says otherwise (PO 09/10/2026).
-          liableParty: dto.liableParty ?? supportCase.liableParty ?? (resolutionCode === 'refund_to_wallet' ? 'platform' : null),
+          liableParty: dto.liableParty ?? supportCase.liableParty ?? null,
           amount: dto.amount ?? supportCase.amount ?? null,
-          voucherGrossRefundVnd: dto.grossRefundVnd ?? supportCase.voucherGrossRefundVnd ?? null,
+          voucherGrossRefundVnd: supportCase.voucherGrossRefundVnd ?? null,
         };
 
         const updateResult = await repository.update(
@@ -873,9 +1074,6 @@ export class SupportCasesService {
           actor,
           reason,
         );
-        if (resolutionCode === 'refund_to_wallet') {
-          refunded = await this.refundToWallet(manager, supportCase, finalStatus, dto.amount, dto.grossRefundVnd);
-        }
 
         await this.auditLogService.logWithManagerStrict(manager, {
           actorUserId: actor.id,
@@ -892,7 +1090,7 @@ export class SupportCasesService {
             liableParty: updates.liableParty ?? null,
             amount: updates.amount ?? null,
             workflowVersion: updates.workflowVersion,
-            resolutionExecutionKind: refunded || cashExecuted ? 'DOMAIN_ACTION_EXECUTED' : 'DECISION_RECORDED',
+            resolutionExecutionKind: cashExecuted ? 'DOMAIN_ACTION_EXECUTED' : 'DECISION_RECORDED',
           },
         });
 
@@ -907,18 +1105,94 @@ export class SupportCasesService {
       'Quản lý dịch vụ đã ghi nhận kết luận. Việc ghi nhận không tự thay đổi giá, bảo hành, hoàn tiền hoặc xử lý vi phạm; các thao tác đó chưa thực hiện nếu chưa có xác nhận riêng.',
       'SUPPORT_CASE_RESOLVED',
     );
-    const refund = refunded as { customerId: string; amount: number; orderCode: string } | null;
-    if (refund && this.notificationsService) {
-      await this.notificationsService.createNotification({
-        userId: refund.customerId,
-        title: 'Đã hoàn tiền vào ví',
-        message: `${refund.amount.toLocaleString('vi-VN')} ₫ của đơn #${refund.orderCode} đã được hoàn vào ví FixHome của bạn, dùng để thanh toán lần sau.`,
-        type: 'WALLET_REFUND',
-        referenceId: resolvedCase.id,
-        referenceType: 'SUPPORT_CASE',
-      }).catch(() => undefined);
-    }
     return this.toDetailDto(resolvedCase);
+  }
+
+  /**
+   * D3 (DECISIONS_R4 C2): an approved refund proposal resolves its case with the same guards, the same conditional
+   * update and the same refund as the generic resolve. The caller holds the case and proposal locks (C4) and owns the
+   * transaction. The case keeps the proposing manager as assignedManagerId (the funded refund needs it); the approver is
+   * the actor of the SUPPORT_CASE_RESOLVE audit.
+   */
+  async executeApprovedRefund(
+    manager: EntityManager, supportCase: SupportCase,
+    proposal: { id: string; amountVnd: number; grossRefundVnd: number | null; liableParty: string; reason: string;
+      evidenceRefs: string[] | null; proposedBy: string },
+    approver: SupportCaseActor,
+  ): Promise<{ resolvedCase: SupportCase; refund: { customerId: string; amount: number; orderCode: string } }> {
+    if (supportCase.status !== SupportCaseStatus.OPEN && supportCase.status !== SupportCaseStatus.IN_REVIEW) {
+      throw new ConflictException('Support case is already terminal');
+    }
+    if (supportCase.caseScope || supportCase.reasonClass || supportCase.interruptionCommandId) {
+      throw new BusinessException(ErrorCodes.SUPPORT_ACTION_UNAVAILABLE, 'Hồ sơ này không hoàn tiền vào ví.');
+    }
+    await assertGenericRebookClosureAllowed(manager, supportCase.id);
+    await assertNoSafetyPauseOnCase(manager, supportCase.id);
+    await invalidateAssistedDraftsForCase(manager, supportCase.id);
+    const updates: Partial<SupportCase> = {
+      status: SupportCaseStatus.RESOLVED,
+      resolutionCode: 'refund_to_wallet',
+      resolutionReason: proposal.reason,
+      evidenceRefs: proposal.evidenceRefs ?? supportCase.evidenceRefs ?? null,
+      resolvedAt: new Date(),
+      holdCompletion: false,
+      workflowVersion: (supportCase.workflowVersion ?? 0) + 1,
+      liableParty: proposal.liableParty as SupportCase['liableParty'],
+      amount: proposal.amountVnd,
+      voucherGrossRefundVnd: proposal.grossRefundVnd ?? null,
+    };
+    const updated = await manager.getRepository(SupportCase).update(
+      { id: supportCase.id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]) }, updates);
+    if (updated.affected !== 1) throw new ConflictException('Support case is already terminal');
+    // The funded seam reads the case it resolves, so it sees the update above in this transaction.
+    const refund = await this.refundToWallet(manager, { ...supportCase, ...updates } as SupportCase, SupportCaseStatus.RESOLVED,
+      proposal.amountVnd, proposal.grossRefundVnd ?? undefined);
+    await this.auditLogService.logWithManagerStrict(manager, {
+      actorUserId: approver.id,
+      actorRole: approver.role,
+      action: 'SUPPORT_CASE_RESOLVE',
+      resourceType: 'support_case',
+      resourceId: supportCase.id,
+      before: { status: supportCase.status },
+      after: {
+        status: SupportCaseStatus.RESOLVED, finalStatus: SupportCaseStatus.RESOLVED, resolutionCode: 'refund_to_wallet',
+        reason: proposal.reason, liableParty: updates.liableParty, amount: updates.amount, workflowVersion: updates.workflowVersion,
+        resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', refundProposalId: proposal.id, proposedBy: proposal.proposedBy,
+      },
+    });
+    return { resolvedCase: await manager.getRepository(SupportCase).findOneByOrFail({ id: supportCase.id }), refund };
+  }
+
+  /**
+   * PO 24/12/2026: after a proposal commits, every active admin who may approve it is told once, since it expires in 72 hours.
+   * No customer name or contact in the text. The caller swallows a failure: the proposal stands without the notice.
+   */
+  async notifyRefundProposed(caseId: string, amountVnd: number): Promise<void> {
+    if (!this.notificationsService) return;
+    const admins: { id: string }[] = await this.supportCaseRepository.manager.query(
+      `SELECT u.id FROM users u WHERE u.role::text = $1 AND u.is_active = true AND u.status::text = 'active'
+         AND EXISTS (SELECT 1 FROM roles r JOIN role_permissions rp ON rp.role_id = r.id JOIN permissions p ON p.id = rp.permission_id
+           WHERE r.code = u.role::text AND p.code = 'refund:approve')`, [Role.ADMIN]);
+    await this.notificationsService.createManyNotifications(admins.map((admin) => ({
+      userId: admin.id, title: 'Có đề xuất hoàn tiền chờ duyệt',
+      message: `Quản lý dịch vụ đề xuất hoàn ${amountVnd.toLocaleString('vi-VN')} ₫ vào ví khách. Đề xuất hết hạn sau 72 giờ nếu chưa được duyệt hoặc từ chối.`,
+      type: 'SUPPORT_REFUND_PROPOSED', referenceId: caseId, referenceType: 'SUPPORT_CASE',
+    })));
+  }
+
+  /** D3: after an approved refund commits, the parties are told the decision and the customer the amount. */
+  async notifyRefundExecuted(resolvedCase: SupportCase, refund: { customerId: string; amount: number; orderCode: string }): Promise<void> {
+    await this.notifyParties(resolvedCase, 'Đã ghi nhận kết luận hỗ trợ', 'Hồ sơ đã được duyệt hoàn tiền vào ví.',
+      'SUPPORT_CASE_RESOLVED');
+    if (!this.notificationsService) return;
+    await this.notificationsService.createNotification({
+      userId: refund.customerId,
+      title: 'Đã hoàn tiền vào ví',
+      message: `${refund.amount.toLocaleString('vi-VN')} ₫ của đơn #${refund.orderCode} đã được hoàn vào ví FixHome của bạn, dùng để thanh toán lần sau.`,
+      type: 'WALLET_REFUND',
+      referenceId: resolvedCase.id,
+      referenceType: 'SUPPORT_CASE',
+    }).catch(() => undefined);
   }
 
   /** Existing resolve transport, but escalation is explicitly NON-terminal. */
@@ -1024,8 +1298,8 @@ export class SupportCasesService {
     if (finalStatus !== SupportCaseStatus.RESOLVED) {
       throw new BadRequestException('Hoàn tiền vào ví chỉ dùng khi chấp nhận khiếu nại');
     }
-    if (!(REFUND_CASE_TYPES as readonly SupportCaseType[]).includes(supportCase.caseType)) {
-      throw new BadRequestException('Chỉ hoàn tiền vào ví khi khiếu nại về linh kiện hỏng hoặc bảo hành');
+    if (!(NEW_REFUND_CASE_TYPES as readonly SupportCaseType[]).includes(supportCase.caseType)) {
+      throw new BadRequestException('Chỉ hoàn tiền vào ví với khiếu nại bảo hành');
     }
     if (!Number.isSafeInteger(amount) || (amount as number) < 0) {
       throw new BadRequestException('Nhập số tiền hoàn lớn hơn 0');
@@ -1123,15 +1397,25 @@ export class SupportCasesService {
   }
 
   /** Manager takes the case: OPEN becomes IN_REVIEW and the manager is recorded. */
-  async startReview(id: string, actor: SupportCaseActor): Promise<SupportCaseDetailDto> {
+  async startReview(id: string, actor: SupportCaseActor, expectedVersion?: number): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
+    if (expectedVersion !== undefined && (!Number.isInteger(expectedVersion) || expectedVersion < 0)) {
+      throw new BadRequestException('expectedVersion must be a non-negative integer');
+    }
+    // One atomic compare-and-set: of two managers taking the same case only one row update succeeds.
+    // V4 B3: with expectedVersion (0 included) the case must also be exactly the version the client read.
     const updated = await this.supportCaseRepository.update(
-      { id, status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(actor.id)) },
+      {
+        id, status: SupportCaseStatus.OPEN, assignedManagerId: Or(IsNull(), Equal(actor.id)),
+        ...(expectedVersion !== undefined ? { workflowVersion: expectedVersion } : {}),
+      },
       { status: SupportCaseStatus.IN_REVIEW, assignedManagerId: actor.id, workflowVersion: () => '"workflow_version" + 1' },
     );
     if (updated.affected !== 1) {
       await this.findById(id); // 404 when missing
-      throw new ConflictException('Support case is no longer waiting for review');
+      throw new ConflictException(expectedVersion !== undefined
+        ? 'Hồ sơ vừa thay đổi. Kiểm tra trạng thái mới trước khi thao tác lại.'
+        : 'Support case is no longer waiting for review');
     }
     await this.auditLogService.log({
       actorUserId: actor.id,
@@ -1153,38 +1437,37 @@ export class SupportCasesService {
     expectedVersion: number,
   ): Promise<SupportCaseDetailDto> {
     this.requireManager(actor);
-    const supportCase = await this.supportCaseRepository.findOneBy({ id });
-    if (!supportCase) throw new NotFoundException(`Support case ${id} not found`);
-    if (!supportCase.serviceOrderId) {
-      throw new BadRequestException('Only a case linked to a service order can hold its completion');
-    }
-    if (
-      supportCase.status !== SupportCaseStatus.OPEN &&
-      supportCase.status !== SupportCaseStatus.IN_REVIEW
-    ) {
-      throw new ConflictException('Support case is already terminal');
-    }
-    this.assertReviewOwner(supportCase, actor);
-    if (supportCase.workflowVersion !== expectedVersion) {
-      throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
-    }
-    const updated = await this.supportCaseRepository.update(
-      {
-        id, status: In([SupportCaseStatus.OPEN, SupportCaseStatus.IN_REVIEW]),
-        assignedManagerId: supportCase.assignedManagerId ?? IsNull(),
-        workflowVersion: expectedVersion,
-      },
-      { holdCompletion: hold, workflowVersion: () => '"workflow_version" + 1' },
-    );
-    if (updated.affected !== 1) throw new ConflictException('Hồ sơ đã thay đổi hoặc kết thúc. Vui lòng tải lại.');
-    await this.auditLogService.log({
-      actorUserId: actor.id,
-      actorRole: actor.role,
-      action: hold ? 'SUPPORT_CASE_HOLD_COMPLETION' : 'SUPPORT_CASE_RELEASE_COMPLETION',
-      resourceType: 'support_case',
-      resourceId: id,
-      before: { holdCompletion: supportCase.holdCompletion },
-      after: { holdCompletion: hold },
+    await this.supportCaseRepository.manager.transaction(async manager => {
+      const reference = await manager.findOneBy(SupportCase, { id });
+      if (!reference) throw new NotFoundException('Support case not found');
+      if (!reference.serviceOrderId) throw new BadRequestException('Only an order case can hold completion');
+      // Same order -> case lock order as safety pause and completion. Never lock a new booking here.
+      const order = await manager.findOne(ServiceOrder, { where: { id: reference.serviceOrderId }, lock: { mode: 'pessimistic_write' } });
+      // Legacy settlement commands may already hold this case before taking the order.
+      // Fail with a retryable conflict instead of waiting on that inverse edge while holding the order.
+      const supportCase = await manager.findOne(SupportCase, { where: { id }, lock: { mode: 'pessimistic_write', onLocked: 'nowait' } });
+      if (!supportCase || !order || supportCase.serviceOrderId !== order.id
+        || !OPEN_CASE_STATUSES.includes(supportCase.status)) throw new ConflictException('Hồ sơ không còn xử lý được.');
+      this.assertReviewOwner(supportCase, actor);
+      if (supportCase.assignedManagerId !== actor.id || supportCase.workflowVersion !== expectedVersion) {
+        throw new ConflictException('Hồ sơ đã thay đổi hoặc không do bạn phụ trách. Vui lòng tải lại.');
+      }
+      if (hold && (order.completedAt || ![ServiceOrderStatus.ACCEPTED, ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status))) {
+        throw new ConflictException('Đơn đã kết thúc, không thể giữ hoàn tất.');
+      }
+      await manager.update(SupportCase, id, { holdCompletion: hold, workflowVersion: expectedVersion + 1 });
+      await this.auditLogService.logWithManagerStrict(manager, {
+        actorUserId: actor.id, actorRole: actor.role,
+        action: hold ? 'SUPPORT_CASE_HOLD_COMPLETION' : 'SUPPORT_CASE_RELEASE_COMPLETION',
+        resourceType: 'support_case', resourceId: id,
+        before: { holdCompletion: supportCase.holdCompletion }, after: { holdCompletion: hold },
+      });
+    }).catch((failure: unknown) => {
+      const error = failure as { driverError?: { code?: string }; code?: string };
+      if ((error.driverError?.code ?? error.code) === '55P03') {
+        throw new ConflictException('Hồ sơ đang được cập nhật. Vui lòng tải lại trước khi đổi giữ hoàn tất.');
+      }
+      throw failure;
     });
     return this.findById(id);
   }
@@ -1287,7 +1570,9 @@ export class SupportCasesService {
       const events = await this.supportCaseRepository.manager.find(AuditLog, {
         where: { resourceType: 'support_case', resourceId: supportCase.id, action: 'SUPPORT_CASE_RESOLVE' },
       });
-      const matching = events.filter(event => event.actorRole === Role.SERVICE_MANAGER && !!event.actorUserId
+      // An admin counts only as the approver of a refund proposal (PO 24/12/2026).
+      const matching = events.filter(event => !!event.actorUserId
+        && (event.actorRole === Role.SERVICE_MANAGER || (event.actorRole === Role.ADMIN && !!event.after?.refundProposalId))
         && event.after?.resolutionExecutionKind === 'DOMAIN_ACTION_EXECUTED'
         && event.after?.resolutionCode === supportCase.resolutionCode
         && event.after?.status === SupportCaseStatus.RESOLVED
@@ -1306,6 +1591,8 @@ export class SupportCasesService {
       ...this.resolutionPresentation(supportCase),
       id: supportCase.id,
       parentCaseId: supportCase.parentCaseId ?? null,
+      scope: scopeView(supportCase.caseScope),
+      category: supportCase.supportCategory ?? null,
       serviceOrderCode,
       caseType: supportCase.caseType,
       status: supportCase.status,
@@ -1355,6 +1642,10 @@ export class SupportCasesService {
     // D02: the admin answered; nothing is decided until the owning manager closes the case.
     if (code === ADMIN_RESPONDED_CODE && open && !supportCase.resolvedAt) {
       return { resolutionExecutionKind: 'NOT_RECORDED', needsManualAction: true, nextActor: Role.SERVICE_MANAGER };
+    }
+    // Only the quote dispute command writes these, together with what they did.
+    if (supportCase.status === SupportCaseStatus.RESOLVED && Object.values(GUARANTEE_DECISION_CODES).includes(code)) {
+      return { resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false, nextActor: null };
     }
     const specialized = supportCase.status === SupportCaseStatus.RESOLVED &&
       (code === 'refund_to_wallet' || (code === CASH_SETTLEMENT_MANAGER_CONFIRMATION_CODE
@@ -1499,7 +1790,10 @@ export class SupportCasesService {
     const now = new Date();
     settlement.status = CashSettlementStatus.CONFIRMED;
     settlement.confirmedByCustomerId = null;
-    settlement.confirmedAmount = this.requireWholeVnd(invoice.grandTotal, 'Invoice amount');
+    // With a guarantee held the technician collected only the rest of the invoice.
+    const due = await collectible(manager, { id: order.bookingId }, [{ invoiceId: invoice.id, serviceOrderId: order.id,
+      amount: this.requireWholeVnd(invoice.grandTotal, 'Invoice amount') }], true);
+    settlement.confirmedAmount = due.dueVnd;
     settlement.confirmedAt = now;
     settlement.resolvedByManagerId = actor.id;
     settlement.managerResolutionReason = reason;
@@ -1508,7 +1802,8 @@ export class SupportCasesService {
     // Same consequences as a customer confirmation (#9): the invoice formula,
     // dues and wallet settlement live in one place.
     const finance = this.moduleRef.get(FinanceService, { strict: false });
-    await finance.applyConfirmedCash(manager, { order, invoice, settlement: saved, actor, now });
+    await applyGuarantee(manager, due.held, { cashTechnicians: new Map([[invoice.id, saved.declaredByTechnicianId]]), actor });
+    await finance.applyConfirmedCash(manager, { order, invoice, settlement: saved, actor, now, ...(due.held ? { collectedAmount: due.dueVnd } : {}) });
     return true;
   }
 

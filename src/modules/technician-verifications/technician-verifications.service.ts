@@ -1,3 +1,4 @@
+import { applyDateRange, applyPersonSearch } from '../../shared/utils/queue-filters';
 // src/modules/technician-verifications/technician-verifications.service.ts
 import {
   ConflictException,
@@ -224,6 +225,9 @@ export class TechnicianVerificationsService {
     if (query.status) {
       qb.andWhere('v.status = :status', { status: query.status });
     }
+    // FINAL F09: by technician name / email / phone, and by the day the request was sent.
+    applyPersonSearch(qb, 'technician', query.search);
+    applyDateRange(qb, 'v.submitted_at', query);
 
     qb.orderBy('v.submittedAt', 'DESC');
     qb.skip(query.skip).take(query.limit);

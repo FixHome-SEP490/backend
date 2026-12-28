@@ -100,8 +100,13 @@ export class UsersService {
     }
   }
 
+  /**
+   * `contactSearch: false` (a service manager, D4 B1): the search matches the name only, so a typed phone number or
+   * email cannot be used to find out whose it is while the results show it masked.
+   */
   async findUsers(
     query: QueryUsersDto,
+    options: { contactSearch?: boolean } = {},
   ): Promise<{ data: User[]; meta: PaginationMeta }> {
     const queryBuilder = this.userRepository.createQueryBuilder('user');
 
@@ -114,7 +119,8 @@ export class UsersService {
     }
 
     // "khach hang" finds "Khách hàng"; % and _ typed by the admin are literal.
-    andWhereTextMatches(queryBuilder, ['user.email', 'user.fullName', 'user.phoneNumber'], query.search, { phoneColumn: 'user.phoneNumber' });
+    if (options.contactSearch === false) andWhereTextMatches(queryBuilder, ['user.fullName'], query.search);
+    else andWhereTextMatches(queryBuilder, ['user.email', 'user.fullName', 'user.phoneNumber'], query.search, { phoneColumn: 'user.phoneNumber' });
 
     queryBuilder.orderBy('user.createdAt', 'DESC');
     queryBuilder.skip(query.skip).take(query.limit);

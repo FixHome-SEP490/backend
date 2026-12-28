@@ -85,6 +85,16 @@ export class WarrantyClaim extends BaseEntity {
   @Column({ name: 'decline_note', type: 'text', nullable: true })
   declineNote: string | null;
 
+  /** The technician reported the item cannot be fixed (PO 21/12/2026); cleared when a manager hands the claim over. */
+  @Column({ name: 'unfixable_reported_at', type: 'timestamptz', nullable: true })
+  unfixableReportedAt: Date | null;
+
+  @Column({ name: 'unfixable_note', type: 'text', nullable: true })
+  unfixableNote: string | null;
+
+  @Column({ name: 'unfixable_evidence_refs', type: 'text', array: true, nullable: true })
+  unfixableEvidenceRefs: string[] | null;
+
   /** Photos or documents the technician attached to the reason for not coming (a manager reads them). */
   @Column({ name: 'decline_evidence_refs', type: 'jsonb', nullable: true })
   declineEvidenceRefs: string[] | null;

@@ -14,6 +14,8 @@ export interface AvailabilityNow {
   until: Date | null;
   /** Next time the schedule switches them on (not inside a time off). */
   nextStartAt: Date | null;
+  /** Set only by getMyAvailability: no new jobs until then (an unjustified warranty decline); warranty still arrives. */
+  newJobBannedUntil?: Date | null;
 }
 
 const VN_OFFSET_MS = 7 * 3600_000;

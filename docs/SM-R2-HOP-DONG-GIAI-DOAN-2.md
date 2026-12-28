@@ -127,12 +127,16 @@ Thêm:
 
 **`close-rebook`.**
 - `REBOOKED` chỉ hợp lệ khi `rebook_service_order_id` đã có.
-- `NOT_REBOOKED` dùng cho phương án đã `ACCEPTED` (khách bỏ dở) hoặc `DECLINED`.
+- `NOT_REBOOKED` chỉ dùng cho phương án `DECLINED` và chưa có đơn mới (FINAL F03). Phương án `ACCEPTED` chưa có đơn mới thì ca giữ mở, không chốt `NOT_REBOOKED`, không tự hết hạn.
+- Không chốt khi phương án còn `PENDING`: SM rút phương án trước.
 - Không đi qua `resolve` chung, vì `resolve` có nhánh tiền.
 
 **Đọc.**
 - `MySupportCaseDto` thêm `rebookProposal`:
-  - Khách: `{ id, status, version, publicReason, proposedAt, decidedAt, canAccept, canDecline }` hoặc `null`.
+  - Khách: `{ id, status, version, publicReason, proposedAt, decidedAt, canAccept, canDecline, acceptUnavailableReason }` hoặc `null`.
+  - `canAccept` (A01, V3) đọc cùng điều kiện với lệnh `accept` (không khóa): ca `IN_REVIEW`, người phụ trách vẫn là SM đã gửi, đơn/booking khớp, không có tạm dừng an toàn, KTV đang giữ đơn vẫn là KTV của phương án, điều kiện legacy còn cho phép. Lệnh vẫn kiểm lại dưới khóa.
+  - `canDecline` độc lập: phương án `PENDING` trên ca đang mở luôn từ chối được.
+  - `acceptUnavailableReason`: câu công khai khi phương án còn chờ nhưng chưa đồng ý được; `null` trong trường hợp còn lại. Trường mới, client cũ bỏ qua.
   - KTV luôn `null`.
   - Thêm `rebookServiceOrderId` (chỉ khách, chỉ khi `VIEW_NEW_ORDER`). `rebookBookingId` giữ nghĩa của W1.
 - Workbench SM thêm:
@@ -205,7 +209,7 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 
 **Khách đồng ý nhưng không đặt lại.**
 - Không có cron.
-- Workbench hiện `FOLLOW_UP_REBOOK`; SM liên hệ (C05) rồi `close-rebook` `NOT_REBOOKED` kèm lý do.
+- Workbench hiện `FOLLOW_UP_REBOOK`; SM liên hệ (C05). Ca giữ mở cho tới khi có đơn mới rồi chốt `REBOOKED`; không chốt `NOT_REBOOKED` từ `ACCEPTED` (FINAL F03). Cần chốt nguồn đã hết hạn thì phải có chính sách riêng.
 - Đơn cũ đã điều chỉnh từ lúc khách đồng ý, nên không có gì để hoàn tác.
 
 ### 1.6 Chat
@@ -373,3 +377,23 @@ Kể từ `ACCEPTED`, KTV cũ thấy `VIEW_RESULT`: việc của KTV cũ đã xo
 B01/B03 → C05 → C06 → D01. D02 cuối cùng, chỉ khi người dùng chốt quyền.
 
 Mỗi lát một commit riêng trên `hoang_sm_r2` (PR chung), có migration, dev-release, bước `ci.yml` và test. Lát chưa duyệt giữ BLOCKED, không lộ nút.
+
+## A01 (V3 21/12/2026) — bảng vai trò → thao tác → version → mã kết quả
+
+Hai loại version, không dùng lẫn: `workflowVersion` của ca cho lệnh SM; `rebookProposal.version` cho quyết định của khách. `0` là version hợp lệ. Mọi lệnh có `commandId` (UUIDv4): gửi lại cùng lệnh trả cùng biên nhận (`meta.replayed=true`), cùng `commandId` khác nội dung → `SUPPORT_COMMAND_REUSED`. Mọi lệnh bị từ chối không ghi gì (không đổi đơn, ca, phương án, audit, thông báo). Client nhận 409 thì đọc lại, không tự gửi lại.
+
+| Vai | Thao tác (route `/api/v1/support/cases/...`) | Capability đọc ở | Version gửi | Từ chối |
+|---|---|---|---|---|
+| SM (`support:resolve` + `support:read_all`) | `POST from-order` | — | không (requestId) | 409 ca/đơn không đủ điều kiện; dùng lại ca mở, không tự nhận |
+| SM | `POST :id/review`, `:id/hold`, `:id/resolve` | workbench `canResolve`, `canCloseAfterAdmin` | `workflowVersion` | 409 hồ sơ đổi / không phụ trách / đơn đã kết thúc / đang khóa (NOWAIT) |
+| SM chủ ca | `POST :id/rebook-proposals` | workbench `canProposeRebook` | `workflowVersion` | `SUPPORT_CASE_VERSION_CHANGED`, `SUPPORT_CASE_NOT_OWNER`, `SUPPORT_ACTION_UNAVAILABLE` |
+| SM chủ ca | `POST :id/rebook-proposals/:pid/withdraw` | `canWithdrawProposal` | `workflowVersion` | như trên; phương án không còn `PENDING` → `SUPPORT_ACTION_UNAVAILABLE` |
+| SM chủ ca | `POST :id/close-rebook` `{outcome}` | `canCloseRebook` | `workflowVersion` | `REBOOKED` cần đơn mới; `NOT_REBOOKED` chỉ `DECLINED` không có đơn; còn `PENDING`, tạm dừng an toàn → `SUPPORT_ACTION_UNAVAILABLE` |
+| SM chủ ca | `POST :id/safety-pause`, `.../release` | workbench `safetyPause` | `workflowVersion` | 409 theo mã trên |
+| Admin (`support:admin_respond`) | `POST :id/admin-response` | workbench `adminResponse` | `workflowVersion` | 409; Admin không chốt ca, không có lệnh SM |
+| Khách | `POST mine/:id/rebook-proposals/:pid/accept` | `rebookProposal.canAccept` (cùng policy với lệnh) | `proposal.version` | 404 ca của người khác; `SUPPORT_CASE_VERSION_CHANGED`; `SUPPORT_ACTION_UNAVAILABLE` (đã quyết, đã rút, tạm dừng, KTV đổi, SM đổi) |
+| Khách | `POST mine/:id/rebook-proposals/:pid/decline` `{note?}` | `rebookProposal.canDecline` (độc lập) | `proposal.version` | như accept, trừ điều kiện tạm dừng/KTV |
+| Khách, KTV | `POST mine/:id/follow-up` | `canFollowUp` | không (commandId) | 409 khi ca chưa đóng hoặc đã có ca tiếp nối mở |
+| Khách, KTV | `GET mine`, `GET mine/:id`, chat `mine/:id/chat/...` | `nextStep`, `waitingOn`, chat `readOnlyReason` | — | 404 khi không phải ca của mình |
+
+Test hồi quy: `rebook-proposal.spec.ts` (khối "A01 contract freeze"), `mine-accept-capability.spec.ts`, `rebook-consent-reads.spec.ts`, `support-cases-manager.spec.ts`.

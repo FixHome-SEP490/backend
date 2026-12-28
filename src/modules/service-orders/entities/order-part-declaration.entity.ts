@@ -6,8 +6,9 @@ import { OldPartDisposition, PartDeclarationSource, PartDeclarationStatus } from
 const bigintNumber = { to: (v?: number | null) => v, from: (v?: string | number | null) => (v == null ? null : Number(v)) };
 
 /**
- * A part the technician declares in a quotation or extra-cost request. It is evidence for workmanship warranty only:
- * the price is a reference, never billed, never part of commission.
+ * A part the technician declares in a quotation or extra-cost request. Once `billed` its price is part of the invoice
+ * total (PO 21/12/2026) and carries the warranty-operations fee; it is never part of commission. FixHome still
+ * warrants workmanship only.
  */
 @Entity('order_part_declarations')
 @Index('ix_part_decl_order', ['serviceOrderId'])
@@ -33,8 +34,16 @@ export class OrderPartDeclaration extends BaseEntity {
   @Column({ type: 'enum', enum: PartDeclarationSource, enumName: 'part_declaration_source_enum' })
   source: PartDeclarationSource;
 
+  /** The price joins the invoice (PO 21/12/2026). False for records from before that and for parts replaced in a warranty claim. */
+  @Column({ type: 'boolean', default: false })
+  billed: boolean;
+
   @Column({ name: 'reference_price_vnd', type: 'bigint', transformer: bigintNumber })
   referencePriceVnd: number;
+
+  /** Days the technician promises for this part (0 = none). Evidence for disputes only: FixHome warrants labour. NULL = not recorded. */
+  @Column({ name: 'warranty_days', type: 'int', nullable: true })
+  warrantyDays: number | null;
 
   @Column({ type: 'text', nullable: true })
   note: string | null;
@@ -65,4 +74,17 @@ export class OrderPartDeclaration extends BaseEntity {
 
   @Column({ name: 'installed_at', type: 'timestamptz', nullable: true })
   installedAt: Date | null;
+
+  /** Set on a part recorded during a warranty visit as the replacement of `replacesId`. */
+  @Column({ name: 'warranty_claim_id', type: 'uuid', nullable: true })
+  warrantyClaimId: string | null;
+
+  @Column({ name: 'replaces_id', type: 'uuid', nullable: true })
+  replacesId: string | null;
+
+  @Column({ name: 'replaced_by_id', type: 'uuid', nullable: true })
+  replacedById: string | null;
+
+  @Column({ name: 'replaced_at', type: 'timestamptz', nullable: true })
+  replacedAt: Date | null;
 }

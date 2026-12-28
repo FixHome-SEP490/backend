@@ -1,9 +1,10 @@
 import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength, ValidateBy, buildMessage } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { CsvToArray } from '../../../shared/utils/list-search';
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
+import { PHONE_LOOKUP_MATCHES, type PhoneLookupMatch } from '../order-phone-lookup';
 import { PageSizeQueryDto } from '../../../shared/dto/page-size-query.dto';
-import { ServiceOrderStatus } from '../../../shared/enums';
+import { CancelActor, ServiceOrderStatus } from '../../../shared/enums';
 import { REPAIR_STAGES, type RepairStage } from '../../../shared/utils/customer-activity-stage';
 import { IsCanonicalUuid } from '../../../shared/validation/uuid.validators';
 
@@ -117,9 +118,39 @@ export class MyOrdersQueryDto extends MyOrderListQueryDto {
   history?: 'withdrawn';
 }
 
+/** L02: the cancellations page's mini-card filters; meta.counts always covers the whole list. */
+export class CancellationListQueryDto extends PageSizeQueryDto {
+  @ApiPropertyOptional({ enum: CancelActor, description: 'Only cancellations by this actor.' })
+  @IsOptional()
+  @IsEnum(CancelActor)
+  actor?: CancelActor;
+
+  @ApiPropertyOptional({ description: 'Only cancellations not reviewed yet that are eligible for a Priority Boost (boostEligible).', default: false })
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  boostPending?: boolean;
+}
+
 export class StrikeListQueryDto extends PageSizeQueryDto {
   @ApiPropertyOptional({ format: 'uuid' })
   @IsOptional()
   @IsCanonicalUuid()
   userId?: string;
+}
+
+/**
+ * V4 B2: exact phone lookup on the staff board (POST body, so the number never sits in a URL or access log).
+ * Same filters and paging as the board; text search stays on GET /service-orders/board.
+ */
+export class OrderPhoneLookupDto extends OmitType(OrderBoardQueryDto, ['search', 'stage'] as const) {
+  @ApiProperty({ description: 'One whole Vietnamese phone number: 0…, +84… or 84…, spaces, dots, dashes and brackets allowed' })
+  @IsString()
+  @MaxLength(32)
+  phone!: string;
+
+  @ApiPropertyOptional({ enum: PHONE_LOOKUP_MATCHES, default: 'BOTH' })
+  @IsOptional()
+  @IsIn(PHONE_LOOKUP_MATCHES)
+  match: PhoneLookupMatch = 'BOTH';
 }

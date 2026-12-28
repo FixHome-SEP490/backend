@@ -3,11 +3,12 @@ import { ConflictException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { PaymentAttemptStatus } from '../../shared/enums';
 import { Payment } from '../finance/entities/payment.entity';
-import { verifySignature } from '../finance/vnpay/vnpay.util';
+import { isAbandonedVnpayAttempt, verifySignature, VNPAY_URL_EXPIRED } from '../finance/vnpay/vnpay.util';
 import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { VoucherFundingEntry, VoucherPaymentLink } from './entities/voucher-funding.entity';
 import { ReservationState } from './voucher.types';
 import { evaluateSignedVoucherVnpayCallback, type SignedVoucherVnpayResult } from './voucher-vnpay-evidence';
+import { linkCollected } from './voucher-collectible';
 import { lockVoucherFundingReservation } from './voucher-funding-lock';
 
 const QUARANTINE: SignedVoucherVnpayResult = Object.freeze({
@@ -54,7 +55,7 @@ export async function recordSignedVoucherVnpayOutcome(
   if (entries.some(entry => entry.kind === 'QUARANTINED')) return QUARANTINE;
   const evaluated = evaluateSignedVoucherVnpayCallback({
     attemptId: link.providerTxnRef,
-    customerDueVnd: link.customerDueVnd,
+    customerDueVnd: linkCollected(link),
     reservedAt: reservation.reservedAt,
     expiresAt: reservation.expiresAt,
     initiatedAt: link.providerInitiatedAt,
@@ -96,7 +97,7 @@ export async function canReleaseVoucherReservation(
   if (!link || link.rail !== 'VNPAY' || link.reservationId !== reservation.id ||
       link.attemptId !== reservation.attemptId || link.customerId !== reservation.customerId ||
       link.scopeId !== reservation.scopeId || !link.providerTxnRef ||
-      !Number.isSafeInteger(link.customerDueVnd) || link.customerDueVnd <= 0) return false;
+      !Number.isSafeInteger(linkCollected(link)) || linkCollected(link) <= 0) return false;
   const entries = await manager.find(VoucherFundingEntry, { where: { linkId: link.id } });
   const pending = entries.filter(entry => entry.kind === 'PROVIDER_PENDING');
   const failed = entries.filter(entry => entry.kind === 'PROVIDER_FAILED');
@@ -112,7 +113,7 @@ export async function canReleaseVoucherReservation(
     return !!payment && payment.provider === 'vnpay' &&
       payment.requestedByUserId === reservation.customerId &&
       payment.idempotencyKey === link.providerTxnRef &&
-      Number(payment.amount) === link.customerDueVnd &&
+      Number(payment.amount) === linkCollected(link) &&
       [PaymentAttemptStatus.FAILED, PaymentAttemptStatus.CANCELLED].includes(payment.status);
   }
   if (link.visitGroupPaymentId && !link.paymentId) {
@@ -123,8 +124,71 @@ export async function canReleaseVoucherReservation(
       payment.visitGroupId === reservation.scopeId &&
       payment.requestedByUserId === reservation.customerId &&
       payment.idempotencyKey === link.providerTxnRef &&
-      Number(payment.amount) === link.customerDueVnd &&
+      Number(payment.amount) === linkCollected(link) &&
       ['failed', 'cancelled'].includes(payment.status);
   }
   return false;
+}
+
+export interface AbandonedVoucherVnpay {
+  readonly attemptKind: 'payment' | 'visit_group_payment';
+  readonly attemptId: string;
+  readonly expiresAt: Date;
+}
+
+/**
+ * FIN-03: VNPay sends no IPN for a link the customer opened and walked away from, so the hold
+ * never got its PROVIDER_FAILED and the order could not be paid any way. VNPay refuses payment
+ * after vnp_ExpireDate (the attempt's expiresAt), so once the attempt is past that plus
+ * VNPAY_EXPIRY_GRACE_MS it is closed as cancelled VNPAY_URL_EXPIRED, exactly like an attempt
+ * without voucher, and PROVIDER_FAILED is recorded with the local expiry as evidence; the
+ * reservation can then be released by the normal expiry. A signed success that still arrives is
+ * quarantined by recordSignedVoucherVnpayOutcome and held for staff with a support case.
+ * Runs in the caller's transaction; anything inconsistent or already terminal is left alone.
+ */
+export async function closeAbandonedVoucherVnpay(
+  manager: EntityManager,
+  reservationId: string,
+  now: Date,
+): Promise<AbandonedVoucherVnpay | null> {
+  if (!manager.queryRunner?.isTransactionActive) return null;
+  const reservation = await lockVoucherFundingReservation(manager, reservationId);
+  if (!reservation || reservation.state !== ReservationState.RESERVED) return null;
+  const link = await manager.findOne(VoucherPaymentLink, {
+    where: { reservationId }, lock: { mode: 'pessimistic_write' },
+  });
+  if (!link || link.rail !== 'VNPAY' || link.attemptId !== reservation.attemptId ||
+      link.customerId !== reservation.customerId || !link.providerTxnRef) return null;
+  const entries = await manager.find(VoucherFundingEntry, { where: { linkId: link.id } });
+  const pending = entries.filter(entry => entry.kind === 'PROVIDER_PENDING');
+  if (pending.length !== 1 || pending[0].evidenceSha256 !== link.allocationSha256 ||
+      entries.some(entry => ['PROVIDER_PAID', 'PROVIDER_FAILED', 'QUARANTINED'].includes(entry.kind))) return null;
+  let closed: AbandonedVoucherVnpay;
+  if (link.paymentId && !link.visitGroupPaymentId) {
+    const payment = await manager.findOne(Payment, { where: { id: link.paymentId }, lock: { mode: 'pessimistic_write' } });
+    if (!payment || payment.provider !== 'vnpay' || payment.idempotencyKey !== link.providerTxnRef ||
+        payment.status !== PaymentAttemptStatus.PENDING || !isAbandonedVnpayAttempt(payment.expiresAt, now)) return null;
+    payment.status = PaymentAttemptStatus.CANCELLED;
+    payment.failureCode = VNPAY_URL_EXPIRED;
+    await manager.save(Payment, payment);
+    closed = { attemptKind: 'payment', attemptId: payment.id, expiresAt: new Date(payment.expiresAt!) };
+  } else if (link.visitGroupPaymentId && !link.paymentId) {
+    const payment = await manager.findOne(VisitGroupPayment, { where: { id: link.visitGroupPaymentId }, lock: { mode: 'pessimistic_write' } });
+    if (!payment || payment.rail !== 'vnpay' || payment.idempotencyKey !== link.providerTxnRef ||
+        payment.status !== 'pending' || !isAbandonedVnpayAttempt(payment.expiresAt, now)) return null;
+    payment.status = 'cancelled';
+    payment.failureCode = VNPAY_URL_EXPIRED;
+    await manager.save(VisitGroupPayment, payment);
+    closed = { attemptKind: 'visit_group_payment', attemptId: payment.id, expiresAt: new Date(payment.expiresAt!) };
+  } else return null;
+  const digest = createHash('sha256').update(JSON.stringify(
+    [VNPAY_URL_EXPIRED, link.providerTxnRef, closed.expiresAt.toISOString()],
+  )).digest('hex');
+  await manager.save(VoucherFundingEntry, manager.create(VoucherFundingEntry, {
+    linkId: link.id, invoiceId: null, kind: 'PROVIDER_FAILED', amountVnd: 0,
+    idempotencyKey: `VOUCHER_VNPAY_EXPIRED:${link.id}`,
+    providerReference: null, providerPaidAt: null, evidenceSha256: digest,
+    walletTransactionId: null, customerWalletTransactionId: null, refundSourceId: null,
+  }));
+  return closed;
 }

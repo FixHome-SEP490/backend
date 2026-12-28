@@ -1,6 +1,6 @@
 // src/modules/technicians/technicians.service.ts
 import { availabilityNow, type AvailabilityNow } from './availability-now';
-import { completedOrderEarnings, displayRating, vietnamDayStart } from './technician-earnings';
+import { completedOrderEarnings, displayRating, earningGross, earningNet, earningPlatformFee, vietnamDayStart } from './technician-earnings';
 import {
   BadRequestException,
   ForbiddenException,
@@ -128,13 +128,16 @@ export class TechniciansService {
   /** Receiving jobs now, from the weekly schedule, the manual switch and time off (PO 08/10/2026). */
   async getMyAvailability(userId: string): Promise<AvailabilityNow> {
     const profile = await this.getMyProfile(userId, ['schedules', 'timeOffs']);
-    return availabilityNow({
+    const now = availabilityNow({
       manual: profile.isAvailable && profile.onboardingStatus === OnboardingStatus.APPROVED
         && profile.verificationStatus === VerificationStatus.VERIFIED
         && !(profile.workSuspendedUntil && profile.workSuspendedUntil > new Date()),
       schedules: profile.schedules ?? [],
       timeOff: (profile.timeOffs ?? []).map((t) => ({ startAt: t.startAt, endAt: t.endAt })),
     });
+    // PO 22/12/2026: barred from new jobs (warranty claims still arrive), so "receiving" stays as the schedule says.
+    const banned = profile.newJobBannedUntil && profile.newJobBannedUntil > new Date() ? profile.newJobBannedUntil : null;
+    return { ...now, newJobBannedUntil: banned };
   }
 
   /**
@@ -281,7 +284,7 @@ export class TechniciansService {
       wouldBeActive
     ) {
       throw new BadRequestException(
-        'Cannot create or activate an offering for an inactive service or category',
+        'Dịch vụ hoặc danh mục này đang tạm ngưng, chưa bật nhận việc được.',
       );
     }
 
@@ -291,7 +294,7 @@ export class TechniciansService {
       dto.listedLaborPrice !== null
     ) {
       throw new BadRequestException(
-        'Technician cannot override the fixed base price for a FIXED_PRICE service',
+        'Dịch vụ giá cố định dùng giá của FixHome, bạn không đặt giá công riêng được.',
       );
     }
 
@@ -461,6 +464,30 @@ export class TechniciansService {
     if (end.getTime() <= Date.now()) {
       throw new BadRequestException('Thời gian nghỉ đã qua, hãy chọn thời gian từ bây giờ trở đi.');
     }
+    // Bug 444: a time off over a job already accepted silently left the job without its technician,
+    // and overlapping time offs piled up. One query checks both.
+    const conflicts: Array<{ kind: string; code: string | null }> = await this.timeOffRepo.manager.query(
+      `(SELECT 'order' AS kind, so.code AS code FROM technician_assignments ta
+          JOIN service_orders so ON so.id = ta.service_order_id
+          JOIN bookings b ON b.id = so.booking_id
+         WHERE ta.technician_id = $1 AND ta.is_active = true
+           AND so.status IN ('accepted', 'en_route', 'under_repair')
+           AND b.preferred_start_at < $4 AND b.preferred_end_at > $3
+         ORDER BY b.preferred_start_at LIMIT 3)
+       UNION ALL
+       (SELECT 'time_off' AS kind, NULL AS code FROM technician_time_off
+         WHERE technician_id = $2 AND start_at < $4 AND end_at > $3 LIMIT 1)`,
+      [userId, profile.id, start, end],
+    );
+    const orders = conflicts.filter((row) => row.kind === 'order').map((row) => row.code).filter(Boolean);
+    if (orders.length) {
+      throw new BadRequestException(
+        `Khoảng nghỉ trùng với đơn đã nhận (${orders.join(', ')}). Hãy hoàn tất hoặc liên hệ FixHome để chuyển đơn trước khi khai nghỉ.`,
+      );
+    }
+    if (conflicts.some((row) => row.kind === 'time_off')) {
+      throw new BadRequestException('Khoảng nghỉ trùng với một khoảng nghỉ đã khai. Hãy sửa hoặc xoá khoảng cũ.');
+    }
 
     const timeOff = this.timeOffRepo.create({
       technicianId: profile.id,
@@ -539,13 +566,22 @@ export class TechniciansService {
 
     let totalGrossLabor = 0;
     let totalCommission = 0;
+    // Bug 429 (PO 26/12/2026): the service fee (commission on labour) and the parts fee, apart.
+    let totalServiceFee = 0;
+    let totalPartsFee = 0;
+    let totalLabor = 0;
+    let totalParts = 0;
     let totalShippingShare = 0;
     let totalOrderValue = 0;
     let paidOrders = 0;
 
     const allPayouts = earnings.map((row) => {
-      totalGrossLabor += row.laborTotal;
-      totalCommission += row.commission;
+      totalGrossLabor += earningGross(row);
+      totalCommission += earningPlatformFee(row);
+      totalServiceFee += row.commission;
+      totalPartsFee += row.partsOpsFee;
+      totalLabor += row.laborTotal;
+      totalParts += row.partsTotal;
       totalShippingShare += row.shippingShare;
       totalOrderValue += row.orderValue;
       if (row.paid) paidOrders += 1;
@@ -556,10 +592,14 @@ export class TechniciansService {
         completedAt: row.completedAt ? row.completedAt.toISOString() : null,
         customer: row.customerName ?? '',
         serviceName: row.serviceName ?? '',
-        gross: row.laborTotal,
-        platformFee: row.commission,
+        gross: earningGross(row),
+        platformFee: earningPlatformFee(row),
+        laborTotal: row.laborTotal,
+        partsTotal: row.partsTotal,
+        serviceFee: row.commission,
+        partsFee: row.partsOpsFee,
         shippingShare: row.shippingShare,
-        net: row.laborTotal - row.commission - row.shippingShare,
+        net: earningNet(row),
         orderValue: row.orderValue,
         paid: row.paid,
         status: 'COMPLETED',
@@ -580,6 +620,11 @@ export class TechniciansService {
       totalCompletedOrders: allPayouts.length,
       totalGross: totalGrossLabor,
       totalCommission,
+      /** Bug 429: totalGross is revenue (labour + parts); these split it and the fees. */
+      totalLabor,
+      totalParts,
+      totalServiceFee,
+      totalPartsFee,
       totalShippingShare,
       totalNet: totalGrossLabor - totalCommission - totalShippingShare,
       totalOrderValue,

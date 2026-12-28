@@ -53,7 +53,10 @@ export const CHAT_EVENTS = {
   BOOKING_UPDATED: 'booking:updated',
   INVITATION_UPDATED: 'invitation:updated',
   NOTIFICATION_NEW: 'notification:new',
+  SUPPORT_CASE_UPDATED: 'support-case:updated',
   WALLET_UPDATED: 'wallet:updated',
+  /** Staff only: a payment attempt changed (pending, paid, failed, cancelled). No ids, no amounts. */
+  PAYMENT_UPDATED: 'payment:updated',
   REALTIME_RESYNC: 'realtime:resync',
 } as const;
 
@@ -288,12 +291,12 @@ export class MessagingGateway
     const conversationId = body?.conversationId;
     if (!actor || !conversationId) return { ok: false };
 
-    // Typing is a best-effort hint; drop excess events before checking membership or broadcasting.
+    // Typing is a best-effort hint; drop excess events before checking write access or broadcasting.
     if (!consumeRiskRateLimit('socket-typing', `user:${actor.id}`).allowed) {
       return { ok: true };
     }
 
-    if (!(await this.messagingService.isMember(conversationId, actor.id))) {
+    if (!(await this.messagingService.canWrite(conversationId, actor.id))) {
       return { ok: false };
     }
     client.to(conversationRoom(conversationId)).emit(CHAT_EVENTS.TYPING, {

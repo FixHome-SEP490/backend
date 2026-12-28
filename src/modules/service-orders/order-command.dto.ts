@@ -1,8 +1,9 @@
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, IsUrl, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EvidenceType, ServiceOrderStatus } from '../../shared/enums';
 import { Trim, Phone } from '../../shared/validation/input.transforms';
+import { HasLetterOrDigit } from '../../shared/validation/text.validators';
 
 export class TrackOrderDto {
   @ApiProperty({ example: 'FH-8821', description: 'Service order code.' })
@@ -43,6 +44,12 @@ export class CompletionRequestDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã hoàn tất công việc', description: 'Optional technician note. AFTER evidence and required approvals must exist; this does not mark the order paid.' })
   @IsOptional() @IsString() @MaxLength(2000) completionNote?: string;
 }
+export class HandoverUpdateRequestDto {
+  @ApiProperty({ minLength: 10, maxLength: 1000, example: 'Thiếu tụ điện đã thay', description: 'What is missing or wrong in the declared parts; the technician updates them and hands over again.' })
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsString({ message: 'Vui lòng nhập nội dung cần thợ cập nhật.' }) @MinLength(10, { message: 'Nội dung cần ít nhất 10 ký tự.' }) @MaxLength(1000, { message: 'Nội dung tối đa 1000 ký tự.' })
+  @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) note: string;
+}
 export class CompletionConfirmationDto {
   @ApiPropertyOptional({ maxLength: 2000, example: 'Đã kiểm tra kết quả sửa chữa', description: 'Optional customer feedback about completed work.' })
   @IsOptional() @IsString() @MaxLength(2000) feedback?: string;
@@ -53,7 +60,7 @@ export class CompletionConfirmationDto {
 }
 export class ReasonDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
-  @IsString() @IsNotEmpty() @MaxLength(2000) reason: string;
+  @IsString() @IsNotEmpty() @MaxLength(2000) @HasLetterOrDigit({ message: 'Lý do cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
 }
 /** Cancelling one order. A Service Manager may cancel at the customer's request (they called in). */
 export class CancelOrderDto extends ReasonDto {
@@ -62,6 +69,13 @@ export class CancelOrderDto extends ReasonDto {
   @IsOptional() @IsUUID() expectedAssignmentId?: string | null;
   @ApiPropertyOptional({ enum: ServiceOrderStatus, description: 'Staff only, required: the order status the user confirmed.' })
   @IsOptional() @IsEnum(ServiceOrderStatus) expectedStatus?: ServiceOrderStatus;
+  @ApiPropertyOptional({ pattern: '^[0-9a-f]{64}$', description: 'L02: previewToken from GET cancel-preview. When sent, the cancel is refused with 409 CANCEL_PREVIEW_STALE (nothing written; call cancel-preview again) if what the preview showed has changed.' })
+  @IsOptional() @IsString() @Matches(/^[0-9a-f]{64}$/) previewToken?: string;
+}
+/** Cancelling a whole visit (customer). L02: previewToken from GET visit-groups/:id/cancel-preview. */
+export class VisitCancelDto extends ReasonDto {
+  @ApiPropertyOptional({ pattern: '^[0-9a-f]{64}$', description: 'When sent, the cancel is refused with 409 CANCEL_PREVIEW_STALE (nothing written; call cancel-preview again) if what the preview showed has changed.' })
+  @IsOptional() @IsString() @Matches(/^[0-9a-f]{64}$/) previewToken?: string;
 }
 export class CashDeclarationDto {
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(999999999999) declaredAmount: number;

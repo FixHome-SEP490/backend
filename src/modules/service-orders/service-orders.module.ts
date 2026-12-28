@@ -39,6 +39,7 @@ import { RepairEvidence } from './entities/repair-evidence.entity';
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { PartRecordsController } from './part-records.controller';
 import { PartRecordsService } from './part-records.service';
+import { WarrantyPartReplacementService } from './warranty-part-replacement.service';
 import { Cancellation } from './entities/cancellation.entity';
 import { CancellationStrike } from './entities/cancellation-strike.entity';
 import { Invoice } from './entities/invoice.entity';
@@ -123,6 +124,7 @@ import { TechnicianPrivateNoteService } from './technician-private-note.service'
     WarrantyVisitProofService,
     WarrantySlotsService,
     PartRecordsService,
+    WarrantyPartReplacementService,
   ],
   exports: [ServiceOrdersService, WarrantyVisitProofService],
 })

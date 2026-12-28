@@ -6,6 +6,8 @@ import { InvitationsController } from './invitations.controller';
 import { BookingsService } from './bookings.service';
 import { BookingPrivateMediaContentService } from './booking-private-media-content.service';
 import { InvitationsService } from './invitations.service';
+import { InvitationContactController } from './invitation-contact.controller';
+import { InvitationContactService } from './invitation-contact.service';
 import { Booking } from './entities/booking.entity';
 import { BookingMedia } from './entities/booking-media.entity';
 import { BookingInvitation } from './entities/booking-invitation.entity';
@@ -38,8 +40,8 @@ import { GeoModule } from '../geo/geo.module';
     MessagingModule,
     MediaModule,
   ],
-  controllers: [BookingsController, InvitationsController],
-  providers: [BookingsService, InvitationsService, BookingPrivateMediaContentService],
+  controllers: [BookingsController, InvitationsController, InvitationContactController],
+  providers: [BookingsService, InvitationsService, InvitationContactService, BookingPrivateMediaContentService],
   exports: [BookingsService, InvitationsService],
 })
 export class BookingsModule {}

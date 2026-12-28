@@ -1,8 +1,12 @@
 import { CustomerWalletModule } from '../customer-wallet/customer-wallet.module';
 import { Module } from '@nestjs/common';
+import { AuthModule } from '../auth/auth.module';
+import { AccountHelpController } from './account-help.controller';
+import { AccountHelpService } from './account-help.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLogModule } from '../audit-log/audit-log.module';
 import { MediaModule } from '../media/media.module';
+import { MessagingModule } from '../messaging/messaging.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CashSettlement } from '../service-orders/entities/cash-settlement.entity';
@@ -28,12 +32,19 @@ import { AdminResponseController } from './admin-response.controller';
 import { AdminResponseService } from './admin-response.service';
 import { SafetyPauseController } from './safety-pause.controller';
 import { SafetyPauseService } from './safety-pause.service';
+import { SupportInboxService } from './support-inbox.service';
+import { ScopedSupportCasesService } from './scoped-support-cases.service';
+import { RefundProposalService } from './refund-proposal.service';
+import { RefundProposalController } from './refund-proposal.controller';
+import { QuoteDisputeDecisionController } from './quote-dispute-decision.controller';
 
 @Module({
   imports: [
     AuditLogModule,
+    AuthModule,
     MediaModule,
     CustomerWalletModule,
+    MessagingModule,
     NotificationsModule,
     ReputationModule,
     TypeOrmModule.forFeature([
@@ -49,9 +60,11 @@ import { SafetyPauseService } from './safety-pause.service';
     ]),
   ],
   controllers: [SupportCasesController, CustomerStopRequestController, OnsiteInterruptionController, GroupStopController,
-    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController],
+    SupportCaseChatController, ContactAttemptsController, SafetyPauseController, AdminResponseController, RefundProposalController,
+    QuoteDisputeDecisionController, AccountHelpController],
   providers: [SupportCasesService, TechnicianReportService, GroupStopService, SupportCaseChatService, SupportChatGateway,
-    ContactAttemptsService, SafetyPauseService, AdminResponseService],
-  exports: [SupportCasesService],
+    ContactAttemptsService, SafetyPauseService, AdminResponseService, SupportInboxService, ScopedSupportCasesService, RefundProposalService,
+    AccountHelpService],
+  exports: [SupportCasesService, SupportCaseChatService],
 })
 export class SupportCasesModule {}

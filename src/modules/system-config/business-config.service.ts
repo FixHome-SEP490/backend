@@ -14,6 +14,8 @@ export class BusinessConfigService implements OnModuleInit {
   private readonly logger = new Logger(BusinessConfigService.name);
   private cache = new Map<string, string>();
   private cacheLoadedAt = 0;
+  /** Bumped by every invalidation, so a read that started before it is never kept as fresh. */
+  private generation = 0;
   private static readonly CACHE_TTL_MS = 60_000; // 60s
 
   constructor(
@@ -40,6 +42,19 @@ export class BusinessConfigService implements OnModuleInit {
   async getInt(key: string, defaultValue: number): Promise<number> {
     const raw = await this.get(key);
     if (raw === null) return defaultValue;
+    const parsed = parseInt(raw, 10);
+    return Number.isFinite(parsed) ? parsed : defaultValue;
+  }
+
+  /**
+   * The cached integer for code that cannot wait (a synchronous file check): never reads the
+   * database on the request; when the cache is older than 60 s it refreshes in the background,
+   * so an admin change applies within about a minute, like every other key.
+   */
+  peekInt(key: string, defaultValue: number): number {
+    if (this.isCacheStale()) void this.refreshCache().catch(() => undefined);
+    const raw = this.cache.get(key);
+    if (raw === undefined) return defaultValue;
     const parsed = parseInt(raw, 10);
     return Number.isFinite(parsed) ? parsed : defaultValue;
   }
@@ -88,6 +103,7 @@ export class BusinessConfigService implements OnModuleInit {
 
   /** Force-refresh the cache (e.g., after role_permissions change). */
   invalidateCache(): void {
+    this.generation += 1;
     this.cacheLoadedAt = 0;
   }
 
@@ -98,6 +114,7 @@ export class BusinessConfigService implements OnModuleInit {
   }
 
   private async refreshCache(): Promise<void> {
+    const generation = this.generation;
     try {
       // The cache keeps key -> value only; descriptions and audit columns are not read (PO 14/10/2026: egress).
       const configs = await this.configRepo.find({ select: { key: true, value: true } });
@@ -105,8 +122,11 @@ export class BusinessConfigService implements OnModuleInit {
       for (const c of configs) {
         newCache.set(c.key, c.value);
       }
+      const current = generation === this.generation;
+      // Read before an admin change: never replaces a newer read, and is never kept for the next 60 s.
+      if (!current && this.cacheLoadedAt > 0) return;
       this.cache = newCache;
-      this.cacheLoadedAt = Date.now();
+      this.cacheLoadedAt = current ? Date.now() : 0;
       this.logger.debug(`Config cache refreshed: ${newCache.size} keys`);
     } catch (error) {
       this.logger.error('Failed to refresh config cache', error);

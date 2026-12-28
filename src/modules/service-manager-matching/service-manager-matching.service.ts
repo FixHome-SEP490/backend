@@ -12,7 +12,9 @@ import { BookingInvitationGroup } from '../bookings/entities/booking-invitation-
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
-import { technicianEligibility } from '../bookings/technician-eligibility';
+import { type TechnicianGuarantee, technicianGuarantees, UNKNOWN_GUARANTEE } from '../booking-guarantee/booking-guarantee';
+import { COOPERATION_EXITED_REASON, technicianEligibility } from '../bookings/technician-eligibility';
+import { HIGH_RISK_MISSES_SQL, queueCustomerHighRisk } from '../bookings/high-risk-unmatched';
 import { mirrorGroupStatus } from '../bookings/visit-group-guard';
 import { ensureBookingConversation } from '../messaging/ensure-conversation';
 import { MessagingService } from '../messaging/messaging.service';
@@ -26,7 +28,7 @@ import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { visitGroupStatusSql } from '../visit-groups/visit-group-read';
 import { CreateProactiveInvitationDto } from './dto/create-proactive-invitation.dto';
-import { MatchingQueueQueryDto } from './dto/matching-queue.dto';
+import { MATCHING_BUCKETS, MatchingQueueCountsQueryDto, MatchingQueueQueryDto, type MatchingBucket } from './dto/matching-queue.dto';
 import {
   evaluateDispatchCapability,
   isCanonicalVisitGroupWindowInvalid,
@@ -36,6 +38,28 @@ import {
 } from './matching-dispatch-policy';
 
 type Row = Record<string, any>;
+/** A unit is a visit of several devices or one booking; its guarantee is found by the same id. */
+const unitScope = (r: Row) => ({ id: String(r.unit_id), visitGroupId: r.unit_type === 'visit_group' ? String(r.unit_id) : null });
+type Bind = (value: unknown) => string;
+
+/** The verified-exhaustion test shared by the queue bucket, its sort order and the bucket counts. */
+const VERIFIED_EXHAUSTION_SQL = `f.booking_status='closed' AND f.latest_group_exhausted_at IS NOT NULL AND f.latest_invite_group_id IS NOT NULL AND f.latest_group_invite_count>0 AND f.latest_group_invite_count=f.latest_group_terminal_customer_count AND f.pending_count=0 AND f.standby_count=0 AND f.accepted_count=0 AND f.order_id IS NULL AND NOT f.has_group_order AND f.preferred_end_at IS NOT NULL AND NOT f.overdue`;
+
+/** A unit nobody has taken yet: open booking, no service order (any device of a visit), no accepted invitation. */
+const HIGH_RISK_OPEN_SQL = `f.booking_status IN ('submitted','matching') AND f.order_id IS NULL AND NOT f.has_group_order AND f.accepted_count=0`;
+
+/** F5 (DECISIONS_R4): one predicate per bucket, used by the list and by the counts, so the two can never disagree. */
+const BUCKET_SQL: Record<MatchingBucket, string | null> = {
+  waiting: `f.booking_status IN ('submitted','matching')`,
+  active_matching: `f.booking_status='matching'`,
+  exhausted: VERIFIED_EXHAUSTION_SQL,
+  closed_other: `f.booking_status='closed' AND NOT (${VERIFIED_EXHAUSTION_SQL})`,
+  overdue: `f.overdue`,
+  // Still open (the notice's candidates: no technician yet), over the refused/expired threshold, plus "the customer is
+  // labelled high risk", bound per request from highRiskCustomerIds (the label is not SQL).
+  high_risk: `${HIGH_RISK_OPEN_SQL} AND ${HIGH_RISK_MISSES_SQL}`,
+  all: null,
+};
 type Access = { role: string; orders: boolean; support: boolean; canDispatch: boolean };
 const UUID_PREFIX = /^[0-9a-f-]{6,36}$/i;
 export const SM_PROACTIVE_INVITATION_ACTION = 'SM_PROACTIVE_INVITATION_SEND';
@@ -270,17 +294,9 @@ export class ServiceManagerMatchingService {
     )`;
   }
 
-  private async pagedUnits(query: MatchingQueueQueryDto) {
-    const params: unknown[] = [];
+  /** The queue filters other than the bucket: status, mode, unit type, overdue and the text search. */
+  private unitFilters(query: MatchingQueueCountsQueryDto, bind: Bind): string[] {
     const where: string[] = [];
-    const bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
-    const bucket = query.bucket ?? 'waiting';
-    if (bucket === 'waiting') where.push(`f.booking_status IN ('submitted','matching')`);
-    if (bucket === 'active_matching') where.push(`f.booking_status='matching'`);
-    const verifiedExhaustion = `f.booking_status='closed' AND f.latest_group_exhausted_at IS NOT NULL AND f.latest_invite_group_id IS NOT NULL AND f.latest_group_invite_count>0 AND f.latest_group_invite_count=f.latest_group_terminal_customer_count AND f.pending_count=0 AND f.standby_count=0 AND f.accepted_count=0 AND f.order_id IS NULL AND NOT f.has_group_order AND f.preferred_end_at IS NOT NULL AND NOT f.overdue`;
-    if (bucket === 'exhausted') where.push(verifiedExhaustion);
-    if (bucket === 'closed_other') where.push(`f.booking_status='closed' AND NOT (${verifiedExhaustion})`);
-    if (bucket === 'overdue') where.push(`f.overdue`);
     if (query.status) where.push(`f.booking_status=${bind(query.status)}`);
     if (query.bookingMode) where.push(`f.booking_mode=${bind(query.bookingMode)}`);
     if (query.unitType) where.push(`f.unit_type=${bind(query.unitType)}`);
@@ -295,6 +311,35 @@ export class ServiceManagerMatchingService {
       if (code) terms.push(`replace(f.unit_id::text,'-','') ILIKE ${bind(code[2].toLowerCase() + '%')}`);
       where.push(`(${terms.join(' OR ')})`);
     }
+    return where;
+  }
+
+  /**
+   * Customers of the units that reach the refused/expired threshold under the same filters, kept when labelled
+   * high risk (after any override). One read of the units and one batch read of the label, whatever the count.
+   */
+  private async highRiskCustomerIds(query: MatchingQueueCountsQueryDto): Promise<string[]> {
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const where = [BUCKET_SQL.high_risk as string, ...this.unitFilters(query, bind)];
+    const rows = await this.query<{ customer_id: string }>(
+      `${this.unitCte()} SELECT DISTINCT f.customer_id FROM facts f JOIN users cu ON cu.id=f.customer_id WHERE ${where.join(' AND ')}`,
+      params,
+    );
+    const ids = rows.map((r) => String(r.customer_id));
+    if (!ids.length) return [];
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, ids);
+    return ids.filter((id) => risk.get(id) === true);
+  }
+
+  private async pagedUnits(query: MatchingQueueQueryDto) {
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const bucket = query.bucket ?? 'waiting';
+    const bucketSql = BUCKET_SQL[bucket];
+    const where = [...(bucketSql ? [bucketSql] : []), ...this.unitFilters(query, bind)];
+    if (bucket === 'high_risk') where.push(`f.customer_id = ANY(${bind(await this.highRiskCustomerIds(query))}::uuid[])`);
+    const verifiedExhaustion = VERIFIED_EXHAUSTION_SQL;
     const sort = query.sort ?? 'attention';
     const order = sort === 'appointment_asc' ? 'f.preferred_start_at ASC NULLS LAST, f.created_at DESC' : sort === 'created_desc' ? 'f.created_at DESC' :
       `CASE WHEN (${verifiedExhaustion}) THEN 0 WHEN f.overdue AND f.booking_status IN ('submitted','matching') THEN 1 WHEN f.booking_mode='urgent' AND f.booking_status='matching' THEN 2 WHEN f.booking_status='matching' THEN 3 WHEN f.booking_status='submitted' THEN 4 ELSE 5 END, f.preferred_start_at ASC NULLS LAST, f.created_at DESC`;
@@ -310,7 +355,7 @@ export class ServiceManagerMatchingService {
     return { rows, total: num(counts[0]?.total) };
   }
 
-  private async mapUnit(r: Row, ordersAccess: boolean) {
+  private async mapUnit(r: Row, ordersAccess: boolean, customerHighRisk: boolean, guarantee: TechnicianGuarantee | undefined) {
     const facts = toDispatchFacts(r);
     const verifiedExhausted = isVerifiedExhaustedUnit(facts, new Date());
     const matchingState = r.booking_status === 'cancelled' ? 'cancelled' :
@@ -325,6 +370,8 @@ export class ServiceManagerMatchingService {
       bookingStatus: r.booking_status, effectiveStatus: r.effective_status ?? r.booking_status, isOverdueWindow: r.overdue === true, matchingState,
       invitationSummary: { totalInvites: num(r.invite_count), declinedCount: num(r.declined_count), expiredCount: num(r.expired_count), cancelledCount: num(r.cancelled_count), pendingCount: num(r.pending_count), standbyCount: num(r.standby_count), hasExpiredPending: r.has_expired_pending === true, currentPriorityOrder: r.current_priority == null ? null : num(r.current_priority), currentExpiresAt: iso(r.current_expires) },
       customer: { id: String(r.customer_id), code: displayCode('KH', String(r.customer_id)), fullName: String(r.customer_name ?? ''), maskedPhone: maskPhone(r.customer_phone) },
+      // "SM hỗ trợ khách có nhãn rủi ro": the label after any override, and the invitations technicians refused or let expire.
+      customerHighRisk, ...(guarantee ?? UNKNOWN_GUARANTEE), refusedCount: num(r.declined_count), expiredInviteCount: num(r.expired_count),
       area: { provinceName: r.province_name ?? null, districtName: r.district_name ?? null }, linkedOrder,
     };
   }
@@ -334,8 +381,36 @@ export class ServiceManagerMatchingService {
     const page = await this.pagedUnits(query);
     const final = await this.finalAccess(actorId, access);
     const total = page.total;
-    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders)));
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, page.rows.map((r) => String(r.customer_id)));
+    const guarantees = await technicianGuarantees(this.dataSource.manager, page.rows.map(unitScope));
+    const data = await Promise.all(page.rows.map((r) => this.mapUnit(r, final.orders, risk.get(String(r.customer_id)) === true, guarantees.get(String(r.unit_id)))));
     return { data, meta: { page: query.page, pageSize: query.pageSize, total, totalPages: Math.ceil(total / query.pageSize) } };
+  }
+
+  /**
+   * L07(c) F5: dispatch units per bucket under the same filters as the queue, counted in one statement on the same CTE.
+   * A failed read is a 503, never a row of zeros.
+   */
+  async queueCounts(actorId: string, query: MatchingQueueCountsQueryDto) {
+    const access = await this.currentAccess(actorId);
+    const params: unknown[] = [];
+    const bind: Bind = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const where = this.unitFilters(query, bind);
+    const filterSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const highRiskIds = await this.highRiskCustomerIds(query);
+    const columns = MATCHING_BUCKETS.map((bucket) => {
+      const predicate = bucket === 'high_risk' ? `${BUCKET_SQL.high_risk} AND f.customer_id = ANY(${bind(highRiskIds)}::uuid[])` : BUCKET_SQL[bucket];
+      return predicate ? `COUNT(*) FILTER (WHERE ${predicate})::int AS "${bucket}"` : `COUNT(*)::int AS "${bucket}"`;
+    });
+    const rows = await this.query(
+      `${this.unitCte()}, filtered AS (SELECT f.* FROM facts f JOIN users cu ON cu.id=f.customer_id ${filterSql})
+      SELECT ${columns.join(', ')} FROM filtered f`,
+      params,
+    );
+    if (!rows[0]) throw new ServiceUnavailableException('Unable to read the matching queue');
+    await this.finalAccess(actorId, access);
+    const counts = Object.fromEntries(MATCHING_BUCKETS.map((bucket) => [bucket, num(rows[0][bucket])])) as Record<MatchingBucket, number>;
+    return { asOf: new Date().toISOString(), unit: 'dispatch_unit' as const, counts };
   }
 
   private async resolveUnit(unitId: string): Promise<Row> {
@@ -395,7 +470,9 @@ export class ServiceManagerMatchingService {
       groupId ? this.hasCanonicalGroupWindowInvalid(groupId) : Promise.resolve(false),
     ]);
     const final = await this.finalAccess(actorId, access);
-    const mapped = await this.mapUnit(base, final.orders);
+    const risk = await queueCustomerHighRisk(this.dataSource.manager, [String(base.customer_id)]);
+    const guarantees = await technicianGuarantees(this.dataSource.manager, [unitScope(base)]);
+    const mapped = await this.mapUnit(base, final.orders, risk.get(String(base.customer_id)) === true, guarantees.get(String(base.unit_id)));
     const verified = mapped.matchingState === 'exhausted';
     const facts = toDispatchFacts(base);
     if (groupWindowInvalid) facts.hasGroupWindowInvalid = true;
@@ -702,13 +779,20 @@ export class ServiceManagerMatchingService {
         if (dto.technicianId === target.customerId) {
           throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE, 'Không thể mời chính khách hàng làm kỹ thuật viên.');
         }
+        // V3 C02: lock the technician's User row (shared) before eligibility, like every other work-handing path, so an
+        // exit confirmation (User FOR UPDATE) and this invitation serialize: either the exit wins and the technician is
+        // ineligible here, or the invitation wins and is an old obligation counted by the exit.
+        const lockedTechnician = await manager.findOne(User, { where: { id: dto.technicianId }, lock: { mode: 'pessimistic_read' } });
         if (requirePhoneVerified) {
-          const techUser = await manager.findOneBy(User, { id: dto.technicianId });
+          const techUser = lockedTechnician;
           if (!techUser?.isPhoneVerified) {
             throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE, 'Kỹ thuật viên chưa xác thực số điện thoại.');
           }
         }
         const eligibility = await technicianEligibility(manager, dto.technicianId, lead);
+        if (eligibility.reason === COOPERATION_EXITED_REASON) {
+          throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận việc mới.');
+        }
         if (!eligibility.eligible) {
           throw new BusinessException(
             ErrorCodes.TECHNICIAN_NOT_ELIGIBLE,

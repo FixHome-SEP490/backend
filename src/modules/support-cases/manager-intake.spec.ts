@@ -27,6 +27,7 @@ function fakeManager(store: Store) {
   const writes: Array<{ entity: unknown; data: unknown }> = [];
   const match = (row: Record<string, unknown>, where: Record<string, unknown>) => Object.entries(where).every(([key, value]) => {
     const operator = value as { _type?: string; _value?: unknown[] };
+    if (operator?._type === 'isNull') return row[key] == null;
     return operator?._type === 'in' ? operator._value!.includes(row[key]) : row[key] === value;
   });
   const findOneBy = vi.fn(async (entity: unknown, where: Record<string, unknown>) => {
@@ -209,10 +210,12 @@ describe('open-from-order request body', () => {
 
   it('accepts a complete body and trims the reason', async () => {
     await expect(validate({ ...body(), isUrgent: true })).resolves.toMatchObject({ reason: 'Khách gọi báo máy vẫn chảy nước', isUrgent: true });
+    await expect(validate(body({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT })))
+      .resolves.toMatchObject({ caseType: SupportCaseType.TECHNICIAN_REPLACEMENT });
   });
 
   it('refuses case types with their own workflow, unknown sources, short reasons and a missing command id', async () => {
-    for (const caseType of [SupportCaseType.MID_JOB_INTERRUPTION, SupportCaseType.TECHNICIAN_REPLACEMENT, SupportCaseType.TECHNICIAN_DELAY,
+    for (const caseType of [SupportCaseType.MID_JOB_INTERRUPTION, SupportCaseType.TECHNICIAN_DELAY,
       SupportCaseType.MATCHING_EXHAUSTED, SupportCaseType.CASH_MISMATCH, SupportCaseType.CASH_NON_RESPONSE]) {
       await expect(validate({ ...body(), caseType })).rejects.toBeDefined();
     }

@@ -59,7 +59,16 @@ const makeFinanceService = (options: {
     findOneBy: vi.fn().mockResolvedValue(settlement),
   };
   const commissionDueRepository = { find: vi.fn(), findOne: vi.fn() };
-  const platformDueRepository = { findAndCount: vi.fn() };
+  const platformDueQb = {
+    leftJoinAndMapOne: vi.fn().mockReturnThis(),
+    select: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    offset: vi.fn().mockReturnThis(),
+    limit: vi.fn().mockReturnThis(),
+    where: vi.fn().mockReturnThis(),
+    getManyAndCount: vi.fn().mockResolvedValue([[], 0]),
+  };
+  const platformDueRepository = { findAndCount: vi.fn(), createQueryBuilder: vi.fn(() => platformDueQb) };
   const paymentRepository = {
     findOne: vi.fn(),
     create: vi.fn((val) => val),
@@ -84,6 +93,8 @@ const makeFinanceService = (options: {
   ]);
 
   const manager = {
+    exists: vi.fn(async () => false),
+    find: vi.fn(async () => []),
     getRepository: vi.fn((entity: unknown) => repositories.get(entity)),
     findOne: vi.fn(async (entity: unknown) => {
       if (entity === Booking) return booking;
@@ -93,6 +104,7 @@ const makeFinanceService = (options: {
     }),
   };
   const dataSource = {
+    query: vi.fn(async (): Promise<unknown[]> => []),
     getRepository: vi.fn((entity: unknown) => repositories.get(entity)),
     transaction: vi.fn(async (callback: (value: typeof manager) => unknown) =>
       callback(manager),
@@ -120,6 +132,7 @@ const makeFinanceService = (options: {
   return {
     service,
     manager,
+    dataSource,
     repositories,
     invoiceRepository,
     serviceOrderRepository,
@@ -489,5 +502,47 @@ describe('Dues follow the invoice formula', () => {
     await expect(settle({
       commissionRateSnapshot: 1.1, commissionAmount: 110000,
     }, cash)).rejects.toThrow();
+  });
+});
+
+describe('Admin platform due list', () => {
+  it('returns the order code from one joined query and filters by status', async () => {
+    const { service, platformDueRepository, dataSource } = makeFinanceService({}) as any;
+    dataSource.query.mockResolvedValueOnce([{ invoice_id: 'inv-1', technician_id: 'tech-1', technician_name: 'Thợ Một', parts_fee: '2250' }]);
+    const qb = platformDueRepository.createQueryBuilder();
+    qb.getManyAndCount.mockResolvedValueOnce([[{
+      id: 'due-1', invoiceId: 'inv-1', serviceOrderId: 'order-1', laborTotalSnapshot: '100000', fixHomePartsTotalSnapshot: '0',
+      commissionRateSnapshot: '0.1', commissionAmountSnapshot: '10000', dueAmount: '10000', status: 'PENDING', settledAt: null,
+      serviceOrder: { id: 'order-1', code: 'FH-20261222-ABCD1234' },
+    }, { id: 'due-2', invoiceId: 'inv-2', serviceOrderId: 'order-2', laborTotalSnapshot: '0', fixHomePartsTotalSnapshot: '0',
+      commissionRateSnapshot: '0', commissionAmountSnapshot: '0', dueAmount: '0', status: 'PENDING', settledAt: null, serviceOrder: null }], 2]);
+    const result = await service.listPlatformDues({ status: 'PENDING', skip: 20, limit: 10 } as any);
+    expect(qb.select).toHaveBeenCalledWith(['due', 'so.id', 'so.code']);
+    expect(qb.offset).toHaveBeenCalledWith(20);
+    expect(qb.limit).toHaveBeenCalledWith(10);
+    expect(qb.where).toHaveBeenCalledWith('due.status = :status', { status: 'PENDING' });
+    expect(result.total).toBe(2);
+    expect(result.data[0]).toMatchObject({ id: 'due-1', orderCode: 'FH-20261222-ABCD1234', dueAmount: 10000 });
+    expect(result.data[0]).not.toHaveProperty('serviceOrder');
+    expect(result.data[1].orderCode).toBeNull();
+    // Bug 431: whose due it is and the parts fee inside it, one query for the page.
+    expect(dataSource.query).toHaveBeenCalledTimes(1);
+    expect(dataSource.query.mock.calls[0][1]).toEqual([['inv-1', 'inv-2']]);
+    expect(result.data[0]).toMatchObject({ technicianId: 'tech-1', technicianName: 'Thợ Một', partsFeeSnapshot: 2250 });
+    expect(result.data[1]).toMatchObject({ technicianId: null, technicianName: null, partsFeeSnapshot: 0 });
+  });
+
+  it('filters by Vietnam days of the period and refuses a reversed range before querying', async () => {
+    const { service, platformDueRepository } = makeFinanceService({});
+    const qb = platformDueRepository.createQueryBuilder();
+    qb.getManyAndCount.mockResolvedValueOnce([[], 0]);
+    await service.listPlatformDues({ from: '2026-12-01', to: '2026-12-23', skip: 0, limit: 10 } as any);
+    expect(qb.where).toHaveBeenCalledWith('due.createdAt >= :fromDay AND due.createdAt < :toDay', {
+      fromDay: new Date('2026-11-30T17:00:00.000Z'), toDay: new Date('2026-12-23T17:00:00.000Z'),
+    });
+    qb.getManyAndCount.mockClear();
+    await expect(service.listPlatformDues({ from: '2026-12-23', to: '2026-12-01', skip: 0, limit: 10 } as any))
+      .rejects.toThrow('Khoảng ngày không hợp lệ.');
+    expect(qb.getManyAndCount).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ageInYearsOnVnToday, formatVnDate, vnParts } from './vn-time';
+import { ageInYearsOnVnToday, formatVnDate, isVnDayKey, vnDayRange, vnParts } from './vn-time';
 
 describe('vn-time', () => {
   it('reads the Vietnam clock from a UTC instant', () => {
@@ -30,5 +30,24 @@ describe('vn-time', () => {
 
   it('refuses a birth date it cannot read', () => {
     expect(ageInYearsOnVnToday('15/06/2008')).toBeNaN();
+  });
+});
+
+describe('Vietnam day range for admin lists (PO 23/12/2026)', () => {
+  it('turns days into instants: 00:00 in Vietnam, the end day included', () => {
+    expect(vnDayRange('2026-12-01', '2026-12-23')).toEqual({
+      from: new Date('2026-11-30T17:00:00.000Z'),
+      toExclusive: new Date('2026-12-23T17:00:00.000Z'),
+    });
+    expect(vnDayRange(undefined, '2026-12-23')).toEqual({ toExclusive: new Date('2026-12-23T17:00:00.000Z') });
+    expect(vnDayRange()).toEqual({});
+  });
+
+  it('refuses a day that does not exist, a wrong format or a reversed range', () => {
+    expect(isVnDayKey('2026-02-30')).toBe(false);
+    expect(isVnDayKey('2026-2-3')).toBe(false);
+    expect(vnDayRange('2026-12-10', '2026-12-01')).toBeNull();
+    expect(vnDayRange('2026-02-30')).toBeNull();
+    expect(vnDayRange("2026-12-01' OR 1=1")).toBeNull();
   });
 });

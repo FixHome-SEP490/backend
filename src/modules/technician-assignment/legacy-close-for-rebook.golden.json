@@ -61,7 +61,9 @@
     "reason": "Khách cần kỹ thuật viên khác cho thiết bị này",
     "stateAtCancel": "under_repair",
     "strikeApplied": false,
-    "compensationStatus": "not_eligible"
+    "compensationStatus": "not_eligible",
+    "technicianAssignmentId": "assignment-1",
+    "assignmentRecorded": true
    }
   ],
   [
@@ -209,7 +211,9 @@
     "reason": "Khách cần kỹ thuật viên khác cho thiết bị này",
     "stateAtCancel": "under_repair",
     "strikeApplied": false,
-    "compensationStatus": "not_eligible"
+    "compensationStatus": "not_eligible",
+    "technicianAssignmentId": "assignment-1",
+    "assignmentRecorded": true
    }
   ],
   [

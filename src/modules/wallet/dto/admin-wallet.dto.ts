@@ -69,7 +69,7 @@ export class QueryWalletsDto {
   @Max(100)
   limit?: number = 20;
 
-  @ApiPropertyOptional({ description: 'Tìm theo tên hoặc số điện thoại kỹ thuật viên' })
+  @ApiPropertyOptional({ description: 'Tìm theo tên kỹ thuật viên; riêng Admin tìm được cả theo số điện thoại và email' })
   @IsOptional()
   @IsString()
   search?: string;

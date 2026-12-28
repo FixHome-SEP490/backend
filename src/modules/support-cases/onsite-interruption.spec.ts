@@ -129,6 +129,38 @@ describe('platform-first verified onsite interruption', () => {
     expect(await read()).toMatchObject({ stopState: 'UNVERIFIED', verifiedStop: false, rebook: { state: 'UNAVAILABLE' } });
   });
 
+  it('ends the held guarantee in the same transaction: a dispute at the door waits for a manager, a skill gap gives it back', async () => {
+    const run = async (command: object) => {
+      const h = setup();
+      const guarantee = { id: randomUUID(), customerId: h.customer.id, bookingId: h.booking.id, status: 'HELD', amountVnd: 50000, technicianShareBps: 9000, releasedVnd: 0 };
+      h.rows.BookingGuarantee = [guarantee];
+      h.manager.query.mockImplementation(async (sql: string, values: unknown[]) => {
+        if (sql.includes('customer_wallets')) throw new Error('released');
+        if (!sql.includes('"stopReason"')) return [{ id: h.checkin.id }];
+        const receipt = h.rows.AuditLog.find(row => row.action === values[4]), stop = h.rows.AuditLog.find(row => row.action === values[3]);
+        return [{ bookingId: h.booking.id, bookingStatus: 'matched', orderId: h.order.id, orderCode: 'FH-1', orderStatus: h.order.status, cancelTechnicianId: null,
+          stopReason: stop ? receipt?.after.request.reasonCode : null, stopTechnicianId: stop?.actorUserId ?? null }];
+      });
+      return { h, guarantee: () => h.rows.BookingGuarantee[0], stop: h.stop({ ...h.command, ...command }) };
+    };
+    const review = await run({ reasonClass: 'non_technician_exception', reasonCode: 'dispute_or_other' });
+    await review.stop;
+    const opened = review.h.rows.SupportCase.find(row => row.caseType === 'cancellation_review');
+    expect(opened).toMatchObject({ technicianId: review.h.tech.id, reason: 'Kỹ thuật viên dừng đơn #FH-1 tại nhà khách, cần xem xét khoản đảm bảo' });
+    expect(review.guarantee()).toMatchObject({ status: 'REVIEW_PENDING', supportCaseId: opened.id, technicianId: review.h.tech.id });
+    // Its manager is told to decide, not to hand it to an admin, who cannot; without a decision waiting the advice is as before.
+    const manager = review.h.rows.User[0];
+    Object.assign(opened, { assignedManagerId: manager.id, status: 'in_review' });
+    const read = () => readCaseWorkbench(review.h.manager, opened.id, manager, { hasPermission: async () => true });
+    expect(await read()).toMatchObject({ stopState: 'NONE', nextAction: 'REVIEW', rebook: { state: 'NOT_APPLICABLE' } });
+    review.guarantee().status = 'RELEASED';
+    expect(await read()).toMatchObject({ stopState: 'UNVERIFIED', nextAction: 'ESCALATE' });
+    // The wallet credit has its own tests; reaching it from this stop is what matters, and a failure takes the stop back.
+    const release = await run({});
+    await expect(release.stop).rejects.toThrow('released');
+    expect(release.h.rows.SupportCase).toEqual([]);
+  });
+
   it('records one verified interruption and allows independent customer booking while the case is OPEN', async () => {
     const h = setup();
     const result = await h.stop();

@@ -2,6 +2,7 @@ import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Optional }
 import { DataSource } from 'typeorm';
 import { CHAT_EVENTS, MessagingGateway } from './messaging.gateway';
 import { PushService } from '../push/push.service';
+import { RbacService } from '../rbac/rbac.service';
 
 /** The channel migration 038's triggers notify on. */
 export const REALTIME_CHANNEL = 'fixhome_changes';
@@ -81,8 +82,11 @@ export interface ChangeBatch {
   bookings: Set<string>;
   invitations: Set<string>;
   notifications: Set<string>;
+  supportCases: Set<string>;
   technicianWallets: Set<string>;
   customerWallets: Set<string>;
+  /** Payment attempts that changed (PO 23/12/2026): only the admin payments page follows them. */
+  payments: Set<string>;
 }
 
 const add = <K, V>(map: Map<K, Set<V>>, key: K, value: V) => map.set(key, (map.get(key) ?? new Set<V>()).add(value));
@@ -98,11 +102,16 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
     bookings: new Set(),
     invitations: new Set(),
     notifications: new Set(),
+    supportCases: new Set(),
     technicianWallets: new Set(),
     customerWallets: new Set(),
+    payments: new Set(),
   };
   for (const notice of notices) {
     switch (notice.t) {
+      case 'support_cases':
+        if (notice.id) batch.supportCases.add(notice.id);
+        break;
       case 'service_orders':
         if (!notice.id) break;
         if (notice.loc) {
@@ -134,6 +143,9 @@ export function groupChanges(notices: ChangeNotice[]): ChangeBatch {
         break;
       case 'customer_wallet_transactions':
         if (notice.w) batch.customerWallets.add(notice.w);
+        break;
+      case 'payments':
+        if (notice.id) batch.payments.add(notice.id);
         break;
       default: {
         const kind = ORDER_KIND[notice.t];
@@ -216,6 +228,7 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
     private readonly dataSource: DataSource,
     private readonly gateway: MessagingGateway,
     @Optional() private readonly push?: PushService,
+    @Optional() private readonly rbac?: RbacService,
   ) {}
 
   /** Tests swap the connection for a fake. */
@@ -403,8 +416,35 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       this.section('bookings', () => this.publishBookings(batch, at)),
       this.section('invitations', () => this.publishInvitations(batch, at)),
       this.section('notifications', () => this.publishNotifications(batch)),
+      this.section('support cases', () => this.publishSupportCases(batch, at)),
       this.section('wallets', () => this.publishWallets(batch, at)),
+      this.section('payments', () => this.publishPayments(batch, at)),
     ]);
+  }
+
+  private async publishSupportCases(batch: ChangeBatch, at: string): Promise<void> {
+    const ids = [...(batch.supportCases ?? [])];
+    if (!ids.length) return;
+    const cases: { id: string; customer_id: string | null; technician_id: string | null; case_type: string; workflow_version: number }[] =
+      await this.dataSource.query(`SELECT id, customer_id, technician_id, case_type, workflow_version
+        FROM support_cases WHERE id = ANY($1::uuid[])`, [ids]);
+    const staff: { id: string; role: string }[] = await this.dataSource.query(
+      `SELECT id, role FROM users WHERE status = 'active' AND is_active = true AND role IN ('service_manager', 'admin')`,
+    );
+    const readers: string[] = [];
+    for (const user of staff) {
+      if (await this.rbac?.hasPermission(user.role, 'support:read_all', user.id)) readers.push(user.id);
+    }
+    for (const item of cases) {
+      const recipients = new Set(readers);
+      // Internal delay cases are never exposed to the parties. Historical technician ownership stays fixed.
+      if (item.case_type !== 'technician_delay') {
+        if (item.customer_id) recipients.add(item.customer_id);
+        if (item.technician_id) recipients.add(item.technician_id);
+      }
+      this.gateway.emitToUsers(recipients, CHAT_EVENTS.SUPPORT_CASE_UPDATED,
+        { caseId: item.id, version: item.workflow_version, at });
+    }
   }
 
   private async section(name: string, run: () => Promise<void>): Promise<void> {
@@ -525,6 +565,28 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
         at,
       });
     }
+    if (!rows.length) return;
+    // The SM matching queue and drawer follow invitation and booking moves without a reload (L01). Only active
+    // staff who may read every booking hear it, and only the booking id and status: the console refetches the
+    // queue and unit through its own permission-checked reads.
+    const readers = await this.activeStaffWith('booking:read_all');
+    if (!readers.length) return;
+    for (const row of rows) {
+      this.gateway.emitToUsers(readers, CHAT_EVENTS.BOOKING_UPDATED, { bookingId: row.id, status: row.status, at });
+    }
+  }
+
+  /** Active service managers and admins that currently hold `permission` (RBAC overrides included). */
+  private async activeStaffWith(permission: string): Promise<string[]> {
+    if (!this.rbac) return [];
+    const staff: { id: string; role: string }[] = await this.dataSource.query(
+      `SELECT id, role FROM users WHERE status = 'active' AND is_active = true AND role IN ('service_manager', 'admin')`,
+    );
+    const readers: string[] = [];
+    for (const user of staff) {
+      if (await this.rbac.hasPermission(user.role, permission, user.id)) readers.push(user.id);
+    }
+    return readers;
   }
 
   private async publishInvitations(batch: ChangeBatch, at: string): Promise<void> {
@@ -595,5 +657,14 @@ export class RealtimeChangeListener implements OnApplicationBootstrap, OnModuleD
       );
       this.gateway.emitToUsers(rows.map((row) => row.user_id), CHAT_EVENTS.WALLET_UPDATED, { scope: 'customer', at });
     }
+    // Admin finance screens (payments, customer wallets, payouts, platform dues) follow wallet moves too (PO 23/12/2026); no ids, no extra query.
+    if (batch.technicianWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'technician', at });
+    if (batch.customerWallets.size) this.gateway.emitToStaff(CHAT_EVENTS.WALLET_UPDATED, { scope: 'customer', at });
+  }
+
+  /** A pending, failed or cancelled VNPay attempt reaches the admin payments page live (PO 23/12/2026); one event per burst, no query. */
+  private publishPayments(batch: ChangeBatch, at: string): Promise<void> {
+    if (batch.payments?.size) this.gateway.emitToStaff(CHAT_EVENTS.PAYMENT_UPDATED, { at });
+    return Promise.resolve();
   }
 }

@@ -20,7 +20,7 @@ function harness() {
   for (const method of ['where', 'andWhere', 'innerJoin', 'leftJoin', 'orderBy', 'addOrderBy', 'skip', 'take']) qb[method] = vi.fn(() => qb);
   qb.getManyAndCount = vi.fn(async () => [orders, orders.length]);
   const manager = { findOne: vi.fn(async (_entity, { where }) => ({ id: randomUUID(), ...where, unassignReason: 'Synthetic withdrawal' })),
-    findOneBy: vi.fn(async () => null) };
+    findOneBy: vi.fn(async () => null), find: vi.fn(async () => []), query: vi.fn(async () => []) };
   const cancellationRepo = { findOne: vi.fn(async (): Promise<Record<string, unknown> | null> => null) };
   const sweep = vi.fn(async () => undefined);
   const full = vi.fn(async order => order);
@@ -52,7 +52,7 @@ describe('former technician history opt-in', () => {
     expect(result.total).toBe(3);
     expect(result.data.map(row => row.status)).toEqual(h.orders.map(row => row.status));
     for (const row of result.data) {
-      expect(Object.keys(row).sort()).toEqual(['id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical', 'serviceName'].sort());
+      expect(Object.keys(row).sort()).toEqual([...(row.status === ServiceOrderStatus.CANCELLED ? ['cancellation', 'guaranteeOutcome'] : []), 'id', 'code', 'status', 'createdAt', 'completedAt', 'cancelledAt', 'historical', 'serviceName', 'quoteDeclined'].sort());
       expect(row).toHaveProperty('historical', true);
     }
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE|bookingId|destination|grandTotal|customerNote/);
@@ -86,10 +86,12 @@ describe('former technician history opt-in', () => {
     };
     const byCustomer = await run({ actor: 'customer', actorUserId: 'someone', reason: 'PRIVATE_REASON' });
     expect(byCustomer.cancelledBy).toBe('customer'); expect(byCustomer.cancelReason).toBeUndefined();
+    expect(byCustomer.cancellation).toMatchObject({ by: 'customer', reason: null, quoteDispute: null });
     const bySystem = await run({ actor: 'technician', actorUserId: h.userId, reason: NO_DEPARTURE_CANCEL_REASON });
     expect(bySystem.cancelledBy).toBe('system'); expect(bySystem.cancelReason).toBe(NO_DEPARTURE_CANCEL_REASON);
     const byOtherTech = await run({ actor: 'technician', actorUserId: 'another', reason: 'OTHER_TECH_WORDS' });
     expect(byOtherTech.cancelledBy).toBeNull(); expect(byOtherTech.cancelReason).toBeNull();
+    expect(byOtherTech.cancellation).toMatchObject({ by: null, reason: null });
   });
 
   it.each([Role.CUSTOMER, Role.ADMIN, Role.SERVICE_MANAGER, 'unknown'])('denies history to %s before reads or sweeps', async role => {

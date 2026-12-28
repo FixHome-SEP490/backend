@@ -5,6 +5,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import {
   CashSettlementStatus,
   CommissionDueStatus,
+  InvoiceKind,
   PaymentStatus,
   ServiceOrderStatus,
   WalletTransactionType,
@@ -16,6 +17,7 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { WalletTransaction } from './entities';
 import { WalletService } from './wallet.service';
+import { inspectionInvoiceBasis } from '../finance/inspection-invoice-guard';
 
 @Injectable()
 export class SettlementService {
@@ -44,7 +46,15 @@ export class SettlementService {
       if (!order) {
         return { settled: false, reason: 'ORDER_NOT_FOUND' };
       }
-      if (order.status !== ServiceOrderStatus.COMPLETED) {
+      // The one settlement of a non-completed order: a valid INSPECTION invoice of a cancelled one.
+      let inspectionTechnicianId: string | null = null;
+      if (order.status === ServiceOrderStatus.CANCELLED) {
+        const feeInvoice = await manager.findOne(Invoice, { where: { serviceOrderId: orderId } });
+        if (feeInvoice?.kind === InvoiceKind.INSPECTION) {
+          inspectionTechnicianId = (await inspectionInvoiceBasis(manager, feeInvoice))?.technicianId ?? null;
+        }
+      }
+      if (order.status !== ServiceOrderStatus.COMPLETED && !inspectionTechnicianId) {
         this.logger.debug(
           `Order ${orderId} not COMPLETED yet (${order.status}); deferring settlement`,
         );
@@ -83,7 +93,7 @@ export class SettlementService {
       });
 
       const technicianId =
-        assignment?.technicianId ?? cashSettlement?.declaredByTechnicianId;
+        inspectionTechnicianId ?? assignment?.technicianId ?? cashSettlement?.declaredByTechnicianId;
       if (!technicianId) {
         this.logger.warn(
           `No technician found for order ${orderId}; cannot settle wallet`,
@@ -115,7 +125,9 @@ export class SettlementService {
         const alreadyPaid = paidDues
           .filter((due) => !String(due.paymentReference ?? '').startsWith('SETTLED_VIA_WALLET'))
           .reduce((sum, due) => sum + Number(due.dueAmount || 0), 0);
-        const platformFee = Math.max(0, commissionAmount + fixHomeParts + shippingFee - alreadyPaid);
+        // The warranty-operations fee on declared parts is withheld too (PO 21/12/2026).
+        const partsOpsFee = Number(invoice.partsWarrantyOpsFee || 0);
+        const platformFee = Math.max(0, commissionAmount + fixHomeParts + shippingFee + partsOpsFee - alreadyPaid);
 
         if (platformFee > 0) {
           await this.walletService.mutateBalance({
@@ -136,13 +148,14 @@ export class SettlementService {
       } else {
         // ONLINE PAYMENT FLOW:
         // FixHome holds 100% of customer funds.
-        // Technician Net Earning = GrandTotal - Commission - FixHomeParts - ShippingFee
+        // Technician Net Earning = GrandTotal - Commission - FixHomeParts - ShippingFee - PartsWarrantyOpsFee
         const grandTotal = Number(invoice.grandTotal);
         const commissionAmount = Number(invoice.commissionAmount || 0);
         const fixHomeParts = Number(invoice.fixHomePartsTotal || 0);
         const shippingFee = Number(invoice.shippingFee || 0);
+        const partsOpsFee = Number(invoice.partsWarrantyOpsFee || 0);
         const technicianNetEarning =
-          grandTotal - commissionAmount - fixHomeParts - shippingFee;
+          grandTotal - commissionAmount - fixHomeParts - shippingFee - partsOpsFee;
 
         if (technicianNetEarning > 0) {
           await this.walletService.mutateBalance({

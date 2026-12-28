@@ -35,4 +35,26 @@ describe('Sending an ad-hoc notification', () => {
     expect(await errorsOf({ message: 'a'.repeat(2001) })).toEqual(['message']);
     expect(await errorsOf({ type: 'a'.repeat(51) })).toEqual(['type']);
   });
+
+  it('ADM-03: only ADMIN_MESSAGE, never a system type', async () => {
+    expect(await errorsOf({ type: 'ADMIN_MESSAGE' })).toEqual([]);
+    expect(await errorsOf({ type: 'PAYMENT_RECEIVED' })).toEqual(['type']);
+    expect(await errorsOf({ type: 'INFO' })).toEqual(['type']);
+  });
+
+  it('ADM-03: stores ADMIN_MESSAGE without a reference and audits the sender', async () => {
+    const created: any[] = [];
+    const audits: any[] = [];
+    const controller = new NotificationsController(
+      { createNotification: async (input: any) => { created.push(input); return { id: 'notif-1', ...input }; } } as any,
+      { log: async (entry: any) => { audits.push(entry); } } as any,
+    );
+    await controller.sendNotification(
+      { ...base, type: 'ADMIN_MESSAGE', referenceId: 'x', referenceType: 'SERVICE_ORDER' } as any,
+      { id: 'admin-1', role: Role.ADMIN } as any,
+    );
+    expect(created).toEqual([{ ...base, type: 'ADMIN_MESSAGE' }]);
+    expect(audits).toEqual([expect.objectContaining({ actorUserId: 'admin-1', actorRole: Role.ADMIN,
+      action: 'NOTIFICATION_SENT', resourceId: 'notif-1', after: { userId: base.userId, title: base.title } })]);
+  });
 });

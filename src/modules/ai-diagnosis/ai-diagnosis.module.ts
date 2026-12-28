@@ -11,6 +11,7 @@ import { AiDiagnosis } from './entities/ai-diagnosis.entity';
 import { AiChatSession } from './entities/ai-chat-session.entity';
 import { AiChatTurn } from './entities/ai-chat-turn.entity';
 import { Service } from '../services/entities/service.entity';
+import { AI_TIMEOUT_MAX_MS } from './ai-config-limits';
 
 /**
  * Every call to the AI Service carries the shared key (05/12/2026).
@@ -24,7 +25,8 @@ import { Service } from '../services/entities/service.entity';
 export function aiServiceHttpOptions(config: Pick<ConfigService, 'get'>): HttpModuleOptions {
   const key = (config.get<string>('AI_SERVICE_API_KEY') ?? '').trim();
   return {
-    timeout: 30000,
+    // The ceiling of ai.timeout_ms; the per-call wait the admin sets is applied in AiDiagnosisService.
+    timeout: AI_TIMEOUT_MAX_MS,
     ...(key ? { headers: { 'X-API-Key': key } } : {}),
   };
 }

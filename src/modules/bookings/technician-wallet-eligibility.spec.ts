@@ -3,7 +3,7 @@ import type { EntityManager } from 'typeorm';
 import { AccountStatus, BookingStatus, InvitationStatus, Role, VerificationStatus } from '../../shared/enums';
 import { Booking } from './entities/booking.entity';
 import { InvitationsService } from './invitations.service';
-import { loadEligibilityBulk, technicianEligibility } from './technician-eligibility';
+import { COOPERATION_EXITED_REASON, loadEligibilityBulk, technicianEligibility } from './technician-eligibility';
 
 function fixture(initialBalance: number | null) {
   const user = { id: 'user-tech', role: Role.TECHNICIAN, status: AccountStatus.ACTIVE };
@@ -115,5 +115,39 @@ describe('#42 new-work wallet authority', () => {
     expect(f.manager.insert).not.toHaveBeenCalled();
     expect(invitation.status).toBe(InvitationStatus.PENDING);
     expect(f.booking.status).toBe(BookingStatus.MATCHING);
+  });
+});
+
+describe('V3 C02 technician who stopped cooperating', () => {
+  function exited() {
+    const f = fixture(500000);
+    f.manager.count.mockImplementation((async (entity: { name: string }, options: { where: Record<string, unknown> }) =>
+      entity.name === 'TechnicianCooperation' && options.where.technicianId === f.user.id && options.where.state === 'EXITED' ? 1 : 0) as never);
+    const find = f.manager.find.getMockImplementation()!;
+    f.manager.find.mockImplementation((async (entity: { name: string }, options: { where: Record<string, any> }) =>
+      entity.name === 'TechnicianCooperation' ? [{ technicianId: f.user.id, state: 'EXITED' }] : find(entity, options)) as never);
+    return f;
+  }
+
+  it('takes no new work in the single and the loaded bulk paths, with the same reason', async () => {
+    const f = exited();
+    const single = await f.direct();
+    expect(single).toEqual({ eligible: false, reason: COOPERATION_EXITED_REASON });
+    const bulk = await f.bulk();
+    expect(bulk.exited.has(f.user.id)).toBe(true);
+    expect(await f.direct({ bulk })).toEqual(single);
+  });
+
+  it('keeps work already held: moving the window of its own order is not blocked', async () => {
+    const f = exited();
+    const keeping = await f.direct({ keepingExistingOrder: true });
+    expect(keeping.reason).not.toBe(COOPERATION_EXITED_REASON);
+    expect(f.manager.count).not.toHaveBeenCalledWith(expect.objectContaining({ name: 'TechnicianCooperation' }), expect.anything());
+  });
+
+  it('a technician still cooperating is not affected', async () => {
+    const f = fixture(500000);
+    expect((await f.direct()).reason).not.toBe(COOPERATION_EXITED_REASON);
+    expect((await f.bulk()).exited.size).toBe(0);
   });
 });

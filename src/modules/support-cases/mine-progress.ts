@@ -40,6 +40,10 @@ function consentProgress(role: string, consent: RebookConsentState, awaitingRebo
 }
 
 export function mineProgress(item: ProgressSource, role: string, awaitingRebook: boolean, consent?: RebookConsentState | null): Progress {
+  if (role === Role.CUSTOMER && consent?.rebookServiceOrderId
+    && [SupportCaseStatus.RESOLVED, SupportCaseStatus.REJECTED].includes(item.status)) {
+    return { waitingOn: 'none', nextStep: 'VIEW_NEW_ORDER' };
+  }
   if (item.status === SupportCaseStatus.OPEN) return { waitingOn: 'fixhome', nextStep: 'WAIT_FOR_REVIEW' };
   if (item.status === SupportCaseStatus.IN_REVIEW) {
     return consent ? consentProgress(role, consent, awaitingRebook) : { waitingOn: 'fixhome', nextStep: 'BEING_HANDLED' };

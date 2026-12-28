@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CostItemType, PartSource, PaymentStatus } from '../../shared/enums';
 import type { Invoice } from '../service-orders/entities/invoice.entity';
 import type { InvoiceItem } from '../service-orders/entities/invoice-item.entity';
-import { frozenVoucherInvoiceFacts, type VoucherApprovedPartSource } from './voucher-frozen-invoice';
+import { frozenInvoicePlatformDue, frozenVoucherInvoiceFacts, type VoucherApprovedPartSource } from './voucher-frozen-invoice';
 
 const baseInvoice = {
   id: 'invoice-1', serviceOrderId: 'order-1', laborTotal: 200_000, partsTotal: 500_000,
@@ -69,5 +69,19 @@ describe('frozenVoucherInvoiceFacts', () => {
     expect(() => frozenVoucherInvoiceFacts({
       ...baseInvoice, technicianPartWarrantyFeeTotal: false,
     } as unknown as Invoice, [usedFixHome, techPart, laborLine], approved)).toThrow();
+  });
+});
+
+describe('frozenInvoicePlatformDue', () => {
+  it('adds the parts warranty ops fee to commission, FixHome parts and shipping', () => {
+    expect(frozenInvoicePlatformDue({ commissionAmount: '20000', fixHomePartsTotal: '0',
+      shippingFee: '0', partsWarrantyOpsFee: '4500' })).toBe(24_500);
+    expect(frozenInvoicePlatformDue({ commissionAmount: 10, fixHomePartsTotal: 5, shippingFee: 2 })).toBe(17);
+  });
+
+  it('returns -1 for money that is not a whole non-negative VND amount', () => {
+    expect(frozenInvoicePlatformDue({ commissionAmount: '1.5', fixHomePartsTotal: 0, shippingFee: 0 })).toBe(-1);
+    expect(frozenInvoicePlatformDue({ commissionAmount: -1, fixHomePartsTotal: 0, shippingFee: 0 })).toBe(-1);
+    expect(frozenInvoicePlatformDue({ commissionAmount: undefined, fixHomePartsTotal: 0, shippingFee: 0 })).toBe(-1);
   });
 });

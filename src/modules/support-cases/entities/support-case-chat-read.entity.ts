@@ -15,4 +15,8 @@ export class SupportCaseChatRead {
 
   @Column({ name: 'last_read_at', type: 'timestamptz' })
   lastReadAt: Date;
+
+  /** V6 CHAT-01: the message the cursor stops at (ties on last_read_at); NULL = everything at or before last_read_at. */
+  @Column({ name: 'last_read_message_id', type: 'uuid', nullable: true })
+  lastReadMessageId: string | null;
 }

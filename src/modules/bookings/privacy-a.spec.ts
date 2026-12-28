@@ -116,6 +116,7 @@ function makeBookingsHarness(
     findOne: vi.fn(async (entity: unknown, _query?: unknown) =>
       entity === Booking ? booking : entity === ServiceOrder ? options.order ?? null : entity === AiDiagnosis ? diagnosis : null),
     find: vi.fn(async (entity: unknown) => entity === BookingInvitation ? booking.invitations : []),
+    query: vi.fn(async () => []),
   };
   const dataSource = { manager, query: async () => [], transaction: vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager)) };
   const service = new BookingsService(
@@ -134,7 +135,7 @@ function makeBookingsHarness(
   return { service, bookingRepo, manager, diagnosis, dataSource };
 }
 
-function makeInvitationsHarness(invitation: Record<string, unknown>, booking: ReturnType<typeof makeBooking>) {
+function makeInvitationsHarness(invitation: Record<string, unknown>, booking: ReturnType<typeof makeBooking>, contactFlag?: string) {
   const invitationRepo = {
     find: vi.fn(async (options: { where: unknown }) => {
       if (Array.isArray(options.where)) return [invitation];
@@ -148,13 +149,14 @@ function makeInvitationsHarness(invitation: Record<string, unknown>, booking: Re
   };
   const dataSource = {
     query: vi.fn(async () => []),
+    manager: { query: vi.fn(async () => []) },
     transaction: vi.fn(async (callback: (tx: typeof manager) => unknown) => callback(manager)),
   };
   const service = new InvitationsService(
     invitationRepo as never,
     {} as never,
     dataSource as never,
-    {} as never,
+    { getString: async (key: string, fallback: string) => (key === 'invitation_contact.enabled' ? contactFlag ?? fallback : fallback) } as never,
     {} as never,
     {} as never,
   );
@@ -233,7 +235,8 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
       isWinner ? InvitationStatus.ACCEPTED : InvitationStatus.PENDING,
       isWinner ? BookingStatus.MATCHED : BookingStatus.MATCHING,
     ));
-    const expected = booking.invitations.filter(item => !isWinner || item.technicianId === id).map(expectedInvitation);
+    const expected = booking.invitations.filter(item => !isWinner || item.technicianId === id)
+      .map(item => ({ ...expectedInvitation(item), ...(role === Role.CUSTOMER ? { technician: null } : {}) }));
     const order = { id: 'synthetic-order-1', bookingId };
     const { service } = makeBookingsHarness(booking, {
       order, assignment: { serviceOrderId: order.id, technicianId, isActive: true },
@@ -317,8 +320,13 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
           fixedUnitPrice: null,
           distanceBand: null,
         },
+        customerHighRisk: false,
+        contactAvailable: false,
       }],
     });
+    // The flag only announces that the contact can be opened; the list carries no more than before.
+    const on = await new InvitationsController(makeInvitationsHarness(invitation, booking, 'true').service).getMyInvitations({ user: { id: technicianId } });
+    expect((await transformAndSerializeControllerResponse(on) as { data: unknown[] }).data).toEqual([{ ...(serialized as { data: object[] }).data[0], contactAvailable: true }]);
     expect(stringify(serialized)).not.toContain('PRIVATE_');
     expect(stringify(serialized)).not.toContain('PRIVATE_OTHER_TECHNICIAN_SENTINEL');
     expect(stringify(serialized)).not.toContain('gate code');
@@ -390,6 +398,7 @@ describe('BE-PRIVACY-A synthetic booking reads', () => {
         pricingMode: null,
         fixedUnitPrice: null,
         distanceBand: null,
+        customerHighRisk: false,
       },
     });
     expect(stringify(serialized)).not.toContain('PRIVATE_');

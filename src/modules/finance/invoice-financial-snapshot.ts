@@ -12,6 +12,7 @@ export interface InvoiceFinancialSnapshot extends InvoiceShippingSnapshot {
   fixHomePartsTotal?: unknown;
   technicianPartsTotal?: unknown;
   technicianPartWarrantyFeeTotal?: unknown;
+  partsWarrantyOpsFee?: unknown;
   grandTotal?: unknown;
 }
 
@@ -50,6 +51,8 @@ export function readInvoiceFinancialSnapshot(
   const technicianPartsTotal = vnd(invoice.technicianPartsTotal);
   const warrantyFeeTotal = vnd(invoice.technicianPartWarrantyFeeTotal);
   const grandTotal = vnd(invoice.grandTotal);
+  // Rows from before PO 21/12/2026 carry no fee; the column defaults to 0.
+  const partsWarrantyOpsFee = invoice.partsWarrantyOpsFee == null ? 0 : vnd(invoice.partsWarrantyOpsFee);
   if (
     BigInt(partsTotal) !==
       BigInt(fixHomePartsTotal) + BigInt(technicianPartsTotal) ||
@@ -64,7 +67,8 @@ export function readInvoiceFinancialSnapshot(
   const platformDue = checked(
     BigInt(commissionAmount) +
       BigInt(fixHomePartsTotal) +
-      BigInt(shipping.shippingFee),
+      BigInt(shipping.shippingFee) +
+      BigInt(partsWarrantyOpsFee),
   );
   const netLabor = checked(
     BigInt(laborTotal) -
@@ -72,7 +76,7 @@ export function readInvoiceFinancialSnapshot(
       BigInt(shipping.technicianShippingShare),
   );
   const nonlabor = checked(
-    BigInt(technicianPartsTotal) + BigInt(warrantyFeeTotal),
+    BigInt(technicianPartsTotal) + BigInt(warrantyFeeTotal) - BigInt(partsWarrantyOpsFee),
   );
   const technicianPayout = checked(BigInt(grandTotal) - BigInt(platformDue));
   if (BigInt(technicianPayout) !== BigInt(netLabor) + BigInt(nonlabor))
@@ -85,6 +89,7 @@ export function readInvoiceFinancialSnapshot(
     fixHomePartsTotal,
     technicianPartsTotal,
     warrantyFeeTotal,
+    partsWarrantyOpsFee,
     grandTotal,
     platformDue,
     netLabor,

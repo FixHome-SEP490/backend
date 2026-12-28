@@ -4,7 +4,7 @@ import { validateSync } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { VisitGroupsService } from './visit-groups.service';
 import { VisitGroupMyPageQueryDto, VisitGroupAssignedPageQueryDto } from './visit-group-page.dto';
-import { deriveVisitGroupStatus } from './visit-group-read';
+import { deriveVisitGroupStatus, visitGroupStatusSql } from './visit-group-read';
 import { ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -107,7 +107,7 @@ describe('VisitGroupsService parent paging', () => {
   it('keeps customer detail ownership and does not add the assigned-page summary', async () => {
     const groupRepo = { findOneBy: vi.fn(async ({ id, customerId }) => id === parent.id && customerId === parent.customerId ? parent : null) };
     const itemRepo = { find: vi.fn(async () => []) };
-    const service = Object.assign(Object.create(VisitGroupsService.prototype), { groupRepo, itemRepo }) as VisitGroupsService;
+    const service = Object.assign(Object.create(VisitGroupsService.prototype), { groupRepo, itemRepo, dataSource: { manager: { findOne: async () => null } } }) as VisitGroupsService;
     await expect(service.detail(parent.id, { id: 'other-customer' })).rejects.toThrow();
     await expect(service.detail(parent.id, { id: 'former-technician' })).rejects.toThrow();
     await expect(service.detail('foreign-group', { id: parent.customerId })).rejects.toThrow();
@@ -122,7 +122,7 @@ describe('VisitGroupsService parent paging', () => {
     const service = Object.assign(Object.create(VisitGroupsService.prototype), {
       groupRepo: { findOneBy: async () => parent },
       itemRepo: { find: async () => [{ bookingId: booking.id, sequence: 1 }] },
-      dataSource: { getRepository: () => ({ find: async () => [booking] }) },
+      dataSource: { getRepository: () => ({ find: async () => [booking] }), manager: { findOne: async () => null } },
     }) as VisitGroupsService;
     const result = await service.detail(parent.id, { id: parent.customerId });
     expect(result.leadBookingId).toBe(booking.id);
@@ -131,17 +131,34 @@ describe('VisitGroupsService parent paging', () => {
     expect(booking.addressTextSnapshot).toBe('SYNTHETIC_PRIVATE_DETAIL');
   });
 
+  it('FH-08: reads the technicians invited for the visit once and shows them without contact details', async () => {
+    const booking = (id: string, invitations: object[]) => ({ id, customerId: parent.customerId, visitGroupId: parent.id, status: 'matching', invitations });
+    const invited = (technicianId: string) => ({ id: `i-${technicianId}`, bookingId: 'b1', technicianId, status: 'pending' });
+    const query = vi.fn(async () => [{ id: 't1', fullName: 'Thợ Một', avatarUrl: null, averageRating: '4.5', ratingCount: 2, trades: ['Điện lạnh'] }]);
+    const service = Object.assign(Object.create(VisitGroupsService.prototype), {
+      groupRepo: { findOneBy: async () => parent },
+      itemRepo: { find: async () => [{ bookingId: 'b1', sequence: 1 }, { bookingId: 'b2', sequence: 2 }] },
+      dataSource: { getRepository: () => ({ find: async () => [booking('b1', [invited('t1'), invited('gone')]), booking('b2', [])] }), manager: { findOne: async () => null, query } },
+    }) as VisitGroupsService;
+    const { items } = await service.detail(parent.id, { id: parent.customerId });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(items[0].booking!.invitations!.map((item) => item.technician)).toEqual([
+      { id: 't1', fullName: 'Thợ Một', avatarUrl: null, ratingAverage: 4.5, ratingCount: 2, trades: ['Điện lạnh'] }, null]);
+    expect(items[1].booking!.invitations).toEqual([]);
+  });
+
   it('constrains detail booking reads to the owner and group even with an unrelated item reference', async () => {
     const find = vi.fn(async () => []);
     const service = Object.assign(Object.create(VisitGroupsService.prototype), {
       groupRepo: { findOneBy: async () => parent },
       itemRepo: { find: async () => [{ bookingId: 'foreign-booking', sequence: 1 }] },
-      dataSource: { getRepository: () => ({ find }) },
+      dataSource: { getRepository: () => ({ find }), manager: { findOne: async () => null } },
     }) as VisitGroupsService;
     const result = await service.detail(parent.id, { id: parent.customerId });
     expect(find).toHaveBeenCalledWith({
       where: { id: expect.anything(), customerId: parent.customerId, visitGroupId: parent.id },
-      relations: ['media'],
+      relations: ['media', 'invitations'],
+      relationLoadStrategy: 'query',
     });
     expect(result.items[0].booking).toBeNull();
   });
@@ -267,6 +284,18 @@ describe('VisitGroupsService parent paging', () => {
     expect(deriveVisitGroupStatus([child(1, { outcome: 'quote_declined', orderStatus: 'cancelled' })])).toBe('quote_declined');
     expect(deriveVisitGroupStatus([child(1, { bookingStatus: 'cancelled', orderStatus: null, orderId: null })])).toBe('cancelled');
     expect(deriveVisitGroupStatus([child(1, { outcome: 'succeeded', orderStatus: 'completed' })])).toBe('completed');
+  });
+
+  it('a group with no device left reads as cancelled when it is marked cancelled, not as a live request (28/12)', () => {
+    expect(deriveVisitGroupStatus([], 'cancelled')).toBe('cancelled');
+    expect(deriveVisitGroupStatus([])).toBe('no_technician');
+    expect(deriveVisitGroupStatus([], 'submitted')).toBe('no_technician');
+    // The marker never overrides a device that is still running.
+    expect(deriveVisitGroupStatus([child(1, { orderStatus: 'under_repair' })], 'cancelled')).toBe('under_repair');
+    const sql = visitGroupStatusSql('vg');
+    expect(sql.indexOf("vg.status = 'cancelled' THEN 'cancelled'")).toBeGreaterThan(-1);
+    expect(sql.indexOf("vg.status = 'cancelled' THEN 'cancelled'")).toBeLessThan(sql.indexOf("THEN 'under_repair'"));
+    expect(sql).toMatch(/WHEN NOT EXISTS \(\s*SELECT 1 FROM visit_group_items vgi[\s\S]*?vg\.status = 'cancelled' THEN 'cancelled'/);
   });
 
   it.each([

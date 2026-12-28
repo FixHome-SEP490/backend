@@ -403,6 +403,27 @@ describe('AuthService', () => {
         { isRevoked: true },
       );
     });
+
+    it('SEC-01: an email OTP reset proves the email, so it becomes verified and old sessions end', async () => {
+      const user = { ...mockUser, isEmailVerified: false, isPhoneVerified: true };
+      userRepository.findOne.mockResolvedValue(user);
+      const otp = '112233';
+      otpRepository.findOne.mockResolvedValue({
+        id: 'otp-uuid-reset-2', email: mockUser.email,
+        codeHash: createHash('sha256').update(otp).digest('hex'),
+        purpose: OtpPurpose.RESET_PASSWORD, expiresAt: new Date(Date.now() + 300000),
+        attempts: 0, maxAttempts: 5, isUsed: false,
+      });
+
+      await authService.resetPassword({ email: mockUser.email, otp, newPassword: 'NewSecurePassword456!' });
+
+      expect(user.isEmailVerified).toBe(true);
+      expect(user.passwordHash).not.toBe(mockUser.passwordHash);
+      expect(refreshTokenRepository.update).toHaveBeenCalledWith(
+        { userId: mockUser.id, isRevoked: false },
+        { isRevoked: true },
+      );
+    });
   });
 
   describe('refresh token rotation', () => {

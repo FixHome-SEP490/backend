@@ -8,15 +8,19 @@ import { AuditLogService } from '../audit-log/audit-log.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { InvitationsService } from '../bookings/invitations.service';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from '../bookings/pending-visit-quota';
+import { guaranteeOf, guaranteeView, holdGuarantee, lockGuaranteeCustomer, settleEndedGuarantee, visitScope } from '../booking-guarantee/booking-guarantee';
+import { readGuaranteePolicy } from '../booking-guarantee/guarantee-policy';
 import { ScheduleBookingDto } from '../bookings/booking.dto';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
 import { Booking } from '../bookings/entities/booking.entity';
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
 import { CreateBookingDto } from '../bookings/booking.dto';
 import { toBookingResponse } from '../bookings/booking-privacy.dto';
+import { withInvitedTechnicians } from '../bookings/invited-technician';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { SupportCasesService } from '../support-cases/support-cases.service';
 import { BusinessConfigService } from '../system-config/business-config.service';
+import { readInspectionFeePolicy } from '../finance/inspection-fee-terms';
 import { InvitationStatus } from '../../shared/enums';
 import { VisitGroup } from './entities/visit-group.entity';
 import { VisitGroupItem } from './entities/visit-group-item.entity';
@@ -55,7 +59,7 @@ export class VisitGroupsService {
     return { enabled: await this.isEnabled(), deviceLimit: VISIT_GROUP_DEVICE_LIMIT, hotline: await this.hotline() };
   }
 
-  async create(dto: CreateVisitGroupDto, customer: Customer, externalManager?: EntityManager) {
+  async create(dto: CreateVisitGroupDto, customer: Customer, externalManager?: EntityManager, options?: { applyInspectionFee?: boolean }) {
     if (customer.role !== Role.CUSTOMER) throw new ForbiddenException('Customer role required');
     await this.assertEnabled();
     if (dto.items.length > VISIT_GROUP_DEVICE_LIMIT) {
@@ -71,6 +75,10 @@ export class VisitGroupsService {
       if (earlier) return this.detail(earlier.id, customer);
     }
 
+    // Public requests (direct or a submitted draft) freeze fee terms; internal rebooks never do.
+    // A guarantee for the visit replaces the inspection fee.
+    const guaranteePolicy = dto.guaranteeConsent ? await readGuaranteePolicy(this.config) : null;
+    const inspectionPolicy = guaranteePolicy || (externalManager && !options?.applyInspectionFee) ? null : await readInspectionFeePolicy(this.config);
     let groupId: string;
     try {
       const createInManager = async (manager: EntityManager) => {
@@ -93,6 +101,9 @@ export class VisitGroupsService {
           idempotencyKey: dto.idempotencyKey ?? null,
         }));
         const children: Booking[] = [];
+        // Public requests only, read once for every device of the visit; internal rebooks carry no fee terms.
+        // With the fee OFF the child call is exactly what it was before the feature.
+        const inspection = inspectionPolicy?.enabled ? { policy: inspectionPolicy, consent: dto.inspectionFeeConsent } : undefined;
         for (const [index, item] of dto.items.entries()) {
           const childDto: CreateBookingDto = {
             serviceId: item.serviceId,
@@ -113,7 +124,7 @@ export class VisitGroupsService {
             // the app puts first; the others carry their own description.
             ...(index === 0 && dto.aiSessionId ? { aiSessionId: dto.aiSessionId } : {}),
           };
-          const child = await this.bookingsService.create(childDto, customer, { manager, visitGroupId: group.id });
+          const child = await this.bookingsService.create(childDto, customer, { manager, visitGroupId: group.id, ...(inspection ? { inspection } : {}) });
           children.push(child);
           await manager.insert(VisitGroupItem, {
             groupId: group.id,
@@ -149,6 +160,8 @@ export class VisitGroupsService {
           resourceId: group.id,
           after: { devices: children.length, bookingIds: children.map((child) => child.id) },
         });
+        // Once for the whole visit; money that cannot be held takes every device back.
+        if (guaranteePolicy) await holdGuarantee(manager, { customerId: customer.id, policy: guaranteePolicy, consent: dto.guaranteeConsent!, visitGroupId: group.id });
         return group.id;
       };
       groupId = externalManager ? await createInManager(externalManager) : await this.dataSource.transaction(createInManager);
@@ -168,11 +181,15 @@ export class VisitGroupsService {
     if (!group) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
     const items = await (manager ? manager.find(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } }) : this.itemRepo.find({ where: { groupId }, order: { sequence: 'ASC' } }));
     const bookings = items.length
-      ? await (manager ?? this.dataSource).getRepository(Booking).find({ where: { id: In(items.map((item) => item.bookingId)), customerId: customer.id, visitGroupId: group.id }, relations: ['media'] })
+      ? await (manager ?? this.dataSource).getRepository(Booking).find({ where: { id: In(items.map((item) => item.bookingId)), customerId: customer.id, visitGroupId: group.id }, relations: ['media', 'invitations'],
+        relationLoadStrategy: 'query' })
       : [];
+    // FH-08: one read for the technicians invited anywhere in the visit.
+    await withInvitedTechnicians(manager ?? this.dataSource.manager, bookings.flatMap((booking) => booking.invitations ?? []));
     const byId = new Map(bookings.map((booking) => [booking.id, booking]));
     return {
       ...group,
+      guarantee: guaranteeView(await guaranteeOf(manager ?? this.dataSource.manager, visitScope(group.id)), false),
       // Matching (candidates, shortlist, the invitations) runs on this booking for the whole visit.
       leadBookingId: items[0]?.bookingId ?? null,
       items: items.map((item) => ({
@@ -346,7 +363,7 @@ export class VisitGroupsService {
     }
     const data = groups.map((group) => {
       const items = byGroup.get(group.id) ?? [];
-      const status = deriveVisitGroupStatus(items as VisitGroupReadItemStatus[]);
+      const status = deriveVisitGroupStatus(items as VisitGroupReadItemStatus[], group.status);
       return {
         id: group.id,
         createdAt: group.createdAt,
@@ -439,17 +456,24 @@ export class VisitGroupsService {
     return lead.bookingId;
   }
 
+  /** L02: what cancelling the whole visit would do for its customer (read only). */
+  async cancelPreview(groupId: string, customer: { id: string; role: string }) {
+    return this.serviceOrders.visitCancelPreview(groupId, customer);
+  }
+
   /**
    * Cancel the whole visit before a technician holds it. No device can be
    * cancelled on its own (see refuseLoneGroupedBookingAction).
    */
-  async cancel(groupId: string, reason: string, customer: { id: string; role: string }) {
+  async cancel(groupId: string, reason: string, customer: { id: string; role: string }, previewToken?: string) {
     // Once a technician holds the visit, every order is cancelled by the order rules.
     if (await this.hasOrders(groupId)) {
-      await this.serviceOrders.cancelVisit(groupId, { reason }, customer);
+      await this.serviceOrders.cancelVisit(groupId, { reason, previewToken }, customer);
       return this.detail(groupId, customer);
     }
+    const deps = previewToken === undefined ? null : await this.serviceOrders.cancelPreviewDeps();
     await this.dataSource.transaction(async (manager) => {
+      await lockGuaranteeCustomer(manager, { visitGroupId: groupId });
       // The lead booking's row is the visit's lock, taken first as Accept and the matching sweep do.
       const lead = await manager.findOne(VisitGroupItem, { where: { groupId }, order: { sequence: 'ASC' } });
       if (lead) await manager.findOne(Booking, { where: { id: lead.bookingId }, lock: { mode: 'pessimistic_write' } });
@@ -457,7 +481,11 @@ export class VisitGroupsService {
       if (!group) throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Visit group not found');
       if (group.status === 'cancelled') return;
       const children = await manager.find(Booking, { where: { visitGroupId: groupId }, order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' } });
+      // L02: every row is locked; a technician who took the visit since the preview makes it stale (409, nothing written).
+      if (deps) await this.serviceOrders.assertVisitCancelPreview(manager, groupId, previewToken, customer, deps);
       const ids = children.map((child) => child.id);
+      const stillOpen = children.filter((child) => child.status !== BookingStatus.CANCELLED);
+      const visitFromStatus = stillOpen.length && stillOpen.every((child) => child.status === BookingStatus.CLOSED) ? BookingStatus.CLOSED : group.status;
       if (ids.length && await manager.count(ServiceOrder, { where: { bookingId: In(ids), status: Not(ServiceOrderStatus.CANCELLED) } })) {
         throw new BusinessException(ErrorCodes.ORDER_INVALID_TRANSITION, 'Thợ đã nhận lượt sửa này, vui lòng huỷ từ đơn sửa chữa.');
       }
@@ -484,8 +512,10 @@ export class VisitGroupsService {
         action: 'VISIT_GROUP_CANCEL',
         resourceType: 'visit_group',
         resourceId: groupId,
-        after: { reason, bookingIds: ids },
+        // fromStatus 'closed': every open device was already closed for want of a technician (customer-risk leaves it out).
+        after: { reason, bookingIds: ids, fromStatus: visitFromStatus },
       });
+      await settleEndedGuarantee(manager, visitScope(groupId), customer);
     });
     return this.detail(groupId, customer);
   }

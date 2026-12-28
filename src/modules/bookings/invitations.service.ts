@@ -1,8 +1,10 @@
 import { snapshotLaborWarranty } from '../service-orders/labor-warranty';
 import { Injectable, ForbiddenException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { customerHighRiskMap } from '../customer-risk/customer-risk';
 import { ServiceOrderStateMachine } from '../service-orders/service-order-state-machine';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
+import { withInvitedTechnicians } from './invited-technician';
 import { BookingInvitation } from './entities/booking-invitation.entity';
 import { BookingInvitationGroup } from './entities/booking-invitation-group.entity';
 import { Booking } from './entities/booking.entity';
@@ -29,7 +31,10 @@ import { TechnicianInvitationPreviewDto, toTechnicianInvitationPreview } from '.
 import { technicianDistances } from './technician-distance';
 import { AcceptGreetingPublisher } from '../messaging/accept-greeting.publisher';
 import { checkPendingVisitQuota, lockPendingVisitCustomer } from './pending-visit-quota';
+import { technicianGuarantees, UNKNOWN_GUARANTEE } from '../booking-guarantee/booking-guarantee';
 import { linkConsentedRebookOrder } from '../support-cases/rebook-consent';
+import { invitationContactEnabled } from './invitation-contact.service';
+import { notifyHighRiskUnmatched } from './high-risk-unmatched';
 
 type ManualNotice = Parameters<NotificationsService['createNotification']>[0];
 
@@ -93,6 +98,12 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     );
     for (const { bookingId } of waiting) await this.autoAcceptPending(bookingId);
     await this.closeUnsentPastWindow();
+    // "SM hỗ trợ khách có nhãn rủi ro": tell the dispatching managers once about a high-risk request left without a technician.
+    try {
+      await notifyHighRiskUnmatched(this.dataSource);
+    } catch (error) {
+      this.logger.warn(`high-risk unmatched notice skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**
@@ -167,8 +178,10 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
    */
   async createShortlist(bookingId: string, technicianIds: string[], customer: { id: string; role: string }, opts: { asVisit?: boolean } = {}): Promise<BookingInvitation[]> {
     const invitations = await this.openShortlist(bookingId, technicianIds, customer, opts);
-    if (!(await this.autoAcceptPending(bookingId))) return invitations;
-    return this.invitationRepo.find({ where: { bookingId }, order: { priorityOrder: 'ASC' } });
+    const current = await this.autoAcceptPending(bookingId)
+      ? await this.invitationRepo.find({ where: { bookingId }, order: { priorityOrder: 'ASC' } }) : invitations;
+    // FH-08: the customer reads back whom they invited, for one booking and for a visit.
+    return withInvitedTechnicians(this.dataSource.manager, current);
   }
 
   private async openShortlist(bookingId: string, technicianIds: string[], customer: { id: string; role: string }, opts: { asVisit?: boolean } = {}): Promise<BookingInvitation[]> {
@@ -254,9 +267,16 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
     );
     const distances = await technicianDistances(this.dataSource.manager, technicianId, live.map(i => i.booking));
     const devices = await visitDevicesOf(this.dataSource.manager, live.map(i => i.booking));
+    // PO 24/12/2026: one batch for every customer on the list; a failure reads as false.
+    const risk = await customerHighRiskMap(this.dataSource.manager, live.map(i => i.booking.customerId));
+    const guarantees = await technicianGuarantees(this.dataSource.manager, live.map(i => i.booking));
+    const contactAvailable = await invitationContactEnabled(this.configService);
     return live.map(invitation => toTechnicianInvitationPreview(invitation, {
       distanceKm: distances.get(invitation.bookingId) ?? null,
       visitDevices: devices.get(invitation.bookingId),
+      customerHighRisk: risk.get(invitation.booking.customerId) === true,
+      guarantee: guarantees.get(invitation.booking.id) ?? UNKNOWN_GUARANTEE,
+      contactAvailable,
     }));
   }
 

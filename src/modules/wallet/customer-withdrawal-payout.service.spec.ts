@@ -2,12 +2,13 @@ import 'reflect-metadata';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConflictException } from '@nestjs/common';
 import { BusinessException } from '../../common/exceptions/business.exception';
-import { WithdrawalStatus } from '../../shared/enums';
+import { Role, WithdrawalStatus } from '../../shared/enums';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { CustomerWallet } from '../customer-wallet/entities/customer-wallet.entity';
 import { CustomerWalletTransaction } from '../customer-wallet/entities/customer-wallet-transaction.entity';
 import { CustomerWithdrawalPayoutService, toCustomerWithdrawalResponse, toStaffCustomerWithdrawalResponse } from './customer-withdrawal-payout.service';
 import { MIN_WITHDRAWAL_AMOUNT } from './dto';
+import { ServiceManagerWalletController } from './service-manager-wallet.controller';
 import { PayoutRejectedError, PayoutResult, PayoutUnknownError } from './payout/payout-provider';
 import { PAYOUT_NOT_FOUND_GRACE_MS } from './withdrawal-payout.service';
 
@@ -313,14 +314,59 @@ describe('customer withdrawals as staff see them (PO 16/10/2026)', () => {
     failureReason: 'Chưa xác nhận được với payOS: timeout', updatedAt: new Date(),
   } as never;
 
-  it('keeps the raw provider reason and the customer contact for staff, masks the account', () => {
-    const view = toStaffCustomerWithdrawalResponse(row, { id: 'c1', fullName: 'Nguyễn Văn A', email: 'a@b.c', phoneNumber: '0900000000' } as never);
+  it('keeps the raw provider reason for staff, masks the account', () => {
+    const view = toStaffCustomerWithdrawalResponse(row, { id: 'c1', fullName: 'Nguyễn Văn A', email: 'a@b.c', phoneNumber: '0900000000' } as never, Role.SERVICE_MANAGER);
     expect(view).toMatchObject({ bankAccountNumber: '••••6789', payoutState: 'UNKNOWN', failureReason: 'Chưa xác nhận được với payOS: timeout', customer: { id: 'c1', fullName: 'Nguyễn Văn A' } });
     // The customer's own view still hides it while the payout is in flight.
     expect(toCustomerWithdrawalResponse(row).failureReason).toBeNull();
   });
 
+  // C01 (PO 24/12/2026).
+  const PHONE = '0901112233', EMAIL = 'khach@example.test';
+  const user = { id: 'c1', fullName: 'Nguyễn Văn A', email: EMAIL, phoneNumber: PHONE };
+  function staffSetup() {
+    const where: { sql: string; params: Record<string, unknown> }[] = [];
+    const qb: Record<string, unknown> = {};
+    for (const method of ['innerJoin', 'orderBy', 'addOrderBy', 'skip', 'take']) qb[method] = vi.fn(() => qb);
+    qb.andWhere = vi.fn((sql: string, params: Record<string, unknown>) => { where.push({ sql, params }); return qb; });
+    qb.getManyAndCount = vi.fn(async () => [[row], 1]);
+    const service = Object.create(CustomerWithdrawalPayoutService.prototype) as CustomerWithdrawalPayoutService;
+    Object.assign(service, { withdrawalRepo: { createQueryBuilder: () => qb }, reconcile: vi.fn(async () => row),
+      dataSource: { getRepository: () => ({ find: async () => [user], findOne: async () => user }) } });
+    return { controller: new ServiceManagerWalletController({} as never, {} as never, service), where };
+  }
+
+  it('C01: a manager gets phone and email masked on the list and after a reconcile; an admin gets them in full', async () => {
+    const { controller } = staffSetup();
+    for (const role of [Role.SERVICE_MANAGER, undefined as never]) {
+      for (const view of [(await controller.listCustomerWithdrawals({}, role)).data[0], await controller.reconcileCustomerWithdrawal('id', role)]) {
+        expect(view.customer).toEqual({ id: 'c1', fullName: 'Nguyễn Văn A', phoneNumber: '090••••233', email: 'k***@example.test' });
+        expect(JSON.stringify(view)).not.toMatch(new RegExp(`${PHONE}|${EMAIL}`));
+      }
+    }
+    for (const view of [(await controller.listCustomerWithdrawals({}, Role.ADMIN)).data[0], await controller.reconcileCustomerWithdrawal('id', Role.ADMIN)]) {
+      expect(view.customer).toEqual(user);
+    }
+  });
+
+  it('C01: a manager finds a contact only by the whole value; a piece of it searches names only', async () => {
+    const searched = async (search: string, role: Role) => {
+      const { controller, where } = staffSetup();
+      await controller.listCustomerWithdrawals({ search }, role);
+      expect(where).toHaveLength(1);
+      return where[0];
+    };
+    expect(await searched('+84 901 112 233', Role.SERVICE_MANAGER)).toEqual({ sql: 'u.phone_number IN (:...wholePhones)', params: { wholePhones: [PHONE, '+84901112233', '84901112233'] } });
+    expect(await searched(` ${EMAIL.toUpperCase()} `, Role.SERVICE_MANAGER)).toEqual({ sql: 'lower(u.email) = :wholeEmail', params: { wholeEmail: EMAIL } });
+    for (const piece of ['0901', '1112233', '090111223', 'khach', 'khach@', '@example.test', 'nguyen van', '%']) {
+      const { sql } = await searched(piece, Role.SERVICE_MANAGER);
+      expect(sql).toContain('u.full_name');
+      expect(sql).not.toMatch(/phone|email/);
+    }
+    expect((await searched('0901', Role.ADMIN)).sql).toMatch(/u\.email[\s\S]*u\.phone_number/);
+  });
+
   it('shows no contact rather than failing when the account is gone', () => {
-    expect(toStaffCustomerWithdrawalResponse(row).customer).toBeNull();
+    expect(toStaffCustomerWithdrawalResponse(row, undefined, Role.ADMIN).customer).toBeNull();
   });
 });

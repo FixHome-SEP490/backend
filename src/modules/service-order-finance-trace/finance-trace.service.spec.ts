@@ -8,7 +8,7 @@ const GROUP_ID = '33333333-3333-4333-8333-333333333333';
 const OTHER_ORDER = '44444444-4444-4444-8444-444444444444';
 const OTHER_INVOICE = '55555555-5555-4555-8555-555555555555';
 
-function repo(overrides: Record<string, unknown> = {}) { return { find: vi.fn().mockResolvedValue([]), findOne: vi.fn().mockResolvedValue(null), findOneBy: vi.fn().mockResolvedValue(null), ...overrides }; }
+function repo(overrides: Record<string, unknown> = {}) { return { find: vi.fn().mockResolvedValue([]), findOne: vi.fn().mockResolvedValue(null), findOneBy: vi.fn().mockResolvedValue(null), manager: { query: vi.fn().mockResolvedValue([]), getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) }, ...overrides }; }
 function queryBuilder(rows: unknown[]) {
   const calls: Array<[string, unknown]> = [];
   const qb: any = {};
@@ -16,7 +16,7 @@ function queryBuilder(rows: unknown[]) {
   qb.getMany = vi.fn().mockResolvedValue(rows);
   return { qb, calls };
 }
-function makeService({ group = false, invoicePresent = true, platformDueRows = [], initialPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'], finalPermissions, finalRole }: { group?: boolean; invoicePresent?: boolean; platformDueRows?: any[]; initialPermissions?: string[]; finalPermissions?: string[]; finalRole?: string } = {}) {
+function makeService({ group = false, invoicePresent = true, platformDueRows = [], initialPermissions = ['order:read_related', 'invoice:read_related', 'support:read_all'], finalPermissions, finalRole, walletTransactions }: { group?: boolean; invoicePresent?: boolean; platformDueRows?: any[]; initialPermissions?: string[]; finalPermissions?: string[]; finalRole?: string; walletTransactions?: Record<string, unknown> } = {}) {
   const access = (permissions: string[], role: string = Role.SERVICE_MANAGER) => ({ role, isActive: true, status: 'active', permissions, permissionOverrides: null });
   const groupPayment = { id: 'group-payment', visitGroupId: GROUP_ID, rail: 'vnpay', status: 'verified', amount: 160000, allocations: [
     { invoiceId: INVOICE_ID, serviceOrderId: ORDER_ID, amount: 60000 },
@@ -55,7 +55,7 @@ function makeService({ group = false, invoicePresent = true, platformDueRows = [
     repo({ createQueryBuilder: vi.fn(() => groupQb.qb) }) as any,
     repo() as any,
     platformDues as any,
-    repo() as any,
+    repo(walletTransactions) as any,
     repo() as any,
     repo() as any,
     repo({ createQueryBuilder: vi.fn(() => voucherQb.qb) }) as any,
@@ -66,6 +66,24 @@ function makeService({ group = false, invoicePresent = true, platformDueRows = [
 }
 
 describe('FinanceTraceService', () => {
+  it('L08: every technician wallet row carries its wallet, so rows of two wallets (a reassignment) are never summed as one', async () => {
+    const tx = (id: string, walletId: string, type: string, before: number, after: number) => ({ id, walletId, type, amount: Math.abs(after - before), balanceBefore: before, balanceAfter: after, referenceType: 'SERVICE_ORDER', referenceId: ORDER_ID, createdAt: new Date('2026-12-12T03:00:00Z') });
+    const claimId = '66666666-6666-4666-8666-666666666666';
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM warranty_claims')) return [{ id: claimId, status: 'resolved', handoverCount: 1, refundAmount: null }];
+      if (sql.includes('FROM wallet_transactions')) return [{ id: 'w-tx', walletId: 'wallet-b', claimId, amount: '35000', balanceBefore: '500000', balanceAfter: '465000', key: 'WARRANTY_HANDOVER:x:1', createdAt: new Date('2026-12-13T03:00:00Z') }];
+      return [];
+    });
+    const { service } = makeService({ walletTransactions: {
+      find: vi.fn(async (options: any) => options.where?.referenceType === 'SERVICE_ORDER' ? [tx('a', 'wallet-a', 'PLATFORM_FEE', 300000, 280000), tx('b', 'wallet-b', 'ONLINE_EARNING', 100000, 180000)] : []),
+      manager: { query, getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) },
+    } });
+    const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
+    expect(result.technicianWalletTransactions.map(row => [row.id, row.walletId, row.direction])).toEqual([['a', 'wallet-a', 'debit'], ['b', 'wallet-b', 'credit']]);
+    expect(result.warranty.claims[0].walletTransactions[0]).toMatchObject({ id: 'w-tx', walletId: 'wallet-b', direction: 'debit' });
+    expect(String(query.mock.calls.find(([sql]) => String(sql).includes("reference_type = 'WARRANTY_CLAIM'"))?.[0])).toContain('wallet_id AS "walletId"');
+  });
+
   it('returns only the selected order and invoice allocation for group payment and cash intent', async () => {
     const { service, groupQb, intentQb, voucherQb } = makeService({ group: true });
     const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
@@ -155,5 +173,61 @@ describe('FinanceTraceService', () => {
   it('rejects a role change before returning the trace', async () => {
     const { service } = makeService({ finalRole: Role.ADMIN });
     await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  });
+
+  describe('booking guarantee', () => {
+    const CASE_ID = '77777777-7777-4777-8777-777777777777';
+    const row = (extra: Record<string, unknown> = {}) => ({ id: 'g1', visitGroupId: null, status: 'RETAINED', amountVnd: 50000, technicianShareBps: 9000, releasedVnd: 0, appliedVnd: 0,
+      appliedToOrderVnd: '0', retainedVnd: 50000, technicianShareVnd: 45000, platformShareVnd: 5000, reasonText: 'Báo giá đúng với thiết bị', supportCaseId: CASE_ID,
+      heldAt: new Date('2026-12-27T02:00:00Z'), settledAt: new Date('2026-12-27T04:00:00Z'), ledger: [
+        { id: 'c1', side: 'CUSTOMER', kind: 'HOLD', amount: 50000, at: '2026-12-27T02:00:00+00:00' },
+        { id: 't1', side: 'TECHNICIAN', kind: 'COMPENSATION', amount: 45000, at: '2026-12-27T04:00:00+00:00' }], ...extra });
+    const withGuarantee = (answer: () => unknown, options: Parameters<typeof makeService>[0] = {}) => {
+      const query = vi.fn(async (sql: string, _params?: unknown[]) => (sql.includes('FROM booking_guarantees') ? answer() : []));
+      const made = makeService({ invoicePresent: false, ...options, walletTransactions: { manager: { query, getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) } } });
+      return { ...made, query, read: () => made.service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER }) };
+    };
+
+    it('is told for a cancelled order without an invoice, with the figures and entries as stored', async () => {
+      const { read, query } = withGuarantee(() => [row()]);
+      const result = await read();
+      expect(result.invoice).toBeNull();
+      expect(result.guarantee).toEqual({ id: 'g1', scope: 'BOOKING', status: 'RETAINED', amountVnd: 50000, heldAt: '2026-12-27T02:00:00.000Z', settledAt: '2026-12-27T04:00:00.000Z',
+        releasedVnd: 0, appliedVnd: 0, appliedToOrderVnd: 0, retainedVnd: 50000, technicianShareVnd: 45000, platformShareVnd: 5000, technicianShareBps: 9000,
+        reasonText: 'Báo giá đúng với thiết bị', supportCaseId: CASE_ID, ledger: [
+          { id: 'c1', side: 'CUSTOMER', kind: 'HOLD', amountVnd: 50000, createdAt: '2026-12-27T02:00:00.000Z' },
+          { id: 't1', side: 'TECHNICIAN', kind: 'COMPENSATION', amountVnd: 45000, createdAt: '2026-12-27T04:00:00.000Z' }] });
+      expect(result.dataAvailability.guaranteeAvailable).toBe(true);
+      expect(query.mock.calls.find(([sql]) => sql.includes('FROM booking_guarantees'))?.[1]).toEqual(['booking', null, ORDER_ID]);
+      for (const [sql] of query.mock.calls) expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b/i);
+    });
+
+    it('null means there is none; a read that failed leaves the field out and says so, and the rest still answers', async () => {
+      const none = await withGuarantee(() => []).read();
+      expect(none.guarantee).toBeNull();
+      expect(none.dataAvailability.guaranteeAvailable).toBe(true);
+      const failed = await withGuarantee(() => { throw new Error('connection lost'); }).read();
+      expect(failed).not.toHaveProperty('guarantee');
+      expect(failed.dataAvailability.guaranteeAvailable).toBe(false);
+      expect(failed.orderId).toBe(ORDER_ID);
+    });
+
+    it('a visit reads its shared guarantee by the visit, never by the device', async () => {
+      const { read, query } = withGuarantee(() => [row({ visitGroupId: GROUP_ID, status: 'APPLIED', retainedVnd: 0, appliedVnd: 50000, appliedToOrderVnd: '30000', technicianShareVnd: 0, platformShareVnd: 0, supportCaseId: null })], { group: true });
+      expect((await read()).guarantee).toMatchObject({ scope: 'VISIT_GROUP', appliedVnd: 50000, appliedToOrderVnd: 30000 });
+      expect(query.mock.calls.find(([sql]) => sql.includes('FROM booking_guarantees'))?.[1]).toEqual(['booking', GROUP_ID, ORDER_ID]);
+    });
+
+    it('names the case only to a manager who may read support cases, and shows nothing once access is revoked', async () => {
+      const finance = ['order:read_related', 'invoice:read_related'];
+      const plain = await withGuarantee(() => [row()], { initialPermissions: finance, finalPermissions: finance }).read();
+      expect(plain.guarantee).toMatchObject({ retainedVnd: 50000, supportCaseId: null });
+      await expect(withGuarantee(() => [row()], { finalPermissions: finance }).read()).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+    });
+
+    it('an unknown state or a malformed figure is unknown, not zero', async () => {
+      const { guarantee } = await withGuarantee(() => [row({ status: 'LATER', retainedVnd: 'x', heldAt: null, ledger: null })]).read();
+      expect(guarantee).toMatchObject({ status: null, retainedVnd: null, heldAt: null, ledger: [] });
+    });
   });
 });

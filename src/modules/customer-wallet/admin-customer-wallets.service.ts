@@ -50,21 +50,24 @@ export class AdminCustomerWalletsService {
       }
       where.push(`(${any.join(' OR ')})`);
     }
-    if (query.withBalance) where.push(`COALESCE(w."balance", 0) > 0`);
-    const from = `FROM "users" u LEFT JOIN "customer_wallets" w ON w."user_id" = u."id" WHERE ${where.join(' AND ')}`;
+    // Money held by a booking guarantee has left the balance but is still the customer's.
+    if (query.withBalance) where.push(`COALESCE(w."balance", 0) + COALESCE(g.held, 0) > 0`);
+    const from = `FROM "users" u LEFT JOIN "customer_wallets" w ON w."user_id" = u."id"
+         LEFT JOIN (SELECT customer_id, SUM(amount_vnd) AS held FROM booking_guarantees WHERE status IN ('HELD', 'REVIEW_PENDING') GROUP BY customer_id) g ON g.customer_id = u."id"
+        WHERE ${where.join(' AND ')}`;
     const [{ total }] = await this.dataSource.query(`SELECT COUNT(*)::int AS total ${from}`, params);
-    const [{ sum }] = await this.dataSource.query(`SELECT COALESCE(SUM(w."balance"), 0)::bigint AS sum ${from}`, params);
+    const [{ sum, held }] = await this.dataSource.query(`SELECT COALESCE(SUM(w."balance"), 0)::bigint AS sum, COALESCE(SUM(g.held), 0)::bigint AS held ${from}`, params);
     const rows = await this.dataSource.query(
       `SELECT u."id" AS "userId", u."full_name" AS "fullName", u."email", u."phone_number" AS "phoneNumber", u."status",
-              COALESCE(w."balance", 0) AS "balance", w."updated_at" AS "updatedAt"
+              COALESCE(w."balance", 0) AS "balance", COALESCE(g.held, 0) AS "heldVnd", w."updated_at" AS "updatedAt"
          ${from}
         ORDER BY COALESCE(w."balance", 0) DESC, u."full_name" ASC, u."id" ASC
         LIMIT ${add(limit)} OFFSET ${add((page - 1) * limit)}`,
       params,
     );
     return {
-      data: rows.map((r: Record<string, unknown>) => ({ ...r, balance: Number(r.balance) })),
-      meta: { page, limit, total, totalPages: Math.ceil(total / limit), totalBalance: Number(sum) },
+      data: rows.map((r: Record<string, unknown>) => ({ ...r, balance: Number(r.balance), heldVnd: Number(r.heldVnd) })),
+      meta: { page, limit, total, totalPages: Math.ceil(total / limit), totalBalance: Number(sum), totalHeldVnd: Number(held) },
     };
   }
 

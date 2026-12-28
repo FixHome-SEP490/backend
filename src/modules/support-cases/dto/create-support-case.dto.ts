@@ -14,6 +14,7 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { SupportCaseType } from '../../../shared/enums';
+import { HasLetterOrDigit } from '../../../shared/validation/text.validators';
 import {
   SUPPORT_CASE_MAX_DESCRIPTION_LENGTH,
   SUPPORT_CASE_MAX_EVIDENCE_REF_LENGTH,
@@ -54,6 +55,7 @@ export class CreateSupportCaseDto {
   @Transform(trimString)
   @MinLength(1)
   @MaxLength(SUPPORT_CASE_MAX_REASON_LENGTH)
+  @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' })
   reason: string;
 
   @ApiPropertyOptional({

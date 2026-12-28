@@ -20,7 +20,10 @@ const make = (options: { found?: unknown[]; locked?: unknown; visits?: unknown[]
     findOne: vi.fn(async () => ('locked' in options ? options.locked : claim())),
     update: vi.fn().mockResolvedValue({ affected: 1 }),
   };
-  const claimRepo = { find: vi.fn(async () => options.found ?? [claim()]) };
+  const builder: Record<string, unknown> = {};
+  for (const name of ['where', 'andWhere', 'orderBy', 'take']) builder[name] = vi.fn(() => builder);
+  builder.getMany = vi.fn(async () => options.found ?? [claim()]);
+  const claimRepo = { find: vi.fn(async () => options.found ?? [claim()]), createQueryBuilder: vi.fn(() => builder) };
   const visitRepo = { find: vi.fn(async () => options.visits ?? []) };
   const requestRepo = { find: vi.fn(async () => options.requests ?? []) };
   const dataSource = {
@@ -43,14 +46,16 @@ describe('technician who never answers', () => {
     expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', {
       declinedByTechnicianId: 'tech-1', declineReasonCode: 'no_response', declineReview: 'pending', declinedAt: NOW,
     });
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', 'order-1');
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1');
+    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', 'order-1', expect.anything());
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1', expect.anything());
   });
 
   it('uses the configured window, counting from the reminder when there was one', async () => {
     const { service, claimRepo } = make({ config: { 'warranty.tech_response_hours': 36, 'warranty.tech_remind_hours': 12 } });
     await service.sweepUnresponded(NOW);
-    const [reminded, never] = (claimRepo.find.mock.calls as any)[0][0].where;
+    // every window is searched twice: never flagged, and flagged but already judged
+    const where = (claimRepo.find.mock.calls as any)[0][0].where;
+    const [reminded, never] = [where[0], where[2]];
     expect(reminded.techRemindedAt.value.getTime()).toBe(ago(24).getTime());
     expect(never.updatedAt.value.getTime()).toBe(ago(36).getTime());
   });
@@ -86,7 +91,7 @@ describe('technician reminder', () => {
     const { service, tx, notifier } = make({ locked: claim({ updatedAt: ago(13) }) });
     await service.sweepRemind(NOW);
     expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { techRemindedAt: NOW });
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_CLAIM_SUBMITTED', 'order-1', expect.anything());
     expect(notifier.toManagers).not.toHaveBeenCalled();
   });
 
@@ -180,7 +185,7 @@ describe('technician who accepted but never showed', () => {
     expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', {
       noShowFlaggedAt: NOW, declineReview: 'pending', declinedByTechnicianId: 'tech-1', declineReasonCode: 'no_show', declinedAt: NOW,
     });
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_NO_SHOW', 'order-1');
+    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_NO_SHOW', 'order-1', expect.anything());
   });
 
   it('waits for the agreed visit time when it is later than the deadline', async () => {
@@ -214,8 +219,8 @@ describe('customer who stays silent', () => {
     expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', expect.objectContaining({
       status: WarrantyClaimStatus.RESOLVED, outcomeCode: 'fixed', awaitingPrompt: null, awaitingSince: null, resolvedAt: NOW,
     }));
-    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1');
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
   });
 
   it('accepts a not-covered conclusion by closing the claim as rejected', async () => {
@@ -250,7 +255,7 @@ describe('customer who stays silent', () => {
     expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', expect.objectContaining({
       status: WarrantyClaimStatus.RESOLVED, outcomeCode: 'fixed', resolutionNotes: 'Tự đóng sau khi khách hàng đồng ý.',
     }));
-    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), 'Yêu cầu bảo hành đã được đóng.', 'WARRANTY_DECISION_MADE', 'order-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), 'Yêu cầu bảo hành đã được đóng.', 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
   });
 
   it('does not close a claim the customer disputed while it waited for the lock', async () => {
@@ -288,3 +293,60 @@ describe('expired coverage and the whole sweep', () => {
   });
 });
 
+
+describe('customer who has to pick a new session', () => {
+  const waiting = (overrides: Record<string, unknown> = {}) => claim({ customerSlotRequired: true, awaitingSince: ago(30), lastReminderAt: null, ...overrides });
+
+  it('is reminded once after a day', async () => {
+    const { service, tx, notifier } = make({ found: [waiting()], locked: waiting() });
+    await service.sweepCustomerSlot(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { lastReminderAt: NOW });
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_SLOT_REQUIRED', 'order-1', 'claim-1');
+  });
+
+  it('is not reminded again before the 72 hour mark', async () => {
+    const reminded = waiting({ lastReminderAt: ago(5) });
+    const { service, tx, notifier } = make({ found: [reminded], locked: reminded });
+    await service.sweepCustomerSlot(NOW);
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(notifier.toUser).not.toHaveBeenCalled();
+  });
+
+  it('is reminded a second time after 72 hours', async () => {
+    const late = waiting({ awaitingSince: ago(80), lastReminderAt: ago(50) });
+    const { service, tx } = make({ found: [late], locked: late });
+    await service.sweepCustomerSlot(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { lastReminderAt: NOW });
+  });
+
+  it('closes the claim after the configured days and tells both sides', async () => {
+    const old = waiting({ awaitingSince: ago(24 * 8) });
+    const { service, tx, notifier } = make({ found: [old], locked: old });
+    await service.sweepCustomerSlot(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', expect.objectContaining({ status: WarrantyClaimStatus.REJECTED, outcomeCode: 'rejected', customerSlotRequired: false, declineReview: null }));
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', 'claim-1');
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', 'order-1', 'claim-1');
+  });
+
+  it('uses the configured number of days', async () => {
+    const week = waiting({ awaitingSince: ago(24 * 4) });
+    const { service, tx } = make({ found: [week], locked: week, config: { 'warranty.customer_slot_expire_days': 3 } });
+    await service.sweepCustomerSlot(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', expect.objectContaining({ status: WarrantyClaimStatus.REJECTED }));
+  });
+});
+
+describe('customer who has not answered yet', () => {
+  it('is warned a day before the claim closes itself, once', async () => {
+    const asked = claim({ status: WarrantyClaimStatus.AWAITING_CUSTOMER, awaitingPrompt: WarrantyCustomerPrompt.COMPLETION, awaitingSince: ago(50), lastReminderAt: null });
+    const { service, tx, notifier } = make({ found: [asked], locked: asked });
+    await service.sweepCustomerAnswerReminder(NOW);
+    expect(tx.update).toHaveBeenCalledWith(expect.anything(), 'claim-1', { lastReminderAt: NOW });
+    expect(notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', 'order-1', 'claim-1');
+
+    const already = { ...asked, lastReminderAt: ago(2) };
+    const again = make({ found: [already], locked: already });
+    await again.service.sweepCustomerAnswerReminder(NOW);
+    expect(again.tx.update).not.toHaveBeenCalled();
+  });
+});

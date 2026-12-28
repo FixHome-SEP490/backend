@@ -59,6 +59,10 @@ export const ErrorCodes = {
 
   // Service & Rebook
   SERVICE_INACTIVE: 'SERVICE_INACTIVE',
+  /** FINAL F05: the address lies in a paused service area; new repair orders are refused there. */
+  SERVICE_AREA_PAUSED: 'SERVICE_AREA_PAUSED',
+  /** FINAL F03: a check-in face cannot be approved without its check-in photo and the registered face it was compared with. */
+  CHECKIN_FACE_EVIDENCE_INCOMPLETE: 'CHECKIN_FACE_EVIDENCE_INCOMPLETE',
   REBOOK_SOURCE_NOT_FOUND: 'REBOOK_SOURCE_NOT_FOUND',
 
   // Chat
@@ -78,6 +82,38 @@ export const ErrorCodes = {
   SUPPORT_ACTION_UNAVAILABLE: 'SUPPORT_ACTION_UNAVAILABLE',
   /** The commandId was already used with different content. */
   SUPPORT_COMMAND_REUSED: 'SUPPORT_COMMAND_REUSED',
+  /** N01: the customer or technician already has the most open general support cases allowed. */
+  SUPPORT_OPEN_CASE_LIMIT: 'SUPPORT_OPEN_CASE_LIMIT',
+  /** D3: the approved refund was refused by the refund rules; the proposal is now FAILED. */
+  REFUND_EXECUTION_FAILED: 'REFUND_EXECUTION_FAILED',
+  /** D3: the case, the invoice or the refunds of the order changed after the proposal; propose again. */
+  REFUND_PROPOSAL_STALE: 'REFUND_PROPOSAL_STALE',
+  /** PO 24/12/2026: money goes back only through a proposal an admin approves, never by closing the case. */
+  REFUND_REQUIRES_APPROVAL: 'REFUND_REQUIRES_APPROVAL',
+  /** D2: the price or scope changed after the service manager prepared the draft; nothing was created. */
+  ASSISTED_DRAFT_QUOTE_CHANGED: 'ASSISTED_DRAFT_QUOTE_CHANGED',
+  /** Phần A: the customer's risk override changed (one is already active, or none is left to revoke). */
+  CUSTOMER_RISK_OVERRIDE_STATE_CHANGED: 'CUSTOMER_RISK_OVERRIDE_STATE_CHANGED',
+  /** Phần A: a requestId already used for a different command. */
+  CUSTOMER_RISK_REQUEST_REUSED: 'CUSTOMER_RISK_REQUEST_REUSED',
+
+  // Technician cooperation (V3 C)
+  /** technician.cooperation_exit_enabled is off: no new exit can start. */
+  COOPERATION_EXIT_DISABLED: 'COOPERATION_EXIT_DISABLED',
+  /** The exit preview expired or what it showed changed; preview again. */
+  COOPERATION_PREVIEW_STALE: 'COOPERATION_PREVIEW_STALE',
+  /** What the cancel preview showed (status, holder, points) changed before confirm; preview again. */
+  CANCEL_PREVIEW_STALE: 'CANCEL_PREVIEW_STALE',
+  /** The technician has already stopped cooperating. */
+  COOPERATION_ALREADY_EXITED: 'COOPERATION_ALREADY_EXITED',
+  /** A return request is already open for this exit, or there is no exit to return from. */
+  COOPERATION_RETURN_OPEN: 'COOPERATION_RETURN_OPEN',
+  /** The return request changed since it was read (expectedVersion) or is already decided. */
+  COOPERATION_VERSION_CHANGED: 'COOPERATION_VERSION_CHANGED',
+  /** The requestId/commandId was already used with different content. */
+  COOPERATION_COMMAND_REUSED: 'COOPERATION_COMMAND_REUSED',
+  /** A path that hands out new work met a technician who stopped cooperating. */
+  TECHNICIAN_COOPERATION_EXITED: 'TECHNICIAN_COOPERATION_EXITED',
 
   // Media
   /** A video of the problem is longer than a minute (PO 18/10/2026). */
@@ -92,6 +128,17 @@ export const ErrorCodes = {
   CONFLICT: 'CONFLICT',
   /** The order still holds a voucher reservation, so a payment without that voucher is refused until it is released or expires. */
   VOUCHER_HOLD_ACTIVE: 'VOUCHER_HOLD_ACTIVE',
+  // Inspection fee (INSPECTION-FEE-PROPOSAL bản 5)
+  INSPECTION_FEE_CONSENT_REQUIRED: 'INSPECTION_FEE_CONSENT_REQUIRED',
+  INSPECTION_FEE_POLICY_CHANGED: 'INSPECTION_FEE_POLICY_CHANGED',
+  INSPECTION_FEE_ACK_REQUIRED: 'INSPECTION_FEE_ACK_REQUIRED',
+  // Optional booking guarantee and quote disputes (PO 24/12/2026).
+  GUARANTEE_NOT_OFFERED: 'GUARANTEE_NOT_OFFERED',
+  GUARANTEE_POLICY_CHANGED: 'GUARANTEE_POLICY_CHANGED',
+  GUARANTEE_INSUFFICIENT_BALANCE: 'GUARANTEE_INSUFFICIENT_BALANCE',
+  GUARANTEE_DECISION_REQUIRED: 'GUARANTEE_DECISION_REQUIRED',
+  QUOTATION_UNDER_REVIEW: 'QUOTATION_UNDER_REVIEW',
+  VOUCHER_NOT_APPLICABLE_INSPECTION_FEE: 'VOUCHER_NOT_APPLICABLE_INSPECTION_FEE',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_SERVER_ERROR: 'INTERNAL_SERVER_ERROR',
 } as const;
@@ -123,6 +170,21 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.SUPPORT_CASE_NOT_OWNER]: 409,
   [ErrorCodes.SUPPORT_ACTION_UNAVAILABLE]: 409,
   [ErrorCodes.SUPPORT_COMMAND_REUSED]: 409,
+  [ErrorCodes.SUPPORT_OPEN_CASE_LIMIT]: 409,
+  [ErrorCodes.REFUND_EXECUTION_FAILED]: 409,
+  [ErrorCodes.REFUND_PROPOSAL_STALE]: 409,
+  [ErrorCodes.REFUND_REQUIRES_APPROVAL]: 409,
+  [ErrorCodes.ASSISTED_DRAFT_QUOTE_CHANGED]: 409,
+  [ErrorCodes.CUSTOMER_RISK_OVERRIDE_STATE_CHANGED]: 409,
+  [ErrorCodes.CUSTOMER_RISK_REQUEST_REUSED]: 409,
+  [ErrorCodes.COOPERATION_EXIT_DISABLED]: 409,
+  [ErrorCodes.COOPERATION_PREVIEW_STALE]: 409,
+  [ErrorCodes.CANCEL_PREVIEW_STALE]: 409,
+  [ErrorCodes.COOPERATION_ALREADY_EXITED]: 409,
+  [ErrorCodes.COOPERATION_RETURN_OPEN]: 409,
+  [ErrorCodes.COOPERATION_VERSION_CHANGED]: 409,
+  [ErrorCodes.COOPERATION_COMMAND_REUSED]: 409,
+  [ErrorCodes.TECHNICIAN_COOPERATION_EXITED]: 409,
   [ErrorCodes.PART_DECLARATION_LOCKED]: 409,
   [ErrorCodes.LABOR_BELOW_SERVICE_MINIMUM]: 422,
   [ErrorCodes.CHECKIN_OUT_OF_GEOFENCE]: 422,
@@ -134,6 +196,8 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.PARTS_SOURCE_UNAVAILABLE]: 409,
   [ErrorCodes.WARRANTY_CANNOT_SHORTEN]: 409,
   [ErrorCodes.BOOKING_SUSPENDED]: 403,
+  [ErrorCodes.SERVICE_AREA_PAUSED]: 422,
+  [ErrorCodes.CHECKIN_FACE_EVIDENCE_INCOMPLETE]: 409,
   [ErrorCodes.PHONE_NOT_VERIFIED]: 403,
   [ErrorCodes.WORK_SUSPENDED]: 403,
   [ErrorCodes.TECHNICIAN_NOT_ELIGIBLE]: 409,
@@ -147,6 +211,15 @@ export const ErrorCodeHttpStatus: Record<string, number> = {
   [ErrorCodes.VALIDATION_FAILED]: 422,
   [ErrorCodes.CONFLICT]: 409,
   [ErrorCodes.VOUCHER_HOLD_ACTIVE]: 409,
+  [ErrorCodes.INSPECTION_FEE_CONSENT_REQUIRED]: 422,
+  [ErrorCodes.INSPECTION_FEE_POLICY_CHANGED]: 409,
+  [ErrorCodes.INSPECTION_FEE_ACK_REQUIRED]: 422,
+  [ErrorCodes.GUARANTEE_NOT_OFFERED]: 409,
+  [ErrorCodes.GUARANTEE_POLICY_CHANGED]: 409,
+  [ErrorCodes.GUARANTEE_INSUFFICIENT_BALANCE]: 422,
+  [ErrorCodes.GUARANTEE_DECISION_REQUIRED]: 409,
+  [ErrorCodes.QUOTATION_UNDER_REVIEW]: 409,
+  [ErrorCodes.VOUCHER_NOT_APPLICABLE_INSPECTION_FEE]: 422,
   [ErrorCodes.NOT_FOUND]: 404,
   [ErrorCodes.INTERNAL_SERVER_ERROR]: 500,
 };

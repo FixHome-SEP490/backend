@@ -2,13 +2,14 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { User } from '../users/entities/user.entity';
+import { maskEmail, maskPhone } from '../technicians/service-manager-directory.service';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { AccountStatus, Role } from '../../shared/enums';
 import { startBackgroundJob } from '../../common/background-job';
 import { ReputationEvent } from './entities/reputation-event.entity';
-import { clampPoints, penaltyFor, REPUTATION_START, suspensionEnd } from './reputation-rules';
+import { banLabel, clampPoints, DEFAULT_PENALTY_RULES, PENALTY_RULE_KEYS, penaltyFor, penaltyRulesProblem, REPUTATION_START, suspensionEnd, violationOutcome, type PenaltyRules, type ViolationOutcome } from './reputation-rules';
 import { andWhereTextMatches } from '../../shared/utils/list-search';
 import { REPUTATION_STATES, REPUTATION_STATE_WHERE, toReputationStats, type ReputationState, type ReputationStats } from './reputation-stats';
 
@@ -22,6 +23,20 @@ export interface ReputationViolation {
   reason: string;
   serviceOrderId?: string | null;
   cancellationId?: string | null;
+  /** What the user is told happened, before the points (defaults to the historical "Huỷ đơn đã có …" line). */
+  notice?: string;
+}
+
+/** The violation cost and penalty steps in force, read once for a preview and the deduction it promises. */
+export interface ViolationTerms {
+  cost: number;
+  rules: PenaltyRules;
+}
+
+export interface ViolationPreview {
+  applies: boolean;
+  exemption: 'TECHNICIAN_REPLACEMENT_REPORTED' | null;
+  outcome: ViolationOutcome | null;
 }
 
 /** Reputation points of customers and technicians (PO 08/10/2026), see reputation-rules.ts. */
@@ -50,22 +65,17 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
    * penalty of the new score. A technician's replacement report reserves its
    * own SM responsibility review; cancellation must not infer fault from it.
    */
-  async penalize(manager: EntityManager, v: ReputationViolation): Promise<ReputationEvent | null> {
+  async penalize(manager: EntityManager, v: ReputationViolation, terms?: ViolationTerms): Promise<ReputationEvent | null> {
     if (v.role !== Role.CUSTOMER && v.role !== Role.TECHNICIAN) return null;
-    if (v.role === Role.TECHNICIAN && v.serviceOrderId) {
-      const reported = await manager.query(
-        `SELECT 1 FROM "support_cases" WHERE "service_order_id" = $1 AND "created_by_user_id" = $2 AND "case_type" = 'technician_replacement' LIMIT 1`,
-        [v.serviceOrderId, v.userId],
-      );
-      if (reported.length) return null;
-    }
+    if (await this.replacementReported(manager, v)) return null;
     const user = await manager.findOne(User, { where: { id: v.userId }, lock: { mode: 'pessimistic_write' } });
     if (!user) return null;
-    const cost = await this.configService.getInt('reputation.violation_points', 10);
+    // A caller that showed a preview passes the terms it showed, so the deduction is exactly what was previewed (L02).
+    const { cost, rules } = terms ?? await this.violationTerms();
     const before = user.reputationPoints ?? REPUTATION_START;
-    const after = clampPoints(before - cost);
+    const after = violationOutcome(before, cost, rules).pointsAfter;
     await manager.update(User, user.id, { reputationPoints: after });
-    const penalty = await this.applyPenalty(manager, user, v.role, after);
+    const penalty = await this.applyPenalty(manager, user, v.role, after, rules);
     const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
       userId: user.id, kind: 'violation', delta: after - before, pointsAfter: after, reason: v.reason,
       penalty, serviceOrderId: v.serviceOrderId ?? null, cancellationId: v.cancellationId ?? null, actorUserId: null,
@@ -73,13 +83,40 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     await manager.insert(Notification, {
       userId: user.id,
       title: 'Bạn bị trừ điểm uy tín',
-      message: `Huỷ đơn đã có ${v.role === Role.CUSTOMER ? 'thợ nhận' : 'khách đặt'}: trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
+      message: `${v.notice ?? `Huỷ đơn đã có ${v.role === Role.CUSTOMER ? 'thợ nhận' : 'khách đặt'}`}: trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
       type: 'REPUTATION_CHANGED',
       referenceId: v.serviceOrderId ?? null,
       referenceType: v.serviceOrderId ? 'SERVICE_ORDER' : null,
       isRead: false,
     });
     return event;
+  }
+
+  /** The cost of one violation and the penalty steps, read once so a preview and its deduction use the same values. */
+  async violationTerms(): Promise<ViolationTerms> {
+    return { cost: await this.configService.getInt('reputation.violation_points', 10), rules: await this.penaltyRules() };
+  }
+
+  /**
+   * What `penalize` would do now, without writing or locking anything (L02 cancel preview). Null when penalize
+   * would not deduct at all for this role; `applies: false` when a replacement report exempts the technician.
+   */
+  async previewViolation(manager: EntityManager, v: Pick<ReputationViolation, 'userId' | 'role' | 'serviceOrderId'>, terms: ViolationTerms): Promise<ViolationPreview | null> {
+    if (v.role !== Role.CUSTOMER && v.role !== Role.TECHNICIAN) return null;
+    if (await this.replacementReported(manager, v)) return { applies: false, exemption: 'TECHNICIAN_REPLACEMENT_REPORTED', outcome: null };
+    const user = await manager.findOne(User, { where: { id: v.userId }, select: { id: true, reputationPoints: true } });
+    if (!user) return null;
+    return { applies: true, exemption: null, outcome: violationOutcome(user.reputationPoints ?? REPUTATION_START, terms.cost, terms.rules) };
+  }
+
+  /** A technician who reported the order for replacement is reviewed by a manager instead of losing points here. */
+  private async replacementReported(manager: EntityManager, v: Pick<ReputationViolation, 'userId' | 'role' | 'serviceOrderId'>): Promise<boolean> {
+    if (v.role !== Role.TECHNICIAN || !v.serviceOrderId) return false;
+    const reported = await manager.query(
+      `SELECT 1 FROM "support_cases" WHERE "service_order_id" = $1 AND "created_by_user_id" = $2 AND "case_type" = 'technician_replacement' LIMIT 1`,
+      [v.serviceOrderId, v.userId],
+    );
+    return reported.length > 0;
   }
 
   /** Caller locks the typed case first and owns the transaction. The unique case index is the final backstop. */
@@ -127,6 +164,18 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     const after = clampPoints(before - cost);
     await manager.update(User, user.id, { reputationPoints: after });
     const penalty = await this.applyPenalty(manager, user, Role.TECHNICIAN, after);
+    // The event's penalty column is varchar(40): the ban sentence goes into the notification only.
+    let banNote = '';
+    // PO 22/12/2026: an unjustified decline also bars new jobs for a while (its own column: warranty claims keep reaching the technician).
+    const banDays = input.cause === 'decline' ? await this.configService.getInt('warranty.decline_ban_days', 7) : 0;
+    if (banDays > 0) {
+      const profile = await manager.findOne(TechnicianProfile, { where: { userId: user.id }, lock: { mode: 'pessimistic_write' } });
+      if (profile) {
+        const until = new Date(Date.now() + banDays * 86_400_000);
+        await manager.update(TechnicianProfile, profile.id, { newJobBannedUntil: profile.newJobBannedUntil && profile.newJobBannedUntil > until ? profile.newJobBannedUntil : until });
+        banNote = `Tạm ngưng nhận đơn mới ${banDays} ngày (bảo hành vẫn nhận bình thường).`;
+      }
+    }
     const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
       userId: user.id, kind: 'violation', delta: after - before, pointsAfter: after,
       reason: input.reason, penalty, serviceOrderId: input.serviceOrderId,
@@ -134,14 +183,30 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     }));
     await manager.insert(Notification, { userId: user.id,
       title: 'Điểm uy tín sau xem xét bảo hành',
-      message: `Quản lý đã xác nhận bạn chưa hoàn thành nghĩa vụ bảo hành (${input.reason}): trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}`,
+      message: `Quản lý đã xác nhận bạn chưa hoàn thành nghĩa vụ bảo hành (${input.reason}): trừ ${before - after} điểm, còn ${after}/100.${penalty ? ' ' + penalty : ''}${banNote ? ' ' + banNote : ''}`,
       type: 'REPUTATION_CHANGED', referenceType: 'WARRANTY_CLAIM', referenceId: input.claimId, isRead: false });
     return event;
   }
 
+  /**
+   * The penalty steps the admin set (reputation.penalty_*, 60 s config cache, no extra query).
+   * A set that breaks the order falls back to the defaults as a whole, never half of each.
+   */
+  async penaltyRules(): Promise<PenaltyRules> {
+    const entries = await Promise.all((Object.keys(PENALTY_RULE_KEYS) as Array<keyof PenaltyRules>)
+      .map(async (k) => [k, await this.configService.getInt(PENALTY_RULE_KEYS[k], DEFAULT_PENALTY_RULES[k])] as const));
+    const rules = Object.fromEntries(entries) as unknown as PenaltyRules;
+    const problem = penaltyRulesProblem(rules);
+    if (problem) {
+      this.logger.warn(`reputation penalty config ignored, defaults used: ${problem}`);
+      return { ...DEFAULT_PENALTY_RULES };
+    }
+    return rules;
+  }
+
   /** Suspends or locks by the new score; returns a short Vietnamese description, or null. */
-  private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number): Promise<string | null> {
-    const penalty = penaltyFor(points);
+  private async applyPenalty(manager: EntityManager, user: User, role: Role, points: number, rules?: PenaltyRules): Promise<string | null> {
+    const penalty = penaltyFor(points, rules ?? await this.penaltyRules());
     if (penalty.kind === 'none') return null;
     if (penalty.kind === 'lock') {
       await manager.update(User, user.id, { status: AccountStatus.LOCKED });
@@ -159,7 +224,7 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Service Manager / admin change with a reason. Lowering applies the penalty
-   * of the new score; raising to 70 or more lifts a running suspension (the
+   * of the new score; raising to the first threshold (70 by default) or more lifts a running suspension (the
    * staff member decided the violation did not stand). A locked account is
    * unlocked by an admin through the user status, not here.
    */
@@ -175,9 +240,9 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       let penalty: string | null = null;
       if (after < before) {
         penalty = await this.applyPenalty(manager, user, user.role, after);
-      } else if (after >= 70) {
+      } else if (after >= (await this.penaltyRules()).suspendBelow) {
         if (user.role === Role.CUSTOMER) await manager.update(User, user.id, { bookingSuspendedUntil: null });
-        else await manager.update(TechnicianProfile, { userId: user.id }, { workSuspendedUntil: null });
+        else await manager.update(TechnicianProfile, { userId: user.id }, { workSuspendedUntil: null, newJobBannedUntil: null });
         penalty = 'Gỡ tạm khoá.';
       }
       const event = await manager.save(ReputationEvent, manager.create(ReputationEvent, {
@@ -219,7 +284,11 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     return changed.length;
   }
 
-  async list(query: { role?: string; search?: string; state?: string; page?: number; pageSize?: number }) {
+  /**
+   * `forServiceManager` (D4, Tab BA 24/12/2026): phone and email come back masked with the SM directory masks and the
+   * search matches the name only, the same as GET /users for a service manager. An admin sees and searches them in full.
+   */
+  async list(query: { role?: string; search?: string; state?: string; page?: number; pageSize?: number }, options: { forServiceManager?: boolean } = {}) {
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
     const qb = this.userRepo.createQueryBuilder('u')
@@ -227,12 +296,16 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       .select(['u.id AS id', 'u.fullName AS "fullName"', 'u.email AS email', 'u.phoneNumber AS "phoneNumber"', 'u.role AS role', 'u.status AS status',
         'u.reputationPoints AS "reputationPoints"', 'u.bookingSuspendedUntil AS "bookingSuspendedUntil"', 'tp.workSuspendedUntil AS "workSuspendedUntil"'])
       .where('u.role IN (:...roles)', { roles: query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'] });
-    andWhereTextMatches(qb, ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
-    if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`);
+    andWhereTextMatches(qb, options.forServiceManager ? ['u.fullName'] : ['u.fullName', 'u.email', 'u.phoneNumber'], query.search);
+    if (isReputationState(query.state)) qb.andWhere(`(${REPUTATION_STATE_WHERE[query.state]})`, { lowBelow: (await this.penaltyRules()).suspendBelow });
     const total = await qb.getCount();
     const data = await qb.orderBy('u.reputationPoints', 'ASC').addOrderBy('u.fullName', 'ASC').offset((page - 1) * pageSize).limit(pageSize).getRawMany();
     return {
-      data: data.map((r) => ({ ...r, reputationPoints: Number(r.reputationPoints) })),
+      data: data.map((r) => ({
+        ...r,
+        ...(options.forServiceManager ? { email: maskEmail(r.email ?? null), phoneNumber: maskPhone(r.phoneNumber ?? null) } : {}),
+        reputationPoints: Number(r.reputationPoints),
+      })),
       meta: { page, limit: pageSize, total, totalPages: Math.ceil(total / pageSize) },
     };
   }
@@ -242,8 +315,9 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
    * every customer and technician account, not the page on screen, in one
    * aggregate query. The cards follow the role filter; the role counts never do.
    */
-  async stats(query: { role?: string }): Promise<ReputationStats> {
+  async stats(query: { role?: string }): Promise<ReputationStats & { lowBelow: number; rules: PenaltyRules }> {
     const scope = query.role === 'customer' || query.role === 'technician' ? [query.role] : ['customer', 'technician'];
+    const rules = await this.penaltyRules();
     const qb = this.userRepo.createQueryBuilder('u')
       .leftJoin(TechnicianProfile, 'tp', 'tp.userId = u.id')
       .select('COUNT(*)', 'all')
@@ -251,11 +325,13 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       .addSelect(`COUNT(*) FILTER (WHERE u.role = 'technician')`, 'technician')
       .addSelect('COUNT(*) FILTER (WHERE u.role IN (:...scope))', 'total')
       .where('u.role IN (:...roles)', { roles: ['customer', 'technician'] })
-      .setParameter('scope', scope);
+      .setParameter('scope', scope)
+      .setParameter('lowBelow', rules.suspendBelow);
     for (const state of REPUTATION_STATES) {
       qb.addSelect(`COUNT(*) FILTER (WHERE u.role IN (:...scope) AND (${REPUTATION_STATE_WHERE[state]}))`, state);
     }
-    return toReputationStats(await qb.getRawOne());
+    // The steps in force travel with the counts: the page labels its "low" card and previews adjustments with them.
+    return { ...toReputationStats(await qb.getRawOne()), lowBelow: rules.suspendBelow, rules };
   }
 
   /** The customer's or technician's own score for the profile page: points, when they reset, any running ban and why the score moved. */
@@ -263,6 +339,8 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user || (user.role !== Role.CUSTOMER && user.role !== Role.TECHNICIAN)) throw new NotFoundException('Chỉ khách hàng và kỹ thuật viên có điểm uy tín');
     const months = await this.configService.getInt('reputation.reset_months', 2);
+    const violationPoints = await this.configService.getInt('reputation.violation_points', 10);
+    const r = await this.penaltyRules();
     const resetsAt = new Date(user.reputationPeriodStart ?? new Date());
     resetsAt.setMonth(resetsAt.getMonth() + months);
     const ban = user.role === Role.CUSTOMER
@@ -275,6 +353,15 @@ export class ReputationService implements OnModuleInit, OnModuleDestroy {
       resetsAt,
       suspendedUntil: ban && new Date(ban) > new Date() ? ban : null,
       locked: user.status === AccountStatus.LOCKED,
+      // The rules in force, so the profile cards show the admin's values instead of copies of the defaults.
+      rules: {
+        violationPoints, resetMonths: months,
+        steps: [
+          { below: r.suspendBelow, hours: r.suspendHours, label: banLabel(r.suspendHours) },
+          { below: r.longBelow, hours: r.longHours, label: banLabel(r.longHours) },
+          { atMost: r.maxAtMost, hours: r.maxHours, label: banLabel(r.maxHours) },
+        ],
+      },
       events: events.map((e) => ({ id: e.id, kind: e.kind, delta: e.delta, pointsAfter: e.pointsAfter, reason: e.reason, penalty: e.penalty ?? null, createdAt: e.createdAt })),
     };
   }

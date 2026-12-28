@@ -9,8 +9,9 @@ import { CashPaymentIntent } from './entities/cash-payment-intent.entity';
 import { Payment } from './entities/payment.entity';
 import { FinanceService } from './finance.service';
 import {
-  buildPaymentUrl, formatVnpayDate, isAbandonedVnpayAttempt, verifySignature, vnpayExpiry,
-  VNPAY_EXPIRY_GRACE_MS, VNPAY_PAID_AFTER_EXPIRY, VNPAY_URL_EXPIRED, VNPAY_URL_TTL_MS,
+  buildPaymentUrl, formatVnpayDate, isAbandonedVnpayAttempt, reusableVnpayAttempt, verifySignature, vnpayExpiry,
+  vnpayLinkStillPayable, VNPAY_EXPIRY_GRACE_MS, VNPAY_LINK_OPEN_MESSAGE, VNPAY_PAID_AFTER_CLOSE, VNPAY_PAID_AFTER_EXPIRY,
+  VNPAY_URL_EXPIRED, VNPAY_URL_TTL_MS,
 } from './vnpay/vnpay.util';
 
 const commandId = '7de9bf22-54ed-4a7f-af84-641706aac559';
@@ -191,5 +192,107 @@ describe('late VNPay success for an attempt closed as expired', () => {
     expect((await (service as any).holdLateVnpayPayment('payment', 'pay-1', { ...success, vnp_Amount: '100' })).RspCode).toBe('04');
     expect(attempt.failureCode).toBe(VNPAY_URL_EXPIRED);
     expect(openCase).not.toHaveBeenCalled();
+  });
+});
+
+describe('FIN-01: a closed attempt that VNPay still charged is held, never dropped', () => {
+  function ipnSetup(attempt: any) {
+    const manager = {
+      findOne: vi.fn(async (entity: any) => entity === Payment || entity === VisitGroupPayment ? attempt : entity === Invoice
+        ? { id: 'invoice-1', serviceOrderId: 'order-1', paymentStatus: PaymentStatus.PAID }
+        : entity === ServiceOrder ? { id: 'order-1', bookingId: 'booking-1' }
+          : entity === Booking ? { id: 'booking-1', customerId: 'customer-1' }
+            : entity === TechnicianAssignment ? { technicianId: 'tech-1' } : null),
+      update: vi.fn(async (_entity: any, _where: any, values: any) => { Object.assign(attempt, values); }),
+    };
+    const openCase = vi.fn(async () => ({ id: 'case-1' }));
+    const service = Object.assign(Object.create(FinanceService.prototype), {
+      dataSource: { transaction: async (callback: (value: any) => unknown) => callback(manager) },
+      supportCasesService: { openCase },
+      auditLogService: { logWithManager: vi.fn(async () => undefined) },
+      logger: { warn: vi.fn() },
+    }) as FinanceService;
+    return { service, openCase };
+  }
+  const success = { vnp_TxnRef: 'txn-1', vnp_Amount: '12000000', vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '14000002' };
+
+  for (const closedAs of ['PAID_FROM_WALLET', 'CASH_SETTLEMENT_CONFIRMED', 'PAID_BY_VISIT', 'INVOICE_ALREADY_PAID', 'ORDER_CANCELLED']) {
+    it(`opens one case for an attempt closed as ${closedAs}`, async () => {
+      const attempt = { ...vnpayAttempt(new Date()), status: PaymentAttemptStatus.CANCELLED, failureCode: closedAs };
+      const { service, openCase } = ipnSetup(attempt);
+      expect((await (service as any).holdLateVnpayPayment('payment', 'pay-1', success)).RspCode).toBe('02');
+      expect(attempt).toMatchObject({ failureCode: VNPAY_PAID_AFTER_CLOSE, providerReference: '14000002' });
+      expect(openCase).toHaveBeenCalledOnce();
+      expect(openCase).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining(closedAs) }), expect.anything());
+      // A VNPay retry finds the flag and opens nothing more.
+      await (service as any).holdLateVnpayPayment('payment', 'pay-1', success);
+      expect(openCase).toHaveBeenCalledOnce();
+    });
+  }
+
+  it('holds a cancelled visit attempt the same way', async () => {
+    const attempt = { id: 'vgp-1', status: 'cancelled', failureCode: 'PAID_BY_VNPAY', amount: 120_000,
+      allocations: [{ serviceOrderId: 'order-1' }], requestedByUserId: 'customer-1' };
+    const { service, openCase } = ipnSetup(attempt);
+    await (service as any).holdLateVnpayPayment('visit_group_payment', 'vgp-1', success);
+    expect(attempt.failureCode).toBe(VNPAY_PAID_AFTER_CLOSE);
+    expect(openCase).toHaveBeenCalledOnce();
+  });
+
+  it('leaves a verified or failed attempt alone', async () => {
+    for (const status of [PaymentAttemptStatus.VERIFIED, PaymentAttemptStatus.FAILED]) {
+      const attempt = { ...vnpayAttempt(new Date()), status, failureCode: null };
+      const { service, openCase } = ipnSetup(attempt);
+      expect((await (service as any).holdLateVnpayPayment('payment', 'pay-1', success)).RspCode).toBe('02');
+      expect(openCase).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('FIN-01: wallet refuses while a VNPay link can still take the money', () => {
+  it('refuses with a plain message and changes nothing while the link is live', async () => {
+    const { service, manager, rows } = setup([vnpayAttempt(new Date(Date.now() + minutes(10)))]);
+    manager.exists.mockImplementation(async () => [...rows.values()].some(row => row.status === PaymentAttemptStatus.PENDING));
+    await expect((service as any).assertNoLiveVnpayAttempt(manager, ['invoice-1'], null, customer))
+      .rejects.toThrow(VNPAY_LINK_OPEN_MESSAGE);
+    expect(rows.get('pay-1').status).toBe(PaymentAttemptStatus.PENDING);
+  });
+
+  it('closes a link past expiry plus grace and lets the wallet go on', async () => {
+    const { service, manager, rows } = setup([vnpayAttempt(new Date(Date.now() - minutes(31)))]);
+    manager.exists.mockImplementation(async () => [...rows.values()].some(row => row.status === PaymentAttemptStatus.PENDING));
+    await (service as any).assertNoLiveVnpayAttempt(manager, ['invoice-1'], null, customer);
+    expect(rows.get('pay-1')).toMatchObject({ status: PaymentAttemptStatus.CANCELLED, failureCode: VNPAY_URL_EXPIRED });
+  });
+
+  it('reads once and sweeps nothing when no link is open', async () => {
+    const { service, manager } = setup([]);
+    await (service as any).assertNoLiveVnpayAttempt(manager, ['invoice-1'], null, customer);
+    expect(manager.exists).toHaveBeenCalledOnce();
+    expect(manager.find).not.toHaveBeenCalled();
+  });
+});
+
+describe('FIN-02: one live VNPay link per bill', () => {
+  const now = new Date('2026-12-25T10:00:00Z');
+  const row = (left: number, extra: Record<string, unknown> = {}) => ({ requestedByUserId: 'customer-1', amount: '120000',
+    expiresAt: new Date(+now + left), ...extra });
+
+  it('sends the same customer back to a link with time left and the same amount', () => {
+    expect(reusableVnpayAttempt(row(minutes(10)), 'customer-1', 120_000, now)).toBe(true);
+    expect(reusableVnpayAttempt(row(minutes(2)), 'customer-1', 120_000, now)).toBe(true);
+  });
+
+  it('opens a new link when the old one is about to expire, the amount changed or it is someone else', () => {
+    expect(reusableVnpayAttempt(row(minutes(1)), 'customer-1', 120_000, now)).toBe(false);
+    expect(reusableVnpayAttempt(row(minutes(10)), 'customer-1', 90_000, now)).toBe(false);
+    expect(reusableVnpayAttempt(row(minutes(10)), 'customer-2', 120_000, now)).toBe(false);
+    expect(reusableVnpayAttempt(row(minutes(10), { expiresAt: null }), 'customer-1', 120_000, now)).toBe(false);
+  });
+
+  it('counts a link as payable only before its expiry', () => {
+    expect(vnpayLinkStillPayable(new Date(+now + 1), now)).toBe(true);
+    expect(vnpayLinkStillPayable(new Date(+now), now)).toBe(false);
+    expect(vnpayLinkStillPayable(null, now)).toBe(false);
   });
 });

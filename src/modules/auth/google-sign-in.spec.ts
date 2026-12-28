@@ -53,6 +53,7 @@ describe('Đăng nhập Google — nghiệp vụ tài khoản', () => {
   let authService: AuthService;
   let userRepository: any;
   let saved: User[];
+  let refreshTokenRepository: any;
 
   /** Bảng users giả lập; findOne trả theo đúng điều kiện được hỏi. */
   let table: User[];
@@ -84,7 +85,7 @@ describe('Đăng nhập Google — nghiệp vụ tài khoản', () => {
       }),
     };
 
-    const refreshTokenRepository = {
+    refreshTokenRepository = {
       create: vi.fn((data: any) => ({ id: 'token-1', ...data })),
       save: vi.fn((data: any) => Promise.resolve(data)),
       update: vi.fn().mockResolvedValue({ affected: 1 }),
@@ -154,8 +155,8 @@ describe('Đăng nhập Google — nghiệp vụ tài khoản', () => {
     expect(result.accessToken).toBeTruthy();
   });
 
-  it('tự động liên kết khi email đã có tài khoản mật khẩu', async () => {
-    table.push(makeUser());
+  it('tự động liên kết khi email đã có tài khoản mật khẩu đã xác minh email', async () => {
+    table.push(makeUser({ isEmailVerified: true }));
 
     await authService.loginWithGoogle(GOOGLE_PROFILE);
 
@@ -165,6 +166,34 @@ describe('Đăng nhập Google — nghiệp vụ tài khoản', () => {
     expect(linked.authProvider).toBe(AuthProvider.LOCAL);
     expect(linked.passwordHash).toBe('hash-cu');
     expect(linked.isEmailVerified).toBe(true);
+    expect(refreshTokenRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('SEC-01: email chưa xác minh (kích hoạt bằng SMS) thì mật khẩu cũ và mọi phiên bị thu hồi', async () => {
+    table.push(makeUser({ isEmailVerified: false, isPhoneVerified: true } as Partial<User>));
+
+    await authService.loginWithGoogle(GOOGLE_PROFILE);
+
+    const linked = saved[0];
+    expect(linked.googleId).toBe('google-sub-1');
+    expect(linked.passwordHash).toBeNull();
+    expect(linked.authProvider).toBe(AuthProvider.GOOGLE);
+    expect(linked.isEmailVerified).toBe(true);
+    // Số điện thoại không phải cách đăng nhập khi không còn mật khẩu, nên giữ nguyên.
+    expect(linked.phoneNumber).toBe('0912345678');
+    expect(refreshTokenRepository.update).toHaveBeenCalledWith(
+      { userId: 'user-1', isRevoked: false },
+      { isRevoked: true },
+    );
+  });
+
+  it('SEC-01: tài khoản nhân viên do admin tạo không bị thu hồi mật khẩu', async () => {
+    table.push(makeUser({ isEmailVerified: false, role: Role.SERVICE_MANAGER }));
+
+    await authService.loginWithGoogle(GOOGLE_PROFILE);
+
+    expect(saved[0].passwordHash).toBe('hash-cu');
+    expect(saved[0].authProvider).toBe(AuthProvider.LOCAL);
   });
 
   it('không ghi đè khi email đã gắn với một tài khoản Google khác', async () => {

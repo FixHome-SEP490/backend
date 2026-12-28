@@ -35,6 +35,13 @@ export class Cancellation extends BaseEntity {
   @Column({ name: 'technician_assignment_id', type: 'uuid', nullable: true })
   technicianAssignmentId?: string | null;
 
+  /**
+   * True when the writer recorded who held the order at that moment, so a null `technicianAssignmentId` means no
+   * technician held it. False on older rows (and writers that do not record it): unknown, never guessed (L02).
+   */
+  @Column({ name: 'assignment_recorded', type: 'boolean', default: false })
+  assignmentRecorded: boolean;
+
   @Column({ name: 'reviewed_by_user_id', type: 'uuid', nullable: true })
   reviewedByUserId?: string | null;
 }

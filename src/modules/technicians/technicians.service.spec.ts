@@ -51,6 +51,7 @@ describe('TechniciansService', () => {
     };
 
     mockTimeOffRepo = {
+      manager: { query: vi.fn().mockResolvedValue([]) },
       find: vi.fn().mockResolvedValue([]),
       findOne: vi.fn().mockResolvedValue(null),
       create: vi.fn((data) => data),
@@ -176,6 +177,23 @@ describe('TechniciansService', () => {
         }),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('should reject a time off over an accepted job and name the order (bug 444)', async () => {
+      mockTimeOffRepo.manager.query.mockResolvedValueOnce([{ kind: 'order', code: 'FH-20261226-37F8B6FF' }]);
+      await expect(service.createTimeOff('user-tech-uuid', { startAt: inDays(1), endAt: inDays(2) }))
+        .rejects.toThrow('FH-20261226-37F8B6FF');
+      expect(mockTimeOffRepo.save).not.toHaveBeenCalled();
+      const [sql, params] = mockTimeOffRepo.manager.query.mock.calls[0];
+      expect(sql).toContain('technician_assignments');
+      expect(params.slice(0, 2)).toEqual(['user-tech-uuid', 'tech-profile-uuid']);
+    });
+
+    it('should reject a time off overlapping one already declared', async () => {
+      mockTimeOffRepo.manager.query.mockResolvedValueOnce([{ kind: 'time_off', code: null }]);
+      await expect(service.createTimeOff('user-tech-uuid', { startAt: inDays(1), endAt: inDays(2) }))
+        .rejects.toThrow('khoảng nghỉ đã khai');
+      expect(mockTimeOffRepo.save).not.toHaveBeenCalled();
+    });
   });
 
   describe('deleteTimeOff', () => {
@@ -209,6 +227,16 @@ describe('TechniciansService', () => {
       expect(earnings.commissionRatePercent).toBe(10);
     });
 
+    it('bug 429: splits revenue into labour and parts, and the fee into the service fee and the parts fee', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs')
+          ? [{ value: '1000' }]
+          : [{ orderId: 'order-3', code: 'FH-003', completedAt: new Date('2026-12-21'), customerName: 'C', laborTotal: '350000', partsTotal: '150000', partsOpsFee: '2250', commission: '35000' }]);
+      const earnings = await service.getMyEarnings('user-tech-uuid');
+      expect(earnings).toMatchObject({ totalGross: 500000, totalLabor: 350000, totalParts: 150000, totalServiceFee: 35000, totalPartsFee: 2250, totalCommission: 37250, totalNet: 462750 });
+      expect(earnings.payouts[0]).toMatchObject({ gross: 500000, laborTotal: 350000, partsTotal: 150000, serviceFee: 35000, partsFee: 2250, net: 462750 });
+    });
+
     it('reads labour and commission from the invoice, never a fixed 10% or the parts total', async () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')
@@ -234,6 +262,17 @@ describe('TechniciansService', () => {
       expect(earnings.payouts[0]).toMatchObject({ gross: 300000, platformFee: 30000, shippingShare: 10500, net: 259500 });
       expect(earnings.totalShippingShare).toBe(10500);
       expect(earnings.totalNet).toBe(259500);
+    });
+
+    it('counts declared parts as income and takes the warranty-operations fee out of the payout (PO 21/12/2026)', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs')
+          ? [{ value: '1000' }]
+          : [{ orderId: 'order-4', code: 'FH-004', completedAt: new Date('2026-12-22'), customerName: 'D', laborTotal: '500000', partsTotal: '200000', partsOpsFee: '3000', commission: '50000', shippingShare: '0', orderValue: '700000', paid: true }]);
+      const earnings = await service.getMyEarnings('user-tech-uuid');
+      expect(earnings.payouts[0]).toMatchObject({ gross: 700000, platformFee: 53000, net: 647000, orderValue: 700000 });
+      expect(earnings.totalGross).toBe(700000);
+      expect(earnings.totalNet).toBe(647000);
     });
 
     it('limits to a Vietnam calendar period and pages the list, totals over the whole period (PO 12/10/2026)', async () => {

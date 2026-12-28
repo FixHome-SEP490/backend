@@ -57,12 +57,12 @@ describe('quotation labor floor and part declarations', () => {
     await expect(s.service.createQuotation('order', { items: [labor(10000)] as any }, tech)).resolves.toMatchObject({ id: 'quote-1', laborTotal: 10000 });
   });
 
-  it('keeps declared parts out of every total and returns them as declared', async () => {
+  it('adds the declared parts price to the quotation parts total and marks them billed', async () => {
     const s = setup(180000);
     const quote: any = await s.service.createQuotation('order', { items: [labor(200000)] as any, partDeclarations: [part] as any }, tech);
     expect(quote.laborTotal).toBe(200000);
-    expect(quote.partsTotal).toBe(0);
-    expect(s.saved).toMatchObject([{ name: 'Tụ điện', quotationId: 'quote-1', additionalCostRequestId: null, status: PartDeclarationStatus.DECLARED, serviceOrderId: 'order' }]);
+    expect(quote.partsTotal).toBe(800000);
+    expect(s.saved).toMatchObject([{ name: 'Tụ điện', quotationId: 'quote-1', additionalCostRequestId: null, status: PartDeclarationStatus.DECLARED, serviceOrderId: 'order', billed: true }]);
     expect(quote.partDeclarations).toMatchObject([{ name: 'Tụ điện', status: 'declared', referencePriceVnd: 800000, receiptRequired: true, missing: [] }]);
   });
 });

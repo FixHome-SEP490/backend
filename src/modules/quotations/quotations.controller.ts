@@ -17,6 +17,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { QuotationsService } from './quotations.service';
 import { CreateQuotationDto, CreateAdditionalCostDto, FinancialDecisionDto } from './quotation.dto';
+import { ReportQuotationDto } from '../booking-guarantee/quote-dispute';
 
 @ApiTags('Quotations & Additional Costs')
 @Controller()
@@ -78,8 +79,28 @@ export class QuotationsController {
       id,
       body.action,
       req.user,
+      body.inspectionFeeAcknowledged === true,
+      body.reason,
     );
     return { data: quotation };
+  }
+
+  @Post('quotations/:id/report')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Báo cáo báo giá: khách khi báo giá đang chờ, hoặc kỹ thuật viên trong 7 ngày sau khi khách từ chối' })
+  async reportQuotation(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReportQuotationDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.quotationsService.reportQuotation(id, dto, req.user) };
+  }
+
+  @Post('quotations/:id/decline-acknowledgement')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Kỹ thuật viên ghi nhận đã xem việc khách từ chối báo giá; không hủy lại đơn, không đổi tiền' })
+  async acknowledgeDecline(@Param('id', ParseUUIDPipe) id: string, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.quotationsService.acknowledgeDecline(id, req.user) };
   }
 
   // ── Additional Costs ──
@@ -129,6 +150,15 @@ export class QuotationsController {
       req.user,
     );
     return { data: request };
+  }
+
+  @Post('additional-costs/:id/report')
+  @UseGuards(JwtAuthGuard, PermissionGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Báo chi phí phát sinh không hợp lý: khách khi đề xuất đang chờ, hoặc kỹ thuật viên trong 7 ngày sau khi khách từ chối' })
+  async reportAdditionalCost(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReportQuotationDto, @Req() req: { user: { id: string; role: string } }) {
+    return { data: await this.quotationsService.reportAdditionalCost(id, dto, req.user) };
   }
 
   @Get('service-orders/:id/extra-labor-options')

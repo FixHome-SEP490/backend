@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository, SelectQueryBuilder } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants/error-codes';
 import {
@@ -22,6 +22,8 @@ import {
   ReviewWarrantyDeclineDto,
   StaffWarrantyClaimDto,
   TechnicianWarrantyStatDto,
+  type WarrantyQueueCounts,
+  type WarrantyQueueView,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
@@ -29,6 +31,8 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
 import { WarrantyCostService } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
+import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
+import { listEligibleWarrantyTechnicians, warrantyIneligibility, type WarrantyEligibilityContext } from './warranty-technician-eligibility';
 import type { OrderActor } from './order-access';
 
 const MIN_SAMPLE = 10;
@@ -38,6 +42,8 @@ const OPEN_VISIT_STATUSES = [
   WarrantyVisitStatus.INSPECTED,
 ];
 
+// The badge in support-inbox.service.ts imports the predicate from here: the badge and the queue count the same claims.
+export { NEEDS_ACTION_SQL };
 const conflict = (message: string) => new BusinessException(ErrorCodes.CONFLICT, message);
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 const ratio = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null);
@@ -59,12 +65,56 @@ export class WarrantyClaimsManagerService {
     private readonly cost: WarrantyCostService,
   ) {}
 
-  async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number }> {
+  /**
+   * L05 queue. Filters and search set the scope; the view picks a part of it and its order; paging comes last. The four
+   * counts are read in the same scope (no view, no paging), so all = needs_action + following + closed.
+   */
+  async list(query: QueryWarrantyClaimsDto): Promise<{ data: StaffWarrantyClaimDto[]; total: number; counts: WarrantyQueueCounts }> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const qb = this.claimRepo
-      .createQueryBuilder('claim')
-      .leftJoinAndSelect('claim.technician', 'technician')
+    // Old clients ask for needsAction=true without a view.
+    const view: WarrantyQueueView = query.view ?? (query.needsAction ? 'needs_action' : 'all');
+    const qb = this.scoped(query, true);
+    if (view === 'needs_action') {
+      // Longest wait first. TypeORM's skip/take path can only order by a selected alias, not by a raw expression.
+      qb.andWhere(NEEDS_ACTION_SQL)
+        .addSelect(NEEDS_ACTION_SINCE_SQL, 'needs_action_since')
+        .orderBy('needs_action_since', 'ASC', 'NULLS LAST')
+        .addOrderBy('claim.submittedAt', 'ASC')
+        .addOrderBy('claim.id', 'ASC');
+    } else if (view === 'closed') {
+      qb.andWhere(CLOSED_SQL)
+        .orderBy('claim.resolvedAt', 'DESC', 'NULLS LAST')
+        .addOrderBy('claim.id', 'DESC');
+    } else {
+      if (view === 'following') qb.andWhere(FOLLOWING_SQL);
+      qb.orderBy('claim.submittedAt', 'DESC').addOrderBy('claim.id', 'DESC');
+    }
+    const [[claims, total], counts] = await Promise.all([
+      qb.skip((page - 1) * limit).take(limit).getManyAndCount(),
+      this.counts(query),
+    ]);
+    return { data: await this.reader.toStaffViews(claims), total, counts };
+  }
+
+  /** The four view counts in one statement, in the list's scope. */
+  private async counts(query: QueryWarrantyClaimsDto): Promise<WarrantyQueueCounts> {
+    const row = await this.scoped(query, false)
+      .select('COUNT(*)', 'count_all')
+      .addSelect(`COUNT(*) FILTER (WHERE ${NEEDS_ACTION_SQL})`, 'count_needs_action')
+      .addSelect(`COUNT(*) FILTER (WHERE ${FOLLOWING_SQL})`, 'count_following')
+      .addSelect(`COUNT(*) FILTER (WHERE ${CLOSED_SQL})`, 'count_closed')
+      .getRawOne<Record<string, string | number | null>>();
+    const n = (key: string) => Number(row?.[key] ?? 0);
+    return { all: n('count_all'), needs_action: n('count_needs_action'), following: n('count_following'), closed: n('count_closed') };
+  }
+
+  /** Joins, filters and search shared by the list and its counts. The technician join is needed by NEEDS_ACTION_SQL and search. */
+  private scoped(query: QueryWarrantyClaimsDto, selectTechnician: boolean): SelectQueryBuilder<WarrantyClaim> {
+    const qb = this.claimRepo.createQueryBuilder('claim');
+    if (selectTechnician) qb.leftJoinAndSelect('claim.technician', 'technician');
+    else qb.leftJoin('claim.technician', 'technician');
+    qb
       // These foreign-key relationships intentionally use LEFT JOINs: older claims may have lost
       // their display relationships, while the claim itself must remain readable/searchable.
       .leftJoin('service_orders', 'serviceOrder', 'serviceOrder.id = claim.service_order_id')
@@ -91,42 +141,33 @@ export class WarrantyClaimsManagerService {
         { search },
       );
     }
-    const [claims, total] = await qb
-      .orderBy('claim.submittedAt', 'DESC')
-      .addOrderBy('claim.id', 'DESC')
-      .skip((page - 1) * limit)
-      .take(limit)
-      .getManyAndCount();
-    return { data: await this.reader.toStaffViews(claims), total };
+    return qb;
   }
 
   /**
    * Technicians a manager may hand a claim to: active, verified and taking jobs, offering the service, above the wallet
    * minimum, not the one holding it and not one who already declined it. Calendar clashes are checked when the customer
-   * picks the new session.
+   * picks the new session. FINAL F04: the same rule is re-checked at assign; the list is searchable and paged.
    */
-  async eligibleTechnicians(claimId?: string): Promise<{ id: string; fullName: string; reason?: string }[]> {
+  async eligibleTechnicians(
+    claimId?: string, page: { search?: string | null; limit?: number; offset?: number } = {},
+  ): Promise<{ data: { id: string; fullName: string; averageRating?: number | null; openClaims?: number }[]; total: number; limit: number; offset: number }> {
     const claim = claimId ? await this.claimRepo.findOne({ where: { id: claimId } }) : null;
+    const limit = Math.min(Math.max(Math.trunc(page.limit ?? 200), 1), 200);
+    const offset = Math.max(Math.trunc(page.offset ?? 0), 0);
+    const { rows, total } = await listEligibleWarrantyTechnicians(this.claimRepo.manager, await this.eligibilityContext(this.claimRepo.manager, claim),
+      { search: page.search, limit, offset });
+    return { data: rows.map(r => ({ id: r.id, fullName: r.fullName, averageRating: r.averageRating, openClaims: r.openClaims })), total, limit, offset };
+  }
+
+  private async eligibilityContext(manager: EntityManager, claim: WarrantyClaim | null): Promise<WarrantyEligibilityContext> {
     const booking = claim
-      ? await this.claimRepo.manager.query(
+      ? await manager.query(
         `SELECT b.service_id AS "serviceId" FROM service_orders o JOIN bookings b ON b.id = o.booking_id WHERE o.id = $1`, [claim.serviceOrderId],
       ) as Array<{ serviceId: string }>
       : [];
-    const minimum = await this.claimRepo.manager.query(`SELECT value FROM system_configs WHERE key = 'wallet.minimum_balance'`) as Array<{ value: string }>;
-    const rows = await this.claimRepo.manager.query(
-      `SELECT u.id, u.full_name AS "fullName"
-         FROM users u
-         JOIN technician_profiles p ON p.user_id = u.id AND p.verification_status = 'verified' AND p.is_available
-              AND (p.work_suspended_until IS NULL OR p.work_suspended_until < now())
-         JOIN wallets w ON w.technician_id = u.id AND w.balance >= $1
-        WHERE u.role = 'technician' AND u.status = 'active' AND u.is_active
-          AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM technician_skills s WHERE s.technician_id = p.id AND s.service_id = $2::uuid AND s.is_active AND s.verification_status = 'verified'))
-          AND ($3::uuid IS NULL OR u.id <> $3::uuid)
-          AND ($4::uuid IS NULL OR u.id <> $4::uuid)
-        ORDER BY u.full_name ASC LIMIT 200`,
-      [Number(minimum[0]?.value ?? 200000), booking[0]?.serviceId ?? null, claim?.technicianId ?? null, claim?.declinedByTechnicianId ?? null],
-    ) as Array<{ id: string; fullName: string }>;
-    return rows;
+    return { serviceId: booking[0]?.serviceId ?? null, holderId: claim?.technicianId ?? null, declinedById: claim?.declinedByTechnicianId ?? null,
+      serviceOrderId: claim?.serviceOrderId ?? null, claimId: claim?.id ?? null };
   }
 
   async get(claimId: string): Promise<StaffWarrantyClaimDto> {
@@ -139,6 +180,10 @@ export class WarrantyClaimsManagerService {
       WarrantyClaimStatus.SUBMITTED,
       WarrantyClaimStatus.ACCEPTED,
       WarrantyClaimStatus.INSPECTED,
+      WarrantyClaimStatus.IN_PROGRESS,
+      // A customer who disputes, or has not answered yet, must not be stuck: a second technician is the way out.
+      WarrantyClaimStatus.AWAITING_CUSTOMER,
+      WarrantyClaimStatus.DISPUTED,
     ]);
     const technician = await this.userRepo.findOne({
       where: { id: dto.technicianId, role: Role.TECHNICIAN, status: AccountStatus.ACTIVE, isActive: true },
@@ -146,6 +191,10 @@ export class WarrantyClaimsManagerService {
     if (!technician) throw invalid('Không tìm thấy kỹ thuật viên được chọn.');
     const previousTechnicianId = claim.technicianId;
     if (previousTechnicianId === technician.id) throw invalid('Yêu cầu đang do kỹ thuật viên này phụ trách.');
+    const held = await this.claimRepo.manager.query(
+      `SELECT 1 FROM warranty_handovers WHERE warranty_claim_id = $1 AND (from_technician_id = $2 OR to_technician_id = $2) LIMIT 1`, [claim.id, technician.id],
+    ) as unknown[];
+    if (held.length) throw invalid('Kỹ thuật viên này đã từng xử lý yêu cầu này, hãy chọn người khác.');
     const previous = previousTechnicianId ? await this.userRepo.findOne({ where: { id: previousTechnicianId } }) : null;
     // A locked technician, or one whose reason a manager accepted, is not charged the advance.
     const justified = !!previous && (previous.status !== AccountStatus.ACTIVE || !previous.isActive)
@@ -153,15 +202,35 @@ export class WarrantyClaimsManagerService {
     let advance = 0;
 
     await this.claimRepo.manager.transaction(async (tx) => {
+      // V3 C02: the chosen technician's User row is locked (shared) before the check, so an exit confirmation
+      // (User FOR UPDATE) and this assignment serialize. Only a claim of another technician's order is refused.
+      await tx.getRepository(User).findOne({ where: { id: technician.id }, lock: { mode: 'pessimistic_read' } });
+      // FINAL F04: the list's rule, re-read on current data, so a technician who stopped qualifying since the list was shown is refused.
+      const failed = await warrantyIneligibility(tx, await this.eligibilityContext(tx, claim), technician.id);
+      if (failed?.criterion === 'cooperating') {
+        throw new BusinessException(ErrorCodes.TECHNICIAN_COOPERATION_EXITED, 'Kỹ thuật viên đã dừng hợp tác với FixHome, không nhận yêu cầu bảo hành mới.');
+      }
+      if (failed) {
+        throw new BusinessException(ErrorCodes.TECHNICIAN_NOT_ELIGIBLE,
+          `Kỹ thuật viên không còn đủ điều kiện nhận yêu cầu này: ${failed.reason}. Vui lòng chọn người khác.`, { criterion: failed.criterion });
+      }
       const updated = await tx.getRepository(WarrantyClaim).update(
-        { id: claim.id, status: claim.status },
+        // technicianId is part of the guard: two managers assigning at once must not both pass on a stale holder.
+        { id: claim.id, status: claim.status, technicianId: claim.technicianId ?? IsNull() },
         {
           technicianId: technician.id, status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null,
-          // The session was chosen from the previous technician's calendar: the customer chooses again from the new one.
+          unfixableReportedAt: null, unfixableNote: null, unfixableEvidenceRefs: null,
+          // The new technician starts clean: no flag of the previous one (decline review, no-show) and no customer answer.
+          declineReview: null, declineReasonCode: null, declinedByTechnicianId: null, noShowFlaggedAt: null,
+          // awaitingSince doubles as "since when the customer has to pick a session" while the claim is submitted (sweepCustomerSlot).
+          awaitingPrompt: null, awaitingSince: claim.preferredSlot ? new Date() : null, customerResponse: null, customerRespondedAt: null, customerResponseNote: null,
+          // The session was chosen from the previous technician's calendar: the customer chooses again from the new one,
+          // and the old session no longer holds the previous technician's calendar.
           customerSlotRequired: !!claim.preferredSlot,
+          ...(claim.preferredSlot ? { preferredDate: null, preferredSlot: null } : {}),
         },
       );
-      if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
+      if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đang được xử lý ở nơi khác, vui lòng tải lại.');
       await tx
         .getRepository(WarrantyVisit)
         .update({ warrantyClaimId: claim.id, status: In(OPEN_VISIT_STATUSES) }, { status: WarrantyVisitStatus.CANCELLED });
@@ -171,15 +240,26 @@ export class WarrantyClaimsManagerService {
     await this.notifier.toUser(
       technician.id,
       'Bạn được giao một yêu cầu bảo hành',
-      'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.',
+      claim.preferredSlot
+        ? 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Khách sẽ chọn lại buổi hẹn; bạn nhận được khi khách chọn xong.'
+        : 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.',
       'WARRANTY_INSPECTION_ASSIGNED',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
     if (previousTechnicianId) {
-      await this.notifier.toUser(previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác', 'Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+      await this.notifier.toUser(
+        previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác',
+        advance > 0 && !justified
+          ? `Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác. Ví của bạn bị trừ ${advance.toLocaleString('vi-VN')} ₫ tiền công ứng trước cho người nhận.`
+          : 'Quản lý đã giao yêu cầu bảo hành này cho kỹ thuật viên khác.',
+        'WARRANTY_REASSIGNED_AWAY', claim.serviceOrderId, claim.id,
+      );
+    }
+    // Whoever held it before, a customer who has to pick a new session is told so.
+    if (claim.preferredSlot || previousTechnicianId) {
       await this.notifier.toUser(
         claim.customerId, 'Đã đổi kỹ thuật viên bảo hành',
-        'Yêu cầu bảo hành của bạn được giao cho kỹ thuật viên khác. Bạn vui lòng chọn lại buổi hẹn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId,
+        'Yêu cầu bảo hành của bạn được giao cho kỹ thuật viên khác. Bạn vui lòng chọn lại buổi hẹn.', 'WARRANTY_SLOT_REQUIRED', claim.serviceOrderId, claim.id,
       );
     }
     return this.view(await this.mustFind(claim.id));
@@ -196,6 +276,9 @@ export class WarrantyClaimsManagerService {
     if (!covered && !reasonCode) throw invalid('Cần chọn lý do không bảo hành.');
     if (!covered && !dto.customerNote) throw invalid('Cần nhập nội dung giải thích gửi cho khách hàng.');
     if (final !== proposed && !dto.overrideReason) throw invalid('Cần ghi lý do khi đổi kết luận của kỹ thuật viên.');
+    if (final === WarrantyInspectionResult.COVERED_PART && !visit.faultyPartIds?.length) {
+      throw invalid('Kết luận lỗi linh kiện cần kỹ thuật viên chọn linh kiện bị lỗi.');
+    }
 
     // The decision is one commit.
     await this.dataSource.transaction(async (tx) => {
@@ -204,7 +287,6 @@ export class WarrantyClaimsManagerService {
         ? await resolveCoveredLines(tx, claim, {
             result: final,
             coveredCoverageIds: dto.coveredCoverageIds ?? (final === proposed ? claim.coveredCoverageIds : null),
-            faultyInvoiceItemIds: visit.faultyInvoiceItemIds,
           })
         : null;
       const updated = await tx.getRepository(WarrantyClaim).update(
@@ -231,10 +313,12 @@ export class WarrantyClaimsManagerService {
 
     await this.audit(manager, 'WARRANTY_PROPOSAL_APPROVED', claim, { proposed }, { final, reasonCode, overridden: final !== proposed, overrideReason: dto.overrideReason ?? null });
     if (covered) {
-      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', 'Vui lòng thực hiện bảo hành miễn phí cho khách hàng.', 'WARRANTY_APPROVED', claim.serviceOrderId);
-      await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành được chấp nhận', 'Kỹ thuật viên sẽ thực hiện bảo hành miễn phí cho bạn.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', claim.handoverCount >= 1
+        ? 'Vui lòng xử lý bảo hành. FixHome trả công và linh kiện thay thế theo giá thật có hóa đơn.'
+        : 'Vui lòng xử lý bảo hành. Công thay lại và linh kiện thay thế do bạn chịu, không tính tiền khách.', 'WARRANTY_APPROVED', claim.serviceOrderId, claim.id);
+      await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành được chấp nhận', 'Kỹ thuật viên sẽ xử lý bảo hành cho bạn, bạn không phải trả thêm chi phí.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
     } else {
-      await this.notifier.toUser(claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành', 'Vui lòng xem kết luận và cho biết bạn có đồng ý không.', 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId);
+      await this.notifier.toUser(claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành', 'Vui lòng xem kết luận và cho biết bạn có đồng ý không.', 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId, claim.id);
     }
     return this.view(await this.mustFind(claim.id));
   }
@@ -246,6 +330,10 @@ export class WarrantyClaimsManagerService {
   async reviewDecline(claimId: string, dto: ReviewWarrantyDeclineDto, manager: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.mustFind(claimId);
     if (claim.declineReview !== 'pending') throw conflict('Không có từ chối hoặc vắng mặt nào đang chờ xét.');
+    // A claim already closed or finished has nobody left to judge (and no technician to penalise).
+    if (![WarrantyClaimStatus.SUBMITTED, WarrantyClaimStatus.ACCEPTED, WarrantyClaimStatus.INSPECTED, WarrantyClaimStatus.IN_PROGRESS].includes(claim.status)) {
+      throw conflict('Yêu cầu bảo hành không ở bước phù hợp để thực hiện thao tác này.');
+    }
     const cause = claim.declineReasonCode === 'no_show' ? 'no_show' : 'decline';
     // A justified reason sends the customer back to pick a new session with the same technician (no penalty, not counted
     // as the customer's reschedule). A silent technician who is excused simply keeps the claim.
@@ -256,7 +344,10 @@ export class WarrantyClaimsManagerService {
         { id: claim.id, declineReview: 'pending' },
         {
           declineReview: dto.valid ? 'valid' : 'invalid',
-          ...(newSlot ? { customerSlotRequired: true, status: WarrantyClaimStatus.SUBMITTED, techRemindedAt: null, lastReminderAt: null, noShowFlaggedAt: null } : {}),
+          // The clocks restart either way: a technician excused or judged keeps the claim and is reminded again.
+          techRemindedAt: null, lastReminderAt: null, noShowFlaggedAt: null,
+          // The session was the one the technician could not keep: it no longer holds his calendar.
+          ...(newSlot ? { customerSlotRequired: true, awaitingSince: new Date(), status: WarrantyClaimStatus.SUBMITTED, preferredDate: null, preferredSlot: null } : {}),
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
@@ -273,18 +364,26 @@ export class WarrantyClaimsManagerService {
       claim.declinedByTechnicianId ?? claim.technicianId,
       dto.valid ? 'Lý do của bạn đã được chấp nhận' : 'Lý do của bạn chưa được chấp nhận',
       dto.valid
-        ? 'Quản lý đã chấp nhận lý do. Khách hàng sẽ chọn buổi hẹn mới với bạn.'
+        ? newSlot
+          ? 'Quản lý đã chấp nhận lý do. Khách sẽ chọn buổi hẹn mới với bạn.'
+          : 'Quản lý đã chấp nhận lý do. Bạn vẫn giữ yêu cầu này, hãy nhận sớm.'
         : 'Quản lý chưa chấp nhận lý do. Yêu cầu bảo hành có thể được giao cho kỹ thuật viên khác.',
       'WARRANTY_DECISION_MADE',
-      claim.serviceOrderId,
+      claim.serviceOrderId, claim.id,
     );
+    if (!dto.valid) {
+      await this.notifier.toUser(
+        claim.customerId, 'Yêu cầu bảo hành của bạn đang được xử lý',
+        'FixHome đã xem xét và có thể giao cho kỹ thuật viên khác. Bạn chưa cần làm gì thêm.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id,
+      );
+    }
     if (newSlot) {
       await this.notifier.toUser(
         claim.customerId,
         'Vui lòng chọn buổi hẹn bảo hành mới',
         'Kỹ thuật viên chưa thể đến buổi hẹn bảo hành. Bạn vui lòng chọn buổi hẹn mới, không tính vào lượt đổi lịch của bạn.',
         'WARRANTY_SLOT_REQUIRED',
-        claim.serviceOrderId,
+        claim.serviceOrderId, claim.id,
       );
     }
     return this.view(await this.mustFind(claim.id));
@@ -298,17 +397,23 @@ export class WarrantyClaimsManagerService {
       WarrantyClaimStatus.INSPECTED,
     ]);
     await this.claimRepo.manager.transaction(async (tx) => {
+      // Same right of reply as an approved "not covered" conclusion: the customer agrees (closed) or disputes.
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
         {
-          status: WarrantyClaimStatus.REJECTED,
-          awaitingPrompt: null,
+          status: WarrantyClaimStatus.AWAITING_CUSTOMER,
+          awaitingPrompt: WarrantyCustomerPrompt.CONCLUSION,
+          awaitingSince: new Date(),
+          customerResponse: null,
+          customerRespondedAt: null,
           resolutionNotes: dto.customerNote,
           finalResult: WarrantyInspectionResult.NOT_COVERED,
           finalReasonCode: dto.reasonCode,
           reviewedByManagerId: manager.id,
           reviewedAt: new Date(),
-          resolvedAt: new Date(),
+          // A pending report about a claim nobody works on any more must not stay in the review queue.
+          declineReview: null,
+          customerSlotRequired: false,
         },
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
@@ -317,8 +422,12 @@ export class WarrantyClaimsManagerService {
         .update({ warrantyClaimId: claim.id, status: In(OPEN_VISIT_STATUSES) }, { status: WarrantyVisitStatus.CANCELLED });
     });
     await this.audit(manager, 'WARRANTY_CLAIM_REJECTED', claim, { status: claim.status }, { reasonCode: dto.reasonCode });
-    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành không được chấp nhận', dto.customerNote, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
-    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', 'Quản lý dịch vụ đã từ chối yêu cầu bảo hành này.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+    await this.notifier.toUser(
+      claim.customerId, 'Cần bạn phản hồi về kết luận bảo hành',
+      `${dto.customerNote} Bạn đồng ý hoặc không đồng ý trong ứng dụng; nếu không phản hồi, yêu cầu sẽ tự đóng.`,
+      'WARRANTY_CUSTOMER_RESPONSE_NEEDED', claim.serviceOrderId, claim.id,
+    );
+    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được xử lý', 'Quản lý dịch vụ không chấp nhận yêu cầu bảo hành này, đang chờ khách phản hồi.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
     return this.view(await this.mustFind(claim.id));
   }
 
@@ -338,6 +447,8 @@ export class WarrantyClaimsManagerService {
       );
     }
     const unfixed = dto.outcome === 'unfixed';
+    // Refund is the last resort (PO 21/12/2026): another technician must have tried first.
+    if (unfixed && (claim.handoverCount ?? 0) < 1) throw invalid('Hãy giao yêu cầu cho kỹ thuật viên khác trước; chỉ hoàn tiền khi cả hai không khắc phục được.');
     const customerAgreed =
       claim.status === WarrantyClaimStatus.AWAITING_CUSTOMER && claim.customerResponse === 'agreed';
     if (!dto.note && (!customerAgreed || unfixed)) throw invalid('Cần nhập ghi chú khi đóng yêu cầu này.');
@@ -346,6 +457,7 @@ export class WarrantyClaimsManagerService {
     }
 
     let refund: number | null = null;
+    const settled = { technicianDebit: 0, includesParts: false };
     await this.dataSource.transaction(async (tx) => {
       const updated = await tx.getRepository(WarrantyClaim).update(
         { id: claim.id, status: claim.status },
@@ -361,18 +473,27 @@ export class WarrantyClaimsManagerService {
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       if (unfixed) {
-        refund = await this.cost.settleUnfixed(tx, claim, dto.refundAmount);
+        refund = await this.cost.settleUnfixed(tx, claim, dto.refundAmount, settled);
         await tx.getRepository(WarrantyClaim).update({ id: claim.id }, { refundAmount: refund });
         await this.cost.penalize(tx, claim, 'unfixed', manager.id, 'không khắc phục được trong hạn bảo hành');
       }
     });
 
     await this.audit(manager, 'WARRANTY_CLAIM_CLOSED', claim, { status: claim.status }, { outcome: dto.outcome, refund });
-    const message = unfixed
-      ? `Không khắc phục được trong hạn bảo hành. ${Number(refund).toLocaleString('vi-VN')} ₫ đã được hoàn vào ví FixHome của khách.`
+    const refunded = Number(refund).toLocaleString('vi-VN');
+    const customerMessage = unfixed
+      ? `Không khắc phục được trong hạn bảo hành. ${refunded} ₫ đã được hoàn vào ví FixHome của bạn${settled.includesParts ? ' (gồm cả tiền linh kiện)' : ''}.`
       : dto.outcome === 'resolved' ? 'Yêu cầu bảo hành đã hoàn tất.' : 'Yêu cầu bảo hành đã được đóng.';
-    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành đã đóng', message, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
-    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', message, 'WARRANTY_DECISION_MADE', claim.serviceOrderId);
+    await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành đã đóng', customerMessage, 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
+    await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã đóng', unfixed ? `Không khắc phục được trong hạn bảo hành. Khách được hoàn ${refunded} ₫.` : customerMessage, 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
+    // The technician who did the order is the one charged (not necessarily the one holding the claim now).
+    if (unfixed && settled.technicianDebit > 0) {
+      const original = await this.claimRepo.manager.query(`SELECT ta.technician_id, o.code FROM technician_assignments ta JOIN service_orders o ON o.id = ta.service_order_id WHERE ta.service_order_id = $1 ORDER BY ta.assigned_at DESC LIMIT 1`, [claim.serviceOrderId]) as Array<{ technician_id: string; code: string }>;
+      const chargedId = original[0]?.technician_id;
+      if (chargedId) {
+        await this.notifier.toUser(chargedId, 'Ví của bạn bị trừ do bảo hành không khắc phục được', `Đơn #${original[0]?.code ?? ''} không khắc phục được trong hạn bảo hành, khách được hoàn ${refunded} ₫. Ví bạn bị trừ ${settled.technicianDebit.toLocaleString('vi-VN')} ₫ (phần bạn đã nhận từ đơn, sau hoa hồng và phí vận hành).`, 'WARRANTY_TECHNICIAN_CHARGED', claim.serviceOrderId, claim.id);
+      }
+    }
     return this.view(await this.mustFind(claim.id));
   }
 
@@ -381,8 +502,13 @@ export class WarrantyClaimsManagerService {
     const since = new Date(Date.now() - windowDays * 86_400_000);
     const query = <T>(sql: string) => this.claimRepo.manager.query(sql, [since]) as Promise<T[]>;
 
-    const orders = await query<{ technician_id: string; orders: string }>(
-      `SELECT a.technician_id, COUNT(DISTINCT wc.service_order_id) AS orders
+    // claimed_orders: those same orders with at least one claim in the window. The rate used to be claims ÷ orders,
+    // so one order claimed five times read 500% while its bar stopped at 100%.
+    const orders = await query<{ technician_id: string; orders: string; claimed_orders?: string }>(
+      `SELECT a.technician_id, COUNT(DISTINCT wc.service_order_id) AS orders,
+              COUNT(DISTINCT wc.service_order_id) FILTER (
+                WHERE EXISTS (SELECT 1 FROM warranty_claims cl WHERE cl.service_order_id = wc.service_order_id AND cl.submitted_at >= $1)
+              ) AS claimed_orders
          FROM warranty_coverages wc
          JOIN service_orders so ON so.id = wc.service_order_id AND so.status = 'completed' AND so.completed_at >= $1
          JOIN technician_assignments a ON a.service_order_id = so.id AND a.is_active = true
@@ -395,7 +521,8 @@ export class WarrantyClaimsManagerService {
               COUNT(*) FILTER (WHERE final_result = 'not_covered') AS not_covered,
               COUNT(*) FILTER (WHERE final_result IS NOT NULL AND sm_overrode_proposal) AS overridden,
               COUNT(*) FILTER (WHERE final_result IS NOT NULL) AS decided,
-              COUNT(*) FILTER (WHERE customer_response = 'disputed') AS disputed
+              COUNT(*) FILTER (WHERE customer_response = 'disputed') AS disputed,
+              COUNT(*) FILTER (WHERE customer_response IS NOT NULL) AS responded
          FROM warranty_claims
         WHERE technician_id IS NOT NULL AND submitted_at >= $1
         GROUP BY technician_id`,
@@ -412,6 +539,7 @@ export class WarrantyClaimsManagerService {
     const users = await this.userRepo.find({ where: { id: In(ids) }, select: ['id', 'fullName'] });
     const nameById = new Map(users.map((user) => [user.id, user.fullName]));
     const ordersById = new Map(orders.map((row) => [row.technician_id, Number(row.orders)]));
+    const claimedById = new Map(orders.map((row) => [row.technician_id, Number(row.claimed_orders ?? 0)]));
     const claimsById = new Map(claims.map((row) => [row.technician_id, row]));
     const declinesById = new Map(declines.map((row) => [row.technician_id, Number(row.declines)]));
 
@@ -420,25 +548,29 @@ export class WarrantyClaimsManagerService {
         const c = claimsById.get(id);
         const ordersWithWarranty = ordersById.get(id) ?? 0;
         const claimCount = Number(c?.claims ?? 0);
+        const claimedOrders = Math.min(claimedById.get(id) ?? 0, ordersWithWarranty);
         const covered = Number(c?.covered ?? 0);
         const notCovered = Number(c?.not_covered ?? 0);
         const decided = Number(c?.decided ?? 0);
         const overridden = Number(c?.overridden ?? 0);
         const disputed = Number(c?.disputed ?? 0);
+        const responded = Number(c?.responded ?? 0);
         const declineCount = declinesById.get(id) ?? 0;
         return {
           technicianId: id,
           fullName: nameById.get(id) ?? '',
           ordersWithWarranty,
           claims: claimCount,
-          claimRate: ratio(claimCount, ordersWithWarranty),
+          claimedOrders,
+          claimRate: ratio(claimedOrders, ordersWithWarranty),
           covered,
           notCovered,
           notCoveredRate: ratio(notCovered, decided),
           overridden,
           overriddenRate: ratio(overridden, decided),
           disputed,
-          disputedRate: ratio(disputed, notCovered),
+          // Customers also dispute at completion, so the base is every answer they gave, not the not-covered claims.
+          disputedRate: ratio(disputed, responded),
           declines: declineCount,
           declineRate: ratio(declineCount, claimCount + declineCount),
           lowSample: ordersWithWarranty < MIN_SAMPLE,

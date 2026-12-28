@@ -71,6 +71,35 @@ const makeService = (supportCase = makeCase()) => {
 };
 
 describe('SupportCasesService own-case reads', () => {
+  it('a quote dispute the technician joined does not show their photos to the customer, in the list or the detail', async () => {
+    const photo = 'https://res.cloudinary.com/demo/image/upload/v1/fixhome/evidence/a.jpg';
+    const dispute = makeCase({ caseType: SupportCaseType.QUOTE_DISPUTE, evidenceRefs: [photo], reason: 'Khách từ chối báo giá đơn #FH-1' });
+    const read = async (joined: boolean) => {
+      const { service, supportRepository } = makeService(dispute);
+      supportRepository.manager.find.mockImplementation(async (entity: { name: string }) => (entity.name === 'QuoteDispute' && joined ? [{ supportCaseId: dispute.id }] : []));
+      const actor = { id: CUSTOMER_ID, role: Role.CUSTOMER };
+      return [(await service.findMine(actor, new QueryMySupportCasesDto())).data[0].evidenceRefs, (await service.findMineById(dispute.id, actor)).evidenceRefs];
+    };
+    expect(await read(true)).toEqual([null, null]);
+    // The customer's own report, or one no technician joined, still shows what they sent.
+    expect(await read(false)).toEqual([[photo], [photo]]);
+  });
+
+  it('names what a quote dispute is about in the list and the detail; every other case says null without a query', async () => {
+    const read = async (supportCase: SupportCase, rows: object[]) => {
+      const { service, supportRepository } = makeService(supportCase);
+      supportRepository.manager.find.mockImplementation(async (entity: { name: string }) => (entity.name === 'QuoteDispute' ? rows : []));
+      const actor = { id: CUSTOMER_ID, role: Role.CUSTOMER };
+      const targets = [(await service.findMine(actor, new QueryMySupportCasesDto())).data[0].target, (await service.findMineById(supportCase.id, actor)).target];
+      return { targets, asked: supportRepository.manager.find.mock.calls.some(([entity]) => entity.name === 'QuoteDispute') };
+    };
+    const dispute = makeCase({ caseType: SupportCaseType.QUOTE_DISPUTE });
+    const extra = { type: 'ADDITIONAL_COST', id: 'cost-1' }, first = { type: 'INITIAL_QUOTATION', id: 'quote-1' };
+    expect((await read(dispute, [{ supportCaseId: dispute.id, targetType: extra.type, additionalCostRequestId: extra.id, quotationId: null }])).targets).toEqual([extra, extra]);
+    expect((await read(dispute, [{ supportCaseId: dispute.id, targetType: first.type, additionalCostRequestId: null, quotationId: first.id }])).targets).toEqual([first, first]);
+    expect(await read(makeCase(), [])).toEqual({ targets: [null, null], asked: false });
+  });
+
   it('filters a customer by customerId and a technician by technicianId', async () => {
     const customer = makeService();
     await customer.service.findMine(
@@ -100,6 +129,17 @@ describe('SupportCasesService own-case reads', () => {
       'supportCase.technicianId = :actorId',
       { actorId: TECHNICIAN_ID },
     );
+  });
+
+  it('narrows the reader\'s own cases to one booking, without dropping the owner filter (V3)', async () => {
+    const customer = makeService();
+    await customer.service.findMine(
+      { id: CUSTOMER_ID, role: Role.CUSTOMER },
+      Object.assign(new QueryMySupportCasesDto(), { bookingId: 'booking-1' }),
+    );
+    expect(customer.queryBuilder.where).toHaveBeenCalledWith('supportCase.customerId = :actorId', { actorId: CUSTOMER_ID });
+    expect(customer.queryBuilder.andWhere).toHaveBeenCalledWith('supportCase.bookingId = :bookingId', { bookingId: 'booking-1' });
+    expect(customer.queryBuilder.andWhere).toHaveBeenCalledTimes(2);
   });
 
   it('returns an actor-safe view without manager, creator or internal code', async () => {
@@ -185,19 +225,31 @@ describe('SupportCasesService own-case reads', () => {
 });
 
 describe('support case route metadata for own-case reads', () => {
-  it('allows only customer/technician on mine routes with the order permission', () => {
+  it('allows only customer/technician on mine routes with the order permission or, for general cases (E1), the own-profile one', () => {
     for (const handler of [
       SupportCasesController.prototype.findMine,
       SupportCasesController.prototype.findMineOne,
+      SupportCasesController.prototype.myThreads,
+      SupportCasesController.prototype.createGeneral,
     ]) {
       expect(Reflect.getMetadata(ROLES_KEY, handler)).toEqual([
         Role.CUSTOMER,
         Role.TECHNICIAN,
       ]);
       expect(Reflect.getMetadata(PERMISSION_KEY, handler)).toEqual([
-        'order:read_related',
+        'order:read_related', 'profile:read_own',
       ]);
     }
+    expect(Reflect.getMetadata(ROLES_KEY, SupportCasesController.prototype.createHistoricalAppeal)).toEqual([Role.TECHNICIAN]);
+    // The order-case routes keep the order permission alone.
+    expect(Reflect.getMetadata(PERMISSION_KEY, SupportCasesController.prototype.create)).toEqual(['order:read_related']);
+    expect(Reflect.getMetadata(PERMISSION_KEY, SupportCasesController.prototype.followUp)).toEqual(['order:read_related']);
+  });
+
+  it('E6: mine/threads is declared before mine/:id, so "threads" never reaches the UUID pipe', () => {
+    const names = Object.getOwnPropertyNames(SupportCasesController.prototype);
+    expect(names.indexOf('myThreads')).toBeGreaterThan(-1);
+    expect(names.indexOf('myThreads')).toBeLessThan(names.indexOf('findMineOne'));
   });
 });
 

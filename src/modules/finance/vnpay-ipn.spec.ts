@@ -106,6 +106,7 @@ function memorySource() {
       for (const value of Array.isArray(values) ? values : [values]) await save(entity, value);
     },
     query: async (sql: string) => {
+      if (sql.startsWith('SELECT id FROM users')) return []; // no booking guarantee in this fixture
       if (sql !== 'SELECT clock_timestamp() AS now') throw Error(`Unexpected fixture SQL: ${sql}`);
       return [{ now: new Date() }];
     },

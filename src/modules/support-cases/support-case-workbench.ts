@@ -13,6 +13,7 @@ import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VISIT_GROUP_DEVICE_LIMIT } from '../visit-groups/visit-group.dto';
 import { SupportCase } from './entities/support-case.entity';
+import { guaranteeDecisionPending } from './quote-dispute-decision';
 
 type StopState = 'NONE' | 'RECORDED' | 'STOPPED' | 'UNVERIFIED';
 type NextAction = 'CLAIM' | 'REVIEW' | 'CONTACT_CUSTOMER' | 'CHECK_REPLACEMENT' | 'ESCALATE'
@@ -149,10 +150,12 @@ export async function readCaseWorkbench(
     }
   } else {
     const onsite = await hasOnsiteInterruption(manager, order.id);
-    if (onsite) {
+    // Not the stop's own case: it waits for its owner's decision about the money, which an admin cannot make.
+    const decidesMoney = onsite && !isReplacement && await guaranteeDecisionPending(manager, item.id);
+    if (onsite && !decidesMoney) {
       const proof = await verifiedOnsiteInterruption(manager, order, source);
       stopState = proof?.incident.id !== item.id ? 'UNVERIFIED' : proof.workStopped ? 'STOPPED' : 'RECORDED';
-    } else if (item.interruptionCommandId && isReplacement && !resolvedForRebook) {
+    } else if (!onsite && item.interruptionCommandId && isReplacement && !resolvedForRebook) {
       stopState = 'UNVERIFIED';
     }
     const stoppedSource = (stopState === 'STOPPED' || (stopState === 'RECORDED' && !source.visitGroupId))

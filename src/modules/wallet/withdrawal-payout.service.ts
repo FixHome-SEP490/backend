@@ -1,3 +1,4 @@
+import { cooperationWalletState } from '../technician-cooperation/cooperation-reads';
 import {
   ConflictException,
   Inject,
@@ -229,6 +230,9 @@ export class WithdrawalPayoutService implements OnModuleInit, OnModuleDestroy {
     const minimumBalance = await this.walletService.getMinimumBalance();
 
     await this.dataSource.transaction(async (manager) => {
+      // FH-13: the technician's row first, then the wallet, as an exit confirmation locks them. The insert below takes this
+      // same lock for its foreign key; taken only then, the two could wait on each other.
+      await manager.query('SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE', [technicianId]);
       const locked = await manager.getRepository(Wallet).findOne({
         where: { id: wallet.id },
         lock: { mode: 'pessimistic_write' },
@@ -252,11 +256,16 @@ export class WithdrawalPayoutService implements OnModuleInit, OnModuleDestroy {
         );
       }
 
-      const withdrawable = Math.max(Number(locked.balance) - minimumBalance, 0);
+      // PO 26/12/2026: wallet.minimum_balance stays in the wallet until a confirmed exit is in force (obligations cleared).
+      const { minimumReleased } = await cooperationWalletState(manager, technicianId);
+      const kept = minimumReleased ? 0 : minimumBalance;
+      const withdrawable = Math.max(Number(locked.balance) - kept, 0);
       if (amount > withdrawable) {
         throw new BusinessException(
           ErrorCodes.VALIDATION_FAILED,
-          `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫ (phải giữ lại tối thiểu ${minimumBalance.toLocaleString('vi-VN')} ₫ trong ví)`,
+          kept > 0
+            ? `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫ (phải giữ lại tối thiểu ${minimumBalance.toLocaleString('vi-VN')} ₫ trong ví)`
+            : `Số tiền rút tối đa hiện tại là ${withdrawable.toLocaleString('vi-VN')} ₫`,
         );
       }
 

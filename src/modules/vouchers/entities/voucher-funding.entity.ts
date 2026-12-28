@@ -1,5 +1,6 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn } from 'typeorm';
 import { bigintTransformer } from '../../wallet/entities/wallet.entity';
+import type { GuaranteeAllocation } from '../../booking-guarantee/entities/booking-guarantee.entity';
 import type { VoucherInvoiceFundingAllocation } from '../voucher-funding-allocation';
 
 export type VoucherFundingRail = 'WALLET' | 'VNPAY' | 'CASH' | 'ZERO';
@@ -32,6 +33,9 @@ export class VoucherPaymentLink {
   @Column({ name: 'customer_due_vnd', type: 'bigint', transformer: bigintTransformer }) customerDueVnd: number;
   @Column({ name: 'allocation_snapshot', type: 'jsonb' }) allocationSnapshot: VoucherInvoiceFundingAllocation[];
   @Column({ name: 'allocation_sha256', type: 'char', length: 64 }) allocationSha256: string;
+  /** Part of customerDueVnd paid by the booking guarantee, so the payment collects the rest. */
+  @Column({ name: 'guarantee_vnd', type: 'bigint', default: 0, transformer: bigintTransformer }) guaranteeVnd: number;
+  @Column({ name: 'guarantee_allocations', type: 'jsonb', default: () => "'[]'::jsonb" }) guaranteeAllocations: GuaranteeAllocation[];
 }
 
 /** Append-only company funding and provider/refund evidence. */

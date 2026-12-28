@@ -158,12 +158,12 @@ describe('P0-1A risk rate limits', () => {
     try {
       const emit = vi.fn();
       const gateway = Object.create(MessagingGateway.prototype) as unknown as {
-        messagingService: { isMember: ReturnType<typeof vi.fn>; resolveCallPeer: ReturnType<typeof vi.fn> };
+        messagingService: { canWrite: ReturnType<typeof vi.fn>; resolveCallPeer: ReturnType<typeof vi.fn> };
         onTyping: (socket: never, data: { conversationId: string }) => Promise<void>;
         onCallInvite: (socket: never, data: { conversationId: string }) => Promise<void>;
       };
       gateway.messagingService = {
-        isMember: vi.fn().mockResolvedValue(true),
+        canWrite: vi.fn().mockResolvedValue(true),
         resolveCallPeer: vi.fn().mockResolvedValue(null),
       };
       const actor = { id: 'socket-customer', role: 'customer' };

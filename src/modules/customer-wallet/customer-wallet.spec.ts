@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { describe, expect, it, vi } from 'vitest';
 import { CustomerWallet } from './entities/customer-wallet.entity';
 import { CustomerWalletTransaction } from './entities/customer-wallet-transaction.entity';
+import { AdminCustomerWalletsService } from './admin-customer-wallets.service';
 import { CustomerWalletService } from './customer-wallet.service';
 
 function harness(balance: number, existingKeys: string[] = []) {
@@ -24,6 +25,23 @@ function harness(balance: number, existingKeys: string[] = []) {
   const service = new CustomerWalletService({} as never, {} as never, {} as never);
   return { service, manager, saved, updates };
 }
+
+describe('admin list of customer wallets', () => {
+  it('money held by a booking guarantee is shown apart, and keeps the customer among those with money', async () => {
+    const sqls: string[] = [];
+    const query = async (sql: string) => {
+      sqls.push(sql);
+      return sql.includes('COUNT(*)') ? [{ total: 1 }] : sql.includes('AS sum') ? [{ sum: '0', held: '50000' }] : [{ userId: 'c1', balance: '0', heldVnd: '50000' }];
+    };
+    const list = await new AdminCustomerWalletsService({ query } as never, {} as never, {} as never, {} as never).list({ withBalance: true });
+    expect(list).toMatchObject({ data: [{ userId: 'c1', balance: 0, heldVnd: 50000 }], meta: { totalBalance: 0, totalHeldVnd: 50000 } });
+    expect(sqls).toHaveLength(3);
+    for (const sql of sqls) {
+      expect(sql).toContain(`COALESCE(w."balance", 0) + COALESCE(g.held, 0) > 0`);
+      expect(sql).toContain(`FROM booking_guarantees WHERE status IN ('HELD', 'REVIEW_PENDING') GROUP BY customer_id`);
+    }
+  });
+});
 
 describe('Customer wallet ledger (PO 08/10/2026)', () => {
   it('credits a top-up and records the balance before and after', async () => {

@@ -4,6 +4,7 @@ import request from 'supertest';
 import { randomUUID } from 'crypto';
 import { createRequire } from 'module';
 import { resolve } from 'path';
+import { getStorageToken, ThrottlerStorageService } from '@nestjs/throttler';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { NO_DEPARTURE_CANCEL_REASON } from '../src/modules/service-orders/no-departure';
 import { kycBucket } from './kyc-bucket';
@@ -39,7 +40,17 @@ export function registerDev1Cases(context: () => Context) {
     const patch = (path: string, session: Session, body: object = {}) => request(context().app.getHttpServer()).patch(`/api/v1${path}`).set('Authorization', `Bearer ${session.accessToken}`).send(body);
     const save = (entity: string, data: object) => context().db.getRepository(entity).save(data);
     const denied = (response: request.Response) => expect(response.status, JSON.stringify(response.body)).toBeGreaterThanOrEqual(400);
+    // CI 882: /auth/register allows 5 a minute and the spec only clears the throttle before each it(), so a case that
+    // builds several fixtures ran into 429. Each fixture starts from clear counters, as a fresh it() would.
+    const clearThrottles = () => {
+      const throttles = context().app.get<ThrottlerStorageService>(getStorageToken());
+      throttles.onApplicationShutdown();
+      throttles.storage.clear();
+      runtimeRequire('./dist/modules/security/security-monitor.js').securityMonitor.reset();
+      runtimeRequire('./dist/modules/security/login-attempts.js').loginAttempts.reset();
+    };
     async function fixture(pricingMode = 'fixed_price') {
+      clearThrottles();
       const { db, register, provisionTechnician } = context();
       const owner = await register(), outsider = await register();
       const tech = await provisionTechnician(), spare = await provisionTechnician();
@@ -214,6 +225,23 @@ export function registerDev1Cases(context: () => Context) {
       expect(atLimit.status, JSON.stringify(atLimit.body)).toBe(201);
     });
 
+    it('refuses a day off over an accepted job or over a day off already declared (bug 444)', async () => {
+      const f = await fixture();
+      const { order, booking } = await accept(f);
+      const window = await context().db.getRepository('Booking').findOneByOrFail({ id: booking.id });
+      const over = await post('/technicians/me/time-off', f.tech, {
+        startAt: new Date(new Date(window.preferredStartAt).getTime() - 3600000).toISOString(),
+        endAt: new Date(new Date(window.preferredEndAt).getTime() + 3600000).toISOString() });
+      expect(over.status, JSON.stringify(over.body)).toBe(400);
+      expect(JSON.stringify(over.body)).toContain(order.code);
+      const startAt = new Date(Date.now() + 30 * 86400000).toISOString(), endAt = new Date(Date.now() + 31 * 86400000).toISOString();
+      expect((await post('/technicians/me/time-off', f.tech, { startAt, endAt })).status).toBe(201);
+      const twice = await post('/technicians/me/time-off', f.tech, {
+        startAt: new Date(Date.now() + 30.5 * 86400000).toISOString(), endAt: new Date(Date.now() + 32 * 86400000).toISOString() });
+      expect(twice.status, JSON.stringify(twice.body)).toBe(400);
+      expect(await context().db.getRepository('TechnicianTimeOff').count({ where: { technicianId: (await context().db.getRepository('TechnicianProfile').findOneByOrFail({ userId: f.tech.user.id })).id } })).toBe(1);
+    });
+
     it('lists conversations with only the counterpart fields the thread list shows (PO 14/10/2026)', async () => {
       const f = await fixture();
       const b = await f.create();
@@ -221,9 +249,13 @@ export function registerDev1Cases(context: () => Context) {
       await context().db.getRepository('User').update(f.owner.user.id, { fullName: 'Khách Trò Chuyện' });
       const older = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.tech.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(Date.now() - 60000), lastMessagePreview: 'cũ' });
       const newer = await save('Conversation', { bookingId: b.id, customerId: f.owner.user.id, technicianId: f.spare.user.id, serviceNameSnapshot: 'Repair fixture', lastMessageAt: new Date(), lastMessagePreview: 'mới' });
+      // PO 24/12/2026 (S5): before an order exists only a technician with a live invitation has an open thread.
+      await context().db.getRepository('Booking').update(b.id, { status: 'matching' });
+      const invited = await save('BookingInvitation', { bookingId: b.id, technicianId: f.tech.user.id, status: 'pending', expiresAt: new Date(Date.now() + 600000) });
       const mine = unwrap((await get('/conversations', f.owner).expect(200)).body);
       expect(mine.map((c: any) => c.id)).toEqual([newer.id, older.id]);
       expect(mine[1]).toMatchObject({ bookingId: b.id, serviceName: 'Repair fixture', lastMessagePreview: 'cũ', status: 'active', canSend: true });
+      expect(mine[0]).toMatchObject({ status: 'active', canSend: false });
       expect(mine[1].counterpart).toEqual({ id: f.tech.user.id, fullName: 'Thợ Trò Chuyện', avatarUrl: null, role: 'technician' });
       expect(JSON.stringify(mine)).not.toMatch(/email|phone|password/i);
       const theirs = unwrap((await get('/conversations', f.tech).expect(200)).body);
@@ -231,6 +263,7 @@ export function registerDev1Cases(context: () => Context) {
       expect(theirs[0].counterpart).toMatchObject({ id: f.owner.user.id, fullName: 'Khách Trò Chuyện' });
       // PO 18/10/2026: threads about the same service with the same person are told apart by the order code.
       expect(mine[1].orderCode).toBeNull();
+      await context().db.getRepository('BookingInvitation').update(invited.id, { status: 'expired' });
       const { order } = await accept(f);
       const withOrder = unwrap((await get('/conversations', f.owner).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
       expect(withOrder?.orderCode).toBe(order.code);
@@ -287,6 +320,8 @@ export function registerDev1Cases(context: () => Context) {
     it('declines without strikes, expires sequential invitations and permits fresh reselection of whoever did not decline', async () => {
       const f = await fixture(), b = await f.create(), repo = context().db.getRepository('BookingInvitation');
       await post(`/bookings/${b.id}/shortlist`, f.owner, { technicianIds: [f.tech.user.id, f.spare.user.id] }).expect(201);
+      const waiting = unwrap((await get(`/bookings/${b.id}`, f.owner).expect(200)).body).invitations;
+      expect(waiting.map((item: any) => item.technician.id).sort()).toEqual([f.tech.user.id, f.spare.user.id].sort());
       const first = await repo.findOneByOrFail({ bookingId: b.id, status: 'pending' });
       denied(await post(`/invitations/${first.id}/respond`, f.spare, { action: 'ACCEPT' }));
       await post(`/invitations/${first.id}/respond`, f.tech, { action: 'DECLINE' }).expect(200);
@@ -358,6 +393,456 @@ export function registerDev1Cases(context: () => Context) {
       const customerCancel = cancellations.find((c: any) => c.serviceOrderId === first.order.id);
       expect((await post(`/cancellations/${customerCancel.id}/review`, manager, { confirmViolation: true })).status).toBe(422);
     });
+
+    it('N01: a customer or technician opens a general case with no order, sees it in mine/threads, and replays safely (SM UAT 23/12/2026)', async () => {
+      const f = await fixture();
+      const requestId = randomUUID();
+      const body = { requestId, category: 'account_login', message: 'Tôi không đăng nhập được bằng số mới' };
+      const created = await post('/support/cases/general', f.owner, body);
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const item = unwrap(created.body);
+      expect(item).toMatchObject({ scope: 'GENERAL', category: 'account_login', caseType: 'other', serviceOrderId: null, bookingId: null, canFollowUp: false });
+      expect(item.firstMessageId).toBeTruthy();
+      expect(created.body.meta).toMatchObject({ replayed: false });
+      const again = await post('/support/cases/general', f.owner, body).expect(201);
+      expect(unwrap(again.body).id).toBe(item.id);
+      expect(again.body.meta).toMatchObject({ replayed: true });
+      // E5: the same request id with other content, or from another account, is refused.
+      expect((await post('/support/cases/general', f.owner, { ...body, message: 'Một nội dung khác hẳn ban đầu' })).status).toBe(409);
+      expect((await post('/support/cases/general', f.outsider, body)).status).toBe(409);
+      // Order fields are not part of the body.
+      expect((await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID(), serviceOrderId: randomUUID() })).status).toBe(400);
+      // E6: mine/threads is its own route, not an id for mine/:id.
+      const threads = await get('/support/cases/mine/threads?scope=GENERAL', f.owner).expect(200);
+      expect(threads.body.data).toEqual([expect.objectContaining({ caseId: item.id, scope: 'GENERAL', channel: 'customer', unreadCount: 0,
+        lastMessage: expect.objectContaining({ id: item.firstMessageId, mine: true }) })]);
+      await get(`/support/cases/mine/${item.id}`, f.owner).expect(200);
+      expect((await get(`/support/cases/mine/${item.id}`, f.outsider)).status).toBe(404);
+      const tech = await post('/support/cases/general', f.tech, { ...body, requestId: randomUUID(), category: 'wallet_payment' }).expect(201);
+      expect(unwrap(tech.body)).toMatchObject({ scope: 'GENERAL', category: 'wallet_payment' });
+      // E4: at most 3 open general cases per account.
+      for (let i = 0; i < 2; i++) await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID() }).expect(201);
+      const capped = await post('/support/cases/general', f.owner, { ...body, requestId: randomUUID() });
+      expect(capped.status).toBe(409);
+      expect(capped.body.error.code).toBe('SUPPORT_OPEN_CASE_LIMIT');
+    }, 60000);
+
+    it('request 27/12: a support request without an order → the manager sends a draft in the chat → the customer edits and confirms → one real booking', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const item = unwrap((await post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message: 'Nhờ FixHome đặt giúp thợ' }).expect(201)).body);
+      const day = new Date(Date.now() + 7 * 3600000 + 4 * 86400000).toISOString().slice(0, 10);
+      const draftRequest = { kind: 'booking', data: { serviceId: f.service.id, addressId: f.address.id, mode: 'scheduled', date: day, slot: 'morning', description: 'Máy không chạy' } };
+      // Not in charge yet: refused. Then the manager takes the case; no per-account setting is needed.
+      const early = await get(`/assisted-booking-drafts/context?caseId=${item.id}`, manager);
+      expect(early.status).toBe(409);
+      expect(early.body.error.code).toBe('SUPPORT_CASE_NOT_OWNER');
+      await post(`/support/cases/${item.id}/review`, manager).expect(200);
+      const priced = await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request: draftRequest });
+      expect(priced.status, JSON.stringify(priced.body)).toBe(200);
+      const propose = { caseId: item.id, commandId: randomUUID(), request: draftRequest, expectedQuoteFingerprint: unwrap(priced.body).quote.fingerprint };
+      const sent = await post('/assisted-booking-drafts', manager, propose);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      await post('/assisted-booking-drafts', manager, propose).expect(201);
+      const draftId = sent.body.data.draft.id;
+      const cards = async (path: string, who: Session) => (await get(path, who).expect(200)).body.data.filter((m: any) => m.assistedDraft?.id === draftId);
+      const mineChat = `/support/cases/mine/${item.id}/chat/messages`;
+      expect(await cards(mineChat, f.owner)).toEqual([expect.objectContaining({ senderRole: 'manager', assistedDraft: expect.objectContaining({ status: 'PENDING', bookingId: null }) })]);
+      expect(unwrap((await get('/bookings/my', f.owner).expect(200)).body)).toHaveLength(0);
+
+      const edited = { kind: 'booking', data: { ...draftRequest.data, slot: 'afternoon', quantity: 2 } };
+      expect((await post(`/assisted-booking-drafts/mine/${draftId}/preview`, f.outsider, { request: edited })).status).toBe(404);
+      const repriced = await post(`/assisted-booking-drafts/mine/${draftId}/preview`, f.owner, { request: edited });
+      expect(repriced.status, JSON.stringify(repriced.body)).toBe(200);
+      const accept = { operationKey: randomUUID(), expectedVersion: 1, quoteFingerprint: unwrap(repriced.body).quote.fingerprint, request: edited };
+      const [first, second] = await Promise.all([post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept), post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept)]);
+      expect([first.status, second.status], JSON.stringify([first.body, second.body])).toEqual([200, 200]);
+      const bookingId = first.body.data.receipt.bookingId;
+      expect(second.body.data.receipt.bookingId).toBe(bookingId);
+      denied(await post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, { ...accept, operationKey: randomUUID() }));
+
+      const mine = unwrap((await get('/bookings/my', f.owner).expect(200)).body);
+      expect(mine.map((row: any) => row.id)).toEqual([bookingId]);
+      expect(mine[0].quantity).toBe(2);
+      expect(unwrap((await get(`/bookings/${bookingId}`, manager).expect(200)).body).id).toBe(bookingId);
+      for (const [path, who] of [[mineChat, f.owner], [`/support/cases/${item.id}/chat/customer/messages`, manager]] as const) {
+        expect((await cards(path, who))[0].assistedDraft).toMatchObject({ status: 'ACCEPTED', bookingId, schedule: { slot: 'afternoon' } });
+      }
+    }, 60000);
+
+    it('SM-01/SM-02 27/12: an urgent draft → the customer confirms with nothing but "Tới ngay" → one urgent booking', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const item = unwrap((await post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message: 'Nhờ FixHome cho thợ tới ngay' }).expect(201)).body);
+      await post(`/support/cases/${item.id}/review`, manager).expect(200);
+      const request = { kind: 'booking', data: { serviceId: f.service.id, addressId: f.address.id, mode: 'urgent', description: 'Máy không chạy' } };
+      const dated = { kind: 'booking', data: { ...request.data, date: '2030-01-01', slot: 'morning' } };
+      expect((await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request: dated })).status).toBe(400);
+      const priced = await post('/assisted-booking-drafts/preview', manager, { caseId: item.id, request });
+      expect(priced.status, JSON.stringify(priced.body)).toBe(200);
+      const sent = await post('/assisted-booking-drafts', manager, { caseId: item.id, commandId: randomUUID(), request,
+        expectedQuoteFingerprint: unwrap(priced.body).quote.fingerprint });
+      expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+      const draftId = sent.body.data.draft.id;
+      const detail = unwrap((await get(`/assisted-booking-drafts/mine/${draftId}`, f.owner).expect(200)).body);
+      expect(detail.schedule).toEqual({ mode: 'urgent', date: null, slot: null });
+      const accept = { operationKey: randomUUID(), expectedVersion: detail.version, quoteFingerprint: detail.currentQuote.fingerprint, request };
+      const [first, second] = await Promise.all([post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept), post(`/assisted-booking-drafts/mine/${draftId}/accept`, f.owner, accept)]);
+      expect([first.status, second.status], JSON.stringify([first.body, second.body])).toEqual([200, 200]);
+      const mine = unwrap((await get('/bookings/my', f.owner).expect(200)).body);
+      expect(mine.map((row: any) => [row.id, row.bookingMode, row.slot ?? null])).toEqual([[first.body.data.receipt.bookingId, 'urgent', null]]);
+    }, 60000);
+
+    it('L03: a technician who no longer holds a cancelled order appeals it; the customer never sees the appeal (SM UAT 23/12/2026)', async () => {
+      const f = await fixture();
+      const { order } = await accept(f);
+      const photo = 'https://res.cloudinary.com/demo/image/upload/v17/fixhome/media/appeal.jpg';
+      const body = { requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy', evidenceRefs: [photo] };
+      // While the order is live it is not an appeal.
+      expect((await post('/support/cases/historical-appeals', f.tech, body)).status).toBe(409);
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      const created = await post('/support/cases/historical-appeals', f.tech, body);
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const appeal = unwrap(created.body);
+      expect(appeal).toMatchObject({ scope: 'HISTORICAL_APPEAL', caseType: 'cancellation_review', serviceOrderId: order.id, bookingId: null, reused: false });
+      const second = await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID() }).expect(201);
+      expect(unwrap(second.body)).toMatchObject({ id: appeal.id, reused: true });
+      expect((await get(`/support/cases/mine/${appeal.id}`, f.owner)).status).toBe(404);
+      // The photos reach the manager's detail; the same request id with other photos is refused.
+      const manager = await context().register();
+      await context().db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      expect(unwrap((await get(`/support/cases/${appeal.id}`, manager).expect(200)).body)).toMatchObject({ scope: 'HISTORICAL_APPEAL', evidenceRefs: [photo] });
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, evidenceRefs: undefined })).status).toBe(409);
+      expect((await post('/support/cases/historical-appeals', f.tech, { ...body, requestId: randomUUID(), evidenceRefs: ['https://evil.test/a.jpg'] })).status).toBe(400);
+      // A technician who never held the order gets the same answer as for a missing one.
+      expect((await post('/support/cases/historical-appeals', f.spare, { ...body, requestId: randomUUID() })).status).toBe(404);
+      expect((await post('/support/cases/historical-appeals', f.owner, { ...body, requestId: randomUUID() })).status).toBe(403);
+      const row = await context().db.query('SELECT customer_id, booking_id, case_scope FROM support_cases WHERE id = $1', [appeal.id]);
+      expect(row[0]).toEqual({ customer_id: null, booking_id: null, case_scope: 'historical_appeal' });
+    }, 60000);
+
+    it('the "Đã đóng" card equals the list behind it, for every scope and topic', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f);
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      const appeal = unwrap((await post('/support/cases/historical-appeals', f.tech, {
+        requestId: randomUUID(), serviceOrderId: order.id, reason: 'Tôi đã đến đúng giờ nhưng đơn bị hủy' }).expect(201)).body);
+      const general = async (category: string) => unwrap((await post('/support/cases/general', f.owner, {
+        requestId: randomUUID(), category, message: 'Nhờ hỗ trợ giúp tôi việc này' }).expect(201)).body);
+      const wallet = await general('wallet_payment');
+      const app = await general('app_issue');
+      await general('wallet_payment');
+      // Only the stored status matters to these reads; the table requires a closing time on a closed case.
+      await db.query("UPDATE support_cases SET status = 'resolved', resolved_at = now() WHERE id = $1", [wallet.id]);
+      await db.query("UPDATE support_cases SET status = 'rejected', resolved_at = now() WHERE id = ANY($1::uuid[])", [[app.id, appeal.id]]);
+      const list = async (query: string) => (await get(`/support/cases?${query}`, manager).expect(200)).body;
+      const counts = async (query: string) => unwrap((await get(`/support/cases/counts?${query}`, manager).expect(200)).body);
+      for (const query of ['', 'scope=ORDER', 'scope=GENERAL', 'scope=HISTORICAL_APPEAL', 'category=wallet_payment', 'scope=GENERAL&category=app_issue']) {
+        const n = await counts(query);
+        expect((await list(`${query}&statusGroup=closed`)).meta.total, query).toBe(n.closed);
+        expect((await list(query)).meta.total, query).toBe(n.total);
+      }
+      const ids = async (query: string) => (await list(`${query}&limit=100`)).data.map((item: { id: string }) => item.id);
+      expect(await ids('statusGroup=closed&scope=HISTORICAL_APPEAL')).toContain(appeal.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).toContain(wallet.id);
+      expect(await ids('statusGroup=closed&category=wallet_payment')).not.toContain(app.id);
+      expect(await ids('scope=ORDER')).not.toContain(appeal.id);
+      for (const path of ['/support/cases', '/support/cases/counts']) {
+        expect((await get(`${path}?status=open&statusGroup=closed`, manager)).status).toBe(400);
+        expect((await get(`${path}?scope=general`, manager)).status).toBe(400);
+      }
+    }, 60000);
+
+    it('L02: previews a cancellation exactly as it then happens and keeps every technician who held the order (SM UAT 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const preview = async (orderId: string, session: Session) => unwrap((await get(`/service-orders/${orderId}/cancel-preview`, session).expect(200)).body);
+      const lastEvent = async (userId: string) => (await db.query('SELECT delta, points_after FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [userId]))[0];
+      const pointsOf = async (userId: string) => Number((await db.query('SELECT reputation_points FROM users WHERE id = $1', [userId]))[0].reputation_points);
+      const eventsOf = async (userId: string) => (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [userId]))[0].n;
+
+      // The technician withdraws before arrival: the preview shows their deduction and the withdrawal writes exactly that.
+      const { order, booking } = await accept(f);
+      const [first] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const techView = await preview(order.id, f.tech);
+      expect(techView).toMatchObject({ allowed: true, technicianHolds: true, penalty: { penaltyKnown: true, applies: true, subject: 'technician', rule: 'TECHNICIAN_WITHDRAWAL' } });
+      expect(techView.penalty.pointsBefore).toBe(await pointsOf(f.tech.user.id));
+      await post(`/service-orders/${order.id}/cancel`, f.tech, { reason: 'Kẹt xe không tới kịp', previewToken: techView.previewToken }).expect(200);
+      expect(await lastEvent(f.tech.user.id)).toMatchObject({ delta: techView.penalty.delta, points_after: techView.penalty.pointsAfter });
+      expect(await db.query('SELECT technician_assignment_id, assignment_recorded FROM cancellations WHERE service_order_id = $1', [order.id]))
+        .toEqual([{ technician_assignment_id: first.id, assignment_recorded: true }]);
+
+      // The spare technician takes the order; the customer's preview names the rule and the points, staff see no points.
+      const next = await db.getRepository('BookingInvitation').findOneByOrFail({ bookingId: booking.id, status: 'pending' });
+      await post(`/invitations/${next.id}/respond`, f.spare, { action: 'ACCEPT' }).expect(200);
+      const [second] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const ownerView = await preview(order.id, f.owner);
+      expect(ownerView).toMatchObject({ allowed: true, technicianHolds: true, snapshot: null, priorityBoostIfOnBehalf: null,
+        // L02 review: the assignment id is staff-only; the customer's copy names none.
+        orders: [{ orderId: order.id, activeAssignmentId: null }],
+        penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', pointsBefore: 100, delta: -10, pointsAfter: 90 },
+        waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }] });
+      expect(await preview(order.id, manager)).toMatchObject({ penalty: { applies: false, rule: 'STAFF_CANCEL_NO_POINTS' }, snapshot: await seen(order.id, manager),
+        orders: [{ orderId: order.id, activeAssignmentId: second.id }], waivers: [] });
+      // A stranger, and the technician who left, read nothing; a malformed token is refused.
+      denied(await get(`/service-orders/${order.id}/cancel-preview`, f.outsider));
+      denied(await get(`/service-orders/${order.id}/cancel-preview`, f.tech));
+      denied(await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: 'not-a-token' }));
+
+      // The points moved since the preview: 409, nothing written. The fresh preview is then honoured exactly.
+      await db.query('UPDATE users SET reputation_points = 95 WHERE id = $1', [f.owner.user.id]);
+      const stale = await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: ownerView.previewToken });
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.error.code).toBe('CANCEL_PREVIEW_STALE');
+      expect((await db.query('SELECT status FROM service_orders WHERE id = $1', [order.id]))[0].status).toBe('accepted');
+      expect((await db.query('SELECT COUNT(*)::int n FROM cancellations WHERE service_order_id = $1', [order.id]))[0].n).toBe(1);
+      expect(await eventsOf(f.owner.user.id)).toBe(0);
+      const again = await preview(order.id, f.owner);
+      expect(again.penalty).toMatchObject({ pointsBefore: 95, delta: -10, pointsAfter: 85 });
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý', previewToken: again.previewToken }).expect(200);
+      expect(await lastEvent(f.owner.user.id)).toMatchObject({ delta: again.penalty.delta, points_after: again.penalty.pointsAfter });
+      expect(await pointsOf(f.owner.user.id)).toBe(85);
+
+      // Both technicians stay on record, oldest first; each cancellation names the one it ended. Names and ids only.
+      const history = unwrap((await get(`/service-orders/${order.id}/assignment-history`, manager).expect(200)).body);
+      expect(history).toMatchObject({ orderId: order.id, status: 'cancelled', currentAssignmentId: null });
+      expect(history.assignments.map((a: any) => [a.id, a.technician.id, a.isActive])).toEqual([[first.id, f.tech.user.id, false], [second.id, f.spare.user.id, false]]);
+      expect(history.cancellations.map((c: any) => [c.actor, c.assignmentAtCancel.status, c.assignmentAtCancel.technicianId]))
+        .toEqual([['technician', 'recorded', f.tech.user.id], ['customer', 'recorded', f.spare.user.id]]);
+      const contacts = await db.query('SELECT email, phone_number FROM users WHERE id = ANY($1)', [[f.owner.user.id, f.tech.user.id, f.spare.user.id]]);
+      const text = JSON.stringify(history);
+      for (const value of [...contacts.flatMap((u: any) => [u.email, u.phone_number]).filter(Boolean), f.address.line1]) expect(text).not.toContain(value);
+      for (const session of [f.owner, f.tech, f.spare, f.outsider]) denied(await get(`/service-orders/${order.id}/assignment-history`, session));
+
+      // An older row that never recorded its assignment reads as no history, never guessed from timestamps.
+      const [legacy] = await db.query(`INSERT INTO cancellations (service_order_id, actor, actor_user_id, reason, state_at_cancel) VALUES ($1, 'customer', $2, 'Dữ liệu cũ', 'accepted') RETURNING id`, [order.id, f.owner.user.id]);
+      const listed = (await get('/cancellations?pageSize=100&actor=customer', manager).expect(200)).body;
+      const rows = unwrap(listed);
+      expect(rows.every((r: any) => r.actor === 'customer')).toBe(true);
+      expect(rows.find((r: any) => r.id === legacy.id).technicianAtCancel).toEqual({ status: 'not_recorded', assignmentId: null, technicianId: null, technicianName: null, assignedAt: null, unassignedAt: null });
+      expect(rows.find((r: any) => r.serviceOrderId === order.id && r.reason === 'Đổi ý').technicianAtCancel).toMatchObject({ status: 'recorded', assignmentId: second.id, technicianId: f.spare.user.id });
+      expect(unwrap((await get(`/service-orders/${order.id}/assignment-history`, manager).expect(200)).body).cancellations.at(-1).assignmentAtCancel.status).toBe('not_recorded');
+
+      // The mini cards count the whole list before paging, by the same rules as the filters.
+      const counts = listed.meta.counts;
+      expect(listed.meta.total).toBe(counts.byActor.customer);
+      const [truth] = await db.query(`SELECT COUNT(*)::int AS "all", COUNT(*) FILTER (WHERE actor = 'customer')::int AS customer, COUNT(*) FILTER (WHERE actor = 'technician')::int AS technician FROM cancellations`);
+      expect(counts).toMatchObject({ all: truth.all, byActor: { customer: truth.customer, technician: truth.technician } });
+      expect(Object.values(counts.byActor as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(counts.all);
+      const pending = (await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body;
+      expect(pending.meta.total).toBe(pending.meta.counts.boostReviewPending);
+      expect(unwrap(pending).every((r: any) => r.boostEligible === true)).toBe(true);
+      denied(await get('/cancellations?actor=nobody', manager));
+    });
+
+    /** Shared probes for the L02 review cases: the preview's verdict, the state a refusal must leave untouched. */
+    function l02Kit(f: Awaited<ReturnType<typeof fixture>>, manager?: Session) {
+      const db = context().db;
+      const preview = async (orderId: string, session: Session) => unwrap((await get(`/service-orders/${orderId}/cancel-preview`, session).expect(200)).body);
+      const state = async (orderId: string) => ({
+        order: (await db.query('SELECT status, payment_status FROM service_orders WHERE id = $1', [orderId]))[0],
+        booking: (await db.query('SELECT b.status FROM bookings b JOIN service_orders o ON o.booking_id = b.id WHERE o.id = $1', [orderId]))[0],
+        cancellations: (await db.query('SELECT COUNT(*)::int n FROM cancellations WHERE service_order_id = $1', [orderId]))[0].n,
+        active: (await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [orderId])).map((r: any) => r.id),
+        events: (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE service_order_id = $1', [orderId]))[0].n,
+      });
+      /** The preview's verdict, then the real command without a token: allowed exactly when the command succeeds. */
+      const parity = async (orderId: string, session: Session, reason = 'Lý do huỷ đơn kiểm thử parity') => {
+        const view = await preview(orderId, session);
+        const before = await state(orderId);
+        const staff = manager !== undefined && session === manager;
+        const response = await post(`/service-orders/${orderId}/cancel`, session, { reason, ...(staff ? view.snapshot : {}) });
+        expect(response.status < 300, JSON.stringify({ blockedReason: view.blockedReason, status: response.status, body: response.body })).toBe(view.allowed);
+        if (!view.allowed) expect(await state(orderId)).toEqual(before);
+        return view;
+      };
+      return { db, preview, state, parity };
+    }
+
+    // CI 883: one case per fixture with its own time budget; one long case outran the 5 s default and kept registering
+    // in the background into the next case's throttle window.
+    it('L02 review: per actor and status the real cancel does what the preview allowed, and a refusal writes nothing', async () => {
+      const f = await fixture();
+      const manager = await context().register();
+      const { db, parity } = l02Kit(f, manager);
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const atDoor = async (orderId: string) => {
+        await post(`/service-orders/${orderId}/en-route`, f.tech).expect(200);
+        expect(unwrap((await post(`/service-orders/${orderId}/check-in`, f.tech, { lat: 10.77, lng: 106.69, accuracyMeters: 5 }).expect(200)).body).result).toBe('valid');
+        await evidence(orderId, f.tech, 'checkin_face').expect(201);
+      };
+
+      // Accepted: staff may cancel, at no points.
+      const accepted = await accept(f);
+      expect(await parity(accepted.order.id, manager)).toMatchObject({ allowed: true, blockedReason: null, penalty: { rule: 'STAFF_CANCEL_NO_POINTS' } });
+
+      // At the door: the technician is refused (arrived), the customer may cancel and loses the previewed points.
+      const door = await accept(f);
+      await atDoor(door.order.id);
+      expect(await parity(door.order.id, f.tech)).toMatchObject({ allowed: false, blockedReason: 'TECHNICIAN_ARRIVED' });
+      const customerView = await parity(door.order.id, f.owner);
+      expect(customerView).toMatchObject({ allowed: true, penalty: { applies: true, rule: 'CUSTOMER_CANCEL_HELD_ORDER' } });
+      expect((await db.query('SELECT delta FROM reputation_events WHERE service_order_id = $1', [door.order.id]))[0].delta).toBe(customerView.penalty.delta);
+
+      // On the way, not arrived: the technician withdraws and a replacement is invited.
+      const road = await accept(f);
+      await post(`/service-orders/${road.order.id}/en-route`, f.tech).expect(200);
+      expect(await parity(road.order.id, f.tech)).toMatchObject({ allowed: true, penalty: { applies: true, rule: 'TECHNICIAN_WITHDRAWAL' } });
+
+      // Under repair: everybody is refused, each with its own reason, and nothing is written.
+      const repair = await accept(f);
+      await arrived(repair.order.id, f.tech);
+      await post(`/service-orders/${repair.order.id}/start-repair`, f.tech).expect(200);
+      expect(await parity(repair.order.id, f.owner)).toMatchObject({ allowed: false, blockedReason: 'CUSTOMER_UNDER_REPAIR' });
+      expect(await parity(repair.order.id, manager)).toMatchObject({ allowed: false, blockedReason: 'STAFF_UNDER_REPAIR_USE_RESOLVE' });
+      expect(await parity(repair.order.id, f.tech)).toMatchObject({ allowed: false, blockedReason: 'TECHNICIAN_ARRIVED' });
+    }, 60000);
+
+    it('L02 review: a lone technician withdrawing from a paid order is sent to a manager; unpaid, the same withdrawal closes the order', async () => {
+      // (Two active assignments cannot exist here: uq_active_assignment; the staff MULTIPLE_ACTIVE_ASSIGNMENTS refusal is
+      // covered by the unit test.)
+      const g = await fixture();
+      const { db, parity, state } = l02Kit(g);
+      const lone = await g.create();
+      await post(`/bookings/${lone.id}/shortlist`, g.owner, { technicianIds: [g.tech.user.id] }).expect(201);
+      const invitation = await db.getRepository('BookingInvitation').findOneByOrFail({ bookingId: lone.id, status: 'pending' });
+      const paid = unwrap((await post(`/invitations/${invitation.id}/respond`, g.tech, { action: 'ACCEPT' }).expect(200)).body).serviceOrder;
+      await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [paid.id]);
+      expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false } });
+      await db.query(`UPDATE service_orders SET payment_status = 'unpaid' WHERE id = $1`, [paid.id]);
+      expect(await parity(paid.id, g.tech)).toMatchObject({ allowed: true, penalty: { rule: 'TECHNICIAN_WITHDRAWAL' } });
+      expect((await state(paid.id)).order.status).toBe('cancelled');
+    }, 60000);
+
+    it('L02 review: a token never confirms a refused preview, while the same command without a token still withdraws', async () => {
+      // Review L02-1: with a replacement waiting, the bare command would still withdraw from a paid order (the rematch
+      // decides); the preview cannot know that, so it sends the technician to a manager, and a confirm carrying its
+      // token is refused (409) with nothing written: no withdrawal, no points.
+      const h = await fixture();
+      const { db, preview, state } = l02Kit(h);
+      const rematch = await accept(h);
+      await db.query(`UPDATE service_orders SET payment_status = 'paid' WHERE id = $1`, [rematch.order.id]);
+      const refusedView = await preview(rematch.order.id, h.tech);
+      expect(refusedView).toMatchObject({ allowed: false, blockedReason: 'MANAGER_REVIEW_REQUIRED', penalty: { applies: false } });
+      const untouched = await state(rematch.order.id);
+      const confirm = await post(`/service-orders/${rematch.order.id}/cancel`, h.tech, { reason: 'Kẹt việc đột xuất', previewToken: refusedView.previewToken });
+      expect(confirm.status, JSON.stringify(confirm.body)).toBe(409);
+      expect(confirm.body.error.code).toBe('CANCEL_PREVIEW_STALE');
+      expect(await state(rematch.order.id)).toEqual(untouched);
+      expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(0);
+      // Only the token path is stricter: the same command without a token still withdraws (the rematch decides).
+      const bare = await post(`/service-orders/${rematch.order.id}/cancel`, h.tech, { reason: 'Kẹt việc đột xuất' });
+      expect(bare.status < 300, JSON.stringify(bare.body)).toBe(true);
+      expect((await state(rematch.order.id)).active).not.toContain(untouched.active[0]);
+      expect((await db.query(`SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'TECHNICIAN_WITHDRAWAL_REMATCH' AND resource_id = $1`, [rematch.order.id]))[0].n).toBe(1);
+      expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [h.tech.user.id]))[0].n).toBe(1);
+    }, 60000);
+
+    it('L02 review: a rejected quotation records the assignment it ends, and stays outside the Priority Boost', async () => {
+      const f = await fixture('inspection_required'), db = context().db;
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const { order } = await accept(f), path = `/service-orders/${order.id}`;
+      await arrived(order.id, f.tech);
+      const [held] = await db.query('SELECT id FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id]);
+      const quote = unwrap((await post(path + '/quotations', f.tech, { items: [{ type: 'labor', description: 'Diagnosis and repair', quantity: 1, unitPrice: 100000, warrantyDays: 30 }] }).expect(201)).body);
+      await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'REJECT' }).expect(200);
+      expect(await db.query('SELECT actor, state_at_cancel, compensation_status, technician_assignment_id, assignment_recorded FROM cancellations WHERE service_order_id = $1', [order.id]))
+        .toEqual([{ actor: 'customer', state_at_cancel: 'en_route', compensation_status: 'not_eligible', technician_assignment_id: held.id, assignment_recorded: true }]);
+      expect(await db.query('SELECT COUNT(*)::int n FROM technician_assignments WHERE service_order_id = $1 AND is_active', [order.id])).toEqual([{ n: 0 }]);
+      const row = unwrap((await get('/cancellations?pageSize=100', manager).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
+      expect(row).toMatchObject({ boostEligible: false, technicianAtCancel: { status: 'recorded', assignmentId: held.id, technicianId: f.tech.user.id } });
+      expect(unwrap((await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body).some((c: any) => c.serviceOrderId === order.id)).toBe(false);
+    }, 60000);
+
+    it('SM-05 28/12: the finance trace tells where the guarantee of a cancelled order went, to staff who may read it, and reading moves nothing', async () => {
+      const db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const wanted: Record<string, string> = { 'booking_guarantee.enabled': 'true', 'booking_guarantee.cohort': 'all', 'booking_guarantee.amount_vnd': '50000', 'booking_guarantee.technician_share_bps': '9000' };
+      const seeded: Array<{ key: string; value: string }> = await db.query('SELECT key, value FROM system_configs WHERE key = ANY($1)', [Object.keys(wanted)]);
+      expect(seeded).toHaveLength(4);
+      const configure = async (values: Array<{ key: string; value: string }>) => {
+        for (const { key, value } of values) await db.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      const staff = async (role: string) => {
+        const session = await context().register();
+        await db.query('UPDATE users SET role = $1 WHERE id = $2', [role, session.user.id]);
+        return session;
+      };
+      /** A real request up to the quotation the customer refuses; the technician's visit is over HTTP like any other. */
+      const refused = async (f: Awaited<ReturnType<typeof fixture>>, consent: object) => {
+        const booked = await post('/bookings', f.owner, { ...f.body, ...consent });
+        expect(booked.status, JSON.stringify(booked.body)).toBe(201);
+        const { order } = await accept(f, unwrap(booked.body));
+        await arrived(order.id, f.tech);
+        const quote = unwrap((await post(`/service-orders/${order.id}/quotations`, f.tech, { items: [{ type: 'labor', description: 'Diagnosis and repair', quantity: 1, unitPrice: 300000, warrantyDays: 30 }] }).expect(201)).body);
+        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'REJECT', reason: 'Giá cao hơn dự kiến' }).expect(200);
+        return order.id as string;
+      };
+      try {
+        await configure(Object.entries(wanted).map(([key, value]) => ({ key, value })));
+        const f = await fixture('inspection_required');
+        await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 50000]);
+        const policy = unwrap((await get('/booking-guarantee/policy', f.owner).expect(200)).body);
+        expect(policy).toMatchObject({ offered: true, amountVnd: 50000 });
+        const orderId = await refused(f, { guaranteeConsent: { policyVersion: policy.policyVersion } });
+        clearThrottles();
+        const manager = await staff('service_manager'), narrowed = await staff('service_manager'), admin = await staff('admin');
+        const path = `/service-orders/${orderId}/finance-trace`;
+        const trace = async (session: Session, of = path) => unwrap((await get(of, session).expect(200)).body);
+
+        const waiting = await trace(manager);
+        expect(waiting).toMatchObject({ orderStatus: 'cancelled', invoice: null, dataAvailability: { guaranteeAvailable: true } });
+        expect(waiting.guarantee).toMatchObject({ scope: 'BOOKING', status: 'REVIEW_PENDING', amountVnd: 50000, settledAt: null, releasedVnd: 0, retainedVnd: 0, supportCaseId: expect.any(String) });
+        expect(waiting.guarantee.ledger).toEqual([expect.objectContaining({ side: 'CUSTOMER', kind: 'HOLD', amountVnd: 50000 })]);
+        const caseId = waiting.guarantee.supportCaseId as string;
+        await post(`/support/cases/${caseId}/review`, manager, {}).expect(200);
+        await post(`/support/cases/${caseId}/quote-dispute/decision`, manager, { requestId: randomUUID(), decision: 'REASONABLE', reason: 'Báo giá đúng với tình trạng thiết bị' }).expect(200);
+
+        // Only this customer, technician, order and case: background jobs may touch other fixtures meanwhile.
+        const money = async () => (await db.query(`SELECT (SELECT count(*) FROM customer_wallet_transactions t WHERE t.wallet_id = cw.id)::int AS customer_entries, cw.balance::text AS customer_balance,
+          (SELECT count(*) FROM wallet_transactions t WHERE t.wallet_id = tw.id)::int AS technician_entries, tw.balance::text AS technician_balance,
+          (SELECT count(*) FROM invoices i WHERE i.service_order_id = $1)::int AS invoices, (SELECT row_to_json(g)::text FROM booking_guarantees g WHERE g.support_case_id = $2) AS guarantee,
+          (SELECT row_to_json(o)::text FROM service_orders o WHERE o.id = $1) AS "order", (SELECT row_to_json(c)::text FROM support_cases c WHERE c.id = $2) AS "case"
+          FROM customer_wallets cw, wallets tw WHERE cw.user_id = $3 AND tw.technician_id = $4`, [orderId, caseId, f.owner.user.id, f.tech.user.id]))[0];
+        const before = await money(), kept = await trace(manager);
+        expect(before).toMatchObject({ customer_entries: 1, customer_balance: '0', technician_entries: 1, technician_balance: '1045000', invoices: 0, guarantee: expect.any(String) });
+        expect(kept.invoice).toBeNull();
+        expect(kept.guarantee).toMatchObject({ status: 'RETAINED', amountVnd: 50000, retainedVnd: 50000, releasedVnd: 0, appliedVnd: 0, technicianShareVnd: 45000, platformShareVnd: 5000,
+          technicianShareBps: 9000, reasonText: 'Báo giá đúng với tình trạng thiết bị', supportCaseId: caseId, settledAt: expect.any(String) });
+        expect(kept.guarantee.ledger.map((e: any) => [e.side, e.kind, e.amountVnd])).toEqual([['CUSTOMER', 'HOLD', 50000], ['TECHNICIAN', 'COMPENSATION', 45000]]);
+        for (let i = 0; i < 3; i += 1) expect((await trace(manager)).guarantee).toEqual(kept.guarantee);
+        expect((await trace(admin)).guarantee).toEqual(kept.guarantee);
+
+        // Who may not read it learns nothing, and one account loses the case, not the money, with support:read_all off.
+        await request(context().app.getHttpServer()).get(`/api/v1${path}`).expect(401);
+        for (const session of [f.owner, f.tech, f.outsider]) {
+          const refusal = await get(path, session);
+          expect(refusal.status).toBe(403);
+          expect(JSON.stringify(refusal.body)).not.toMatch(/guarantee|50000|45000/);
+        }
+        await request(context().app.getHttpServer()).put(`/api/v1/admin/rbac/service-manager/accounts/${narrowed.user.id}/permissions/support:read_all`)
+          .set('Authorization', `Bearer ${admin.accessToken}`).send({ granted: false }).expect(200);
+        const plain = await trace(narrowed);
+        expect(plain.guarantee).toEqual({ ...kept.guarantee, supportCaseId: null });
+        expect(plain.refunds).toMatchObject({ supportCasesAvailable: false, supportCases: [] });
+        expect(JSON.stringify(plain)).not.toContain(caseId);
+        expect((await trace(manager)).guarantee).toEqual(kept.guarantee);
+        expect(await money()).toEqual(before);
+
+        // Never chosen: null, and said to be read.
+        const none = await trace(manager, `/service-orders/${await refused(await fixture('inspection_required'), {})}/finance-trace`);
+        expect(none).toMatchObject({ orderStatus: 'cancelled', invoice: null, guarantee: null, dataAvailability: { guaranteeAvailable: true } });
+      } finally {
+        await configure(seeded);
+      }
+    }, 120000);
 
     it('lets a manager cancel at the customer request and grant the Priority Boost only after check-in (PO 09/12/2026)', async () => {
       const f = await fixture(), db = context().db;
@@ -478,6 +963,29 @@ export function registerDev1Cases(context: () => Context) {
       expect((await state()).status).toBe('cancelled');
     });
 
+    it('a cancelled visit with no device left reads as cancelled, never as a live request (28/12)', async () => {
+      const f = await fixture(), db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const setGroups = async (on: boolean) => {
+        await db.query(`UPDATE "system_configs" SET "value" = $1 WHERE "key" = 'visit_group.enabled'`, [String(on)]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      try {
+        await setGroups(true);
+        const [row] = await db.query(
+          `INSERT INTO visit_groups (customer_id, address_id, booking_mode, status, preferred_start_at, preferred_end_at, idempotency_key)
+           VALUES ($1, $2, 'urgent', 'cancelled', now() - interval '30 days', now() - interval '30 days' + interval '2 hours', $3) RETURNING id`,
+          [f.owner.user.id, f.address.id, `empty-${Date.now()}`]);
+        const page = async (status?: string) => unwrap((await get(`/visit-groups/my-page?page=1&pageSize=50${status ? `&status=${status}` : ''}`, f.owner).expect(200)).body) as any;
+        const rows = (p: any) => (Array.isArray(p) ? p : p.data ?? p.items ?? []) as any[];
+        expect(rows(await page()).find((g) => g.id === row.id)?.status).toBe('cancelled');
+        expect(rows(await page('no_technician')).some((g) => g.id === row.id)).toBe(false);
+        expect(rows(await page('cancelled')).some((g) => g.id === row.id)).toBe(true);
+      } finally {
+        await setGroups(false);
+      }
+    });
+
     it('warns and cancels a visit nobody set out for as one, and never splits one whose devices diverged', async () => {
       const f = await fixture(), db = context().db;
       const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
@@ -579,6 +1087,32 @@ export function registerDev1Cases(context: () => Context) {
       expect(adjusted.points).toBe(80);
       expect((await db.query('SELECT booking_suspended_until FROM users WHERE id = $1', [f.owner.user.id]))[0].booking_suspended_until).toBeNull();
       await post('/bookings', f.owner, f.body).expect(201);
+    });
+
+    it('bans by the penalty steps the admin sets, and refuses steps out of order (PO 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const admin = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      const setKey = (key: string, value: string) => patch(`/admin/config/${key}`, admin, { value });
+      try {
+        await setKey('reputation.penalty_1_hours', '24').expect(200);
+        // The second step may not reach the first; a ban may not get shorter as the score falls; the bad value is not stored.
+        expect((await setKey('reputation.penalty_2_below_points', '70').expect(400)).body.error.message).toContain('giảm dần');
+        expect((await setKey('reputation.penalty_2_hours', '12').expect(400)).body.error.message).toContain('tăng dần');
+        expect((await db.query(`SELECT value FROM system_configs WHERE key = 'reputation.penalty_2_below_points'`))[0].value).toBe('40');
+        denied(await patch('/admin/config/reputation.penalty_1_hours', f.owner, { value: '48' }));
+        await db.query('UPDATE users SET reputation_points = 70 WHERE id = $1', [f.owner.user.id]);
+        const held = await accept(f);
+        await post(`/service-orders/${held.order.id}/cancel`, f.owner, { reason: 'Đổi ý theo mức mới' }).expect(200);
+        const [{ booking_suspended_until: until }] = await db.query('SELECT booking_suspended_until FROM users WHERE id = $1', [f.owner.user.id]);
+        expect(Math.round((new Date(until).getTime() - Date.now()) / 3600000)).toBe(24);
+        const mine = unwrap((await get('/reputation/me', f.owner).expect(200)).body);
+        expect(mine.rules.steps[0]).toEqual({ below: 70, hours: 24, label: '24 giờ' });
+        const [event] = await db.query(`SELECT penalty FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [f.owner.user.id]);
+        expect(event.penalty).toBe('Tạm khoá đặt lịch 24 giờ.');
+      } finally {
+        await setKey('reputation.penalty_1_hours', '72').expect(200);
+      }
     });
 
     it('books up to five devices as one visit, refuses a sixth and never handles one device alone (PO 04/11/2026)', async () => {
@@ -725,6 +1259,11 @@ export function registerDev1Cases(context: () => Context) {
         expect((await get(`/visit-groups/${group.id}/technician-candidates`, f.outsider)).status).toBe(404);
 
         await post(`/visit-groups/${group.id}/shortlist`, f.owner, { technicianIds: [f.spare.user.id] }).expect(201);
+        const visit = unwrap((await get(`/visit-groups/${group.id}`, f.owner).expect(200)).body);
+        const invitedTo = (bookingId: string) => visit.items.find((item: any) => item.booking.id === bookingId).booking.invitations;
+        expect(invitedTo(lead)).toMatchObject([{ technicianId: f.spare.user.id, technician: { id: f.spare.user.id, fullName: expect.any(String), ratingCount: expect.any(Number), trades: expect.any(Array) } }]);
+        expect(Object.keys(invitedTo(lead)[0].technician).sort()).toEqual(['avatarUrl', 'fullName', 'id', 'ratingAverage', 'ratingCount', 'trades']);
+        expect(invitedTo(second)).toEqual([]);
         const statuses = async () => (await db.query('SELECT id, status FROM bookings WHERE visit_group_id = $1', [group.id])).reduce((all: any, row: any) => ({ ...all, [row.id]: row.status }), {});
         expect(await statuses()).toEqual({ [lead]: 'matching', [second]: 'matching' });
         expect(await db.getRepository('BookingInvitation').count({ where: { bookingId: second } })).toBe(0);
@@ -851,7 +1390,17 @@ export function registerDev1Cases(context: () => Context) {
 
         // The customer cancels the held visit: every order closes, points once.
         const ownerPoints = (await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.owner.user.id]))[0].n;
-        const cancelled = unwrap((await post(`/visit-groups/${group.id}/cancel`, f.owner, { reason: 'Đi công tác' }).expect(201)).body);
+        // L02: the preview shows one cancellation's points for the whole visit; only its owner reads it.
+        const visitView = unwrap((await get(`/visit-groups/${group.id}/cancel-preview`, f.owner).expect(200)).body);
+        expect(visitView).toMatchObject({ scope: 'visit_group', allowed: true, ordersAffected: 2, technicianHolds: true,
+          penalty: { penaltyKnown: true, applies: true, subject: 'customer', rule: 'CUSTOMER_CANCEL_HELD_ORDER', delta: -10 },
+          // L02 review: the visit has one delay waiver (none reported here); the customer's copy names no assignment.
+          waivers: [{ code: 'DELAY_NOTICE_CANCEL', available: false, orderId: null }] });
+        expect(visitView.orders.every((o: any) => o.activeAssignmentId === null)).toBe(true);
+        denied(await get(`/visit-groups/${group.id}/cancel-preview`, f.outsider));
+        const cancelled = unwrap((await post(`/visit-groups/${group.id}/cancel`, f.owner, { reason: 'Đi công tác', previewToken: visitView.previewToken }).expect(201)).body);
+        const [visitEvent] = await db.query('SELECT delta, points_after FROM reputation_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [f.owner.user.id]);
+        expect(visitEvent).toMatchObject({ delta: visitView.penalty.delta, points_after: visitView.penalty.pointsAfter });
         expect(cancelled.status).toBe('cancelled');
         expect((await ordersOf(ids)).map((o: any) => o.status)).toEqual(['cancelled', 'cancelled']);
         expect((await db.query('SELECT COUNT(*)::int n FROM reputation_events WHERE user_id = $1', [f.owner.user.id]))[0].n).toBe(ownerPoints + 1);
@@ -1030,6 +1579,9 @@ export function registerDev1Cases(context: () => Context) {
         const finance = context().app.get(FinanceService);
         const late = await finance.handleVnpayIpn(signed({ vnp_TxnRef: 'e2evisitstale', vnp_Amount: '40000000', vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '1' }));
         expect(late.RspCode).toBe('02');
+        // FIN-01: that link was closed by the wallet; its money is held for staff, not dropped.
+        expect((await db.query("SELECT status, failure_code FROM visit_group_payments WHERE idempotency_key = 'e2evisitstale'"))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE' });
         expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 600000 });
 
         // VNPay: one transaction; its IPN pays every invoice it froze, once.
@@ -1049,6 +1601,45 @@ export function registerDev1Cases(context: () => Context) {
         const statuses = await db.query('SELECT i.payment_status, o.status FROM invoices i JOIN service_orders o ON o.id = i.service_order_id WHERE i.id = ANY($1)', [split.map((s: any) => s.invoiceId)]);
         expect(statuses).toEqual([{ payment_status: 'paid', status: 'completed' }, { payment_status: 'paid', status: 'completed' }]);
         expect((await db.query("SELECT COUNT(*)::int n FROM payments WHERE invoice_id = ANY($1) AND status = 'verified'", [split.map((s: any) => s.invoiceId)]))[0].n).toBe(2);
+      } finally {
+        await setVisitGroups(false);
+      }
+    });
+
+    it('FIN-04: VNPay money for a visit whose split changed is held with one support case, nothing paid (25/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const { createHmac } = runtimeRequire('crypto');
+      const { ConfigService } = runtimeRequire('@nestjs/config');
+      const { FinanceService } = runtimeRequire('./dist/modules/finance/finance.service.js');
+      process.env.VNPAY_HASH_SECRET ||= 'e2e-visit-secret';
+      const secret = context().app.get(ConfigService).get('VNPAY_HASH_SECRET') as string;
+      const signed = (params: Record<string, string>) => {
+        const query = Object.keys(params).sort().map((key) => `${key}=${encodeURIComponent(params[key]).replace(/%20/g, '+')}`).join('&');
+        return { ...params, vnp_SecureHash: createHmac('sha512', secret).update(Buffer.from(query, 'utf-8')).digest('hex') };
+      };
+      try {
+        await setVisitGroups(true);
+        const visit = await visitUnderRepair(f, 2);
+        for (const order of visit.orders) {
+          await evidence(order.id, f.tech, 'after').expect(201);
+          await post(`/service-orders/${order.id}/request-completion`, f.tech).expect(200);
+        }
+        const due = unwrap((await get(`/visit-groups/${visit.group.id}/checkout`, f.owner).expect(200)).body);
+        // The link froze a split that no longer matches the bills (same total, shifted by 1.000đ).
+        const split = due.devices.map((d: any, i: number) => ({ invoiceId: d.invoiceId, serviceOrderId: d.serviceOrderId, amount: d.amount + (i === 0 ? 1000 : -1000) }));
+        await db.query("INSERT INTO visit_group_payments (visit_group_id, rail, status, amount, allocations, idempotency_key, requested_by_user_id) VALUES ($1, 'vnpay', 'pending', $2, $3, 'e2efin04', $4)", [visit.group.id, due.total, JSON.stringify(split), f.owner.user.id]);
+        const finance = context().app.get(FinanceService);
+        const ipn = signed({ vnp_TxnRef: 'e2efin04', vnp_Amount: String(due.total * 100), vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '25120404' });
+        expect((await finance.handleVnpayIpn(ipn)).RspCode).toBe('02');
+        expect((await db.query("SELECT status, failure_code, provider_reference FROM visit_group_payments WHERE idempotency_key = 'e2efin04'"))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE', provider_reference: '25120404' });
+        const orderIds = visit.orders.map((o: any) => o.id);
+        expect((await db.query("SELECT COUNT(*)::int n FROM support_cases WHERE service_order_id = ANY($1) AND description LIKE '%ALLOCATION_CHANGED%'", [orderIds]))[0].n).toBe(1);
+        expect((await db.query("SELECT COUNT(*)::int n FROM audit_logs WHERE action = 'VNPAY_PAID_AFTER_CLOSE' AND resource_type = 'visit_group_payment'"))[0].n).toBeGreaterThanOrEqual(1);
+        expect((await db.query("SELECT COUNT(*)::int n FROM invoices WHERE id = ANY($1) AND payment_status = 'paid'", [split.map((s: any) => s.invoiceId)]))[0].n).toBe(0);
+        // VNPay retries the IPN: no second case.
+        expect((await finance.handleVnpayIpn(ipn)).RspCode).toBe('02');
+        expect((await db.query("SELECT COUNT(*)::int n FROM support_cases WHERE service_order_id = ANY($1) AND description LIKE '%ALLOCATION_CHANGED%'", [orderIds]))[0].n).toBe(1);
       } finally {
         await setVisitGroups(false);
       }
@@ -1153,6 +1744,113 @@ export function registerDev1Cases(context: () => Context) {
       }
     });
 
+    it('FIN-01/02: one live VNPay link per bill, no wallet while it is live, and a success on a closed link is held (25/12/2026)', async () => {
+      const f = await fixture('inspection_required'), db = context().db;
+      const { createHmac } = runtimeRequire('crypto');
+      const { ConfigService } = runtimeRequire('@nestjs/config');
+      const { FinanceService } = runtimeRequire('./dist/modules/finance/finance.service.js');
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const finance = context().app.get(FinanceService);
+      process.env.VNPAY_HASH_SECRET ||= 'e2e-visit-secret';
+      process.env.VNPAY_TMN_CODE ||= 'E2ETMN01';
+      process.env.VNPAY_PAYMENT_URL ||= 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
+      process.env.VNPAY_RETURN_URL ||= 'https://api.example.test/api/v1/payments/vnpay/return';
+      const secret = context().app.get(ConfigService).get('VNPAY_HASH_SECRET') as string;
+      const signed = (params: Record<string, string>) => {
+        const query = Object.keys(params).sort().map((key) => `${key}=${encodeURIComponent(params[key]).replace(/%20/g, '+')}`).join('&');
+        return { ...params, vnp_SecureHash: createHmac('sha512', secret).update(Buffer.from(query, 'utf-8')).digest('hex') };
+      };
+      const mode = (await db.query(`SELECT value FROM system_configs WHERE key = 'payment.mode'`))[0]?.value;
+      const setMode = async (value: string | undefined) => {
+        if (value === undefined) return;
+        await db.query(`UPDATE system_configs SET value = $1 WHERE key = 'payment.mode'`, [value]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      try {
+        await setMode('LIVE');
+        const { order } = await accept(f), path = `/service-orders/${order.id}`;
+        await arrived(order.id, f.tech);
+        const quote = unwrap((await post(path + '/quotations', f.tech, { items: [{ type: 'labor', description: 'Repair labor', quantity: 1, unitPrice: 100000 }] }).expect(201)).body);
+        await post(`/quotations/${quote.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
+        await post(path + '/start-repair', f.tech).expect(200);
+        await evidence(order.id, f.tech, 'after').expect(201);
+        await post(path + '/request-completion', f.tech).expect(200);
+        const invoice = unwrap((await get(path + '/invoice', f.owner).expect(200)).body);
+        const amount = Number(invoice.grandTotal);
+        const customer = { id: f.owner.user.id, role: 'customer' };
+        const txnRef = (url: string) => new URL(url).searchParams.get('vnp_TxnRef');
+        const openLinks = async () => (await db.query(`SELECT COUNT(*)::int n FROM payments WHERE invoice_id = $1 AND provider = 'vnpay' AND status = 'pending'`, [invoice.id]))[0].n;
+
+        // FIN-02: asking again (another tab, the app) gives back the same live link, not a second attempt.
+        const first = await finance.createVnpayPaymentUrl(invoice.id, customer, '127.0.0.1');
+        const again = await finance.createVnpayPaymentUrl(invoice.id, customer, '10.0.0.2', 'mobile');
+        expect(txnRef(again.paymentUrl)).toBe(txnRef(first.paymentUrl));
+        expect(await openLinks()).toBe(1);
+
+        // FIN-01: the wallet may not pay while that link can still take the money.
+        await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
+        const refused = await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner);
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(JSON.stringify(refused.body)).toContain('link thanh toán VNPay chưa hết hạn');
+        expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 1000000 });
+        expect(await openLinks()).toBe(1);
+
+        // Past its expiry plus the grace the link is closed as expired and the wallet pays.
+        await db.query(`UPDATE payments SET expires_at = now() - interval '16 minutes' WHERE idempotency_key = $1`, [txnRef(first.paymentUrl)]);
+        const paid = await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner);
+        expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+        expect((await db.query('SELECT status, failure_code FROM payments WHERE idempotency_key = $1', [txnRef(first.paymentUrl)]))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_URL_EXPIRED' });
+
+        // A link closed because the bill was paid another way, then charged anyway: held with a case, never dropped.
+        await db.query(`INSERT INTO payments (invoice_id, purpose, amount, currency, mode, provider, status, failure_code, idempotency_key, requested_by_user_id, requested_at, expires_at)
+          VALUES ($1, 'invoice', $2, 'VND', 'LIVE', 'vnpay', 'cancelled', 'PAID_FROM_WALLET', 'e2efin01wallet', $3, now() - interval '5 minutes', now() + interval '10 minutes')`,
+          [invoice.id, amount, f.owner.user.id]);
+        const late = signed({ vnp_TxnRef: 'e2efin01wallet', vnp_Amount: String(amount * 100), vnp_ResponseCode: '00', vnp_TransactionStatus: '00', vnp_TransactionNo: '25120001' });
+        expect((await finance.handleVnpayIpn(late)).RspCode).toBe('02');
+        expect((await finance.handleVnpayIpn(late)).RspCode).toBe('02');
+        expect((await db.query('SELECT status, failure_code, provider_reference FROM payments WHERE idempotency_key = $1', ['e2efin01wallet']))[0])
+          .toEqual({ status: 'cancelled', failure_code: 'VNPAY_PAID_AFTER_CLOSE', provider_reference: '25120001' });
+        const cases = await db.query(`SELECT description FROM support_cases WHERE service_order_id = $1 AND case_type = 'other'`, [order.id]);
+        expect(cases).toHaveLength(1);
+        expect(cases[0].description).toContain('PAID_FROM_WALLET');
+        expect(unwrap((await get('/customer/wallet', f.owner).expect(200)).body)).toMatchObject({ balance: 1000000 - amount });
+        expect((await db.query(`SELECT COUNT(*)::int n FROM payments WHERE invoice_id = $1 AND status = 'verified'`, [invoice.id]))[0].n).toBe(1);
+      } finally {
+        await setMode(mode);
+      }
+    });
+
+    it('ADM-02/03: the additional cost deadline shows on the config page, and a staff message is fixed in type and audited (25/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const admin = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      // The key comes from the config seed (already on the shared DB); a clean migrated test DB may not have it.
+      const seeded = (await db.query(`INSERT INTO system_configs (key, value, value_type, description)
+        VALUES ('additional_cost.approval_ttl_minutes', '60', 'int', 'Additional cost approval timeout (minutes)')
+        ON CONFLICT (key) DO NOTHING RETURNING key`)).length > 0;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      context().app.get(BusinessConfigService).invalidateCache();
+      try {
+      const rows = unwrap((await get('/admin/config', admin).expect(200)).body);
+      const ttl = (Array.isArray(rows) ? rows : rows.items ?? rows.data).find((row: any) => row.key === 'additional_cost.approval_ttl_minutes');
+      expect(ttl).toMatchObject({ effectStatus: 'ACTIVE' });
+
+      const body = { userId: f.owner.user.id, title: 'Lịch hẹn thay đổi', message: 'Kỹ thuật viên đến lúc 9 giờ.' };
+      expect((await post('/notifications', admin, { ...body, type: 'PAYMENT_RECEIVED' })).status).toBe(400);
+      expect((await post('/notifications', admin, { ...body, referenceType: 'SERVICE_ORDER', referenceId: randomUUID() })).status).toBe(400);
+      denied(await post('/notifications', f.owner, body));
+      const sent = unwrap((await post('/notifications', admin, body).expect(201)).body);
+      expect((await db.query('SELECT type, reference_id, reference_type FROM notifications WHERE id = $1', [sent.id]))[0])
+        .toEqual({ type: 'ADMIN_MESSAGE', reference_id: null, reference_type: null });
+      const audit = await db.query(`SELECT actor_user_id, after FROM audit_logs WHERE action = 'NOTIFICATION_SENT' AND resource_id = $1`, [sent.id]);
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ actor_user_id: admin.user.id, after: { userId: f.owner.user.id, title: body.title } });
+      } finally {
+        if (seeded) await db.query(`DELETE FROM system_configs WHERE key = 'additional_cost.approval_ttl_minutes'`);
+      }
+    });
+
     it('takes a firm-priced booking without words and asks for them when a technician quotes on site (PO 21/10/2026)', async () => {
       const f = await fixture();
       const silent = await post('/bookings', f.owner, { ...f.body, description: undefined });
@@ -1227,17 +1925,65 @@ export function registerDev1Cases(context: () => Context) {
       expect(earning.map((t: any) => t.type)).toContain('ONLINE_EARNING');
       const [payment] = await db.query("SELECT provider, status FROM payments WHERE invoice_id = $1 AND status = 'verified'", [invoice.id]);
       expect(payment).toMatchObject({ provider: 'wallet', status: 'verified' });
-      // A refund goes into the wallet only for a faulty part or a warranty failure, FixHome bearing it (PO 09/10/2026).
+      // A refund goes into the wallet only for a warranty failure, FixHome bearing it (PO 09/10/2026, 22/12/2026). PO 24/12/2026:
+      // the generic resolve never refunds; the manager proposes and an admin approves, which moves the money.
       const manager = await context().register();
       await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      // The old refund:approve setting stays on the account on purpose: it grants nothing any more.
+      await db.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"refund:propose": true, "refund:approve": true}'::jsonb)`, [manager.user.id]);
+      // The outsider of the fixture becomes the admin: one more sign-up would hit the register rate limit.
+      const admin = f.outsider;
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
+      const { RbacService } = runtimeRequire('./dist/modules/rbac/rbac.service.js');
+      context().app.get(RbacService).invalidateCache();
+      const balance = async () => unwrap((await get('/customer/wallet', f.owner).expect(200)).body).balance;
+      const oldRefund = async (id: string, body: Record<string, unknown>) => {
+        const refused = await post(`/support/cases/${id}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', ...body });
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(JSON.stringify(refused.body)).toContain('REFUND_REQUIRES_APPROVAL');
+        expect(await balance()).toBe(600000);
+      };
+      const propose = async (id: string, body: Record<string, unknown>) => {
+        const [row] = await db.query('SELECT workflow_version FROM support_cases WHERE id = $1', [id]);
+        return post(`/support/cases/${id}/refund-proposals`, manager, { commandId: randomUUID(), expectedVersion: row.workflow_version, liableParty: 'platform', ...body });
+      };
       const quality = unwrap((await post('/support/cases', f.owner, { caseType: 'quality', reason: 'Máy vẫn kêu sau khi sửa', serviceOrderId: order.id }).expect(201)).body).id;
-      denied(await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
+      await oldRefund(quality, { reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 });
+      await post(`/support/cases/${quality}/review`, manager).expect(200);
+      denied(await propose(quality, { reason: 'Hoàn tiền vì sửa chưa đạt', amount: 50000 }));
       const opened = await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện thay vào bị hỏng', serviceOrderId: order.id });
       expect(opened.status, JSON.stringify(opened.body)).toBe(201);
       const caseId = unwrap(opened.body).id;
-      denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: total + 1 }));
-      denied(await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt' }));
-      await post(`/support/cases/${caseId}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn một phần vì sửa chưa đạt', amount: 150000 }).expect(200);
+      // Customers open parts disputes, which no longer refund; a warranty failure is a manager-side case (PO 22/12/2026).
+      await db.query("UPDATE support_cases SET case_type = 'warranty_dispute' WHERE id = $1", [caseId]);
+      const partial = 'Hoàn một phần vì sửa chưa đạt';
+      await oldRefund(caseId, { reason: partial, amount: total + 1 });
+      await oldRefund(caseId, { reason: partial });
+      await oldRefund(caseId, { reason: partial, amount: 150000 });
+      await post(`/support/cases/${caseId}/review`, manager).expect(200);
+      denied(await propose(caseId, { reason: partial, amount: total + 1 }));
+      denied(await propose(caseId, { reason: partial }));
+      const proposed = await propose(caseId, { reason: partial, amount: 150000 });
+      expect(proposed.status, JSON.stringify(proposed.body)).toBe(201);
+      expect(await db.query("SELECT reference_type FROM notifications WHERE user_id = $1 AND type = 'SUPPORT_REFUND_PROPOSED' AND reference_id = $2",
+        [admin.user.id, caseId])).toEqual([{ reference_type: 'SUPPORT_CASE' }]);
+      const proposals = `/support/cases/${caseId}/refund-proposals`;
+      const decision = `${proposals}/${unwrap(proposed.body).receipt.proposalId}`;
+      const command = { commandId: randomUUID() };
+      // A manager, even with the old setting, neither reads the queue nor decides; the admin does both.
+      await get('/support/refund-proposals', manager).expect(403);
+      await post(`${decision}/approve`, manager, command).expect(403);
+      await post(`${decision}/reject`, manager, { ...command, note: 'Quản lý không được từ chối đề xuất' }).expect(403);
+      expect(unwrap((await get(proposals, manager).expect(200)).body)[0].capabilities).toMatchObject({ canApprove: false, canReject: false });
+      expect(await balance()).toBe(600000);
+      const queued = unwrap((await get('/support/refund-proposals?limit=50', admin).expect(200)).body);
+      expect(queued.map((row: any) => row.caseId)).toContain(caseId);
+      expect(unwrap((await get(proposals, admin).expect(200)).body)[0].capabilities).toMatchObject({ canApprove: true, canReject: true });
+      await post(`${decision}/approve`, admin, command).expect(200);
+      const again = await post(`${decision}/approve`, admin, command).expect(200);
+      expect(again.body.meta.replayed).toBe(true);
+      expect(unwrap((await get(`/support/cases/${caseId}`, manager).expect(200)).body)).toMatchObject({ status: 'resolved',
+        resolutionCode: 'refund_to_wallet', resolutionExecutionKind: 'DOMAIN_ACTION_EXECUTED', needsManualAction: false });
       const wallet = unwrap((await get('/customer/wallet', f.owner).expect(200)).body);
       expect(wallet.balance).toBe(750000);
       expect(wallet.transactions.map((t: any) => t.type)).toEqual(['refund', 'invoice_payment']);
@@ -1245,12 +1991,17 @@ export function registerDev1Cases(context: () => Context) {
       expect(refundCase.liable_party).toBe('platform');
       await post(`/support/cases/${quality}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'no_action', reason: 'Không hoàn tiền cho khiếu nại chất lượng' }).expect(200);
       const second = unwrap((await post('/support/cases', f.owner, { caseType: 'parts_dispute', reason: 'Linh kiện vẫn hỏng', serviceOrderId: order.id }).expect(201)).body).id;
-      denied(await post(`/support/cases/${second}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', reason: 'Hoàn thêm phần còn lại của đơn', amount: total - 150000 + 1 }));
+      const rest = { reason: 'Hoàn thêm phần còn lại của đơn', amount: total - 150000 + 1 };
+      const closed = await post(`/support/cases/${second}/resolve`, manager, { finalStatus: 'resolved', resolutionCode: 'refund_to_wallet', ...rest });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(409);
+      // A warranty case again, so it is the cap that refuses the proposal and not the case type.
+      await db.query("UPDATE support_cases SET case_type = 'warranty_dispute' WHERE id = $1", [second]);
+      await post(`/support/cases/${second}/review`, manager).expect(200);
+      const overCap = await propose(second, rest);
+      expect(overCap.status, JSON.stringify(overCap.body)).toBe(422);
+      expect(await balance()).toBe(750000);
       denied(await get('/customer/wallet', f.tech));
       // The admin sees every customer wallet and corrects one with a reason, audited (PO 09/10/2026).
-      // The outsider of the fixture becomes the admin: one more sign-up would hit the register rate limit.
-      const admin = f.outsider;
-      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['admin', admin.user.id]);
       const owner = `/admin/customer-wallets/${f.owner.user.id}`;
       const [{ email: ownerEmail }] = await db.query('SELECT email FROM users WHERE id = $1', [f.owner.user.id]);
       const listed = await get(`/admin/customer-wallets?withBalance=true&search=${encodeURIComponent(ownerEmail)}`, admin).expect(200);
@@ -1286,7 +2037,11 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap(payments.body)).toEqual([expect.objectContaining({
         purpose: 'invoice', provider: 'wallet', status: 'verified', amount: total, orderCode, payerId: f.owner.user.id, payerRole: 'customer',
       })]);
-      expect(payments.body.meta.summary).toMatchObject({ verifiedAmount: total, verified: 1 });
+      expect(payments.body.meta.summary).toMatchObject({ verifiedAmount: total, verified: 1, refunded: 0, cancelled: 0 });
+      // The chart series is the verified money per Vietnam day, not the rows on the current page.
+      expect(payments.body.meta.trend).toEqual([{ day: today, amount: total, count: 1 }]);
+      const failedOnly = await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&status=failed`, admin).expect(200);
+      expect(failedOnly.body.meta.trend).toEqual([]);
       expect(unwrap((await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&status=failed`, admin).expect(200)).body)).toEqual([]);
       expect(unwrap((await get(`/admin/payments?search=${encodeURIComponent(orderCode)}&provider=vnpay`, admin).expect(200)).body)).toEqual([]);
       const yesterday = new Date(Date.now() + 7 * 3_600_000 - 86_400_000).toISOString().slice(0, 10);
@@ -1299,6 +2054,81 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get(`/technicians/me/earnings?from=${yesterday}&to=${yesterday}`, f.tech).expect(200)).body).totalCompletedOrders).toBe(0);
       denied(await get(`/technicians/me/earnings?from=${today}&to=${yesterday}`, f.tech));
       denied(await get('/technicians/me/earnings?from=12-10-2026', f.tech));
+      // Platform revenue of a period (PO 23/12/2026): cards, trend and rows read one WHERE and the
+      // order shows the same cut as on the technician's earnings.
+      const revenue = await get(`/admin/revenue?from=${today}&to=${today}&page=1&pageSize=500`, admin).expect(200);
+      const revenueRows = unwrap(revenue.body) as any[];
+      const mine = revenueRows.find((r) => r.orderId === order.id);
+      expect(mine).toMatchObject({ code: orderCode, orderValue: total, paid: true, platformFee: todayEarnings.payouts[0].platformFee, technicianNet: todayEarnings.payouts[0].net });
+      const sum = (key: string) => revenueRows.reduce((acc, r) => acc + r[key], 0);
+      expect(revenue.body.meta.total).toBe(revenueRows.length);
+      expect(revenue.body.meta.summary).toMatchObject({ orders: revenueRows.length, orderValue: sum('orderValue'), platformFee: sum('platformFee'), commission: sum('commission'), technicianNet: sum('technicianNet') });
+      expect(revenue.body.meta.trend).toEqual([{ day: today, orders: revenueRows.length, orderValue: sum('orderValue'), platformFee: sum('platformFee') }]);
+      const [{ n: completedToday }] = await db.query(`SELECT count(*)::int AS n FROM service_orders WHERE status = 'completed' AND (completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect(revenue.body.meta.summary.orders).toBe(completedToday);
+      expect(unwrap((await get(`/admin/revenue?from=${yesterday}&to=${yesterday}`, admin).expect(200)).body).some((r: any) => r.orderId === order.id)).toBe(false);
+      denied(await get(`/admin/revenue?from=${today}&to=${yesterday}`, admin));
+      denied(await get('/admin/revenue?from=2020-01-01&to=2026-12-23', admin));
+      for (const user of [manager, f.owner, f.tech]) denied(await get('/admin/revenue', user));
+      // Platform dues and technician withdrawals read by period too, for the admin exports (PO 23/12/2026).
+      const [{ n: duesToday }] = await db.query(`SELECT count(*)::int AS n FROM platform_dues WHERE (created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect((await get(`/finance/platform-dues?from=${today}&to=${today}&page=1&limit=1`, admin).expect(200)).body.meta.total).toBe(duesToday);
+      const [{ n: withdrawalsToday }] = await db.query(`SELECT count(*)::int AS n FROM withdrawal_requests WHERE (requested_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = $1::date`, [today]);
+      expect((await get(`/service-manager/withdrawals?from=${today}&to=${today}&page=1&limit=1`, admin).expect(200)).body.meta.total).toBe(withdrawalsToday);
+      for (const path of ['/finance/platform-dues', '/service-manager/withdrawals']) {
+        denied(await get(`${path}?from=${today}&to=${yesterday}`, admin));
+        denied(await get(`${path}?from=2026-02-30`, admin));
+        denied(await get(`${path}?from=23-12-2026`, admin));
+      }
+      // D4: on the wallet, withdrawal and cooperation lists a manager gets the technician's contact masked and cannot guess it
+      // through the search, a whole number included; an admin reads and searches it in full.
+      clearThrottles();
+      const named = `Thợ Che Liên Hệ ${randomUUID().replace(/[^a-f]/g, '')}xyz`, techPhone = `08${String(Date.now()).slice(-8)}`;
+      await db.query('UPDATE users SET full_name = $1, phone_number = $2 WHERE id = $3', [named, techPhone, f.tech.user.id]);
+      const [{ email: techEmail }] = await db.query('SELECT email FROM users WHERE id = $1', [f.tech.user.id]);
+      const [{ id: techWallet }] = await db.query('SELECT id FROM wallets WHERE technician_id = $1', [f.tech.user.id]);
+      const payout = await save('WithdrawalRequest', { walletId: techWallet, technicianId: f.tech.user.id, amount: 50000, status: 'SUCCESS',
+        bankName: 'Vietcombank', bankAccountNumber: '0123456789', bankAccountName: 'THO CHE LIEN HE' });
+      const exit = { technicianId: f.tech.user.id, reasonCode: 'TEMPORARY_BREAK', policyVersion: 'e2e', configSnapshot: {}, obligationSnapshot: {} };
+      const preview = await save('TechnicianExitPreview', { ...exit, reserveQuote: {}, fingerprint: '0'.repeat(64), expiresAt: new Date() });
+      // Already ended, so the technician keeps working in the rest of this case.
+      await save('TechnicianExitEpisode', { ...exit, previewId: preview.id, requestId: randomUUID(), requestFingerprint: '0'.repeat(64),
+        receiptNo: `E2E-${randomUUID().slice(0, 8)}`, confirmedAt: new Date(), obligationsClearedAt: new Date(), endedAt: new Date() });
+      const listOf = async (path: string, actor: Session, search?: string) =>
+        unwrap((await get(`${path}?page=1&limit=100${search ? `&search=${encodeURIComponent(search)}` : ''}`, actor).expect(200)).body)
+          .filter((row: any) => row.technicianId === f.tech.user.id);
+      for (const path of ['/service-manager/wallets', '/service-manager/technician-cooperation']) {
+        expect(await listOf(path, manager, named)).toHaveLength(1);
+        for (const guess of [techPhone, techPhone.slice(2, 7), techEmail, techEmail.slice(0, 8)]) {
+          expect(await listOf(path, manager, guess), `${path} ${guess.length}`).toHaveLength(0);
+          expect(await listOf(path, admin, guess), `${path} ${guess.length}`).toHaveLength(1);
+        }
+      }
+      for (const path of ['/service-manager/wallets', '/service-manager/withdrawals']) {
+        const [forManager] = await listOf(path, manager), [forAdmin] = await listOf(path, admin);
+        expect(forManager.technician).toMatchObject({ fullName: named, phoneNumber: `${techPhone.slice(0, 3)}••••${techPhone.slice(-3)}`, email: expect.stringContaining('***@') });
+        expect(JSON.stringify(forManager)).not.toContain(techPhone);
+        expect(JSON.stringify(forManager)).not.toContain(techEmail);
+        expect(forAdmin.technician).toMatchObject({ fullName: named, phoneNumber: techPhone, email: techEmail });
+      }
+      expect((await listOf('/service-manager/withdrawals', manager)).find((row: any) => row.id === payout.id))
+        .toMatchObject({ bankName: 'Vietcombank', bankAccountNumber: '••••6789', bankAccountName: 'THO CHE LIEN HE' });
+      // A payment attempt that changes notifies, with only its id, so the admin payments page follows it live.
+      const listener = db.createQueryRunner();
+      await listener.connect();
+      try {
+        const pg = (listener as any).databaseConnection;
+        const heard: string[] = [];
+        pg.on('notification', (m: { channel: string; payload?: string }) => { if (m.channel === 'fixhome_changes' && m.payload) heard.push(m.payload); });
+        await listener.query('LISTEN fixhome_changes');
+        const [{ id: paymentId }] = await db.query(`SELECT p.id FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.service_order_id = $1 LIMIT 1`, [order.id]);
+        await db.query('UPDATE payments SET status = status WHERE id = $1', [paymentId]);
+        for (let i = 0; i < 50 && !heard.some((p) => p.includes(paymentId)); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(heard.map((p) => JSON.parse(p))).toContainEqual({ t: 'payments', id: paymentId });
+      } finally {
+        await listener.query('UNLISTEN fixhome_changes').catch(() => undefined);
+        await listener.release();
+      }
       const claims = await get('/warranty-claims/mine?page=1&pageSize=5', f.tech).expect(200);
       expect(claims.body.meta).toMatchObject({ page: 1, pageSize: 5, total: 0 });
     });
@@ -1573,6 +2403,58 @@ export function registerDev1Cases(context: () => Context) {
       const stored = await context().db.getRepository('ServiceOrder').findOneByOrFail({ id: order.id });
       expect(Number(stored.grandTotal)).toBe(200000);
     });
+
+    it('night 27/12: a fixed-price preview keeps the package with approved extras; status history reads in Vietnamese', async () => {
+      const f = await fixture(), { order } = await accept(f), path = `/service-orders/${order.id}`;
+      // Package 200.000 x 2 before any invoice (bug 422) ...
+      expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ laborTotal: 400000, commissionAmount: 40000 });
+      await arrived(order.id, f.tech);
+      await post(path + '/start-repair', f.tech).expect(200);
+      // C27/379: emoji-only extra reason and an empty item list are refused with a Vietnamese reason, nothing is created.
+      const emoji = await post(path + '/additional-costs', f.tech, { reason: '🔧🔧🔧', items: [{ type: 'labor', description: 'Thay ống đồng', quantity: 1, unitPrice: 50000 }] });
+      expect(emoji.status).toBe(400);
+      expect(JSON.stringify(emoji.body)).toContain('Lý do cần có chữ hoặc số');
+      const empty = await post(path + '/additional-costs', f.tech, { reason: 'Cần thêm công', items: [] });
+      expect(empty.status).toBe(422);
+      expect(JSON.stringify(empty.body)).toContain('Cần ít nhất một dòng chi phí.');
+      // ... and T5: the package plus the approved extra labour once the customer approves it, never only the extra.
+      const extra = unwrap((await post(path + '/additional-costs', f.tech, { reason: 'Thay thêm ống đồng', items: [{ type: 'labor', description: 'Thay ống đồng', quantity: 1, unitPrice: 50000 }] }).expect(201)).body);
+      await post(`/additional-costs/${extra.id}/decision`, f.owner, { action: 'APPROVE' }).expect(200);
+      expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ laborTotal: 450000, commissionAmount: 45000 });
+      const listed = unwrap((await get('/service-orders/my?page=1&pageSize=20', f.tech).expect(200)).body);
+      const row = listed.find((o: any) => o.id === order.id);
+      expect(row.technicianNetPreview).toMatchObject({ laborTotal: 450000 });
+      // Bug 378: every entry has a Vietnamese title; the stored English note is said in Vietnamese at read time only.
+      const history = unwrap((await get(path + '/status-history', f.owner).expect(200)).body);
+      expect(history.map((h: any) => h.title)).toEqual(expect.arrayContaining(['Kỹ thuật viên đã nhận đơn', 'Kỹ thuật viên đang di chuyển', 'Bắt đầu sửa chữa']));
+      for (const h of history) { expect(h.reason).toBe(h.title); expect(String(h.reason)).not.toMatch(/Technician|Repair started|invitation/); }
+      const stored = await context().db.getRepository('OrderStatusHistory').findBy({ serviceOrderId: order.id });
+      expect(stored.map((h: any) => h.reason)).toContain('Repair started');
+      expect((await get(path + '/status-history', f.outsider)).status).toBeGreaterThanOrEqual(400);
+    });
+
+    it('night 27/12: free text and money limits are refused in Vietnamese (bugs 379, 446, 447)', async () => {
+      const f = await fixture('inspection_required');
+      const put = (path: string, session: Session, body: object) => request(context().app.getHttpServer()).put(`/api/v1${path}`).set('Authorization', `Bearer ${session.accessToken}`).send(body);
+      for (const field of ['description', 'customerNote']) {
+        const r = await post('/bookings', f.owner, { ...f.body, [field]: '😀😀😀 !!!' });
+        expect(r.status, JSON.stringify(r.body)).toBe(400);
+        expect(JSON.stringify(r.body)).toContain('cần có chữ hoặc số');
+      }
+      expect((await post('/bookings', f.owner, { ...f.body, customerNote: 'Gọi trước 😀' })).status).toBe(201);
+      const tooDear = await put(`/technicians/me/services/${f.service.id}`, f.tech, { listedLaborPrice: 9999999999 });
+      expect(tooDear.status).toBe(400);
+      expect(JSON.stringify(tooDear.body)).toContain('Giá công tối đa 999.999.999đ.');
+      await put(`/technicians/me/services/${f.service.id}`, f.tech, { listedLaborPrice: 999999999 }).expect(200);
+      const general = (message: string) => post('/support/cases/general', f.owner, { requestId: randomUUID(), category: 'other', message });
+      const emojiOnly = await general('😀😀😀😀😀😀😀😀😀😀😀😀');
+      expect(emojiOnly.status).toBe(400);
+      expect(JSON.stringify(emojiOnly.body)).toContain('Nội dung cần có chữ hoặc số');
+      const short = await general('   ngắn quá   ');
+      expect(short.status).toBe(400);
+      expect(JSON.stringify(short.body)).toContain('Nội dung cần từ 10 đến 2000 ký tự.');
+      expect((await general('Tôi cần hỗ trợ 😀')).status).toBe(201);
+    }, 60000);
 
     it('snapshots the technician labor warranty on accept and uses it as the quote default (PO 10/10/2026)', async () => {
       const f = await fixture('inspection_required'), db = context().db;
@@ -1863,6 +2745,24 @@ export function registerDev1Cases(context: () => Context) {
         }
         const searched = unwrap((await get(`/service-manager/customer-withdrawals?status=FAILED&search=${encodeURIComponent('nguyen van khach')}`, manager).expect(200)).body);
         expect(searched.map((w: any) => w.id)).toEqual([failed.id]);
+        // C01 (PO 24/12/2026): a manager reads the customer's contact masked and finds it only by the whole value; an admin in full.
+        const [contact] = await db.query('SELECT email, phone_number AS phone FROM users WHERE id = $1', [customer.user.id]);
+        const phone = contact.phone ?? `08${String(Date.now()).slice(-8)}`;
+        if (!contact.phone) await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', [phone, customer.user.id]);
+        const foundPayouts = async (search: string, staff: Session) =>
+          unwrap((await get(`/service-manager/customer-withdrawals?page=1&limit=100&search=${encodeURIComponent(search)}`, staff).expect(200)).body)
+            .filter((w: any) => w.customer?.id === customer.user.id);
+        for (const whole of [phone, contact.email]) {
+          const [forManager] = await foundPayouts(whole, manager), [forAdmin] = await foundPayouts(whole, admin);
+          expect(forManager.customer.email).toContain('***@');
+          expect(JSON.stringify(forManager)).not.toContain(phone);
+          expect(JSON.stringify(forManager)).not.toContain(contact.email);
+          expect(forAdmin.customer).toMatchObject({ phoneNumber: phone, email: contact.email });
+        }
+        for (const piece of [phone.slice(0, -1), phone.slice(3), contact.email.slice(0, -1)]) {
+          expect(await foundPayouts(piece, manager)).toEqual([]);
+          expect((await foundPayouts(piece, admin)).length).toBeGreaterThan(0);
+        }
         const totals = unwrap((await get('/service-manager/customer-withdrawals/payout-overview', manager).expect(200)).body);
         expect(totals).toMatchObject({ sourceBalance: 100_000_000 });
         expect(totals.paidOut.amount).toBeGreaterThanOrEqual(150000);
@@ -2032,6 +2932,14 @@ export function registerDev1Cases(context: () => Context) {
         const listed = unwrap((await get(`/conversations/${conversation.id}/messages`, f.tech).expect(200)).body);
         expect(listed.find((m: any) => m.id === message.id)).toMatchObject({ attachment: { kind: 'image' } });
 
+        // A double tap sends the same client id twice at once: one bubble, both answers name it (28/12).
+        const twice = await Promise.all([1, 2].map(() => post(`/conversations/${conversation.id}/messages`, f.owner, { content: 'Anh tới chưa ạ?', clientMessageId: 'tap-twice-1' })));
+        expect(twice.map((r) => r.status)).toEqual([201, 201]);
+        expect(unwrap(twice[0].body).id).toBe(unwrap(twice[1].body).id);
+        expect((await db.query("SELECT count(*)::int AS n FROM messages WHERE conversation_id = $1 AND client_message_id = 'tap-twice-1'", [conversation.id]))[0].n).toBe(1);
+        // Only invisible characters is an empty message.
+        expect((await post(`/conversations/${conversation.id}/messages`, f.owner, { content: '\u200b\u200b\ufeff' })).status).toBe(400);
+
         // Paid: the order completes and the chat closes for both sides, calls included.
         await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
         await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner).expect(200);
@@ -2090,13 +2998,12 @@ export function registerDev1Cases(context: () => Context) {
           Object.assign(pushService, { appId: '', apiKey: '' });
         }
 
-        // Rejected by the manager: closed again.
+        // Rejected by the manager: the customer still has to answer (awaiting_customer), so the chat stays open.
         const manager = await context().register();
         await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
         const rejected = await post(`/service-manager/warranty-claims/${claim.id}/reject`, manager, { reasonCode: 'customer_misuse', customerNote: 'Vòi bị va đập mạnh từ bên ngoài' });
         expect(rejected.status, JSON.stringify(rejected.body)).toBe(200);
-        expect(await thread(f.tech)).toMatchObject({ canSend: false, closedReason: 'order_completed' });
-        expect((await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Dạ' })).status).toBe(409);
+        expect(await thread(f.tech)).toMatchObject({ canSend: true, closedReason: null });
       } finally {
         spies.forEach((spy) => spy.mockRestore());
       }
@@ -2172,6 +3079,60 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get(path, f.owner).expect(200)).body)[0].status).toBe('voided');
     });
 
+    it('FINAL F05: a paused service area refuses every new repair order, never an existing order or its warranty (PO 23/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      const { VIETNAM_ADMINISTRATIVE_AREAS } = runtimeRequire('./dist/shared/utils/administrative-areas.js');
+      const hcm = VIETNAM_ADMINISTRATIVE_AREAS.find((p: { code: string }) => p.code === '79');
+      const [ward, neighbour] = hcm.districts;
+      const area = (code: string, name: string, active: boolean) => db.query(
+        `INSERT INTO service_areas (province_code, province_name, district_code, district_name, is_active) VALUES ('79', $1, $2, $3, $4)
+         ON CONFLICT (province_code, district_code) DO UPDATE SET is_active = EXCLUDED.is_active`, [hcm.name, code, name, active]);
+      await db.getRepository('Address').update(f.address.id, { provinceCode: '79', districtCode: ward.code, province: hcm.name, district: ward.name });
+      const nearby = await save('Address', { userId: f.owner.user.id, line1: '2 Test Street', provinceCode: '79', districtCode: neighbour.code, province: hcm.name, district: neighbour.name, lat: 10.77, lng: 106.69 });
+      await area(ward.code, ward.name, true);
+      await area(neighbour.code, neighbour.name, true);
+      const { order, booking: done, invoice } = await completedOrder(f);
+      await db.query('INSERT INTO customer_wallets (user_id, balance) VALUES ($1, $2)', [f.owner.user.id, 1000000]);
+      await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner).expect(200);
+      const open = await f.create();
+      const statusOf = async (id: string) => (await db.query('SELECT status FROM bookings WHERE id = $1', [id]))[0].status;
+      const before = await statusOf(open.id);
+
+      await area(ward.code, ward.name, false);
+      const paused = (response: request.Response) => {
+        expect(response.status, JSON.stringify(response.body)).toBe(422);
+        expect(response.body.error).toMatchObject({ code: 'SERVICE_AREA_PAUSED',
+          message: 'Khu vực của địa chỉ này đang tạm dừng nhận đơn sửa chữa mới. Vui lòng chọn địa chỉ khác.' });
+      };
+      const bookingsBefore = Number((await db.query('SELECT COUNT(*) FROM bookings WHERE customer_id = $1', [f.owner.user.id]))[0].count);
+      // Scheduled and urgent, and a rebook of the finished order: each one is a new independent repair order.
+      paused(await post('/bookings', f.owner, f.body));
+      paused(await post('/bookings', f.owner, { serviceId: f.service.id, addressId: f.address.id, description: 'Gấp', quantity: 1, mode: 'urgent' }));
+      paused(await post(`/bookings/${done.id}/rebook`, f.owner, { preferredStartAt: f.body.preferredStartAt, preferredEndAt: f.body.preferredEndAt }));
+      expect(Number((await db.query('SELECT COUNT(*) FROM bookings WHERE customer_id = $1', [f.owner.user.id]))[0].count)).toBe(bookingsBefore);
+      // Nothing that already exists changes: the open booking keeps its state and the old order's warranty goes on.
+      expect(await statusOf(open.id)).toBe(before);
+      const [coverage] = unwrap((await get(`/service-orders/${order.id}/warranties`, f.owner).expect(200)).body);
+      const { sessions } = unwrap((await get(`/service-orders/${order.id}/warranty-claims/available-slots`, f.owner).expect(200)).body);
+      const picked = sessions.find((s: { available: boolean }) => s.available);
+      const claim = await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước', preferredDate: picked.date, preferredSlot: picked.slot });
+      expect(claim.status, JSON.stringify(claim.body)).toBe(201);
+      // The neighbouring ward still takes orders; an address with no canonical code is never inferred paused.
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [open.id]);
+      const next = await post('/bookings', f.owner, { ...f.body, addressId: nearby.id });
+      expect(next.status, JSON.stringify(next.body)).toBe(201);
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [unwrap(next.body).id]);
+      const legacy = await save('Address', { userId: f.owner.user.id, line1: '3 Test Street', provinceCode: '79', districtCode: '760', province: hcm.name, district: 'Quận 1', lat: 10.77, lng: 106.69 });
+      await db.query(`INSERT INTO service_areas (province_code, province_name, district_code, district_name, is_active) VALUES ('79', $1, '760', 'Quận 1', false)
+        ON CONFLICT (province_code, district_code) DO UPDATE SET is_active = false`, [hcm.name]);
+      const unmapped = await post('/bookings', f.owner, { ...f.body, addressId: legacy.id });
+      expect(unmapped.status, JSON.stringify(unmapped.body)).toBe(201);
+      await db.query("UPDATE bookings SET status = 'cancelled' WHERE id = $1", [unwrap(unmapped.body).id]);
+      // Reopened: new orders are taken again.
+      await area(ward.code, ward.name, true);
+      expect((await post('/bookings', f.owner, f.body)).status).toBe(201);
+    });
+
     it('announces every committed change live to the people allowed to see it, and nothing that rolled back (PO 18/10/2026)', async () => {
       const f = await fixture(), db = context().db;
       const { MessagingGateway } = runtimeRequire('./dist/modules/messaging/messaging.gateway.js');
@@ -2201,6 +3162,9 @@ export function registerDev1Cases(context: () => Context) {
         expect(accepted.payload.kinds).toContain('status');
         // Nobody else hears about this order.
         expect(sent.filter((e) => JSON.stringify(e.payload).includes(order.id)).flatMap((e) => e.users).every((u) => [f.owner.user.id, f.tech.user.id].includes(u))).toBe(true);
+        // Staff readers of bookings (L01) get the booking id and status only, never the order.
+        expect(sent.filter((e) => e.event === 'booking:updated' && !e.users.includes(f.owner.user.id))
+          .every((e) => Object.keys(e.payload).sort().join() === 'at,bookingId,status')).toBe(true);
 
         const setOut = await post(`/service-orders/${order.id}/en-route`, f.tech);
         expect(setOut.status, JSON.stringify(setOut.body)).toBeLessThan(300);
@@ -2222,7 +3186,7 @@ export function registerDev1Cases(context: () => Context) {
         })).rejects.toThrow('rollback');
         await db.query("UPDATE bookings SET customer_note = 'committed' WHERE id = $1", [booking.id]);
         await waitFor((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id);
-        expect(sent.filter((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id)).toHaveLength(1);
+        expect(sent.filter((e) => e.event === 'booking:updated' && e.payload.bookingId === booking.id && e.users.includes(f.owner.user.id))).toHaveLength(1);
       } finally {
         spy.mockRestore();
       }

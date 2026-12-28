@@ -210,4 +210,33 @@ describe('SettlementService', () => {
       }),
     );
   });
+
+  it('withholds the warranty-operations fee on declared parts: online earning is net of it', async () => {
+    mockEntityManager.findOne.mockImplementation((entity: any) => {
+      if (entity === ServiceOrder) return Promise.resolve({ id: 'order-1', code: 'ORD003', status: ServiceOrderStatus.COMPLETED });
+      if (entity === Invoice) return Promise.resolve({ serviceOrderId: 'order-1', paymentStatus: PaymentStatus.PAID, grandTotal: 700000, commissionAmount: 50000, fixHomePartsTotal: 0, shippingFee: 0, partsWarrantyOpsFee: 3000 });
+      if (entity === WalletTransaction) return Promise.resolve(null);
+      if (entity === TechnicianAssignment) return Promise.resolve({ technicianId: 'tech-1' });
+      if (entity === CashSettlement) return Promise.resolve(null);
+      return Promise.resolve(null);
+    });
+
+    await service.trySettleOrder('order-1');
+    // 700k - 50k commission - 3k fee = 647k
+    expect(mockWalletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ type: WalletTransactionType.ONLINE_EARNING, amount: 647000 }));
+  });
+
+  it('adds the warranty-operations fee to what a cash order owes the platform', async () => {
+    mockEntityManager.findOne.mockImplementation((entity: any) => {
+      if (entity === ServiceOrder) return Promise.resolve({ id: 'order-1', code: 'ORD003', status: ServiceOrderStatus.COMPLETED });
+      if (entity === Invoice) return Promise.resolve({ serviceOrderId: 'order-1', paymentStatus: PaymentStatus.PAID, commissionAmount: 50000, fixHomePartsTotal: 0, shippingFee: 0, partsWarrantyOpsFee: 3000 });
+      if (entity === WalletTransaction) return Promise.resolve(null);
+      if (entity === TechnicianAssignment) return Promise.resolve({ technicianId: 'tech-1' });
+      if (entity === CashSettlement) return Promise.resolve({ status: CashSettlementStatus.CONFIRMED });
+      return Promise.resolve(null);
+    });
+
+    await service.trySettleOrder('order-1');
+    expect(mockWalletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ type: WalletTransactionType.PLATFORM_FEE, amount: 53000 }));
+  });
 });

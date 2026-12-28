@@ -11,6 +11,7 @@ import { ServiceArea } from './entities/service-area.entity';
 import { CreateServiceAreaDto, QueryServiceAreaDto, UpdateServiceAreaDto } from './dto';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { User } from '../users/entities/user.entity';
+import { isCanonicalArea } from '../../shared/utils/administrative-areas';
 
 @Injectable()
 export class ServiceAreasService {
@@ -38,6 +39,16 @@ export class ServiceAreasService {
       .addOrderBy('sa.districtName', 'ASC');
 
     return qb.getMany();
+  }
+
+  /**
+   * FINAL F05: area rows whose code is not in the current administrative list (pre-2025
+   * district codes or typos). The booking gate never treats them as paused, so they are
+   * listed for the operator to map before rolling a pause out.
+   */
+  async findUnmapped(): Promise<ServiceArea[]> {
+    const all = await this.serviceAreaRepo.find({ order: { provinceCode: 'ASC', districtCode: 'ASC' } });
+    return all.filter((a) => !isCanonicalArea(a.provinceCode, a.districtCode));
   }
 
   async findById(id: string): Promise<ServiceArea> {

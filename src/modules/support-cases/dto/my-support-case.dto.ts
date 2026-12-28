@@ -1,9 +1,11 @@
 import { IsEnum, IsOptional, IsString, IsUUID, Length, MaxLength } from 'class-validator';
+import { HasLetterOrDigit } from '../../../shared/validation/text.validators';
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationDto } from '../../../shared/dto';
 import { SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
 import { SUPPORT_CASE_MAX_DESCRIPTION_LENGTH, SUPPORT_CASE_MAX_REASON_LENGTH } from '../support-case.constants';
+import type { CaseTarget } from '../case-target';
 import { CASE_NEXT_STEPS, CASE_WAITING_ON, type CaseNextStep, type CaseWaitingOn } from '../mine-progress';
 
 /** SM R2 B01: what the customer sees of a rebook proposal. Never the manager's notes, never the decline note. */
@@ -14,8 +16,12 @@ export class MyRebookProposalDto {
   @ApiProperty() publicReason: string;
   @ApiProperty({ format: 'date-time' }) proposedAt: Date;
   @ApiProperty({ format: 'date-time', nullable: true }) decidedAt: Date | null;
-  @ApiProperty() canAccept: boolean;
-  @ApiProperty() canDecline: boolean;
+  @ApiProperty({ description: 'Same conditions as the accept command (safety pause, hold, technician still on the order); the command re-checks.' })
+  canAccept: boolean;
+  @ApiProperty({ description: 'Independent of canAccept: a pending proposal can always be declined while the case is open.' })
+  canDecline: boolean;
+  @ApiPropertyOptional({ nullable: true, description: 'Public reason when the proposal is pending but cannot be accepted right now; the old order is unchanged.' })
+  acceptUnavailableReason?: string | null;
 }
 
 export class QueryMySupportCasesDto extends PaginationDto {
@@ -28,6 +34,12 @@ export class QueryMySupportCasesDto extends PaginationDto {
   @IsOptional()
   @IsUUID('4')
   serviceOrderId?: string;
+
+  /** V3: the reader's cases of one booking (a booking without an order yet included); still only the reader's own cases. */
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  bookingId?: string;
 }
 
 /** Actor-safe view: no manager or creator identifiers. */
@@ -37,6 +49,9 @@ export class MySupportCaseDto {
 
   @ApiProperty({ enum: SupportCaseType })
   caseType: SupportCaseType;
+
+  @ApiProperty({ nullable: true, description: 'quote_dispute only: { type: INITIAL_QUOTATION | ADDITIONAL_COST, id }, as in the manager inbox; null on every other case.' })
+  target: CaseTarget | null;
 
   @ApiProperty({ enum: SupportCaseStatus })
   status: SupportCaseStatus;
@@ -109,6 +124,12 @@ export class MySupportCaseDto {
 
   @ApiProperty({ description: 'C06: the reader may open a follow-up of this case now (POST /support/cases/mine/:id/follow-up). Computed by the same rule as the command; no flag, no button.' })
   canFollowUp: boolean;
+
+  @ApiProperty({ enum: ['ORDER', 'GENERAL', 'HISTORICAL_APPEAL'], description: 'N01/L03: tell general cases and appeals apart by this, not by caseType.' })
+  scope: 'ORDER' | 'GENERAL' | 'HISTORICAL_APPEAL';
+
+  @ApiPropertyOptional({ nullable: true, description: 'N01: topic of a general case; null otherwise.' })
+  category: string | null;
 }
 
 const trimString = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
@@ -118,7 +139,7 @@ export class FollowUpSupportCaseDto {
   @ApiProperty({ format: 'uuid' }) @IsUUID('4') commandId: string;
   @ApiProperty({ enum: SupportCaseType }) @IsEnum(SupportCaseType) caseType: SupportCaseType;
   @ApiProperty({ minLength: 10, maxLength: SUPPORT_CASE_MAX_REASON_LENGTH })
-  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) reason: string;
+  @IsString() @Transform(trimString) @Length(10, SUPPORT_CASE_MAX_REASON_LENGTH) @HasLetterOrDigit({ message: 'Nội dung cần có chữ hoặc số, không chỉ emoji hay ký hiệu.' }) reason: string;
   @ApiPropertyOptional({ maxLength: SUPPORT_CASE_MAX_DESCRIPTION_LENGTH, nullable: true })
   @IsOptional() @IsString() @Transform(trimString) @MaxLength(SUPPORT_CASE_MAX_DESCRIPTION_LENGTH) description?: string | null;
 }

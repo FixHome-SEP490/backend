@@ -22,4 +22,19 @@ describe('business config cache (PO 14/10/2026: Supabase egress)', () => {
     await service.get('commission.rate_bps');
     expect(find).toHaveBeenCalledTimes(2);
   });
+
+  it('FH-01: a read that started before an admin change is not kept as fresh for 60 s', async () => {
+    let finishOld: (rows: Array<{ key: string; value: string }>) => void = () => undefined;
+    const find = vi.fn()
+      .mockImplementationOnce(() => new Promise((done) => { finishOld = done; }))
+      .mockResolvedValue([{ key: 'booking_guarantee.enabled', value: 'true' }]);
+    const service = new BusinessConfigService({ find } as never);
+    const early = service.get('booking_guarantee.enabled');
+    service.invalidateCache(); // the admin saved "true" while the old rows were on their way
+    finishOld([{ key: 'booking_guarantee.enabled', value: 'false' }]);
+    await early;
+    expect(await service.get('booking_guarantee.enabled')).toBe('true');
+    await service.get('booking_guarantee.enabled');
+    expect(find).toHaveBeenCalledTimes(2);
+  });
 });

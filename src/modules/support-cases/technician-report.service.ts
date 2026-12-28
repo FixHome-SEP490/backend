@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { DataSource, EntityManager, In, IsNull } from 'typeorm';
 import { AccountStatus, BookingStatus, CheckInResult, EvidenceType, Role, ServiceOrderStatus, SupportCaseStatus, SupportCaseType } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { lockGuaranteeCustomer, settleEndedGuarantee } from '../booking-guarantee/booking-guarantee';
 import { Booking } from '../bookings/entities/booking.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { ReputationService } from '../reputation/reputation.service';
@@ -40,7 +41,10 @@ export class TechnicianReportService {
   /** Atomic operational stop; old financial and physical obligations remain historical truth. */
   async cannotContinue(orderId: string, input: CannotContinueDto, actor: SupportCaseActor) {
     if (actor.role !== Role.TECHNICIAN) throw new ForbiddenException('Technician role required');
-    return this.dataSource.transaction(manager => this.stopWithinTransaction(manager, orderId, input, actor));
+    return this.dataSource.transaction(async manager => {
+      await lockGuaranteeCustomer(manager, { serviceOrderId: orderId });
+      return this.stopWithinTransaction(manager, orderId, input, actor);
+    });
   }
 
   async contactReadiness(orderId: string, actor: SupportCaseActor) {
@@ -120,7 +124,7 @@ export class TechnicianReportService {
         // An exact same-command replay above stays idempotent even if
         // completion was requested afterwards. Only a NEW interruption is
         // refused once completion has started.
-        if (order.completionRequestedAt) throw new ConflictException('Đơn đã được yêu cầu hoàn tất, không thể báo gián đoạn sửa chữa.');
+        if (order.completionRequestedAt || order.handoverUpdateRequestedAt) throw new ConflictException('Đơn đã được yêu cầu hoàn tất, không thể báo gián đoạn sửa chữa.');
         if (booking.status !== BookingStatus.MATCHED ||
           ![ServiceOrderStatus.EN_ROUTE, ServiceOrderStatus.UNDER_REPAIR].includes(order.status)) {
           throw new ConflictException('Đơn không còn ở giai đoạn báo gián đoạn tại nhà khách.');
@@ -222,6 +226,8 @@ export class TechnicianReportService {
         assignmentId: proof.assignment.id, checkInId: proof.checkin.id,
         commandId: proof.request.commandId, fingerprint: proof.fingerprint, stoppedAt: stoppedAt.toISOString() },
     });
+    // The order stays open for reconciliation, but nobody works on it again: this is where its guarantee ends.
+    await settleEndedGuarantee(manager, booking, actor);
   }
 
   async customerContinuation(orderId: string, actor: SupportCaseActor) {

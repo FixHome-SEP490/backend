@@ -171,6 +171,22 @@ describe('UsersService', () => {
       expect(result.meta.total).toBe(1);
       expect(result.meta.page).toBe(1);
     });
+
+    it('D4 B1: without contact search (a service manager) matches the name only, never phone or email', async () => {
+      const qb = userRepository.createQueryBuilder();
+      qb.andWhere.mockClear();
+      await usersService.findUsers({ page: 1, limit: 10, search: '0912345', skip: 0 } as any, { contactSearch: false });
+      const sql = qb.andWhere.mock.calls.map((call: unknown[]) => String(call[0])).join(' ');
+      expect(sql).toContain('user.fullName');
+      expect(sql).not.toContain('user.phoneNumber');
+      expect(sql).not.toContain('user.email');
+
+      qb.andWhere.mockClear();
+      await usersService.findUsers({ page: 1, limit: 10, search: '0912345', skip: 0 } as any);
+      const adminSql = qb.andWhere.mock.calls.map((call: unknown[]) => String(call[0])).join(' ');
+      expect(adminSql).toContain('user.phoneNumber');
+      expect(adminSql).toContain('user.email');
+    });
   });
 
   describe('updateUserStatus', () => {

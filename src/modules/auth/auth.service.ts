@@ -51,6 +51,9 @@ import {
   ConfirmOtpDto,
 } from './dto';
 
+
+/** Roles a stranger can create by self-registration (SEC-01). Staff accounts are made by an admin. */
+const SELF_REGISTERED_ROLES: string[] = [Role.CUSTOMER, Role.TECHNICIAN];
 @Injectable()
 export class AuthService {
   constructor(
@@ -621,8 +624,13 @@ export class AuthService {
         if (!user.googleId) {
           user.googleId = profile.googleId;
         }
-        // Google đã xác minh email, nên một tài khoản đăng ký bằng mật khẩu mà
-        // chưa kịp nhập OTP coi như được xác minh từ đây.
+        // SEC-01: email chưa từng được chứng minh (tài khoản tự đăng ký, kích
+        // hoạt bằng OTP SMS) thì mật khẩu trên đó do một người chưa chứng minh
+        // sở hữu email đặt ra, có thể là kẻ đăng ký chiếm trước. Chủ email thật
+        // vừa chứng minh qua Google: mật khẩu cũ và mọi phiên đang mở bị thu hồi.
+        if (!user.isEmailVerified && SELF_REGISTERED_ROLES.includes(user.role)) {
+          await this.dropUnprovenPassword(manager, user);
+        }
         user.isEmailVerified = true;
         if (!user.avatarUrl && profile.avatarUrl) {
           user.avatarUrl = profile.avatarUrl;
@@ -813,6 +821,9 @@ export class AuthService {
         .getRepository(OtpVerification)
         .update(otpRecord.id, { isUsed: true });
 
+      // SEC-01: OTP về email vừa chứng minh chủ email. Mật khẩu cũ bị thay và
+      // mọi phiên bị thu hồi ngay dưới đây, nên kẻ chiếm trước mất quyền vào.
+      user.isEmailVerified = true;
       user.passwordHash = passwordHash;
       // Người chỉ từng đăng nhập bằng Google vẫn được đặt mật khẩu qua đường
       // này, vì OTP gửi về chính email mà Google đã xác minh. Sau bước đó họ có
@@ -830,6 +841,20 @@ export class AuthService {
       message:
         'Đặt lại mật khẩu thành công. Vui lòng đăng nhập với mật khẩu mới.',
     };
+  }
+
+  /**
+   * SEC-01: the email owner just proved the email through Google on a self-registered account
+   * whose email was never verified. Its password may have been set by a stranger who registered
+   * first with this email and activated it by SMS, so the password and every live session go.
+   * The owner can set a password again with "forgot password". The caller saves the user.
+   */
+  private async dropUnprovenPassword(manager: EntityManager, user: User): Promise<void> {
+    user.passwordHash = null;
+    user.authProvider = AuthProvider.GOOGLE;
+    await manager
+      .getRepository(RefreshToken)
+      .update({ userId: user.id, isRevoked: false }, { isRevoked: true });
   }
 
   async refresh(dto: RefreshTokenDto): Promise<TokenRefreshResponseDto> {

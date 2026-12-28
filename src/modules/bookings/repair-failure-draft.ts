@@ -6,6 +6,7 @@ import { BookingStatus, Role } from '../../shared/enums';
 import { repairFailureIncident } from '../service-orders/repair-failure-incident';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { Address } from '../users/entities/address.entity';
+import { customerAddressOptions } from './service-area-gate';
 import { Service } from '../services/entities/service.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
 import { VISIT_GROUP_DEVICE_LIMIT } from '../visit-groups/visit-group.dto';
@@ -61,6 +62,7 @@ export async function buildRepairFailureDraft(manager: EntityManager, bookingId:
     sourceVisitGroupId: anchor.visitGroupId ?? null,
     targetKind: items.length === 1 ? 'booking' : 'visit_group',
     address: { id: address ? anchor.addressId : null, text: address ? [address.line1, address.ward, address.district, address.province].filter(Boolean).join(', ') : null },
+    addresses: await customerAddressOptions(manager, actor.id),
     customerNote: anchor.customerNote ?? null, items,
     requiresNewSchedule: true, requiresPricingRevalidation: true,
     confirmation: { available: true, path: `/api/v1/bookings/${anchor.id}/repair-failure-rebook` },

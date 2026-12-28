@@ -49,6 +49,8 @@ describe('WalletService', () => {
     };
 
     mockWalletRepo = {
+      // PO 26/12/2026: the technician's cooperation row (none here: still cooperating).
+      manager: { query: vi.fn(async () => [{ total: 0 }]) },
       findOne: vi.fn().mockImplementation(async ({ where }) => {
         if (where?.technicianId === storedWallet.technicianId || where?.id === storedWallet.id) {
           return { ...storedWallet };
@@ -191,7 +193,32 @@ describe('WalletService', () => {
       expect(summary.minimumBalance).toBe(200000);
       expect(summary.availableBalance).toBe(850000);
       expect(summary.withdrawableBalance).toBe(650000); // 850k - 200k
+      expect(summary.securityHold).toBeNull();
       expect(summary.eligibleForJobs).toBe(true);
+    });
+
+    it('PO 26/12/2026: a confirmed exit takes no job and keeps only the minimum; once in force the minimum is released', async () => {
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: false }]);
+      const pending = await service.getWalletSummary('tech-uuid-1');
+      expect(pending).toMatchObject({ withdrawableBalance: 650000, eligibleForJobs: false, securityReserveHeld: 0, securityHold: null });
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: true }]);
+      const done = await service.getWalletSummary('tech-uuid-1');
+      expect(done).toMatchObject({ withdrawableBalance: 850000, balance: 850000, eligibleForJobs: false });
+    });
+
+    it('SM-07: cooperation state and deposit state are separate, and the money kept back is stated', async () => {
+      expect(await service.getWalletSummary('tech-uuid-1')).toMatchObject({ cooperationState: 'ACTIVE', minimumReleased: false, retainedBalance: 200000, obligationsClearedAt: null });
+      storedWallet.balance = 150000;
+      expect(await service.getWalletSummary('tech-uuid-1')).toMatchObject({ cooperationState: 'ACTIVE', eligibleForJobs: false, retainedBalance: 150000, withdrawableBalance: 0 });
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: false, clearedAt: null }]);
+      expect(await service.getWalletSummary('tech-uuid-1')).toMatchObject({ cooperationState: 'EXITED', minimumReleased: false, retainedBalance: 150000, obligationsClearedAt: null });
+      const clearedAt = new Date('2026-12-26T03:00:00Z');
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: true, clearedAt }]);
+      expect(await service.getWalletSummary('tech-uuid-1')).toMatchObject({ cooperationState: 'EXITED', minimumReleased: true, retainedBalance: 0,
+        withdrawableBalance: 150000, obligationsClearedAt: clearedAt.toISOString() });
+      storedWallet.balance = -50000;
+      mockWalletRepo.manager.query.mockResolvedValueOnce([{ exited: true, released: false, clearedAt: null }]);
+      expect(await service.getWalletSummary('tech-uuid-1')).toMatchObject({ retainedBalance: 0, withdrawableBalance: 0 });
     });
 
     it('sets withdrawableBalance to 0 when balance is equal to minimumBalance', async () => {

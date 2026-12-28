@@ -149,7 +149,7 @@ describe('WarrantyClaimsService.create', () => {
       expect.any(String),
       expect.any(String),
       'WARRANTY_CLAIM_SUBMITTED',
-      ORDER_ID,
+      ORDER_ID, expect.anything()
     );
     expect(view.technician).toEqual({ id: 'tech-1', fullName: 'Kỹ thuật viên A' });
     expect(JSON.stringify(view)).not.toContain('secret');
@@ -178,7 +178,7 @@ describe('WarrantyClaimsService.create', () => {
       expect.any(String),
       expect.any(String),
       'WARRANTY_CLAIM_SUBMITTED',
-      ORDER_ID,
+      ORDER_ID, expect.anything()
     );
   });
 
@@ -188,7 +188,7 @@ describe('WarrantyClaimsService.create', () => {
     await service.create(ORDER_ID, createDto(), CUSTOMER);
 
     expect(claimRepo.save).toHaveBeenCalledWith(expect.objectContaining({ technicianId: null }));
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', ORDER_ID);
+    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_REASSIGN_NEEDED', ORDER_ID, expect.anything());
   });
 
   it('rejects an order that is not completed', async () => {
@@ -264,7 +264,7 @@ describe('WarrantyClaimsService.respond', () => {
       expect.objectContaining({ id: 'claim-1', status: WarrantyClaimStatus.AWAITING_CUSTOMER }),
       expect.objectContaining({ status: WarrantyClaimStatus.RESOLVED, outcomeCode: 'fixed', customerResponse: 'agreed' }),
     );
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID);
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID, expect.anything());
     expect(notifier.toManagers).not.toHaveBeenCalled();
   });
 
@@ -285,7 +285,7 @@ describe('WarrantyClaimsService.respond', () => {
     await service.respond(ORDER_ID, 'claim-1', { decision: 'agree' }, CUSTOMER);
 
     expect(txRepo.update).toHaveBeenCalledWith(expect.anything(), { customerResponse: 'agreed', customerRespondedAt: expect.any(Date) });
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', ORDER_ID);
+    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', ORDER_ID, expect.anything());
   });
 
   it('turns a dispute into a disputed claim that keeps the customer reason, with no separate case', async () => {
@@ -306,7 +306,7 @@ describe('WarrantyClaimsService.respond', () => {
         customerResponseNote: 'Lỗi vẫn do linh kiện kỹ thuật viên đã thay',
       }),
     );
-    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', ORDER_ID);
+    expect(notifier.toManagers).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'WARRANTY_CUSTOMER_RESPONSE_NEEDED', ORDER_ID, expect.anything());
   });
 
   it('answers 404 for a claim that is not the caller\'s and 409 when it is not waiting', async () => {
@@ -353,7 +353,25 @@ describe('WarrantyClaimsService.cancel', () => {
       { id: 'claim-1', status: WarrantyClaimStatus.SUBMITTED },
       expect.objectContaining({ status: WarrantyClaimStatus.REJECTED, outcomeCode: 'rejected', resolvedAt: expect.any(Date) }),
     );
-    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID);
+    expect(notifier.toUser).toHaveBeenCalledWith('tech-1', expect.any(String), expect.any(String), 'WARRANTY_DECISION_MADE', ORDER_ID, expect.anything());
+  });
+
+  it('withdraws an accepted claim until the technician sets out, and refuses once en route', async () => {
+    const run = async (visit: Record<string, unknown>) => {
+      const s = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.ACCEPTED }) });
+      const claimUpdate = vi.fn().mockResolvedValue({ affected: 1 });
+      const visitUpdate = vi.fn().mockResolvedValue({ affected: 1 });
+      (s.service as any).latestVisits = vi.fn().mockResolvedValue(new Map([['claim-1', visit]]));
+      (s.service as any).dataSource.transaction = vi.fn(async (cb: any) => cb({ getRepository: (entity: unknown) => (entity === WarrantyClaim ? { update: claimUpdate } : { update: visitUpdate }) }));
+      return { s, claimUpdate, visitUpdate };
+    };
+    const ok = await run({ id: 'visit-1', status: 'scheduled', enRouteAt: null });
+    await ok.s.service.cancel(ORDER_ID, 'claim-1', CUSTOMER);
+    expect(ok.claimUpdate).toHaveBeenCalledWith({ id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED }, expect.objectContaining({ status: WarrantyClaimStatus.REJECTED }));
+    expect(ok.visitUpdate).toHaveBeenCalledWith(expect.objectContaining({ id: 'visit-1' }), { status: 'cancelled' });
+    const moving = await run({ id: 'visit-1', status: 'scheduled', enRouteAt: new Date() });
+    await expect(moving.s.service.cancel(ORDER_ID, 'claim-1', CUSTOMER)).rejects.toMatchObject({ response: { code: ErrorCodes.CONFLICT } });
+    expect(moving.claimUpdate).not.toHaveBeenCalled();
   });
 
   it("answers 404 for a claim that is not the caller's and 409 once the technician took it", async () => {

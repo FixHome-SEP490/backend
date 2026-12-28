@@ -95,3 +95,9 @@ export const LIABLE_PARTIES = ['technician', 'customer', 'platform', 'shared'] a
  * afterwards is an admin wallet adjustment.
  */
 export const REFUND_CASE_TYPES = [SupportCaseType.PARTS_DISPUTE, SupportCaseType.WARRANTY_DISPUTE] as const;
+
+/**
+ * Cases that may still be resolved with a wallet refund (PO 22/12/2026): a part is warranted by nobody, so money comes back
+ * only through a warranty claim neither technician could fix. REFUND_CASE_TYPES stays as is to read refunds already made.
+ */
+export const NEW_REFUND_CASE_TYPES = [SupportCaseType.WARRANTY_DISPUTE] as const;

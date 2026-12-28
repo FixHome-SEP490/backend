@@ -8,8 +8,10 @@ describe('#33 matching sweep', () => {
     const query = vi.fn(async (_sql: string, _params: unknown[]): Promise<Array<{ bookingId: string }>> => [])
       .mockResolvedValueOnce([{ bookingId: 'booking-1' }, { bookingId: 'booking-2' }, { bookingId: 'booking-3' }]);
     const warn = vi.fn();
+    // The high-risk notice reads in its own transaction and finds nothing to send here.
+    const transaction = vi.fn(async (work: (m: unknown) => Promise<unknown>) => work({ query: async () => [] }));
     const service = Object.assign(Object.create(InvitationsService.prototype), {
-      dataSource: { query },
+      dataSource: { query, transaction },
       logger: { warn },
     }) as InvitationsService;
     const refresh = vi.spyOn(service, 'refreshMatching').mockImplementation(async (id: string) => {
@@ -21,6 +23,7 @@ describe('#33 matching sweep', () => {
     expect(refresh.mock.calls.map(([id]) => id)).toEqual(['booking-1', 'booking-2', 'booking-3']);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(query.mock.calls[0][1]).toEqual([BookingStatus.MATCHING, InvitationStatus.PENDING, InvitationStatus.STANDBY]);
+    expect(transaction).toHaveBeenCalledTimes(1);
   });
 
   it('hands every booking waiting on a "tự nhận việc" technician to auto-accept (PO 10/10/2026)', async () => {

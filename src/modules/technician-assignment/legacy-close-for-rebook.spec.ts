@@ -3,6 +3,7 @@ import golden from './legacy-close-for-rebook.golden.json';
 import { TechnicianAssignmentService } from './technician-assignment.service';
 import { Role, ServiceOrderStatus, SupportCaseStatus } from '../../shared/enums';
 import { InterruptionAction } from './resolve-interruption.dto';
+import { isPriorityBoostEligible } from '../service-orders/service-orders.service';
 
 vi.mock('../bookings/technician-eligibility', () => ({ technicianEligibility: vi.fn(async () => ({ eligible: true })) }));
 vi.mock('../service-orders/labor-warranty', () => ({ snapshotLaborWarranty: vi.fn(async () => undefined) }));
@@ -41,17 +42,41 @@ function run(group: boolean) {
  * BE-05 (SM R2): the legacy CLOSE_FOR_REBOOK writes, in order and with every value, exactly as before close-for-rebook.ts
  * was extracted. The golden file was recorded by this very harness on the code before the extraction (hoang_sm_r2
  * f7e8440); a change to it is a change to the legacy button and needs its own review.
+ * L02 review (24/12/2026, reviewed): the Cancellation row now also records the assignment it ends
+ * (technicianAssignmentId + assignmentRecorded); every other write and value is unchanged.
  */
 describe('legacy CLOSE_FOR_REBOOK after the helper extraction', () => {
-  it('writes exactly what it wrote before, for a single order and for a visit group child', async () => {
+  it('refuses the legacy solo close before customer consent without any write', async () => {
+    const h = run(false);
+    await expect(h.service.resolveInterruption('case-1', {
+      commandId: '5d1ca553-5f1d-46c0-8c71-1248bcdb855e', expectedCaseVersion: 0,
+      action: InterruptionAction.CLOSE_FOR_REBOOK, reason: 'Khách cần kỹ thuật viên khác cho thiết bị này',
+    }, { id: 'manager-1', role: Role.SERVICE_MANAGER })).rejects.toThrow();
+    expect(h.writes).toEqual([]);
+  });
+
+  it('preserves every legacy write for a visit group child outside the solo consent scope', async () => {
     const out: Record<string, unknown> = {};
-    for (const group of [false, true]) {
+    for (const group of [true]) {
       const h = run(group);
       await (h.service as any).resolveInterruption('case-1', { commandId: '5d1ca553-5f1d-46c0-8c71-1248bcdb855e', expectedCaseVersion: 0,
         action: InterruptionAction.CLOSE_FOR_REBOOK, reason: 'Khách cần kỹ thuật viên khác cho thiết bị này' }, { id: 'manager-1', role: Role.SERVICE_MANAGER });
       out[group ? 'group' : 'solo'] = h.writes;
     }
     // Through JSON, as the golden file was written: an undefined value reads as an absent key on both sides.
-    expect(JSON.parse(JSON.stringify(out))).toEqual(golden);
+    expect(JSON.parse(JSON.stringify(out))).toEqual({ group: golden.group });
+  });
+
+  it('records the ended assignment on the cancellation, which stays outside the Priority Boost (L02 review)', async () => {
+    const h = run(true);
+    await (h.service as any).resolveInterruption('case-1', { commandId: '5d1ca553-5f1d-46c0-8c71-1248bcdb855e', expectedCaseVersion: 0,
+      action: InterruptionAction.CLOSE_FOR_REBOOK, reason: 'Khách cần kỹ thuật viên khác cho thiết bị này' }, { id: 'manager-1', role: Role.SERVICE_MANAGER });
+    const rows = h.writes.filter((w): w is [string, string, Record<string, unknown>] => Array.isArray(w) && w[0] === 'save' && w[1] === 'Cancellation')
+      .map((w) => w[2]);
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect(row).toMatchObject({ technicianAssignmentId: 'assignment-1', assignmentRecorded: true });
+      expect(isPriorityBoostEligible(row as never)).toBe(false);
+    }
   });
 });

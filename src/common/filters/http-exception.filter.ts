@@ -12,6 +12,19 @@ import { QueryFailedError } from 'typeorm';
 import { logPath } from '../../shared/utils/log-path';
 import { recordRefusal } from '../../modules/security/refusals';
 
+/**
+ * BusinessException details stay server-side by default. These codes carry what the customer must see to
+ * go on: the inspection fee to agree to or acknowledge (amountVnd, policyVersion), the current guarantee
+ * terms, or their own wallet balance and what is missing for the guarantee. So their details pass.
+ */
+export const DETAILS_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  'INSPECTION_FEE_CONSENT_REQUIRED',
+  'INSPECTION_FEE_POLICY_CHANGED',
+  'INSPECTION_FEE_ACK_REQUIRED',
+  'GUARANTEE_POLICY_CHANGED',
+  'GUARANTEE_INSUFFICIENT_BALANCE',
+]);
+
 export const THROTTLED_MESSAGE = 'Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút.';
 
 /**
@@ -92,6 +105,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
         message = (responseObj.message as string) || message;
         if (responseObj.code) {
           code = String(responseObj.code);
+        }
+
+        if (DETAILS_PASSTHROUGH_CODES.has(code) && responseObj.details !== undefined && responseObj.details !== null) {
+          details = responseObj.details;
         }
 
         if (Array.isArray(responseObj.message)) {

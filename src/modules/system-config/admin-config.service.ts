@@ -8,6 +8,9 @@ import { DataSource } from 'typeorm';
 import { BusinessConfigService } from './business-config.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { SystemConfig } from './entities/system-config.entity';
+import { DEFAULT_PENALTY_RULES, PENALTY_HOURS_MAX, PENALTY_RULE_KEYS, penaltyRulesProblem, type PenaltyRules } from '../reputation/reputation-rules';
+import { AI_HOURLY_MAX, AI_HOURLY_MIN, AI_TIMEOUT_MAX_MS, AI_TIMEOUT_MIN_MS } from '../ai-diagnosis/ai-config-limits';
+import { EVIDENCE_HARD_MAX_MB } from '../media/evidence-limits';
 
 /**
  * Effect status of a config key at runtime.
@@ -68,9 +71,10 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'evidence.after.min_count':           { type: 'int', min: 0, max: 10 },
   'parts.receipt_required_from_vnd':    { type: 'int', min: 0, max: 100000000 },
   'parts.markup_flag_pct':              { type: 'int', min: 0, max: 1000 },
+  'parts.warranty_ops_fee_bps':         { type: 'int', min: 0, max: 500 },
   'parts.reference_ratio_flag':         { type: 'int', min: 1, max: 100 },
   'parts.customer_paid_mismatch_pct':   { type: 'int', min: 0, max: 1000 },
-  'evidence.max_file_mb':               { type: 'int', min: 1, max: 50 },
+  'evidence.max_file_mb':               { type: 'int', min: 1, max: EVIDENCE_HARD_MAX_MB },
   'strike.window.days':                 { type: 'int', min: 1, max: 365 },
   'strike.customer.threshold':          { type: 'int', min: 1, max: 20 },
   'strike.technician.threshold':        { type: 'int', min: 1, max: 20 },
@@ -86,8 +90,8 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.default_days':              { type: 'int', min: 0, max: 3650 },
   'warranty.max_days':                  { type: 'int', min: 0, max: 3650 },
   'ai.provider':                        { type: 'enum', enumValues: ['stub', 'gemini', 'openai', 'fixhome'] },
-  'ai.timeout_ms':                      { type: 'int', min: 1000, max: 60000 },
-  'ai.rate_limit_per_user_per_hour':    { type: 'int', min: 1, max: 1000 },
+  'ai.timeout_ms':                      { type: 'int', min: AI_TIMEOUT_MIN_MS, max: AI_TIMEOUT_MAX_MS },
+  'ai.rate_limit_per_user_per_hour':    { type: 'int', min: AI_HOURLY_MIN, max: AI_HOURLY_MAX },
   'payment.mode':                       { type: 'enum', enumValues: ['DEMO', 'LIVE'] },
   'wallet.minimum_balance':             { type: 'bigint', min: 0, max: 100000000 },
   'warranty.tech_remind_hours':         { type: 'int', min: 1, max: 720 },
@@ -97,13 +101,36 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
   'warranty.replacement_visit_fee':     { type: 'bigint', min: 0, max: 100000000 },
   'warranty.inspection_hours':          { type: 'int', min: 1, max: 720 },
   'warranty.customer_response_hours':   { type: 'int', min: 1, max: 720 },
+  'warranty.customer_slot_expire_days': { type: 'int', min: 1, max: 60 },
+  'warranty.decline_ban_days':          { type: 'int', min: 0, max: 90 },
   'reputation.warranty_violation_points': { type: 'int', min: 1, max: 100 },
+  // Reputation points (PO 08/10/2026): the discipline rule in force, read by ReputationService.
+  'reputation.violation_points':        { type: 'int', min: 1, max: 100 },
+  'reputation.reset_months':            { type: 'int', min: 1, max: 24 },
+  // Penalty steps (PO 23/12/2026); the order between them is checked by validateReputationSteps.
+  'reputation.penalty_1_below_points':  { type: 'int', min: 3, max: 100 },
+  'reputation.penalty_1_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
+  'reputation.penalty_2_below_points':  { type: 'int', min: 2, max: 99 },
+  'reputation.penalty_2_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
+  'reputation.penalty_3_at_most_points': { type: 'int', min: 1, max: 98 },
+  'reputation.penalty_3_hours':         { type: 'int', min: 1, max: PENALTY_HOURS_MAX },
   'office.support_phone':               { type: 'phone' },
   'support.hotline':                    { type: 'phone' },
   'office.max_missed_visits':           { type: 'int', min: 1, max: 5 },
   'office.visit_days_ahead':            { type: 'int', min: 1, max: 30 },
   'office.min_notice_hours':            { type: 'int', min: 0, max: 72 },
   'auth.require_phone_verified':        { type: 'int', min: 0, max: 1 },
+  // V3 C exit: whether a technician may start a new exit (PO 26/12/2026 keeps this switch on the admin page).
+  'technician.cooperation_exit_enabled': { type: 'enum', enumValues: ['off', 'on'] },
+  // Inspection fee (proposal bản 5): seeded OFF; bounds match INSPECTION_FEE_MIN_VND/MAX_VND.
+  'inspection_fee.enabled':             { type: 'boolean' },
+  'inspection_fee.amount_vnd':          { type: 'int', min: 5000, max: 1000000 },
+  // Optional booking guarantee (PO 24/12/2026): seeded OFF; the amount and share are frozen on each guarantee.
+  'booking_guarantee.enabled':          { type: 'boolean' },
+  'booking_guarantee.amount_vnd':       { type: 'int', min: 10000, max: 1000000 },
+  'booking_guarantee.cohort':           { type: 'enum', enumValues: ['high_risk', 'all'] },
+  'booking_guarantee.technician_share_bps': { type: 'int', min: 0, max: 10000 },
+  'invitation_contact.enabled':         { type: 'boolean' },
 };
 
 /**
@@ -118,7 +145,17 @@ const KEY_VALIDATION: Record<string, KeyValidationRule> = {
  * Dev1-owned flows (Booking/Matching/ServiceOrder) are marked TO_WIRE rather
  * than rewriting their logic in this branch.
  */
-const KEY_EFFECT: Record<
+/**
+ * PO 26/12/2026: the exit security reserve is gone. The rows stay in system_configs (the cooperation release check counts
+ * them) but nothing reads their value, so the admin page neither lists nor edits them.
+ */
+export const RETIRED_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'wallet.technician_cooperation_security_reserve_vnd',
+  'technician.cooperation_reserve_live',
+  'technician.cooperation_reserve_sandbox',
+]);
+
+export const KEY_EFFECT: Record<
   string,
   { status: ConfigEffectStatus; evidence: string | null }
 > = {
@@ -127,6 +164,16 @@ const KEY_EFFECT: Record<
   'office.visit_days_ahead': { status: 'ACTIVE', evidence: null },
   'office.min_notice_hours': { status: 'ACTIVE', evidence: null },
   'auth.require_phone_verified': { status: 'ACTIVE', evidence: null },
+  'technician.cooperation_exit_enabled': { status: 'ACTIVE', evidence: null },
+  // Read for new bookings only; each booking keeps the terms it agreed to.
+  'inspection_fee.enabled': { status: 'ACTIVE', evidence: null },
+  'inspection_fee.amount_vnd': { status: 'ACTIVE', evidence: null },
+  // Read for new bookings only; each guarantee keeps the terms it was held with.
+  'booking_guarantee.enabled': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.amount_vnd': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.cohort': { status: 'ACTIVE', evidence: null },
+  'booking_guarantee.technician_share_bps': { status: 'ACTIVE', evidence: null },
+  'invitation_contact.enabled': { status: 'ACTIVE', evidence: null },
   'wallet.minimum_balance': {
     status: 'ACTIVE',
     evidence: null,
@@ -169,6 +216,15 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: null,
   },
+  // ACTIVE: read by ReputationService on every violation and on the periodic reset.
+  'reputation.violation_points': { status: 'ACTIVE', evidence: null },
+  'reputation.reset_months': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_1_below_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_1_hours': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_2_below_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_2_hours': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_3_at_most_points': { status: 'ACTIVE', evidence: null },
+  'reputation.penalty_3_hours': { status: 'ACTIVE', evidence: null },
   // ACTIVE: read and enforced via BusinessConfigService
   'evidence.before.min_count': {
     status: 'ACTIVE',
@@ -182,43 +238,44 @@ const KEY_EFFECT: Record<
   // ACTIVE: part records (part-records.ts)
   'parts.receipt_required_from_vnd': { status: 'ACTIVE', evidence: null },
   'parts.markup_flag_pct': { status: 'ACTIVE', evidence: null },
+  'parts.warranty_ops_fee_bps': { status: 'ACTIVE', evidence: null },
   'parts.reference_ratio_flag': { status: 'ACTIVE', evidence: null },
   'parts.customer_paid_mismatch_pct': { status: 'ACTIVE', evidence: null },
-  // TO_WIRE: KYC DTO still hard-codes 10 MB limit; no BusinessConfigService read found
+  // ACTIVE (PO 23/12/2026): OrderEvidenceStorage.validate reads it for every order, part and
+  // warranty photo; the 10 MB multer limit of each route stays the ceiling.
   'evidence.max_file_mb': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/technician-verifications/ DTO (and likely media upload DTOs) hard-code a 10 MB size limit rather than reading this key from BusinessConfigService. Wire into file-validation middleware/DTO to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.window.days': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.customer.threshold': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'strike.technician.threshold': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'customer.suspension.hours': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'technician.suspension.hours': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
-  // ACTIVE: read and enforced via BusinessConfigService
+  // STALE_REVIEW: no reader since reputation points replaced strike counting (PO 08/10/2026).
   'cancel.grace_minutes_after_accept': {
-    status: 'ACTIVE',
-    evidence: null,
+    status: 'STALE_REVIEW',
+    evidence: 'Replaced by reputation points: see reputation.violation_points and reputation.reset_months.',
   },
   // STALE_REVIEW: v1.4 §4 removed monetary Customer-arrival-cancellation compensation.
   // Value corrected to 0; key preserved for any reader.
@@ -227,12 +284,11 @@ const KEY_EFFECT: Record<
     evidence:
       'v1.4 §4 removed monetary Customer arrival-cancellation compensation. Value corrected to 0. Key preserved to avoid breaking any reader. Do not build new compensation logic against this value.',
   },
-  // TO_WIRE: service-orders.service.ts hard-codes `const commissionBase = \'LABOR\'`
-  // rather than reading from BusinessConfigService.
+  // Not admin-settable: commission is on labour only by business rule (v1.4); the platform's cut on
+  // parts is parts.warranty_ops_fee_bps. LABOR is the only allowed value, so the page hides it.
   'commission.base': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/service-orders/service-orders.service.ts — commission base is hard-coded as \'LABOR\' (const commissionBase = \'LABOR\'); this key is NOT consumed from the DB. Wire BusinessConfigService.getString(\'commission.base\', \'LABOR\') to make ACTIVE.',
+    status: 'STALE_REVIEW',
+    evidence: 'Commission is on labour only (v1.4); the cut on parts is parts.warranty_ops_fee_bps. LABOR is the only value, so there is nothing to set.',
   },
   // ACTIVE: generateInvoice reads it and snapshots it on the invoice; dues and
   // settlement use that snapshot (backend #71).
@@ -240,13 +296,11 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: null,
   },
-  // STALE_REVIEW (key mismatch): seed uses key \'additional_cost.approval_ttl_minutes\'
-  // but quotations.service.ts reads \'additional_cost.ttl_minutes\' (different key) with fallback 120.
-  // The seed key is never consumed; the code key is not seeded. Both must be unified.
+  // ACTIVE (ADM-02): quotations.service.ts reads this exact key (default 60) for how long the
+  // customer has to approve an additional cost; the old key mismatch was fixed there.
   'additional_cost.approval_ttl_minutes': {
-    status: 'STALE_REVIEW',
-    evidence:
-      'KEY MISMATCH: seed registers key \'additional_cost.approval_ttl_minutes\' but src/modules/quotations/quotations.service.ts reads \'additional_cost.ttl_minutes\' (with fallback 120). The seeded key is never consumed by any code path. To fix: rename seed key to \'additional_cost.ttl_minutes\' OR update quotations.service.ts to read the seeded key; coordinate with Dev1 before changing.',
+    status: 'ACTIVE',
+    evidence: 'src/modules/quotations/quotations.service.ts: getInt(\'additional_cost.approval_ttl_minutes\', 60) sets the approval deadline of an additional cost.',
   },
   'warranty.default_days': {
     status: 'ACTIVE',
@@ -281,6 +335,14 @@ const KEY_EFFECT: Record<
     status: 'ACTIVE',
     evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepCustomerSilent.',
   },
+  'warranty.customer_slot_expire_days': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/service-orders/warranty-sweep.service.ts: sweepCustomerSlot.',
+  },
+  'warranty.decline_ban_days': {
+    status: 'ACTIVE',
+    evidence: 'src/modules/reputation/reputation.service.ts: penalizeWarranty.',
+  },
   'reputation.warranty_violation_points': {
     status: 'ACTIVE',
     evidence: 'src/modules/reputation/reputation.service.ts: penalizeWarranty.',
@@ -290,22 +352,21 @@ const KEY_EFFECT: Record<
     evidence:
       'src/modules/service-orders/labor-warranty.ts — maxLaborWarrantyDays() caps the technician default, per-service warranty and quotation/additional-cost labor warrantyDays.',
   },
-  // TO_WIRE: ai-diagnosis module exists but reads provider/timeout from .env/ConfigService,
-  // not from BusinessConfigService. These DB config values have no runtime consumer yet.
+  // The AI engine is chosen by the server (AI_ENGINE and the AI Service address in .env); the
+  // providers this key lists are not how FixHome calls AI, so the page hides it (PO 23/12/2026).
   'ai.provider': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI provider is configured via environment variable (AI_PROVIDER or similar), not read from BusinessConfigService. Wire BusinessConfigService.getString(\'ai.provider\', \'stub\') to make ACTIVE.',
+    status: 'STALE_REVIEW',
+    evidence: 'The AI engine is set by the server environment (AI_ENGINE, AI_SERVICE_URL); stub/gemini/openai are not used. Not admin-settable.',
   },
+  // ACTIVE (PO 23/12/2026): AiDiagnosisService.requestTimeoutMs, 5 to 60 s.
   'ai.timeout_ms': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI timeout is configured via environment/static constant, not read from BusinessConfigService. Wire BusinessConfigService.getInt(\'ai.timeout_ms\', 15000) to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
+  // ACTIVE (PO 23/12/2026): AiThrottlerGuard counts every AI call per person per hour, 10 to 1000.
   'ai.rate_limit_per_user_per_hour': {
-    status: 'TO_WIRE',
-    evidence:
-      'src/modules/ai-diagnosis/ — AI rate limit is not read from BusinessConfigService; no rate-limiting consumer found in current source. Wire into AI diagnosis rate-limiting logic to make ACTIVE.',
+    status: 'ACTIVE',
+    evidence: null,
   },
   // ACTIVE: src/modules/finance/finance.service.ts getPaymentMode() gates both
   // initiateInvoicePayment (legacy sync verify) and createVnpayPaymentUrl (VNPay redirect).
@@ -326,7 +387,7 @@ export class AdminConfigService {
 
   /** Return all config keys with effect metadata. */
   async findAll(search?: string): Promise<ConfigKeyMeta[]> {
-    const configs = await this.configService.getAll();
+    const configs = (await this.configService.getAll()).filter((c) => !RETIRED_CONFIG_KEYS.has(c.key));
     const filtered = search
       ? configs.filter((c) =>
           c.key.toLowerCase().includes(search.toLowerCase()),
@@ -339,7 +400,7 @@ export class AdminConfigService {
   /** Return a single config key with effect metadata. */
   async findOne(key: string): Promise<ConfigKeyMeta> {
     const all = await this.configService.getAll();
-    const config = all.find((c) => c.key === key);
+    const config = RETIRED_CONFIG_KEYS.has(key) ? undefined : all.find((c) => c.key === key);
     if (!config) {
       throw new NotFoundException(`Config key "${key}" not found`);
     }
@@ -358,7 +419,7 @@ export class AdminConfigService {
   ): Promise<ConfigKeyMeta> {
     // Ensure key exists
     const all = await this.configService.getAll();
-    const current = all.find((c) => c.key === key);
+    const current = RETIRED_CONFIG_KEYS.has(key) ? undefined : all.find((c) => c.key === key);
     if (!current) {
       throw new NotFoundException(`Config key "${key}" not found`);
     }
@@ -366,10 +427,14 @@ export class AdminConfigService {
     // Per-key typed validation
     this.validateValue(key, value, current.valueType);
     this.validateWarrantyPair(key, value, all);
+    this.validateReputationSteps(key, value, all);
 
     const before = { key, value: current.value };
+    // Night 27/12: " 1000 " passed the integer check and was stored with its spaces; numbers are stored trimmed.
+    const ruleType = KEY_VALIDATION[key]?.type ?? current.valueType;
+    const stored = ruleType === 'int' || ruleType === 'bigint' ? value.trim() : value;
 
-    const saved = await this.configService.set(key, value, actorUserId);
+    const saved = await this.configService.set(key, stored, actorUserId);
 
     await this.auditLogService.log({
       actorUserId,
@@ -378,7 +443,7 @@ export class AdminConfigService {
       resourceType: 'system_config',
       resourceId: key,
       before,
-      after: { key, value },
+      after: { key, value: stored },
     });
 
     return this.toMeta(saved);
@@ -419,6 +484,19 @@ export class AdminConfigService {
     }
 
     this.validateByType(key, value, rule.type, rule);
+  }
+
+  /** The three penalty steps stay in order with the new value in place (PO 23/12/2026). */
+  private validateReputationSteps(key: string, value: string, all: Array<{ key: string; value: string }>): void {
+    const fields = Object.keys(PENALTY_RULE_KEYS) as Array<keyof PenaltyRules>;
+    if (!fields.some((f) => PENALTY_RULE_KEYS[f] === key)) return;
+    const read = (f: keyof PenaltyRules) => {
+      const raw = PENALTY_RULE_KEYS[f] === key ? value : all.find((c) => c.key === PENALTY_RULE_KEYS[f])?.value;
+      const n = Number(raw);
+      return raw === undefined || raw === null || !Number.isFinite(n) ? DEFAULT_PENALTY_RULES[f] : n;
+    };
+    const problem = penaltyRulesProblem(Object.fromEntries(fields.map((f) => [f, read(f)])) as unknown as PenaltyRules);
+    if (problem) throw new BadRequestException(problem);
   }
 
   /** Bảo hành mặc định không được vượt bảo hành tối đa (và ngược lại). */

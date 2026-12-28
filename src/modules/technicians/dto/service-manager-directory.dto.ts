@@ -1,5 +1,6 @@
+import { PickType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
-import { IsEnum, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { AccountStatus, VerificationStatus } from '../../../shared/enums';
 
 export type TechnicianDirectorySort = 'name_asc' | 'rating_desc' | 'orders_desc' | 'created_desc';
@@ -57,6 +58,10 @@ export class TechnicianDirectoryQueryDto {
   pageSize = 20;
 }
 
+/** FH-10: the list's filters without sort and paging. */
+export class TechnicianDirectoryCountsQueryDto extends PickType(TechnicianDirectoryQueryDto,
+  ['search', 'verificationStatus', 'availability', 'serviceCode', 'provinceCode'] as const) {}
+
 export class CustomerDirectoryQueryDto {
   @IsOptional()
   @Transform(({ value }) => trimQuery(value))
@@ -91,6 +96,8 @@ export class CustomerDirectoryQueryDto {
   pageSize = 20;
 }
 
+export class CustomerDirectoryCountsQueryDto extends PickType(CustomerDirectoryQueryDto, ['search', 'status', 'identityStatus'] as const) {}
+
 export class TechnicianScheduleQueryDto {
   @IsOptional()
   @Transform(({ value }) => trimQuery(value))
@@ -104,4 +111,37 @@ export class TechnicianScheduleQueryDto {
   @Min(1)
   @Max(14)
   days = 7;
+}
+
+/**
+ * L07(b) B2/B6: exact contact lookup sent in a POST body, so a phone number or email never sits in a URL or a log line.
+ * Exactly one of phone or email (checked in the service). Results are the same masked rows as the list.
+ */
+export class DirectoryContactLookupDto {
+  // A form that sends both fields leaves the unused one blank: blank reads as absent, as in the service.
+  @IsOptional()
+  @Transform(({ value }) => typeof value === 'string' && value.trim() === '' ? undefined : value)
+  @IsString()
+  @MaxLength(32)
+  phone?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => typeof value === 'string' ? (value.trim() === '' ? undefined : value.trim().toLowerCase()) : value)
+  @IsEmail()
+  @MaxLength(254)
+  email?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1_000)
+  page = 1;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  pageSize = 20;
 }

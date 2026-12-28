@@ -60,6 +60,8 @@ function harness(closedOrderIds: string[] = []) {
     create: vi.fn((value: Partial<Message>) => value),
     save: vi.fn(async (value: Partial<Message>) => ({ id: 'm1', createdAt: new Date('2026-10-18T02:00:00Z'), editedAt: null, deletedAt: null, isAutomated: false, ...value })),
     createQueryBuilder: vi.fn(),
+    // The client-id check and save run under one advisory lock in a transaction.
+    manager: { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ query: vi.fn(async () => []), getRepository: () => messageRepo })) },
   };
   const storage = {
     inspect: vi.fn((file: { buffer: Buffer; mimetype: string; size: number }) => new ChatAttachmentStorage(null).inspect(file)),
@@ -115,6 +117,39 @@ describe('Chat closes when the order is completed (PO 18/10/2026)', () => {
     before.conversationRepo.findOne.mockResolvedValue(conversation({ serviceOrderId: null }));
     await expect(before.service.sendMessage(CONVERSATION_ID, CUSTOMER, { content: 'Chào anh' })).resolves.toBeDefined();
     expect(before.query).not.toHaveBeenCalledWith(expect.stringContaining('FROM service_orders so'), expect.anything());
+  });
+
+  it('before an order, the thread follows the invitation: once it lapses nobody writes, calls or types, and history stays readable', async () => {
+    const { service, conversationRepo, messageRepo, storage, query } = harness();
+    const lapse = (lapsed: boolean) => query.mockImplementation(async (sql: string, params: unknown[]) =>
+      lapsed && sql.includes('FROM booking_invitations') ? (params[0] as string[]).map((id) => ({ id })) : []);
+    const thread = conversation({ serviceOrderId: null });
+    conversationRepo.findOne.mockResolvedValue(thread);
+    conversationRepo.find.mockResolvedValue([thread]);
+
+    lapse(false);
+    await expect(service.sendMessage(CONVERSATION_ID, TECHNICIAN, { content: 'Em xác nhận lịch ạ' })).resolves.toBeDefined();
+    expect(await service.canWrite(CONVERSATION_ID, TECHNICIAN.id)).toBe(true);
+    expect((await service.getConversation(CONVERSATION_ID, TECHNICIAN)).canSend).toBe(true);
+    messageRepo.save.mockClear();
+
+    lapse(true);
+    for (const actor of [TECHNICIAN, CUSTOMER]) {
+      expect(await errorCode(service.sendMessage(CONVERSATION_ID, actor, { content: 'Alo' }))).toBe(ErrorCodes.CONFLICT);
+      expect(await service.resolveCallPeer(CONVERSATION_ID, actor.id)).toBeNull();
+      expect(await service.canWrite(CONVERSATION_ID, actor.id)).toBe(false);
+      expect((await service.getConversation(CONVERSATION_ID, actor)).canSend).toBe(false);
+      expect((await service.listMyConversations(actor))[0]).toMatchObject({ canSend: false, closedReason: null });
+    }
+
+    // It ends while the photo is uploading: the file is discarded and nothing is saved.
+    lapse(false);
+    const discard = vi.fn(async () => undefined);
+    (storage as Record<string, unknown>).discard = discard;
+    storage.upload.mockImplementation(async () => { lapse(true); return 'cloudinary://chat-media/x'; });
+    expect(await errorCode(service.sendAttachment(CONVERSATION_ID, TECHNICIAN, {}, { buffer: JPEG, mimetype: 'image/jpeg', size: JPEG.length } as never))).toBe(ErrorCodes.CONFLICT);
+    expect(discard).toHaveBeenCalledOnce();
+    expect(messageRepo.save).not.toHaveBeenCalled();
   });
 
   it('keeps a losing thread read-only with no closed reason', async () => {
