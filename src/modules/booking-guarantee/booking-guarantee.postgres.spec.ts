@@ -1236,13 +1236,12 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       for (const g of [a, b]) expect(kinds(g.ledger).filter(([side]) => side === 'TECHNICIAN')).toEqual([['TECHNICIAN', 'APPLY', g.appliedToOrderVnd]]);
     });
 
-    it('without the right to read support cases the case is not named; without the right to read invoices nothing is', async () => {
+    it('without the right to read support cases the case is not named; the customer and the technician are refused', async () => {
       const o = await quoted();
       await reject(o.quotationId, o.customer);
       const plain = (await trace(o.orderId, await account(Role.SERVICE_MANAGER, { ...READS, 'support:read_all': false }))).guarantee!;
       expect(plain).toMatchObject({ status: 'REVIEW_PENDING', supportCaseId: null });
-      await expect(trace(o.orderId, await account(Role.SERVICE_MANAGER, { ...READS, 'invoice:read_related': false }))).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
-      await expect(trace(o.orderId, o.customer)).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
+      for (const party of [o.customer, o.technician]) await expect(trace(o.orderId, party)).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
     });
   });
 
