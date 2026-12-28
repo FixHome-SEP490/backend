@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsDefined, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { GuaranteeConsentDto } from '../booking-guarantee/guarantee-policy';
+import { InspectionFeeConsentDto } from '../bookings/booking.dto';
 import { ASSISTED_DRAFT_STATUSES, type AssistedDraftStatus } from './entities/assisted-booking-draft.entity';
 
 const FINGERPRINT = /^[0-9a-f]{64}$/;
@@ -41,6 +42,8 @@ export class AcceptAssistedDraftDto {
   @ApiProperty({ description: 'currentQuote.fingerprint the customer is accepting.' }) @Matches(FINGERPRINT) quoteFingerprint: string;
   @ApiPropertyOptional({ type: () => GuaranteeConsentDto, description: 'Không bắt buộc; chỉ khách tự chọn, nhân viên soạn bản nháp không gửi được.' })
   @IsOptional() @ValidateNested() @Type(() => GuaranteeConsentDto) guaranteeConsent?: GuaranteeConsentDto;
+  @ApiPropertyOptional({ type: () => InspectionFeeConsentDto, description: 'Như khi khách tự đặt: bắt buộc khi phí kiểm tra đang bật, có thiết bị cần kiểm tra báo giá và không chọn khoản đảm bảo (422 INSPECTION_FEE_CONSENT_REQUIRED; sai phiên bản: 409 INSPECTION_FEE_POLICY_CHANGED). Chỉ gửi ở đây, không gửi trong request.' })
+  @IsOptional() @ValidateNested() @Type(() => InspectionFeeConsentDto) inspectionFeeConsent?: InspectionFeeConsentDto;
   @ApiPropertyOptional({ description: 'Nội dung khách đã chỉnh, cùng dạng draft.request; bỏ trống là nhận nguyên bản nháp. Không đổi được loại bản nháp và dịch vụ. Khách được kèm photoUploadIds do chính mình tải lên.' })
   @IsOptional() @IsObject() request?: Record<string, unknown>;
 }

@@ -1,15 +1,21 @@
 import 'reflect-metadata';
+import { createHash } from 'node:crypto';
+import { plainToInstance } from 'class-transformer';
+import { validateSync } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { PERMISSION_KEY } from '../../common/decorators';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
+import { DETAILS_PASSTHROUGH_CODES } from '../../common/filters/http-exception.filter';
 import { Role, ServicePricingMode, SupportCaseStatus } from '../../shared/enums';
 import { vnDate } from '../bookings/booking-slots';
 import { Booking } from '../bookings/entities/booking.entity';
+import { inspectionFeeTermsForBooking, inspectionPolicyVersion, type InspectionFeePolicy } from '../finance/inspection-fee-terms';
 import { Notification } from '../notifications/entities/notification.entity';
 import { Service } from '../services/entities/service.entity';
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { Address } from '../users/entities/address.entity';
 import { User } from '../users/entities/user.entity';
+import { AcceptAssistedDraftDto } from './assisted-booking-draft.dto';
 import { quoteFingerprint, quoteOfBookings } from './assisted-booking-quote';
 import { parseAssistedRequest } from './assisted-booking-request';
 import { AssistedBookingDraftsController, MyAssistedBookingDraftsController } from './assisted-booking-drafts.controller';
@@ -27,6 +33,7 @@ const CUSTOMER = { id: '33333333-3333-4333-8333-333333333333', role: Role.CUSTOM
 const CASE_ID = '44444444-4444-4444-8444-444444444444';
 const ADDRESS_ID = '55555555-5555-4555-8555-555555555555';
 const SERVICE_ID = '66666666-6666-4666-8666-666666666666';
+const FIRM_ID = '77777777-7777-4777-8777-777777777777';
 const uuid = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
 const futureDate = () => vnDate(new Date(Date.now() + 3 * 24 * 3600_000));
 const request = (extra: Row = {}) => ({ kind: 'booking', data: {
@@ -42,7 +49,7 @@ const matches = (row: Row, where: Row = {}) => Object.entries(where).every(([key
   return row[key] === value;
 });
 
-function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string; category?: string | null; caseType?: string; caseScope?: string | null; roleGrant?: boolean } = {}) {
+function harness(options: { overrides?: Row | null; fixedPrice?: string; assigned?: string | null; caseStatus?: string; category?: string | null; caseType?: string; caseScope?: string | null; roleGrant?: boolean; visits?: boolean } = {}) {
   const store = new Map<unknown, Row[]>();
   const rows = (entity: unknown) => { if (!store.has(entity)) store.set(entity, []); return store.get(entity)!; };
   rows(SupportCase).push({ id: CASE_ID, status: options.caseStatus ?? SupportCaseStatus.IN_REVIEW, customerId: CUSTOMER.id,
@@ -54,7 +61,7 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
   rows(Address).push({ id: ADDRESS_ID, userId: CUSTOMER.id, label: 'Nhà', line1: 'Số 1', ward: 'P', district: 'Q', province: 'T', isDefault: true });
   const service = { id: SERVICE_ID, code: 'LEGACY-TEST', name: 'Sửa ống nước', isActive: true,
     pricingMode: ServicePricingMode.FIXED_PRICE, fixedPrice: options.fixedPrice ?? '199000.00', scopeDescription: 'Thay một vòi', description: null };
-  rows(Service).push(service);
+  rows(Service).push(service, { ...service, id: FIRM_ID, name: 'Vệ sinh máy' });
   const overrides = options.overrides === undefined ? {} : options.overrides;
   const sql: string[] = [];
   let seq = 100;
@@ -100,11 +107,28 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
     insert: vi.fn(async (entity: unknown, value: Row) => { rows(entity).push(value); }),
   };
   const dataSource = { transaction: vi.fn(async (work: (manager: unknown) => unknown) => work(tx)), manager: tx };
-  const createdBooking = (dto: Row): Row => ({ id: uuid(900), serviceId: dto.serviceId, serviceNameSnapshot: service.name,
-    pricingModeSnapshot: service.pricingMode, fixedUnitPriceSnapshot: service.fixedPrice, quantity: dto.quantity ?? 1,
-    scopeSnapshot: service.scopeDescription, catalogV2PricingSnapshot: null });
-  const bookings = { create: vi.fn(async (dto: Row, _customer?: unknown, _group?: unknown) => createdBooking(dto)) };
-  const visitGroups = { contact: vi.fn(async () => ({ enabled: false, deviceLimit: 5, hotline: null })), create: vi.fn() };
+  // The create flows stand in with the real fee rule; what they store on PostgreSQL is in assisted-booking-drafts.postgres.spec.ts.
+  const fee: InspectionFeePolicy = { enabled: false, amountVnd: 50000, policyVersion: inspectionPolicyVersion(50000) };
+  const createdBooking = (dto: Row, consents: Row = dto, options?: Row, id = uuid(900)): Row => {
+    const chosen = rows(Service).find((item) => item.id === dto.serviceId)!;
+    const fixed = chosen.pricingMode === ServicePricingMode.FIXED_PRICE;
+    return { id, serviceId: dto.serviceId, serviceNameSnapshot: chosen.name,
+      pricingModeSnapshot: chosen.pricingMode, fixedUnitPriceSnapshot: fixed ? chosen.fixedPrice : null, quantity: dto.quantity ?? 1,
+      scopeSnapshot: fixed ? chosen.scopeDescription : null, catalogV2PricingSnapshot: null,
+      inspectionFeeTerms: consents.guaranteeConsent || !options?.applyInspectionFee ? null
+        : inspectionFeeTermsForBooking(fee, chosen.pricingMode, consents.inspectionFeeConsent, new Date()) };
+  };
+  const bookings = { create: vi.fn(async (dto: Row, _customer?: unknown, _group?: unknown, options?: Row) => {
+    const booking = createdBooking(dto, dto, options);
+    rows(Booking).push(booking);
+    return booking;
+  }) };
+  const visitGroups = { contact: vi.fn(async () => ({ enabled: !!options.visits, deviceLimit: 5, hotline: null })),
+    create: vi.fn(async (dto: Row, _customer?: unknown, _manager?: unknown, created?: Row) => {
+      const devices = dto.items.map((item: Row, index: number) => ({ ...createdBooking(item, dto, created, uuid(910 + index)), visitGroupId: uuid(950) }));
+      rows(Booking).push(...devices);
+      return { id: uuid(950) };
+    }) };
   const audits: Row[] = [];
   const audit = { logWithManagerStrict: vi.fn(async (_tx: unknown, entry: Row) => { audits.push(entry); }) };
   const chat = {
@@ -112,7 +136,7 @@ function harness(options: { overrides?: Row | null; fixedPrice?: string; assigne
     publishDraftMessage: vi.fn(async () => undefined), publishDraftChange: vi.fn(),
   };
   const svc = new AssistedBookingDraftsService(dataSource as never, bookings as never, visitGroups as never, audit as never, chat as never);
-  return { svc, chat, tx, rows, sql, bookings, audits, service };
+  return { svc, chat, tx, rows, sql, bookings, visitGroups, audits, service, fee };
 }
 
 async function previewAndPropose(h: ReturnType<typeof harness>, commandId = uuid(1), body = request()) {
@@ -130,6 +154,17 @@ describe('D2 assisted request allow-list (DECISIONS_R4 D1)', () => {
     }
     expect(() => parseAssistedRequest({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'scheduled', date: futureDate(),
       slot: 'morning', items: [{ serviceId: SERVICE_ID, photoUploadIds: [uuid(3)] }] } })).toThrow();
+  });
+
+  it('A01: a fee consent is refused inside the request, on the request or on one device, from staff and from the customer', () => {
+    const consent = { inspectionFeeConsent: { policyVersion: 'IF1-50000' } };
+    const visit = (data: Row, item: Row) => ({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'urgent', items: [{ serviceId: SERVICE_ID, ...item }], ...data } });
+    for (const author of ['staff', 'customer'] as const) {
+      expect(() => parseAssistedRequest(visit({}, {}), author)).not.toThrow();
+      for (const body of [request(consent), urgent(consent), visit(consent, {}), visit({}, consent), visit({}, { inspectionFeeTerms: { enabled: true } })]) {
+        expect(() => parseAssistedRequest(body, author)).toThrow();
+      }
+    }
   });
 
   it('SM-01: "Tới ngay" carries no date and no session, for one device or several; a schedule still needs both', () => {
@@ -398,6 +433,115 @@ describe('D2 customer decides', () => {
     h.tx.update.mockClear();
     await invalidateAssistedDraftsForCase(h.tx as never, CASE_ID);
     expect(h.tx.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('Inspection fee when the customer accepts (28/12/2026, A01 to A06)', () => {
+  const IF1 = { inspectionFeeConsent: { policyVersion: 'IF1-50000' } };
+  const BG1 = { guaranteeConsent: { policyVersion: 'BG1-50000-9000' } };
+  const visit = () => ({ kind: 'visit_group', data: { addressId: ADDRESS_ID, mode: 'scheduled', date: futureDate(), slot: 'morning',
+    items: [{ serviceId: SERVICE_ID, description: 'Máy không lạnh' }, { serviceId: FIRM_ID }] } });
+
+  /** A waiting draft for a device that has to be inspected (or one with a firm price), and the accept the customer sends. */
+  async function waiting(options: { on?: boolean; firm?: boolean; body?: Row } = {}) {
+    const h = harness({ visits: true });
+    if (!options.firm) h.service.pricingMode = ServicePricingMode.INSPECTION_REQUIRED;
+    h.fee.enabled = options.on !== false;
+    const proposed = await previewAndPropose(h, uuid(1), (options.body ?? request()) as never);
+    const draft = () => h.rows(AssistedBookingDraft)[0];
+    const accept = (extra: Row = {}, customer = CUSTOMER) => h.svc.accept(proposed.receipt.draftId,
+      { operationKey: uuid(60), expectedVersion: 1, quoteFingerprint: draft().quoteFingerprint, ...extra } as never, customer);
+    return { h, draft, accept, id: proposed.receipt.draftId };
+  }
+  const refusal = (code: string) => ({ response: { code, details: { policy: { enabled: true, amountVnd: 50000, policyVersion: 'IF1-50000' } } } });
+
+  it('the accept body takes the policy version beside the guarantee and nothing else', () => {
+    const errors = (extra: Row) => validateSync(plainToInstance(AcceptAssistedDraftDto,
+      { operationKey: uuid(60), expectedVersion: 1, quoteFingerprint: 'a'.repeat(64), ...extra }), { whitelist: true, forbidNonWhitelisted: true });
+    for (const extra of [{}, IF1, { ...IF1, ...BG1 }]) expect(errors(extra)).toHaveLength(0);
+    for (const consent of [{}, { policyVersion: 'BG1-50000-9000' }, { policyVersion: 50000 }, { ...IF1.inspectionFeeConsent, amountVnd: 1 }]) {
+      expect(errors({ inspectionFeeConsent: consent })).toHaveLength(1);
+    }
+  });
+
+  it('A01: a consent cannot enter through propose, revise or the customer\'s edits; a stranger with a consent finds no draft', async () => {
+    const { h, draft, accept, id } = await waiting();
+    const quote = draft().quoteFingerprint;
+    await expect(h.svc.revise(id, { commandId: uuid(2), expectedVersion: 1, request: request(IF1), expectedQuoteFingerprint: quote }, SM)).rejects.toThrow('đồng ý phí kiểm tra');
+    await expect(h.svc.propose({ caseId: CASE_ID, commandId: uuid(3), request: request(IF1), expectedQuoteFingerprint: quote }, SM)).rejects.toThrow('đồng ý phí kiểm tra');
+    await expect(accept({ request: request(IF1) })).rejects.toThrow('đồng ý phí kiểm tra');
+    await expect(accept(IF1, { id: uuid(55), role: Role.CUSTOMER })).rejects.toThrow('Không tìm thấy');
+    expect(h.bookings.create).not.toHaveBeenCalled();
+    expect(draft()).toMatchObject({ status: 'PENDING', version: 1 });
+  });
+
+  it.each([['scheduled', request()], ['urgent', urgent()]])('A02: fee OFF, %s: booked without a consent and without fee terms', async (_mode, body) => {
+    const { h, accept } = await waiting({ on: false, body });
+    expect((await accept()).receipt.status).toBe('ACCEPTED');
+    expect(h.bookings.create.mock.calls[0][0]).not.toHaveProperty('inspectionFeeConsent');
+    expect(h.rows(Booking)[0].inspectionFeeTerms).toBeNull();
+  });
+
+  it('A02: fee ON, a firm price is booked without a consent and without fee terms', async () => {
+    const { h, accept } = await waiting({ firm: true });
+    await accept();
+    expect(h.rows(Booking)[0].inspectionFeeTerms).toBeNull();
+  });
+
+  it('A03: a missing or an old consent reaches the client with the policy and leaves the draft waiting; the right one freezes the terms', async () => {
+    const { h, draft, accept } = await waiting();
+    await expect(accept()).rejects.toMatchObject({ status: 422, ...refusal('INSPECTION_FEE_CONSENT_REQUIRED') });
+    await expect(accept({ inspectionFeeConsent: { policyVersion: 'IF1-40000' } })).rejects.toMatchObject({ status: 409, ...refusal('INSPECTION_FEE_POLICY_CHANGED') });
+    for (const code of ['INSPECTION_FEE_CONSENT_REQUIRED', 'INSPECTION_FEE_POLICY_CHANGED']) expect(DETAILS_PASSTHROUGH_CODES.has(code)).toBe(true);
+    expect(draft()).toMatchObject({ status: 'PENDING', version: 1, decisionOperationKey: null });
+    expect(h.rows(Booking)).toHaveLength(0);
+    expect(h.chat.publishDraftChange).not.toHaveBeenCalled();
+    const accepted = await accept(IF1);
+    expect(h.bookings.create.mock.lastCall).toEqual([expect.objectContaining(IF1), CUSTOMER, { manager: h.tx, visitGroupId: null }, { applyInspectionFee: true }]);
+    expect(h.rows(Booking)).toEqual([expect.objectContaining({ inspectionFeeTerms: { enabled: true, amountVnd: 50000, policyVersion: 'IF1-50000', acceptedAt: expect.any(String) } })]);
+    // The draft both sides read keeps the request only.
+    expect(JSON.stringify([accepted.draft, draft().request])).not.toContain('IF1-50000');
+  });
+
+  it('A04: with a guarantee there are no fee terms, also when both consents are sent', async () => {
+    for (const extra of [BG1, { ...BG1, ...IF1 }]) {
+      const { h, accept } = await waiting();
+      await accept(extra);
+      expect(h.bookings.create.mock.lastCall![0]).toMatchObject(extra);
+      expect(h.rows(Booking)[0].inspectionFeeTerms).toBeNull();
+    }
+    const { accept } = await waiting();
+    await expect(accept()).rejects.toMatchObject(refusal('INSPECTION_FEE_CONSENT_REQUIRED'));
+  });
+
+  it('A05: one consent for the visit, terms only on the device to be inspected; without it the draft stays waiting', async () => {
+    const { h, draft, accept } = await waiting({ body: visit() });
+    await expect(accept()).rejects.toMatchObject(refusal('INSPECTION_FEE_CONSENT_REQUIRED'));
+    expect(draft()).toMatchObject({ status: 'PENDING', version: 1, visitGroupId: null });
+    expect((await accept(IF1)).receipt).toMatchObject({ status: 'ACCEPTED', visitGroupId: uuid(950), bookingId: null });
+    expect(h.visitGroups.create.mock.lastCall).toEqual([expect.objectContaining(IF1), CUSTOMER, h.tx, { applyInspectionFee: true }]);
+    expect(h.visitGroups.create.mock.lastCall![0].items.some((item: Row) => 'inspectionFeeConsent' in item)).toBe(false);
+    expect(h.rows(Booking).map((row) => row.inspectionFeeTerms?.policyVersion ?? null)).toEqual(['IF1-50000', null]);
+  });
+
+  it('A06: the same accept replays; the same key with another consent, or without it, is refused', async () => {
+    const { h, accept } = await waiting();
+    const first = await accept(IF1);
+    expect(await accept(IF1)).toMatchObject({ replayed: true, receipt: { bookingId: first.receipt.bookingId } });
+    for (const extra of [{}, { inspectionFeeConsent: { policyVersion: 'IF1-60000' } }, { ...IF1, ...BG1 }]) {
+      await expect(accept(extra)).rejects.toMatchObject({ response: { code: 'SUPPORT_COMMAND_REUSED' } });
+    }
+    expect(h.bookings.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('A06: without a fee consent the command keeps the hash it had before, so accepts already stored still replay', async () => {
+    const old = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    for (const [extra, tail] of [[{}, {}], [BG1, { guarantee: 'BG1-50000-9000' }], [{ request: request() }, { request: request() }],
+      [{ ...BG1, request: request() }, { guarantee: 'BG1-50000-9000', request: request() }]] as Array<[Row, Row]>) {
+      const { draft, accept, id } = await waiting({ on: false });
+      await accept(extra);
+      expect(draft().decisionFingerprint).toBe(old({ action: 'accept', draftId: id, version: 1, quote: draft().quoteFingerprint, ...tail }));
+    }
   });
 });
 
