@@ -3,7 +3,8 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { BookingListQueryDto } from '../../modules/bookings/dto/booking-list-query.dto';
 import { OrderListQueryDto } from '../../modules/service-orders/dto/order-list-query.dto';
-import { bookingStageSql, orderStageSql, replacementOrderSql } from './customer-activity-stage';
+import { ONSITE_STOP_ACTION } from '../../modules/service-orders/onsite-interruption';
+import { bookingStageSql, orderStageSql, replacementOrderSql, stoppedOrderSql } from './customer-activity-stage';
 
 describe('customer activity stages', () => {
   it('a replacement order is accepted or en route with no active technician', () => {
@@ -18,7 +19,17 @@ describe('customer activity stages', () => {
     expect(sql).toContain("'under_repair'");
     expect(sql).toContain(`NOT ${replacementOrderSql('o')}`);
     expect(orderStageSql('completed')).toBe("o.status = 'completed'");
-    expect(orderStageSql('cancelled')).toBe("o.status = 'cancelled'");
+    expect(orderStageSql('cancelled')).toContain("o.status = 'cancelled'");
+  });
+
+  // FH-P08: the technician stopped on site and was released, but the order keeps en_route / under_repair for its history.
+  it('an order stopped on site counts with the cancelled ones: not in progress, not waiting for a replacement', () => {
+    const sql = stoppedOrderSql('o');
+    expect(sql).toContain("o.status IN ('en_route', 'under_repair')");
+    expect(sql).toContain(`unassign_reason = '${ONSITE_STOP_ACTION}'`);
+    expect(orderStageSql('cancelled')).toBe(`(o.status = 'cancelled' OR ${sql})`);
+    expect(orderStageSql('in_progress')).toContain(`NOT ${sql}`);
+    expect(replacementOrderSql('ro')).toContain(`NOT ${stoppedOrderSql('ro')}`);
   });
 
   it('requests without a technician are closed bookings or bookings whose order lost its technician', () => {
