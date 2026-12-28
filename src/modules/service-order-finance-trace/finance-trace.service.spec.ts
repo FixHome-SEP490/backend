@@ -81,7 +81,7 @@ describe('FinanceTraceService', () => {
     const result = await service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER });
     expect(result.technicianWalletTransactions.map(row => [row.id, row.walletId, row.direction])).toEqual([['a', 'wallet-a', 'debit'], ['b', 'wallet-b', 'credit']]);
     expect(result.warranty.claims[0].walletTransactions[0]).toMatchObject({ id: 'w-tx', walletId: 'wallet-b', direction: 'debit' });
-    expect(String(query.mock.calls.find(([sql]) => String(sql).includes('FROM wallet_transactions'))?.[0])).toContain('wallet_id AS "walletId"');
+    expect(String(query.mock.calls.find(([sql]) => String(sql).includes("reference_type = 'WARRANTY_CLAIM'"))?.[0])).toContain('wallet_id AS "walletId"');
   });
 
   it('returns only the selected order and invoice allocation for group payment and cash intent', async () => {
@@ -173,5 +173,61 @@ describe('FinanceTraceService', () => {
   it('rejects a role change before returning the trace', async () => {
     const { service } = makeService({ finalRole: Role.ADMIN });
     await expect(service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER })).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+  });
+
+  describe('booking guarantee', () => {
+    const CASE_ID = '77777777-7777-4777-8777-777777777777';
+    const row = (extra: Record<string, unknown> = {}) => ({ id: 'g1', visitGroupId: null, status: 'RETAINED', amountVnd: 50000, technicianShareBps: 9000, releasedVnd: 0, appliedVnd: 0,
+      appliedToOrderVnd: '0', retainedVnd: 50000, technicianShareVnd: 45000, platformShareVnd: 5000, reasonText: 'Báo giá đúng với thiết bị', supportCaseId: CASE_ID,
+      heldAt: new Date('2026-12-27T02:00:00Z'), settledAt: new Date('2026-12-27T04:00:00Z'), ledger: [
+        { id: 'c1', side: 'CUSTOMER', kind: 'HOLD', amount: 50000, at: '2026-12-27T02:00:00+00:00' },
+        { id: 't1', side: 'TECHNICIAN', kind: 'COMPENSATION', amount: 45000, at: '2026-12-27T04:00:00+00:00' }], ...extra });
+    const withGuarantee = (answer: () => unknown, options: Parameters<typeof makeService>[0] = {}) => {
+      const query = vi.fn(async (sql: string, _params?: unknown[]) => (sql.includes('FROM booking_guarantees') ? answer() : []));
+      const made = makeService({ invoicePresent: false, ...options, walletTransactions: { manager: { query, getRepository: () => ({ find: vi.fn().mockResolvedValue([]) }) } } });
+      return { ...made, query, read: () => made.service.get(ORDER_ID, { id: 'manager', role: Role.SERVICE_MANAGER }) };
+    };
+
+    it('is told for a cancelled order without an invoice, with the figures and entries as stored', async () => {
+      const { read, query } = withGuarantee(() => [row()]);
+      const result = await read();
+      expect(result.invoice).toBeNull();
+      expect(result.guarantee).toEqual({ id: 'g1', scope: 'BOOKING', status: 'RETAINED', amountVnd: 50000, heldAt: '2026-12-27T02:00:00.000Z', settledAt: '2026-12-27T04:00:00.000Z',
+        releasedVnd: 0, appliedVnd: 0, appliedToOrderVnd: 0, retainedVnd: 50000, technicianShareVnd: 45000, platformShareVnd: 5000, technicianShareBps: 9000,
+        reasonText: 'Báo giá đúng với thiết bị', supportCaseId: CASE_ID, ledger: [
+          { id: 'c1', side: 'CUSTOMER', kind: 'HOLD', amountVnd: 50000, createdAt: '2026-12-27T02:00:00.000Z' },
+          { id: 't1', side: 'TECHNICIAN', kind: 'COMPENSATION', amountVnd: 45000, createdAt: '2026-12-27T04:00:00.000Z' }] });
+      expect(result.dataAvailability.guaranteeAvailable).toBe(true);
+      expect(query.mock.calls.find(([sql]) => sql.includes('FROM booking_guarantees'))?.[1]).toEqual(['booking', null, ORDER_ID]);
+      for (const [sql] of query.mock.calls) expect(sql).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b/i);
+    });
+
+    it('null means there is none; a read that failed leaves the field out and says so, and the rest still answers', async () => {
+      const none = await withGuarantee(() => []).read();
+      expect(none.guarantee).toBeNull();
+      expect(none.dataAvailability.guaranteeAvailable).toBe(true);
+      const failed = await withGuarantee(() => { throw new Error('connection lost'); }).read();
+      expect(failed).not.toHaveProperty('guarantee');
+      expect(failed.dataAvailability.guaranteeAvailable).toBe(false);
+      expect(failed.orderId).toBe(ORDER_ID);
+    });
+
+    it('a visit reads its shared guarantee by the visit, never by the device', async () => {
+      const { read, query } = withGuarantee(() => [row({ visitGroupId: GROUP_ID, status: 'APPLIED', retainedVnd: 0, appliedVnd: 50000, appliedToOrderVnd: '30000', technicianShareVnd: 0, platformShareVnd: 0, supportCaseId: null })], { group: true });
+      expect((await read()).guarantee).toMatchObject({ scope: 'VISIT_GROUP', appliedVnd: 50000, appliedToOrderVnd: 30000 });
+      expect(query.mock.calls.find(([sql]) => sql.includes('FROM booking_guarantees'))?.[1]).toEqual(['booking', GROUP_ID, ORDER_ID]);
+    });
+
+    it('names the case only to a manager who may read support cases, and shows nothing once access is revoked', async () => {
+      const finance = ['order:read_related', 'invoice:read_related'];
+      const plain = await withGuarantee(() => [row()], { initialPermissions: finance, finalPermissions: finance }).read();
+      expect(plain.guarantee).toMatchObject({ retainedVnd: 50000, supportCaseId: null });
+      await expect(withGuarantee(() => [row()], { finalPermissions: finance }).read()).rejects.toMatchObject({ response: { code: 'RBAC_FORBIDDEN' } });
+    });
+
+    it('an unknown state or a malformed figure is unknown, not zero', async () => {
+      const { guarantee } = await withGuarantee(() => [row({ status: 'LATER', retainedVnd: 'x', heldAt: null, ledger: null })]).read();
+      expect(guarantee).toMatchObject({ status: null, retainedVnd: null, heldAt: null, ledger: [] });
+    });
   });
 });

@@ -16,6 +16,7 @@ import { CustomerWalletService } from '../customer-wallet/customer-wallet.servic
 import { CustomerWallet } from '../customer-wallet/entities/customer-wallet.entity';
 import { CustomerWalletTransaction } from '../customer-wallet/entities/customer-wallet-transaction.entity';
 import { AdminRevenueService } from '../finance/admin-revenue.service';
+import { CashPaymentIntent } from '../finance/entities/cash-payment-intent.entity';
 import { Payment } from '../finance/entities/payment.entity';
 import { PlatformDue } from '../finance/entities/platform-due.entity';
 import { FinanceService } from '../finance/finance.service';
@@ -38,6 +39,7 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { TechnicianAssignment } from '../service-orders/entities/technician-assignment.entity';
 import { WarrantyCoverage } from '../service-orders/entities/warranty-coverage.entity';
 import { ServiceOrdersService } from '../service-orders/service-orders.service';
+import { FinanceTraceService } from '../service-order-finance-trace/finance-trace.service';
 import { Service } from '../services/entities/service.entity';
 import { caseTargets } from '../support-cases/case-target';
 import { caseGuaranteeViews, decideQuoteDispute, type QuoteDisputeDecision } from '../support-cases/quote-dispute-decision';
@@ -51,7 +53,9 @@ import { Address } from '../users/entities/address.entity';
 import { User } from '../users/entities/user.entity';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
+import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { VisitGroupsService } from '../visit-groups/visit-groups.service';
+import { VoucherFundingEntry, VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { RepairFailureVoucherEvidence } from '../vouchers/repair-failure-voucher-evidence';
 import { VouchersService } from '../vouchers/vouchers.service';
 import { Wallet } from '../wallet/entities/wallet.entity';
@@ -1149,6 +1153,96 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
       await expect(insert('ADDITIONAL_COST', o.quotationId, o.cost.id)).rejects.toThrow(/ck_quote_disputes_target/);
       await expect(insert('INITIAL_QUOTATION', null, o.cost.id)).rejects.toThrow(/ck_quote_disputes_target/);
       await expect(insert('ADDITIONAL_COST', null, o.cost.id)).rejects.toThrow(/uq_quote_disputes_additional_cost/);
+    });
+  });
+
+  describe('finance trace: the service manager reads where the guarantee went', () => {
+    const READS = { 'order:read_related': true, 'invoice:read_related': true, 'support:read_all': true };
+    const reader = () => account(Role.SERVICE_MANAGER, READS);
+    const trace = (orderId: string, actor: Actor) => {
+      const repo = <T extends ObjectLiteral>(entity: EntityTarget<T>) => db.getRepository(entity) as never;
+      return new FinanceTraceService(repo(ServiceOrder), repo(Booking), repo(Invoice), repo(InvoiceItem), repo(Payment), repo(CashSettlement), repo(CashPaymentIntent),
+        repo(VisitGroupPayment), repo(CommissionDue), repo(PlatformDue), repo(WalletTransaction), repo(CustomerWalletTransaction), repo(SupportCase),
+        repo(VoucherPaymentLink), repo(VoucherFundingEntry), db).get(orderId, actor);
+    };
+    const kinds = (entries: Array<{ side: string; kind: string; amountVnd: number | null }>) => entries.map((entry) => [entry.side, entry.kind, entry.amountVnd]);
+    /** Everything money-related this read could have touched. */
+    const money = async () => (await db.query(`SELECT (SELECT count(*) FROM customer_wallet_transactions)::int AS a, (SELECT count(*) FROM wallet_transactions)::int AS b,
+      (SELECT coalesce(sum(balance), 0) FROM customer_wallets)::text AS c, (SELECT coalesce(sum(balance), 0) FROM wallets)::text AS d,
+      (SELECT md5(string_agg(g::text, '|' ORDER BY g.id)) FROM booking_guarantees g) AS e, (SELECT count(*) FROM invoices)::int AS f, (SELECT count(*) FROM audit_logs)::int AS g`))[0];
+
+    it('kept without an invoice: held, waiting, then 45.000đ and 5.000đ with the reason, the case and both entries; reading again moves nothing', async () => {
+      const o = await quoted(), manager = await reader();
+      expect((await trace(o.orderId, manager)).guarantee).toMatchObject({ scope: 'BOOKING', status: 'HELD', amountVnd: AMOUNT, settledAt: null, releasedVnd: 0, retainedVnd: 0,
+        ledger: [{ side: 'CUSTOMER', kind: 'HOLD', amountVnd: AMOUNT }] });
+      await reject(o.quotationId, o.customer);
+      const waiting = (await trace(o.orderId, manager)).guarantee!;
+      expect(waiting).toMatchObject({ status: 'REVIEW_PENDING', settledAt: null, retainedVnd: 0, supportCaseId: expect.any(String) });
+      await decide(waiting.supportCaseId!, await takeCase(waiting.supportCaseId!), 'REASONABLE', 'Báo giá đúng với thiết bị');
+      const before = await money();
+      for (let i = 0; i < 3; i += 1) {
+        const result = await trace(o.orderId, manager);
+        expect(result.invoice).toBeNull();
+        expect(result.guarantee).toMatchObject({ status: 'RETAINED', amountVnd: AMOUNT, retainedVnd: AMOUNT, releasedVnd: 0, appliedVnd: 0, technicianShareVnd: 45000, platformShareVnd: 5000,
+          technicianShareBps: 9000, reasonText: 'Báo giá đúng với thiết bị', supportCaseId: waiting.supportCaseId, settledAt: expect.any(String) });
+        expect(kinds(result.guarantee!.ledger)).toEqual([['CUSTOMER', 'HOLD', AMOUNT], ['TECHNICIAN', 'COMPENSATION', 45000]]);
+      }
+      expect(await money()).toEqual(before);
+      // The same figures the technician's wallet and the customer's wallet hold.
+      expect(await earned(o.technician.id)).toBe(45000);
+      expect(await entries(o.customer.id, 'guarantee_hold')).toEqual([AMOUNT]);
+    });
+
+    it('given back in full, or never chosen', async () => {
+      const o = await quoted(), manager = await reader();
+      const { supportCaseId } = await quotations.reportQuotation(o.quotationId, { requestId: randomUUID(), reason: 'Giá gấp đôi nơi khác báo' }, o.customer);
+      await decide(supportCaseId, await takeCase(supportCaseId), 'UNREASONABLE');
+      const back = (await trace(o.orderId, manager)).guarantee!;
+      expect(back).toMatchObject({ status: 'RELEASED', releasedVnd: AMOUNT, retainedVnd: 0, technicianShareVnd: 0, platformShareVnd: 0 });
+      expect(kinds(back.ledger)).toEqual([['CUSTOMER', 'HOLD', AMOUNT], ['CUSTOMER', 'RELEASE', AMOUNT]]);
+      const plain = await quoted({ consent: null });
+      const none = await trace(plain.orderId, manager);
+      expect(none.guarantee).toBeNull();
+      expect(none.dataAvailability.guaranteeAvailable).toBe(true);
+    });
+
+    it('used on the invoice: all of it with cash, credited to the technician, or a part with the rest returned', async () => {
+      const manager = await reader();
+      const cash = await handedOver(120000);
+      await finance.declareCashSettlement(cash.orderId, { declaredAmount: 70000 } as never, cash.technician);
+      await finance.confirmCashSettlement(cash.orderId, { agreed: true } as never, cash.customer);
+      const full = (await trace(cash.orderId, manager)).guarantee!;
+      expect(full).toMatchObject({ status: 'APPLIED', appliedVnd: AMOUNT, appliedToOrderVnd: AMOUNT, releasedVnd: 0, retainedVnd: 0 });
+      expect(kinds(full.ledger)).toEqual([['CUSTOMER', 'HOLD', AMOUNT], ['TECHNICIAN', 'APPLY', AMOUNT]]);
+      const small = await handedOver(30000);
+      const part = (await trace(small.orderId, manager)).guarantee!;
+      expect(part).toMatchObject({ status: 'APPLIED', appliedVnd: 30000, appliedToOrderVnd: 30000, releasedVnd: 20000 });
+      expect(kinds(part.ledger)).toContainEqual(['CUSTOMER', 'RELEASE', 20000]);
+    });
+
+    it('one visit, one guarantee: every device shows the same one, and only its own part of the invoice', async () => {
+      const customer = await customerWith(AMOUNT), manager = await reader();
+      const visit = await visits.create({ addressId: customer.addressId, ...windowDto(), idempotencyKey: randomUUID(), guaranteeConsent: { policyVersion: POLICY },
+        items: [{ serviceId, description: 'Máy một' }, { serviceId, description: 'Máy hai' }] } as never, customer);
+      const [one, two] = visit.items.map((item) => ({ id: item.booking!.id as string }));
+      const first = await dispatch(one), second = await dispatch(two, 'en_route', true, first.technician);
+      await repairAndHandOver(first.orderId, first.technician, customer, 30000);
+      await repairAndHandOver(second.orderId, first.technician, customer, 90000);
+      await finance.declareVisitCash(visit.id, { declaredAmount: 70000 } as never, first.technician);
+      await finance.confirmVisitCash(visit.id, { agreed: true } as never, customer);
+      const [a, b] = [(await trace(first.orderId, manager)).guarantee!, (await trace(second.orderId, manager)).guarantee!];
+      for (const g of [a, b]) expect(g).toMatchObject({ id: a.id, scope: 'VISIT_GROUP', status: 'APPLIED', amountVnd: AMOUNT, appliedVnd: AMOUNT });
+      expect(a.appliedToOrderVnd! + b.appliedToOrderVnd!).toBe(AMOUNT);
+      for (const g of [a, b]) expect(kinds(g.ledger).filter(([side]) => side === 'TECHNICIAN')).toEqual([['TECHNICIAN', 'APPLY', g.appliedToOrderVnd]]);
+    });
+
+    it('without the right to read support cases the case is not named; without the right to read invoices nothing is', async () => {
+      const o = await quoted();
+      await reject(o.quotationId, o.customer);
+      const plain = (await trace(o.orderId, await account(Role.SERVICE_MANAGER, { ...READS, 'support:read_all': false }))).guarantee!;
+      expect(plain).toMatchObject({ status: 'REVIEW_PENDING', supportCaseId: null });
+      await expect(trace(o.orderId, await account(Role.SERVICE_MANAGER, { ...READS, 'invoice:read_related': false }))).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
+      await expect(trace(o.orderId, o.customer)).rejects.toMatchObject(code('RBAC_FORBIDDEN'));
     });
   });
 

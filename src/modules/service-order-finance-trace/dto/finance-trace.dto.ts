@@ -1,4 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { GuaranteeStatus } from '../../booking-guarantee/entities/booking-guarantee.entity';
 import type { CostItemType, PartSource, PartWarrantyOption, PaymentAttemptStatus, PaymentPurpose, PaymentStatus, ServiceOrderStatus, CashSettlementStatus, WalletTransactionType, CommissionDueStatus, PlatformDueStatus, SupportCaseStatus, SupportCaseType } from '../../../shared/enums';
 
 export type FinanceTraceScope = 'SOLO' | 'VISIT_GROUP';
@@ -202,6 +203,38 @@ export interface FinanceTraceVoucherEntryDto {
   createdAt: NullableIsoDate;
 }
 
+/** A wallet entry the guarantee really caused. APPLY exists on the technician's side only: a cash order, where the guarantee paid part of what they would have collected. */
+export interface FinanceTraceGuaranteeEntryDto {
+  id: string;
+  side: 'CUSTOMER' | 'TECHNICIAN';
+  kind: 'HOLD' | 'RELEASE' | 'APPLY' | 'COMPENSATION';
+  amountVnd: NullableVnd;
+  createdAt: NullableIsoDate;
+}
+
+/** The customer's booking guarantee as stored; independent of the invoice, which a cancelled order does not have. */
+export interface FinanceTraceGuaranteeDto {
+  id: string;
+  /** VISIT_GROUP: one guarantee for the whole visit. Every order of the visit shows the same amounts; never add them up. */
+  scope: 'BOOKING' | 'VISIT_GROUP';
+  status: GuaranteeStatus | null;
+  amountVnd: NullableVnd;
+  heldAt: NullableIsoDate;
+  settledAt: NullableIsoDate;
+  releasedVnd: NullableVnd;
+  appliedVnd: NullableVnd;
+  /** The part of appliedVnd that paid this order's invoice. */
+  appliedToOrderVnd: NullableVnd;
+  retainedVnd: NullableVnd;
+  technicianShareVnd: NullableVnd;
+  platformShareVnd: NullableVnd;
+  technicianShareBps: number | null;
+  reasonText: string | null;
+  /** Null without support:read_all. */
+  supportCaseId: string | null;
+  ledger: FinanceTraceGuaranteeEntryDto[];
+}
+
 export class FinanceTraceDto {
   @ApiProperty() orderId: string;
   @ApiProperty() orderCode: string;
@@ -220,5 +253,7 @@ export class FinanceTraceDto {
   @ApiProperty() warranty: FinanceTraceWarrantyDto;
   @ApiProperty() parts: FinanceTracePartDto[];
   @ApiProperty() voucherFunding: { available: boolean; link: FinanceTraceVoucherLinkDto | null; entries: FinanceTraceVoucherEntryDto[] };
-  @ApiProperty() dataAvailability: { voucherLedgerAvailable: boolean };
+  @ApiPropertyOptional({ nullable: true, description: 'null: đơn không có khoản đảm bảo. Vắng mặt (guaranteeAvailable=false): chưa đọc được, không được hiểu là không có.' })
+  guarantee?: FinanceTraceGuaranteeDto | null;
+  @ApiProperty() dataAvailability: { voucherLedgerAvailable: boolean; guaranteeAvailable: boolean };
 }

@@ -1,4 +1,4 @@
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
@@ -20,7 +20,8 @@ import { CustomerWalletTransaction } from '../customer-wallet/entities/customer-
 import { SupportCase } from '../support-cases/entities/support-case.entity';
 import { VoucherPaymentLink, VoucherFundingEntry } from '../vouchers/entities/voucher-funding.entity';
 import { OrderPartDeclaration } from '../service-orders/entities/order-part-declaration.entity';
-import { FinanceTraceDto, FinanceTracePartDto, FinanceTraceScope, FinanceTraceVoucherEntryDto, FinanceTraceVoucherLinkDto, FinanceTraceWarrantyDto, FinanceTraceWarrantyMoneyKind } from './dto/finance-trace.dto';
+import { FinanceTraceDto, FinanceTraceGuaranteeDto, FinanceTracePartDto, FinanceTraceScope, FinanceTraceVoucherEntryDto, FinanceTraceVoucherLinkDto, FinanceTraceWarrantyDto, FinanceTraceWarrantyMoneyKind } from './dto/finance-trace.dto';
+import { readFinanceTraceGuarantee } from './finance-trace-guarantee';
 import { AccountStatus, CommissionDueStatus, PlatformDueStatus, SupportCaseStatus, SupportCaseType, WalletTransactionType } from '../../shared/enums';
 
 const MAX_ROWS = 100;
@@ -51,6 +52,8 @@ const ALLOCATION_FIELDS = ['invoiceId', 'serviceOrderId', 'amount', 'customerDue
 
 @Injectable()
 export class FinanceTraceService {
+  private readonly logger = new Logger(FinanceTraceService.name);
+
   constructor(
     @InjectRepository(ServiceOrder) private readonly orders: Repository<ServiceOrder>,
     @InjectRepository(Booking) private readonly bookings: Repository<Booking>,
@@ -128,7 +131,8 @@ export class FinanceTraceService {
     const voucherWalletRows = voucherRead.walletTransactionIds.length
       ? await this.walletTransactions.find({ where: { id: In(voucherRead.walletTransactionIds) }, take: MAX_ROWS, order: { createdAt: 'ASC', id: 'ASC' }, select: ['id', 'walletId', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceType', 'referenceId', 'createdAt'] })
       : [];
-    const [warranty, parts] = await Promise.all([this.readWarranty(order.id), this.readParts(order.id)]);
+    const [warranty, parts, guarantee] = await Promise.all([this.readWarranty(order.id), this.readParts(order.id),
+      this.readGuarantee({ bookingId: order.bookingId, visitGroupId, orderId: order.id }, allowSupport)]);
 
     const final = await this.checkActor(actor.id, actor.role);
     if (initial.role !== final.role || (allowSupport && !final.permissions.has('support:read_all'))) this.forbidden();
@@ -160,7 +164,8 @@ export class FinanceTraceService {
       refunds: { totalRefundedVnd: null, customerWalletTransactions: customerRefundRows.map(row => ({ id: row.id, amount: safeVnd(row.amount), warrantyClaimId: this.warrantyClaimOf(row.idempotencyKey), createdAt: dateValue(row.createdAt) })), supportCasesAvailable: allowSupport, supportCases: supportRows.filter(row => ['refund_to_wallet', 'refund_recorded'].includes(String(row.resolutionCode))).map(row => ({ id: row.id, caseType: allowed(row.caseType, SUPPORT_TYPES), status: allowed(row.status, SUPPORT_STATUSES), resolutionCode: allowed(row.resolutionCode, ['refund_to_wallet', 'refund_recorded']), amount: safeVnd(row.amount), voucherGrossRefundVnd: safeVnd(row.voucherGrossRefundVnd), liableParty: allowed(row.liableParty, ['customer', 'technician', 'platform', 'shared']), resolvedAt: dateValue(row.resolvedAt) })) },
       warranty, parts,
       voucherFunding: voucherRead.funding,
-      dataAvailability: { voucherLedgerAvailable: voucherRead.funding.available },
+      ...guarantee,
+      dataAvailability: { voucherLedgerAvailable: voucherRead.funding.available, guaranteeAvailable: 'guarantee' in guarantee },
     } as FinanceTraceDto;
   }
 
@@ -219,6 +224,16 @@ export class FinanceTraceService {
       select: ['id', 'name', 'status', 'referencePriceVnd', 'billed', 'warrantyClaimId', 'warrantyDays'],
     });
     return rows.map(row => ({ id: row.id, name: row.name, status: typeof row.status === 'string' ? row.status : null, referencePriceVnd: safeVnd(row.referencePriceVnd), billed: row.billed === true, warrantyClaimId: row.warrantyClaimId ?? null, warrantyDays: row.warrantyDays ?? null }));
+  }
+
+  /** Without the key when it could not be read, so a failure never looks like "no guarantee"; the rest of the trace still answers. */
+  private async readGuarantee(scope: Parameters<typeof readFinanceTraceGuarantee>[1], canReadSupport: boolean): Promise<{ guarantee?: FinanceTraceGuaranteeDto | null }> {
+    try {
+      return { guarantee: await readFinanceTraceGuarantee(this.walletTransactions.manager, scope, canReadSupport) };
+    } catch (error) {
+      this.logger.warn(`Guarantee of order ${scope.orderId} could not be read: ${(error as Error).message}`);
+      return {};
+    }
   }
 
   private async readVoucher(scope: FinanceTraceScope, orderId: string, groupId: string | null, invoiceId: string | null): Promise<{ funding: { available: boolean; link: FinanceTraceVoucherLinkDto | null; entries: FinanceTraceVoucherEntryDto[] }; walletTransactionIds: string[] }> {
