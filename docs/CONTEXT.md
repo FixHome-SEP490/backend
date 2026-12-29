@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-28 22:55 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_p28
+> Cập nhật lần cuối: 2026-12-30 00:47 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/fee-snapshot-earnings
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-30 00:47 (UTC+7) | ToanAltF4 | fix/fee-snapshot-earnings | Tiền (PO 30/12): 471 số nợ thợ = platform due còn chờ trừ (gồm phí linh kiện) trừ phần hoa hồng tự trả; 467/468 hoá đơn lập lại lúc bàn giao giữ tỷ lệ phí của lần lập đầu, lần lập đầu luôn ghi tỷ lệ phí linh kiện; phí linh kiện tính trên mọi dòng linh kiện có trên bill; 469 Thu nhập thêm inspectionFees, guaranteeCompensation, otherEarnings (dòng riêng); 470 guarantee view có retainSplit cho staff khi còn giữ; (d) technicianNetPreview có estimate + commissionBps, bàn giao mở lại tính theo tỷ lệ hoá đơn
 - 2026-12-28 22:55 (UTC+7) | hoangtruong01 | hoang_p28 | Hoạt động của khách: đơn thợ dừng tại nhà đếm, lọc và xếp vào nhóm đã hủy, không còn ở đang xử lý (FH-P08). Chỉ phần đọc. Chưa UAT.
 - 2026-12-28 12:21 (UTC+7) | ToanAltF4 | fix/admin-escalated-account-help | Hỗ trợ tài khoản trên hồ sơ: quản trị viên dùng được khi hồ sơ đang chờ quản trị viên (đọc người cần hỗ trợ, gửi mã đặt lại mật khẩu, sửa họ tên chưa xác minh), câu từ chối chỉ đúng bước cho quản trị viên
 - 2026-12-28 08:34 (UTC+7) | hoangtruong01 | hoang_sm28 | Finance trace trả khoản đảm bảo thật (chỉ đọc); khách đồng ý phí kiểm tra khi nhận nháp SM soạn. Không migration, không bật cờ. Chưa UAT.
@@ -695,5 +696,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-24 09:48 (UTC+7) | hoangtruong01 | hoang_sm_r4_d10 | D10: `POST /support/cases/general` trả 400 khi thợ gửi `category = booking_help` (nhóm "Đặt dịch vụ" chỉ cho khách), không ghi case/tin; ghi vào mục N01 của `docs/V4-SM-CONSOLE-CONTRACT.md`. Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:38 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D3 bước 2: migration `1799200000003-SupportCaseRefundProposals` (+ dev-release, CI, replayExcludedNames), propose/approve/reject/withdraw và hàng chờ duyệt, thực hiện hoàn tiền trong cùng transaction với SAVEPOINT, chặn resolve chung khi có đề xuất. Gate tĩnh/unit; PG/e2e NOT RUN.
 - 2026-12-24 09:31 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D3 bước 1: mã quyền chỉ cấp theo tài khoản SM (`refund:propose`, `refund:approve`), không lấy từ role, PUT theo tài khoản ghi override + audit strict cùng transaction; ghi §8 ba mục N01 còn nợ. Gate tĩnh/unit; PG NOT RUN.
-- 2026-12-24 09:27 (UTC+7) | hoangtruong01 | hoang_sm_r4 | N01 + L03 bước 2: `POST /support/cases/general`, `POST /support/cases/historical-appeals`, `GET mine/threads`; scope/category trên các đường đọc và `subject` ở inbox; chặn follow-up, dedupe và resolve tiền cho case có scope; mã lỗi `SUPPORT_OPEN_CASE_LIMIT`; e2e HTTP trong dev1-cases. Merge origin/dev c0febd0 (D4) và hoang_sm_r4_migfix 7bea024 (CHECK không nhắc reason_class). Gate tĩnh/unit; PG/e2e NOT RUN.
-- 2026-12-24 09:24 (UTC+7) | hoangtruong01 | hoang_sm_r4_d4_rep | D4: `GET /reputation` che SĐT/email cho quản lý dịch vụ, `search` của SM chỉ khớp họ tên; Admin không đổi. Duyệt hồ sơ/kỹ năng/xác minh khách giữ dữ liệu đầy đủ (ghi lý do ở §7). Web `/console/reputation` cần đổi placeholder "Tìm tên, email, số điện thoại". Không migration. Gate tĩnh/unit; PG NOT RUN.

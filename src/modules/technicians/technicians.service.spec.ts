@@ -71,6 +71,7 @@ describe('TechniciansService', () => {
         query: vi.fn(async (sql: string) =>
           sql.includes('system_configs')
             ? [{ value: '1000' }]
+            : sql.includes('platform_dues') ? [{ owed: '30000' }] : sql.includes('booking_guarantees') ? []
             : [{ orderId: 'order-1', code: 'FH-001', completedAt: new Date('2026-09-10'), customerName: 'Nguyen Van A', laborTotal: '300000', commission: '30000' }]),
       },
       createQueryBuilder: vi.fn(() => ({
@@ -231,6 +232,7 @@ describe('TechniciansService', () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')
           ? [{ value: '1000' }]
+          : sql.includes('platform_dues') ? [] : sql.includes('booking_guarantees') ? []
           : [{ orderId: 'order-3', code: 'FH-003', completedAt: new Date('2026-12-21'), customerName: 'C', laborTotal: '350000', partsTotal: '150000', partsOpsFee: '2250', commission: '35000' }]);
       const earnings = await service.getMyEarnings('user-tech-uuid');
       expect(earnings).toMatchObject({ totalGross: 500000, totalLabor: 350000, totalParts: 150000, totalServiceFee: 35000, totalPartsFee: 2250, totalCommission: 37250, totalNet: 462750 });
@@ -241,6 +243,7 @@ describe('TechniciansService', () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')
           ? [{ value: '1500' }]
+          : sql.includes('platform_dues') ? [] : sql.includes('booking_guarantees') ? []
           : [{ orderId: 'order-2', code: 'FH-002', completedAt: new Date('2026-09-11'), customerName: 'B', laborTotal: '200000', commission: '30000' }]);
       const earnings = await service.getMyEarnings('user-tech-uuid');
       expect(earnings.totalGross).toBe(200000);
@@ -257,6 +260,7 @@ describe('TechniciansService', () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')
           ? [{ value: '1000' }]
+          : sql.includes('platform_dues') ? [] : sql.includes('booking_guarantees') ? []
           : [{ orderId: 'order-3', code: 'FH-003', completedAt: new Date('2026-11-12'), customerName: 'C', laborTotal: '300000', commission: '30000', shippingShare: '10500', orderValue: '379500', paid: true }]);
       const earnings = await service.getMyEarnings('user-tech-uuid');
       expect(earnings.payouts[0]).toMatchObject({ gross: 300000, platformFee: 30000, shippingShare: 10500, net: 259500 });
@@ -268,6 +272,7 @@ describe('TechniciansService', () => {
       mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
         sql.includes('system_configs')
           ? [{ value: '1000' }]
+          : sql.includes('platform_dues') ? [] : sql.includes('booking_guarantees') ? []
           : [{ orderId: 'order-4', code: 'FH-004', completedAt: new Date('2026-12-22'), customerName: 'D', laborTotal: '500000', partsTotal: '200000', partsOpsFee: '3000', commission: '50000', shippingShare: '0', orderValue: '700000', paid: true }]);
       const earnings = await service.getMyEarnings('user-tech-uuid');
       expect(earnings.payouts[0]).toMatchObject({ gross: 700000, platformFee: 53000, net: 647000, orderValue: 700000 });
@@ -280,7 +285,7 @@ describe('TechniciansService', () => {
         orderId: `o-${i}`, code: `FH-${i}`, completedAt: new Date('2026-10-08T03:00:00Z'), customerName: 'C', serviceName: 'Sửa quạt',
         laborTotal: '100000', commission: '10000', orderValue: '150000', paid: i % 5 !== 0,
       }));
-      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) => (sql.includes('system_configs') ? [{ value: '1000' }] : rows));
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) => (sql.includes('system_configs') ? [{ value: '1000' }] : sql.includes('platform_dues') || sql.includes('booking_guarantees') ? [] : rows));
 
       const earnings = await service.getMyEarnings('user-tech-uuid', { from: '2026-10-06', to: '2026-10-12', page: 2, pageSize: 20 });
 
@@ -293,6 +298,45 @@ describe('TechniciansService', () => {
       expect(earnings).toMatchObject({ from: '2026-10-06', to: '2026-10-12', totalCompletedOrders: 25, totalGross: 2500000, totalOrderValue: 3750000, paidOrders: 20, page: 2, pageSize: 20, total: 25 });
       expect(earnings.payouts.map((p) => p.orderId)).toEqual(['o-20', 'o-21', 'o-22', 'o-23', 'o-24']);
       expect(earnings.payouts[0]).toMatchObject({ serviceName: 'Sửa quạt', orderValue: 150000, paid: false });
+    });
+
+    it('bug 471: the amount owed is the whole platform due (service fee and parts fee), less what was paid on its own', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs') ? [{ value: '1000' }]
+          : sql.includes('platform_dues') ? [{ owed: '65000' }, { owed: '0' }, { owed: '20000' }]
+          : sql.includes('booking_guarantees') ? [] : []);
+      const earnings = await service.getMyEarnings('user-tech-uuid');
+      expect(earnings).toMatchObject({ pendingDueCount: 2, pendingDueAmount: 85000 });
+      const sql = (mockAssignmentRepo.manager.query.mock.calls as unknown as Array<[string, unknown[]]>).find(([text]) => text.includes('platform_dues'))!;
+      expect(sql[0]).toContain("NOT LIKE 'SETTLED_VIA_WALLET%'");
+      expect(sql[1]).toEqual(['user-tech-uuid']);
+      expect(mockCommissionDueRepo.find).not.toHaveBeenCalled();
+    });
+
+    it('bug 469: paid inspection fees and kept-guarantee shares are their own lines, apart from the order totals', async () => {
+      mockAssignmentRepo.manager.query = vi.fn(async (sql: string) =>
+        sql.includes('system_configs') ? [{ value: '1000' }]
+          : sql.includes('platform_dues') ? []
+          : sql.includes('booking_guarantees') ? [
+            { kind: 'INSPECTION_FEE', referenceId: 'o-9', orderCode: 'FH-009', at: '2026-12-29T03:00:00Z', customerName: 'E', serviceName: 'Sửa máy giặt', gross: '50000', platformFee: '5000', net: '45000' },
+            { kind: 'GUARANTEE_COMPENSATION', referenceId: 'o-10', orderCode: 'FH-010', at: '2026-12-28T03:00:00Z', customerName: 'F', serviceName: null, gross: '50000', platformFee: '5000', net: '45000' },
+          ]
+          : [{ orderId: 'order-4', code: 'FH-004', completedAt: new Date('2026-12-22'), customerName: 'D', laborTotal: '500000', partsTotal: '200000', partsOpsFee: '3000', commission: '50000', orderValue: '700000', paid: true }]);
+      const earnings = await service.getMyEarnings('user-tech-uuid', { from: '2026-12-01', to: '2026-12-31' });
+      expect(earnings).toMatchObject({
+        totalCompletedOrders: 1, totalNet: 647000,
+        inspectionFees: { count: 1, gross: 50000, serviceFee: 5000, net: 45000 },
+        guaranteeCompensation: { count: 1, amount: 45000 },
+        totalNetWithOther: 737000,
+      });
+      expect(earnings.otherEarnings).toHaveLength(2);
+      expect(earnings.otherEarnings[0]).toMatchObject({ kind: 'INSPECTION_FEE', orderCode: 'FH-009', net: 45000, date: '29/12/2026' });
+      const [sql, params] = (mockAssignmentRepo.manager.query.mock.calls as unknown as Array<[string, unknown[]]>).find(([text]) => text.includes('booking_guarantees'))!;
+      expect(sql).toContain("i.kind::text = 'INSPECTION'");
+      expect(sql).toContain("g.status = 'RETAINED'");
+      expect(sql).toContain('i.paid_at >= $2');
+      expect(sql).toContain('g.settled_at < $5');
+      expect(params).toHaveLength(5);
     });
 
     it('refuses a period that ends before it starts', async () => {

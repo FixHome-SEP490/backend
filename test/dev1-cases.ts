@@ -818,6 +818,10 @@ export function registerDev1Cases(context: () => Context) {
           technicianShareBps: 9000, reasonText: 'Báo giá đúng với tình trạng thiết bị', supportCaseId: caseId, settledAt: expect.any(String) });
         expect(kept.guarantee.ledger.map((e: any) => [e.side, e.kind, e.amountVnd])).toEqual([['CUSTOMER', 'HOLD', 50000], ['TECHNICIAN', 'COMPENSATION', 45000]]);
         for (let i = 0; i < 3; i += 1) expect((await trace(manager)).guarantee).toEqual(kept.guarantee);
+        // Bug 469 (PO 30/12/2026): the technician's earnings show the kept share as its own line.
+        const earned = unwrap((await get('/technicians/me/earnings', f.tech).expect(200)).body);
+        expect(earned).toMatchObject({ totalCompletedOrders: 0, totalNet: 0, guaranteeCompensation: { count: 1, amount: 45000 }, inspectionFees: { count: 0, net: 0 }, totalNetWithOther: 45000 });
+        expect(earned.otherEarnings).toEqual([expect.objectContaining({ kind: 'GUARANTEE_COMPENSATION', referenceId: orderId, gross: 50000, platformFee: 5000, net: 45000 })]);
         expect((await trace(admin)).guarantee).toEqual(kept.guarantee);
 
         // Who may not read it learns nothing, and one account loses the case, not the money, with support:read_all off.
@@ -2188,6 +2192,21 @@ export function registerDev1Cases(context: () => Context) {
       expect(unwrap((await get(path, f.owner).expect(200)).body).status).toBe('completed');
       expect(await context().db.getRepository('Invoice').count({ where: { serviceOrderId: order.id } })).toBe(1);
       expect(await context().db.getRepository('CommissionDue').count({ where: { serviceOrderId: order.id } })).toBe(1);
+      // Bug 471 (PO 30/12/2026): while a cash order is not settled yet, the technician owes the whole
+      // platform due, not the commission alone. Put this order back to before settlement to read it.
+      const [due] = await context().db.query('SELECT due_amount::int AS amount FROM platform_dues WHERE service_order_id = $1', [order.id]);
+      await context().db.query("UPDATE platform_dues SET status = 'pending', settled_at = NULL WHERE service_order_id = $1", [order.id]);
+      await context().db.query("UPDATE platform_dues SET due_amount = due_amount + 7000 WHERE service_order_id = $1", [order.id]);
+      await context().db.query("UPDATE commission_dues SET status = 'pending', paid_at = NULL, payment_reference = NULL WHERE service_order_id = $1", [order.id]);
+      const owing = unwrap((await get('/technicians/me/earnings', f.tech).expect(200)).body);
+      expect(owing).toMatchObject({ pendingDueCount: 1, pendingDueAmount: due.amount + 7000 });
+      // Commission the technician paid on its own is not counted twice.
+      const [{ amount: commission }] = await context().db.query('SELECT due_amount::int AS amount FROM commission_dues WHERE service_order_id = $1', [order.id]);
+      await context().db.query("UPDATE commission_dues SET status = 'paid', paid_at = now(), payment_reference = 'SELF_PAID_TEST' WHERE service_order_id = $1", [order.id]);
+      expect(unwrap((await get('/technicians/me/earnings', f.tech).expect(200)).body)).toMatchObject({ pendingDueCount: 1, pendingDueAmount: due.amount + 7000 - commission });
+      await context().db.query("UPDATE platform_dues SET status = 'settled', settled_at = now(), due_amount = $2 WHERE service_order_id = $1", [order.id, due.amount]);
+      await context().db.query("UPDATE commission_dues SET payment_reference = 'SETTLED_VIA_WALLET:' || service_order_id WHERE service_order_id = $1", [order.id]);
+      expect(unwrap((await get('/technicians/me/earnings', f.tech).expect(200)).body)).toMatchObject({ pendingDueCount: 0, pendingDueAmount: 0 });
       denied(await post(path + '/start-repair', f.tech));
       await post(path + '/reviews', f.owner, { rating: 5, comment: 'Complete' }).expect(201);
       denied(await post(path + '/reviews', f.owner, { rating: 5 }));
@@ -2502,6 +2521,43 @@ export function registerDev1Cases(context: () => Context) {
       const [line] = await db.query("SELECT ii.warranty_days_snapshot AS days FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.service_order_id = $1 AND ii.source_type = 'FIXED_PRICE'", [order.id]);
       expect(line.days).toBe(45);
     });
+
+    it('bug 467 (PO 30/12/2026): an invoice reissued at handover keeps the fee rates of its first issue', async () => {
+      const f = await fixture(), db = context().db;
+      const { BusinessConfigService } = runtimeRequire('./dist/modules/system-config/business-config.service.js');
+      const keys = ['commission.rate_bps', 'parts.warranty_ops_fee_bps'];
+      const seeded: Array<{ key: string; value: string }> = await db.query('SELECT key, value FROM system_configs WHERE key = ANY($1)', [keys]);
+      const configure = async (values: Array<{ key: string; value: string }>) => {
+        for (const { key, value } of values) await db.query('UPDATE system_configs SET value = $2 WHERE key = $1', [key, value]);
+        context().app.get(BusinessConfigService).invalidateCache();
+      };
+      try {
+        await configure([{ key: 'commission.rate_bps', value: '1000' }, { key: 'parts.warranty_ops_fee_bps', value: '150' }]);
+        const { order } = await accept(f), path = `/service-orders/${order.id}`;
+        await arrived(order.id, f.tech);
+        await evidence(order.id, f.tech, 'after').expect(201);
+        await post(path + '/request-completion', f.tech).expect(200);
+        const rates = async () => (await db.query('SELECT id, commission_rate_snapshot::float AS c, parts_warranty_ops_rate_snapshot::float AS p, commission_amount::int AS amount, labor_total::int AS labor FROM invoices WHERE service_order_id = $1', [order.id]))[0];
+        const first = await rates();
+        // Bug 468: the parts rate is recorded at the first issue even with no parts on it.
+        expect(first).toMatchObject({ c: 0.1, p: 0.015, amount: Math.round(first.labor * 0.1) });
+        // The open order's preview is no longer an estimate once the invoice is out.
+        expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ estimate: false, commissionBps: 1000, partsWarrantyOpsFeeBps: 150 });
+        await configure([{ key: 'commission.rate_bps', value: '1500' }, { key: 'parts.warranty_ops_fee_bps', value: '300' }]);
+        // The customer reopens the handover, as POST handover/request-update does (that route also releases a
+        // voucher hold, and the voucher tables are released apart from this database).
+        await db.query("UPDATE service_orders SET completion_requested_at = NULL, handover_update_requested_at = now(), handover_update_note = 'Nhờ thợ kiểm tra lại linh kiện đã thay' WHERE id = $1", [order.id]);
+        // While the handover is reopened the payout is an estimate at the invoice's own rates, not today's.
+        expect(unwrap((await get(path, f.tech).expect(200)).body).technicianNetPreview).toMatchObject({ estimate: true, commissionBps: 1000, partsWarrantyOpsFeeBps: 150, commissionAmount: first.amount });
+        await post(path + '/request-completion', f.tech).expect(200);
+        const second = await rates();
+        expect(second).toEqual(first);
+        const [{ n }] = await db.query("SELECT count(*)::int AS n FROM audit_logs WHERE action = 'INVOICE_REISSUED' AND resource_id = $1", [first.id]);
+        expect(n).toBe(1);
+      } finally {
+        await configure(seeded);
+      }
+    }, 60000);
 
     it('accepts an invitation for a technician who switched on auto-accept (PO 10/10/2026)', async () => {
       const f = await fixture(), db = context().db;

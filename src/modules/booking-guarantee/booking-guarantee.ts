@@ -611,6 +611,8 @@ export interface GuaranteeView {
   retainedVnd: number;
   technicianShareVnd?: number;
   platformShareVnd?: number;
+  /** Bug 470 (PO 30/12/2026), staff only, while still held: what keeping it would pay, from the share agreed at booking. */
+  retainSplit?: { technicianShareBps: number; technicianShareVnd: number; platformShareVnd: number } | null;
   heldAt: Date;
   settledAt: Date | null;
   reasonText: string | null;
@@ -635,8 +637,10 @@ export function guaranteeView(g: BookingGuarantee | null, staff: boolean): Guara
   // Under review the staff see what keeping it would pay, before deciding.
   const shares = g.status === 'RETAINED' ? { technicianShareVnd: g.technicianShareVnd, platformShareVnd: g.platformShareVnd }
     : g.status === 'REVIEW_PENDING' ? splitRetained(g.amountVnd, g.technicianShareBps) : { technicianShareVnd: 0, platformShareVnd: 0 };
+  const live = g.status === 'HELD' || g.status === 'REVIEW_PENDING';
+  const retainSplit = live ? { technicianShareBps: g.technicianShareBps, ...splitRetained(g.amountVnd, g.technicianShareBps) } : null;
   return { id: g.id, status: g.status, amountVnd: g.amountVnd, appliedVnd: g.appliedVnd, releasedVnd: g.releasedVnd, retainedVnd: g.retainedVnd,
-    ...(staff ? shares : {}), heldAt: g.heldAt, settledAt: g.settledAt ?? null, reasonText: g.reasonText ?? null, supportCaseId: g.supportCaseId ?? null };
+    ...(staff ? { ...shares, retainSplit } : {}), heldAt: g.heldAt, settledAt: g.settledAt ?? null, reasonText: g.reasonText ?? null, supportCaseId: g.supportCaseId ?? null };
 }
 
 /** Both fields are absent while the feature is off and nothing is held: the technician's screens stay as they were. */
