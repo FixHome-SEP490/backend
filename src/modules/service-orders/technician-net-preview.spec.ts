@@ -12,8 +12,9 @@ describe('technician net preview (bugs 422, 423)', () => {
 
   it('423: an issued invoice is previewed with its frozen figures, the same sum the wallet is credited with', () => {
     // 350.000 labour + 150.000 parts, 10% commission 35.000, parts fee 1.5% 2.250 → 462.750 (FH 26/12 order).
-    const p = invoiceNetPreview({ laborTotal: 350000, partsTotal: 150000, grandTotal: 500000, commissionAmount: 35000, fixHomePartsTotal: 0, shippingFee: 0, partsWarrantyOpsFee: 2250, partsWarrantyOpsRateSnapshot: 0.015 } as never);
-    expect(p).toEqual({ laborTotal: 350000, partsTotal: 150000, commissionAmount: 35000, partsWarrantyOpsFee: 2250, partsWarrantyOpsFeeBps: 150, net: 462750 });
+    const p = invoiceNetPreview({ laborTotal: 350000, partsTotal: 150000, grandTotal: 500000, commissionAmount: 35000, fixHomePartsTotal: 0, shippingFee: 0, partsWarrantyOpsFee: 2250, partsWarrantyOpsRateSnapshot: 0.015, commissionRateSnapshot: 0.1 } as never);
+    // PO 30/12/2026 (d): an issued invoice is not an estimate, and shows its own two rates.
+    expect(p).toEqual({ laborTotal: 350000, partsTotal: 150000, commissionAmount: 35000, partsWarrantyOpsFee: 2250, partsWarrantyOpsFeeBps: 150, commissionBps: 1000, net: 462750, estimate: false });
   });
 });
 

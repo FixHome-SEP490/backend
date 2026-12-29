@@ -46,10 +46,23 @@ describe('generateInvoice with declared parts', () => {
     expect(h.inserted.reduce((sum, l) => sum + Number(l.lineTotal), 0)).toBe(700000);
   });
 
-  it('bills nothing and takes no fee when no part was declared', async () => {
+  it('bills nothing and takes no fee when no part was declared, but records the parts rate of the first issue (bug 468)', async () => {
     const h = harness([]);
     await h.service.generateInvoice('o1', h.manager);
-    expect(h.created()).toMatchObject({ partsTotal: 0, grandTotal: 500000, partsWarrantyOpsFee: 0, partsWarrantyOpsRateSnapshot: 0 });
+    // PO 30/12/2026: parts added at a reopened handover carry the rate of the first issue, so it is kept even at 0 parts.
+    expect(h.created()).toMatchObject({ partsTotal: 0, grandTotal: 500000, partsWarrantyOpsFee: 0, partsWarrantyOpsRateSnapshot: 0.015 });
+  });
+
+  it('bug 467 (PO 30/12/2026): a reissue at handover keeps the rates of the invoice it replaces, even after an admin changed them', async () => {
+    const h = harness([part('a', 200000)], 300);
+    h.service.configService.getInt = vi.fn(async (key: string, fallback: number) => (key === 'commission.rate_bps' ? 1500 : key === 'parts.warranty_ops_fee_bps' ? 300 : fallback));
+    const reissue = { id: 'inv-old', commissionRateSnapshot: '0.1000', partsWarrantyOpsRateSnapshot: '0.0150', technicianPartsTotal: 0 };
+    await h.service.generateInvoice('o1', h.manager, reissue);
+    const [, id, figures] = h.manager.update.mock.calls.find((c: unknown[]) => c[0] === Invoice)!;
+    expect(id).toBe('inv-old');
+    // 500.000 labour at 10%, 200.000 parts at 1,5%: not the 15% and 3% set since.
+    expect(figures).toMatchObject({ laborTotal: 500000, partsTotal: 200000, commissionRateSnapshot: 0.1, commissionAmount: 50000, partsWarrantyOpsRateSnapshot: 0.015, partsWarrantyOpsFee: 3000 });
+    expect(h.service.configService.getInt).not.toHaveBeenCalledWith('commission.rate_bps', expect.anything());
   });
 
   it('rounds the fee and follows the configured rate', async () => {

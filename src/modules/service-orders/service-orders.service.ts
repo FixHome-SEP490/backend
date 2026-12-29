@@ -2994,11 +2994,28 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const invoices = await manager.find(Invoice, { where: { serviceOrderId: In(ids) } });
     const invoiceOf = new Map(invoices.map(i => [i.serviceOrderId, i]));
     const open = orders.filter(o => !invoiceOf.has(o.id));
+    // A handover the customer reopened: the unpaid invoice will be reissued with the parts as they are now,
+    // at the rates of that invoice (bug 467). Until then the figures are an estimate on the current parts.
+    const reopened = orders.filter(o => o.handoverUpdateRequestedAt && invoiceOf.get(o.id)?.paymentStatus === PaymentStatus.UNPAID);
     const partsByOrder = new Map<string, number>();
     const laborOf = new Map<string, number>();
-    if (open.length) {
-      const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(open.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
+    const legacyPartsOf = new Map<string, number>();
+    if (reopened.length) {
+      // Parts lines approved before parts became declarations stay on the reissued invoice as they are.
+      const lines = await manager.find(InvoiceItem, { where: { invoiceId: In(reopened.map(o => invoiceOf.get(o.id)!.id)), type: CostItemType.PARTS_EQUIPMENT } });
+      const orderOfInvoice = new Map(reopened.map(o => [invoiceOf.get(o.id)!.id, o.id]));
+      for (const line of lines) {
+        if (line.sourceType === 'PART_DECLARATION') continue;
+        const orderId = orderOfInvoice.get(line.invoiceId)!;
+        legacyPartsOf.set(orderId, (legacyPartsOf.get(orderId) ?? 0) + Number(line.lineTotal));
+      }
+    }
+    const declaredFor = [...open, ...reopened];
+    if (declaredFor.length) {
+      const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(declaredFor.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
       for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
+    }
+    if (open.length) {
       // Bugs 422, T5 27/12: a fixed-price order's labor_total holds only the approved extra labour until its invoice;
       // the package price is added on top, as the invoice will. One read for the whole page.
       const bookings = await manager.find(Booking, { where: { id: In([...new Set(open.map(o => o.bookingId))]) }, select: { id: true, pricingModeSnapshot: true, fixedUnitPriceSnapshot: true, quantity: true } });
@@ -3009,12 +3026,25 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const opsFeeBps = open.length ? await this.configService.getInt('parts.warranty_ops_fee_bps', 150) : 0;
     for (const order of orders) {
       const inv = invoiceOf.get(order.id);
+      if (inv && reopened.includes(order)) {
+        const rates = await invoiceRates(inv, (key, fallback) => this.configService.getInt(key, fallback));
+        const labor = Number(inv.laborTotal);
+        const partsTotal = (legacyPartsOf.get(order.id) ?? 0) + (partsByOrder.get(order.id) ?? 0);
+        const commission = Math.round(labor * rates.commissionRate);
+        const opsFee = Math.round(partsTotal * rates.partsWarrantyOpsRate);
+        out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee,
+          partsWarrantyOpsFeeBps: Math.round(rates.partsWarrantyOpsRate * 10000), commissionBps: Math.round(rates.commissionRate * 10000),
+          net: labor + partsTotal - commission - opsFee, estimate: true });
+        continue;
+      }
       if (inv) { out.set(order.id, invoiceNetPreview(inv)); continue; }
+      // Quotes and extras take labour lines only; their parts are declarations, billed here once installed.
       const partsTotal = partsByOrder.get(order.id) ?? 0;
       const labor = laborOf.get(order.id) ?? Number(order.laborTotal);
       const commission = Math.round(labor * commissionBps / 10000);
       const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
-      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + partsTotal - commission - opsFee });
+      // (d) PO 30/12/2026: no invoice yet, so the figures follow today's rates and are an estimate.
+      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, commissionBps, net: labor + partsTotal - commission - opsFee, estimate: true });
     }
     return out;
   }
@@ -3160,12 +3190,20 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       });
     }
     const partsTotal = technicianPartsTotal;
-    const partsWarrantyOpsRate = declaredPartsTotal > 0 ? (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000 : 0;
-    const partsWarrantyOpsFee = Math.round(declaredPartsTotal * partsWarrantyOpsRate);
+    // Both rates are taken once, at the first issue, and kept on the invoice (BR-026). A reissue at
+    // handover keeps the rates of the invoice it replaces, whatever an admin set since (bug 467,
+    // PO 30/12/2026). The parts rate is recorded even with no parts yet, so parts added at handover
+    // carry the rate of the first issue (bug 468). Only an invoice issued before this rule, with no
+    // parts and so no recorded parts rate, takes the current one.
+    const rates = await invoiceRates(reissue, (key, fallback) => this.configService.getInt(key, fallback));
+    // The parts fee is on every part the technician bills, quoted, added or declared (bug, PO 30/12/2026):
+    // parts that reach the bill and are paid for carry the fee; nothing outside a bill does.
+    const partsWarrantyOpsRate = rates.partsWarrantyOpsRate;
+    const partsWarrantyOpsFee = Math.round(technicianPartsTotal * partsWarrantyOpsRate);
 
-    // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
+    // Spec v1.4 BRX-026: commission on the final labour total only, never on parts. Rate snapshotted.
     const commissionBase = 'LABOR';
-    const commissionRateSnapshot = (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
+    const commissionRateSnapshot = rates.commissionRate;
     if (commissionRateSnapshot < 0 || commissionRateSnapshot > 1) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid commission configuration');
     const commissionAmount = Math.round(laborTotal * commissionRateSnapshot);
 
@@ -3337,12 +3375,32 @@ export function openOrderLabor(order: Pick<ServiceOrder, 'laborTotal'>, b: Pick<
   return fixedPackageLabor(b) + recorded;
 }
 
+/**
+ * The two fee rates of an invoice (BR-026): read from the configuration at the first issue; a reissue
+ * keeps the ones of the invoice it replaces (bug 467). An older invoice that had no parts recorded no
+ * parts rate (0), so a reissue that now has parts takes the current one.
+ */
+export async function invoiceRates(
+  reissue: Pick<Invoice, 'commissionRateSnapshot' | 'partsWarrantyOpsRateSnapshot' | 'technicianPartsTotal'> | undefined,
+  configInt: (key: string, fallback: number) => Promise<number>,
+): Promise<{ commissionRate: number; partsWarrantyOpsRate: number }> {
+  const current = async (key: string, fallback: number) => (await configInt(key, fallback)) / 10000;
+  if (!reissue) return { commissionRate: await current('commission.rate_bps', 1000), partsWarrantyOpsRate: await current('parts.warranty_ops_fee_bps', 150) };
+  const kept = Number(reissue.partsWarrantyOpsRateSnapshot ?? 0);
+  const unrecorded = kept === 0 && Number(reissue.technicianPartsTotal ?? 0) === 0;
+  return {
+    commissionRate: Number(reissue.commissionRateSnapshot),
+    partsWarrantyOpsRate: unrecorded ? await current('parts.warranty_ops_fee_bps', 150) : kept,
+  };
+}
+
 /** Bug 423: the preview of an issued invoice, the same sum the settlement credits (grand total less commission, FixHome parts, shipping and the parts fee). */
-export function invoiceNetPreview(inv: Pick<Invoice, 'laborTotal' | 'partsTotal' | 'grandTotal' | 'commissionAmount' | 'fixHomePartsTotal' | 'shippingFee' | 'partsWarrantyOpsFee' | 'partsWarrantyOpsRateSnapshot'>) {
+export function invoiceNetPreview(inv: Pick<Invoice, 'laborTotal' | 'partsTotal' | 'grandTotal' | 'commissionAmount' | 'fixHomePartsTotal' | 'shippingFee' | 'partsWarrantyOpsFee' | 'partsWarrantyOpsRateSnapshot'> & Partial<Pick<Invoice, 'commissionRateSnapshot'>>) {
   const commission = Number(inv.commissionAmount || 0);
   const opsFee = Number(inv.partsWarrantyOpsFee || 0);
   const net = Number(inv.grandTotal) - commission - Number(inv.fixHomePartsTotal || 0) - Number(inv.shippingFee || 0) - opsFee;
-  return { laborTotal: Number(inv.laborTotal), partsTotal: Number(inv.partsTotal), commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: Math.round(Number(inv.partsWarrantyOpsRateSnapshot || 0) * 10000), net: Math.max(0, net) };
+  return { laborTotal: Number(inv.laborTotal), partsTotal: Number(inv.partsTotal), commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: Math.round(Number(inv.partsWarrantyOpsRateSnapshot || 0) * 10000),
+    commissionBps: Math.round(Number(inv.commissionRateSnapshot || 0) * 10000), net: Math.max(0, net), estimate: false };
 }
 
 /** The order as the apps read it, one shape for the detail and for every list. */
