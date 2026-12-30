@@ -9,11 +9,13 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { BookingStatus, ConversationStatus, InvitationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
+import { BookingStatus, ConversationStatus, InvitationStatus, Role, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
 import { EditMessageDto, ListMessagesQueryDto, SendAttachmentDto, SendMessageDto } from './messaging.dto';
 import { Service } from '../services/entities/service.entity';
 import { buildAcceptGreeting } from './accept-greeting';
 import { ChatAttachmentContent, ChatAttachmentFile, ChatAttachmentStorage } from './chat-attachment-storage.service';
+import { contactClosedReason, ORDER_CONTACT_CLOSED_STATUSES } from '../service-orders/order-contact-lock';
+import type { OrderContactClosedReason } from '../service-orders/order-contact-lock';
 import { MediaStreamTokens, VideoUnavailableError } from '../../shared/cloudinary';
 import type { VideoStream } from '../../shared/cloudinary';
 import type { VideoMimeType } from '../../shared/utils/media-signature';
@@ -56,9 +58,10 @@ export interface ConversationView {
   /**
    * Why a participant cannot write although the thread is still the active one:
    * `order_completed` once the order is completed and no warranty claim is open
-   * on it (PO 18/10/2026). Null otherwise.
+   * on it (PO 18/10/2026), `order_cancelled` once it is cancelled (PO 30/12/2026).
+   * Null otherwise.
    */
-  closedReason: 'order_completed' | null;
+  closedReason: OrderContactClosedReason | null;
 }
 
 export interface MessageAttachmentView {
@@ -204,10 +207,13 @@ export class MessagingService {
         'This conversation is read-only',
       );
     }
-    if (await this.isClosedByCompletion(conversation.serviceOrderId)) {
+    const closed = await this.closedReasonOf(conversation.serviceOrderId);
+    if (closed) {
       throw new BusinessException(
         ErrorCodes.CONVERSATION_CLOSED,
-        'The order is completed; the chat opens again while a warranty claim is in progress',
+        closed === 'order_cancelled'
+          ? 'The order is cancelled; the chat is closed'
+          : 'The order is completed; the chat opens again while a warranty claim is in progress',
       );
     }
     await this.refuseLapsedInvitation(conversation);
@@ -253,23 +259,27 @@ export class MessagingService {
   /**
    * PO 18/10/2026: a completed order closes the chat between the customer and
    * the technician; it opens again while a warranty claim on that order is in
-   * progress, and closes once the claim is resolved or rejected. Worked out from
+   * progress, and closes once the claim is resolved or rejected. PO 30/12/2026:
+   * a cancelled order closes it the same way (chat and call). Worked out from
    * the order and its claims each time, so it can never drift from them.
    */
-  private async closedByCompletion(serviceOrderIds: Array<string | null | undefined>): Promise<Set<string>> {
+  private async closedByCompletion(serviceOrderIds: Array<string | null | undefined>): Promise<Map<string, OrderContactClosedReason>> {
     const ids = [...new Set(serviceOrderIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
-    if (ids.length === 0) return new Set();
-    const rows: Array<{ id: string }> = await this.conversationRepo.manager.query(
-      `SELECT so.id
+    if (ids.length === 0) return new Map();
+    const rows: Array<{ id: string; status: string }> | undefined = await this.conversationRepo.manager.query(
+      `SELECT so.id, so.status::text AS status
          FROM service_orders so
         WHERE so.id = ANY($1::uuid[])
-          AND so.status::text = $2
+          AND so.status::text = ANY($2::text[])
           AND NOT EXISTS (
                 SELECT 1 FROM warranty_claims wc
                  WHERE wc.service_order_id = so.id AND wc.status::text = ANY($3::text[]))`,
-      [ids, ServiceOrderStatus.COMPLETED, [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
+      [ids, [...ORDER_CONTACT_CLOSED_STATUSES], [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
     );
-    return new Set(rows.map((row) => row.id));
+    return new Map((rows ?? []).flatMap((row) => {
+      const reason = contactClosedReason(row.status);
+      return reason ? [[row.id, reason] as const] : [];
+    }));
   }
 
   /** Order codes by order id, one query for the whole thread list. */
@@ -283,9 +293,9 @@ export class MessagingService {
     return new Map((rows ?? []).map((row) => [row.id, row.code]));
   }
 
-  private async isClosedByCompletion(serviceOrderId: string | null | undefined): Promise<boolean> {
-    if (!serviceOrderId) return false;
-    return (await this.closedByCompletion([serviceOrderId])).has(serviceOrderId);
+  private async closedReasonOf(serviceOrderId: string | null | undefined): Promise<OrderContactClosedReason | null> {
+    if (!serviceOrderId) return null;
+    return (await this.closedByCompletion([serviceOrderId])).get(serviceOrderId) ?? null;
   }
 
   /** Rooms the socket may join. Membership is resolved server-side, never trusted from the client. */
@@ -328,7 +338,7 @@ export class MessagingService {
     });
     if (!conversation) return null;
     if (conversation.status !== ConversationStatus.ACTIVE) return null;
-    if (await this.isClosedByCompletion(conversation.serviceOrderId)) return null;
+    if (await this.closedReasonOf(conversation.serviceOrderId)) return null;
     if (await this.isInvitationLapsed(conversation)) return null;
     if (conversation.customerId === userId) return conversation.technicianId;
     if (conversation.technicianId === userId) return conversation.customerId;
@@ -372,7 +382,7 @@ export class MessagingService {
         conversation,
         actor,
         unread.get(conversation.id) ?? 0,
-        !!conversation.serviceOrderId && closed.has(conversation.serviceOrderId),
+        conversation.serviceOrderId ? closed.get(conversation.serviceOrderId) ?? null : null,
         conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
         lapsed.has(conversation.id),
       ),
@@ -386,7 +396,7 @@ export class MessagingService {
     const conversation = await this.loadReadable(conversationId, actor);
     const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
-      this.isClosedByCompletion(conversation.serviceOrderId),
+      this.closedReasonOf(conversation.serviceOrderId),
       this.orderCodes([conversation.serviceOrderId]),
       this.isInvitationLapsed(conversation),
     ]);
@@ -843,7 +853,7 @@ export class MessagingService {
     conversation: Conversation,
     actor: ChatActor,
     unreadCount: number,
-    closedByCompletion = false,
+    closedReason: OrderContactClosedReason | null = null,
     orderCode: string | null = null,
     invitationLapsed = false,
   ): ConversationView {
@@ -866,10 +876,10 @@ export class MessagingService {
       canSend:
         conversation.status === ConversationStatus.ACTIVE &&
         this.isParticipant(conversation, actor) &&
-        !closedByCompletion &&
+        !closedReason &&
         !invitationLapsed,
       closedReason:
-        conversation.status === ConversationStatus.ACTIVE && closedByCompletion ? 'order_completed' : null,
+        conversation.status === ConversationStatus.ACTIVE ? closedReason : null,
     };
   }
 
