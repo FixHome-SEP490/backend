@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-30 17:11 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/dashboard-boost-pending
+> Cập nhật lần cuối: 2026-12-31 00:02 (UTC+7) · Người cập nhật (git): hoangtruong01 · Nhánh: hoang_b30
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-31 00:02 (UTC+7) | hoangtruong01 | hoang_b30 | Tiền: VNPay về sau khi attempt đã đóng hoặc hoá đơn lập lại khác số thì giữ tiền, mở ca đối soát; phí linh kiện 0% ghi audit INVOICE_PARTS_RATE_RECORDED để lập lại vẫn 0%; danh sách ví tính thợ EXITED không đủ điều kiện. Bảo hành: ứng tính theo claim qua nhiều lần giao, công chỉ chi một lần (WARRANTY_PAYOUT_WITHHELD), lý do của thợ trước giữ trong audit_logs và vẫn ở cần xử lý khi claim đã đóng, SĐT khách rỗng với thợ cũ hoặc claim đóng. OTP chỉ xác thực đúng số đã gửi mã; ảnh chat kiểm quyền lại lúc lưu; báo tự nhận việc một lần. Chưa UAT.
 - 2026-12-30 17:11 (UTC+7) | ToanAltF4 | fix/dashboard-boost-pending | Trang chủ console: pendingCancellations chỉ đếm huỷ đơn chờ xét Boost (cùng BOOST_PENDING_SQL với tab của trang Huỷ đơn, tách ra boost-pending.ts), không còn đếm mọi huỷ chưa duyệt
 - 2026-12-30 15:23 (UTC+7) | ToanAltF4 | fix/chat-call-active-order-only | Chat, gọi và SĐT hai bên chỉ mở khi đơn đang diễn ra: đơn xong hoặc huỷ thì khoá (closedReason order_cancelled mới), bảo hành đang mở thì mở lại; nhân viên vẫn thấy SĐT
 - 2026-12-30 11:31 (UTC+7) | ToanAltF4 | fix/sm-overdue-open-only | Hàng đợi điều phối: thẻ Quá hạn cửa sổ hẹn chỉ đếm đơn vị còn chờ thợ (submitted/matching); đơn đã nhận, huỷ, đóng không còn tính. Ô lọc Quá hạn vẫn tìm mọi trạng thái.
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-24 11:11 (UTC+7) | hoangtruong01 | hoang_inspection_fee | Gộp `feat/inspection-fee-restore` vào nhánh từ dev, MẶC ĐỊNH TẮT: doanh thu admin tính hoá đơn INSPECTION đã trả của đơn huỷ; xem trước huỷ có dòng `inspectionFee` chỉ khi có terms; bộ lọc lỗi trả `details` cho 3 mã phí kiểm tra; D2 từ chối `inspectionFeeConsent`; test admin config. Bật cần PO duyệt văn bản (đảo 3 luật §7).
 - 2026-12-24 10:35 (UTC+7) | hoangtruong01 | hoang_sm_r4 | `GET /support/cases/counts` cho thẻ tab Hồ sơ: tách bộ lọc danh sách thành `applyCaseListFilters` dùng chung, đếm theo trạng thái một câu lệnh. Gate tĩnh/unit; PG/e2e NOT RUN.
 - 2026-12-24 09:52 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D2: migration `1799200000004-AssistedBookingDrafts` (+ dev-release, CI, replayExcludedNames), mã `booking:draft_assist` theo tài khoản, SM soạn/xem trước/sửa/rút bản nháp đặt lịch, khách chấp nhận (tạo lịch qua luồng cũ, so giá theo snapshot) hoặc từ chối, đóng hồ sơ vô hiệu bản nháp chờ. Gate tĩnh/unit; PG/e2e NOT RUN.
-- 2026-12-24 09:48 (UTC+7) | hoangtruong01 | hoang_sm_r4_d10 | D10: `POST /support/cases/general` trả 400 khi thợ gửi `category = booking_help` (nhóm "Đặt dịch vụ" chỉ cho khách), không ghi case/tin; ghi vào mục N01 của `docs/V4-SM-CONSOLE-CONTRACT.md`. Không migration. Gate tĩnh/unit; PG NOT RUN.
