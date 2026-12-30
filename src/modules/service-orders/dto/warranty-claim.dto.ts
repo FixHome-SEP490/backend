@@ -770,7 +770,7 @@ export class QueryWarrantyClaimsDto extends PaginationDto {
   @ApiPropertyOptional({
     enum: WARRANTY_QUEUE_VIEWS,
     default: 'all',
-    description: 'all: newest first; needs_action: waits for a manager, longest wait first; following: open, waits for the technician or the customer, newest first; closed: resolved or rejected, most recently closed first',
+    description: 'all: newest first; needs_action: waits for a manager, longest wait first; following: open, waits for the technician or the customer, newest first; closed: resolved or rejected with nothing left to judge, most recently closed first',
   })
   @IsOptional()
   @IsIn(WARRANTY_QUEUE_VIEWS)

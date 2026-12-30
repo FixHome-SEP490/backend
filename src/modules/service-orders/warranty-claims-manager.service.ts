@@ -30,7 +30,7 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
 import { SYSTEM_FLAGS } from './warranty-claim.mapper';
-import { FORMER_DECLINE_WAITING_SQL, carriedDecline, judgedDecline, waitingFormerDeclines, type FormerDecline } from './warranty-former-decline';
+import { FORMER_DECLINE_WAITING_SQL, carriedDecline, judgedDecline, ownDeclineJudgeable, waitingFormerDeclines, type FormerDecline } from './warranty-former-decline';
 import { WORK_PAID_TO_OTHER_MANAGER_NOTICE, WORK_PAID_TO_OTHER_NOTICE, WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
@@ -353,15 +353,15 @@ export class WarrantyClaimsManagerService {
    */
   async reviewDecline(claimId: string, dto: ReviewWarrantyDeclineDto, manager: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.mustFind(claimId);
-    if (claim.declineReview !== 'pending' || (dto.technicianId && dto.technicianId !== claim.declinedByTechnicianId)) {
+    // The reason judged is the one the screens show: the current technician's while it can be judged, else a former one's.
+    if (!ownDeclineJudgeable(claim) || (dto.technicianId && dto.technicianId !== claim.declinedByTechnicianId)) {
       const former = ((await waitingFormerDeclines(this.claimRepo.manager, [claim.id])).get(claim.id) ?? [])
         .find((d) => !dto.technicianId || d.technicianId === dto.technicianId);
-      if (!former) throw conflict('Không có từ chối hoặc vắng mặt nào đang chờ xét.');
+      // A claim already closed or finished has nobody left to judge on it (and no technician to penalise).
+      if (!former) throw conflict(claim.declineReview === 'pending' && !ownDeclineJudgeable(claim)
+        ? 'Yêu cầu bảo hành không ở bước phù hợp để thực hiện thao tác này.'
+        : 'Không có từ chối hoặc vắng mặt nào đang chờ xét.');
       return this.reviewFormerDecline(claim, former, dto, manager);
-    }
-    // A claim already closed or finished has nobody left to judge (and no technician to penalise).
-    if (![WarrantyClaimStatus.SUBMITTED, WarrantyClaimStatus.ACCEPTED, WarrantyClaimStatus.INSPECTED, WarrantyClaimStatus.IN_PROGRESS].includes(claim.status)) {
-      throw conflict('Yêu cầu bảo hành không ở bước phù hợp để thực hiện thao tác này.');
     }
     const cause = claim.declineReasonCode === 'no_show' ? 'no_show' : 'decline';
     // A justified reason sends the customer back to pick a new session with the same technician (no penalty, not counted

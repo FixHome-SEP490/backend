@@ -198,7 +198,8 @@ describe('manager warranty queue', () => {
     await service.list(query({ view: 'closed' }));
 
     expect(queryBuilder.andWhere).toHaveBeenCalledWith(CLOSED_SQL);
-    expect(CLOSED_SQL).toBe(`claim.status IN ('resolved', 'rejected')`);
+    // A closed claim whose former technician's reason still waits is shown in needs_action, so the four counts stay a split.
+    expect(CLOSED_SQL).toBe(`(claim.status IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
     expect(queryBuilder.orderBy.mock.calls).toEqual([['claim.resolvedAt', 'DESC', 'NULLS LAST']]);
     expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.id', 'DESC']]);
   });
