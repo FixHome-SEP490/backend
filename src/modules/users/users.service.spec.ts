@@ -107,6 +107,17 @@ describe('UsersService', () => {
       expect(updated.phoneNumber).toBe('0987654321');
     });
 
+    it('lets a customer change their own verified phone, which then waits for a new OTP (P1-C2 is the intended rule)', async () => {
+      userRepository.findOne
+        .mockResolvedValueOnce({ ...createMockUser(), isPhoneVerified: true })
+        .mockResolvedValueOnce(null);
+
+      const updated = await usersService.updateProfile('user-123', { phoneNumber: '+84987654321' });
+
+      expect(userRepository.update).toHaveBeenCalledWith('user-123', expect.objectContaining({ phoneNumber: '0987654321', isPhoneVerified: false }));
+      expect(updated).toMatchObject({ phoneNumber: '0987654321', isPhoneVerified: false });
+    });
+
     it('throws ConflictException when phoneNumber is used by another user', async () => {
       userRepository.findOne
         .mockResolvedValueOnce(createMockUser()) // getProfile
