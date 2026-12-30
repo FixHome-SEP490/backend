@@ -80,6 +80,21 @@ jobs:
         run: npx vitest run src/modules/booking-drafts/assisted-booking-drafts.postgres.spec.ts
         env:
           ASSISTED_DRAFT_FEE_ISOLATED_PG: '1'
+      - name: Isolated money integrity PostgreSQL gate
+        # Fresh database with every migration: late VNPay callback races (solo, visit, voucher), parts rate on reissue, wallet eligibility list.
+        run: npx vitest run src/modules/finance/money-integrity.postgres.spec.ts
+        env:
+          MONEY_ISOLATED_PG: '1'
+      - name: Isolated warranty handover money PostgreSQL gate
+        # Fresh database with every migration, real ledger: a claim handed on once or more, the advance, the payout and the former technician's reason.
+        run: npx vitest run src/modules/service-orders/warranty-handover-money.postgres.spec.ts
+        env:
+          WARRANTY_HANDOVER_ISOLATED_PG: '1'
+      - name: Isolated access races PostgreSQL gate
+        # Fresh database with every migration: OTP against a phone change, a photo saved after the order closed, two automatic accepts at once.
+        run: npx vitest run src/database/access-races.postgres.spec.ts
+        env:
+          ACCESS_RACES_ISOLATED_PG: '1'
       - name: Isolated invitation contact PostgreSQL gate
         # Fresh database with every migration: only the invited technician with a live invitation reads the phone or writes in the chat; expired, declined, reassigned, cancelled and flag OFF are refused; the audit row without the phone.
         run: npx vitest run src/modules/bookings/invitation-contact.postgres.spec.ts
