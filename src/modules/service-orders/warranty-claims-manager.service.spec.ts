@@ -117,7 +117,7 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     find: vi.fn().mockResolvedValue([]),
   };
   const dataSource = { transaction: vi.fn(async (cb: any) => cb(decisionTx)) };
-  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined), handover: vi.fn().mockResolvedValue(0), refundHandover: vi.fn().mockResolvedValue(undefined), payReplacement: vi.fn().mockResolvedValue(0) };
+  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined), handover: vi.fn().mockResolvedValue(0), refundHandover: vi.fn().mockResolvedValue(undefined), payReplacement: vi.fn().mockResolvedValue(0), workPaidToOther: vi.fn().mockResolvedValue(false) };
   const reader = { toStaffViews: vi.fn().mockImplementation(async (claims: any[]) => claims.map((c) => ({ id: c.id }))) };
   const notifier = { toUser: vi.fn().mockResolvedValue(undefined), toManagers: vi.fn() };
   const auditLog = { log: vi.fn().mockResolvedValue(undefined) };
@@ -198,7 +198,8 @@ describe('manager warranty queue', () => {
     await service.list(query({ view: 'closed' }));
 
     expect(queryBuilder.andWhere).toHaveBeenCalledWith(CLOSED_SQL);
-    expect(CLOSED_SQL).toBe(`claim.status IN ('resolved', 'rejected')`);
+    // A closed claim whose former technician's reason still waits is shown in needs_action, so the four counts stay a split.
+    expect(CLOSED_SQL).toBe(`(claim.status IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
     expect(queryBuilder.orderBy.mock.calls).toEqual([['claim.resolvedAt', 'DESC', 'NULLS LAST']]);
     expect(queryBuilder.addOrderBy.mock.calls).toEqual([['claim.id', 'DESC']]);
   });

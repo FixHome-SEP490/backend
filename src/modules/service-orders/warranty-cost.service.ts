@@ -56,6 +56,10 @@ export async function tellPayoutWithheld(notifier: Pick<WarrantyNotifier, 'toUse
   );
 }
 
+/** Said before the work starts, to whoever holds a claim whose one payout for the work is already used (workPaidToOther). */
+export const WORK_PAID_TO_OTHER_NOTICE = 'Tiền công và linh kiện của yêu cầu này đã chi cho kỹ thuật viên trước nên hệ thống sẽ không tự chi cho bạn. Hãy trao đổi với quản lý dịch vụ trước khi mua linh kiện hoặc sửa.';
+export const WORK_PAID_TO_OTHER_MANAGER_NOTICE = 'Tiền công và linh kiện của yêu cầu này đã chi cho kỹ thuật viên trước nên hệ thống sẽ không tự chi cho kỹ thuật viên đang phụ trách. Vui lòng trao đổi với kỹ thuật viên trước khi họ sửa.';
+
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 
 /**
@@ -239,7 +243,8 @@ export class WarrantyCostService {
   }
 
   /** The claim's one payout for the work already went to another technician: whoever holds it now is not promised one. */
-  async workPaidToOther(claim: Pick<WarrantyClaim, 'id' | 'technicianId'>, manager: EntityManager): Promise<boolean> {
+  async workPaidToOther(claim: Pick<WarrantyClaim, 'id' | 'technicianId' | 'handoverCount'>, manager: Pick<EntityManager, 'query'>): Promise<boolean> {
+    if ((claim.handoverCount ?? 0) < 1) return false;
     const rows = await manager.query(
       `SELECT 1 FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id WHERE t.idempotency_key = $1 AND w.technician_id IS DISTINCT FROM $2`,
       [`WARRANTY_PAYOUT:${claim.id}`, claim.technicianId],

@@ -18,7 +18,7 @@ import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
 import { technicianShareOfRefund } from './warranty-cost.service';
-import { waitingFormerDeclines } from './warranty-former-decline';
+import { ownDeclineJudgeable, waitingFormerDeclines } from './warranty-former-decline';
 import { WARRANTY_CLOSED_STATUSES, warrantyNeedsAction } from './warranty-needs-action';
 
 /** Bug 441: before a technician accepts a warranty invitation they see the area, not the street address (same as an order invitation). */
@@ -137,8 +137,8 @@ export class WarrantyClaimReadService {
       // L05: the same rule as the queue view and the inbox badge (callers load claim.technician for technician_locked).
       const formerDecline = formerDeclines.get(claim.id)?.[0] ?? null;
       const waiting = warrantyNeedsAction(claim, { inspectedAt: inspectedAt.get(claim.id), formerDecline });
-      // One review at a time, in the fields the manager's screens already read: the current technician's first, then the earlier one's.
-      const decline = formerDecline && claim.declineReview !== 'pending'
+      // One review at a time, in the fields the manager's screens already read: the current technician's while it can be judged, then the earlier one's.
+      const decline = formerDecline && !ownDeclineJudgeable(claim)
         ? { review: 'pending' as const, reasonCode: formerDecline.reasonCode, note: formerDecline.note, evidenceRefs: formerDecline.evidenceRefs }
         : { review: claim.declineReview, reasonCode: claim.declineReasonCode, note: claim.declineNote, evidenceRefs: claim.declineEvidenceRefs };
       // Bug 441: the technician's view of an invitation not accepted yet hides who and exactly where.

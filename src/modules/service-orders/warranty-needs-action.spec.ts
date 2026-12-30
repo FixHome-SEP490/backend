@@ -78,9 +78,12 @@ describe('L05 warranty needs-action rules', () => {
         expect(warrantyNeedsAction({ ...flags, status })).toEqual({ needsAction: false, reason: null, since: null });
       }
     }
-    expect(NEEDS_ACTION_SQL.startsWith(`(claim.status NOT IN ('resolved', 'rejected') AND (`)).toBe(true);
-    expect(NEEDS_ACTION_REASON_SQL.startsWith(`CASE WHEN claim.status NOT IN ('resolved', 'rejected') THEN CASE `)).toBe(true);
-    expect(NEEDS_ACTION_SINCE_SQL.startsWith(`CASE WHEN claim.status NOT IN ('resolved', 'rejected') THEN CASE `)).toBe(true);
+    // One exception: the reason an earlier technician left behind, whose advance waits on the verdict.
+    expect(warrantyNeedsAction(pendingDecline('busy', { status: WarrantyClaimStatus.RESOLVED }), { formerDecline: { declinedAt: RESPONDED_AT } }))
+      .toEqual({ needsAction: true, reason: 'declined', since: RESPONDED_AT });
+    const [former, ...own] = [...WARRANTY_NEEDS_ACTION_RULES].reverse();
+    expect(former.where).toBe(FORMER_DECLINE_WAITING_SQL);
+    for (const rule of own) expect(rule.where.startsWith(`(claim.status NOT IN ('resolved', 'rejected') AND `)).toBe(true);
   });
 
   it('shows the first matching rule: dispute before a pending decline, no-show before a plain refusal, unfixable before a locked technician', () => {
@@ -110,8 +113,8 @@ describe('L05 warranty needs-action rules', () => {
     positions(NEEDS_ACTION_REASON_SQL, WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN '${r.reason}'`));
     positions(NEEDS_ACTION_SINCE_SQL, WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN ${r.since}`));
     expect(NEEDS_ACTION_SQL.match(/\n {2}OR /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length - 1);
-    expect(NEEDS_ACTION_REASON_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length + 1);
-    expect(NEEDS_ACTION_SINCE_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length + 1);
+    expect(NEEDS_ACTION_REASON_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length);
+    expect(NEEDS_ACTION_SINCE_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length);
   });
 
   it('keeps every earlier branch and adds only the legacy agreed one', () => {
@@ -130,7 +133,7 @@ describe('L05 warranty needs-action rules', () => {
     const columns = new Set([...[NEEDS_ACTION_SQL, NEEDS_ACTION_SINCE_SQL, FOLLOWING_SQL, CLOSED_SQL].join(' ').matchAll(/\b(claim|technician)\.([a-z_]+)/g)].map((m) => `${m[1]}.${m[2]}`));
     expect([...columns].sort()).toEqual([
       'claim.awaiting_prompt', 'claim.customer_responded_at', 'claim.customer_response', 'claim.decline_reason_code', 'claim.decline_review',
-      'claim.declined_at', 'claim.id', 'claim.status', 'claim.submitted_at', 'claim.technician_id', 'claim.unfixable_reported_at', 'claim.updated_at',
+      'claim.declined_at', 'claim.handover_count', 'claim.id', 'claim.status', 'claim.submitted_at', 'claim.technician_id', 'claim.unfixable_reported_at', 'claim.updated_at',
       'technician.id', 'technician.is_active', 'technician.status',
     ]);
   });
@@ -141,7 +144,7 @@ describe('L05 warranty needs-action rules', () => {
 
   it('splits open claims into needs_action and following with a NULL-safe negation, closed apart', () => {
     expect(FOLLOWING_SQL).toBe(`(claim.status NOT IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
-    expect(CLOSED_SQL).toBe(`claim.status IN ('resolved', 'rejected')`);
+    expect(CLOSED_SQL).toBe(`(claim.status IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
   });
 });
 

@@ -28,6 +28,9 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
 import { WarrantyCostService } from './warranty-cost.service';
+import { FORMER_DECLINE_DUE_SQL } from './warranty-former-decline';
+import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
+import { WarrantySweepService } from './warranty-sweep.service';
 
 /**
  * Who pays whom when a warranty claim is handed over, once or several times, on a real PostgreSQL 16 with every migration and
@@ -65,6 +68,7 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
   let manager: WarrantyClaimsManagerService;
   let technician: WarrantyClaimsTechnicianService;
   let detail: WarrantyClaimDetailService;
+  let sweep: WarrantySweepService;
   let sm: Actor;
   const serviceId = randomUUID();
   const notifier = { toUser: vi.fn(async (..._args: unknown[]) => undefined), toManagers: vi.fn(async (..._args: unknown[]) => undefined) };
@@ -107,6 +111,7 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
     technician = new WarrantyClaimsTechnicianService(repo(WarrantyClaim), repo(WarrantyVisit), reader, notifier as never, proof as never, cost);
 
     detail = new WarrantyClaimDetailService(db, repo(WarrantyClaim), reader);
+    sweep = new WarrantySweepService(db, config as never, notifier as never);
 
     const categoryId = randomUUID();
     await db.query(`INSERT INTO service_categories(id,code,name,is_active) VALUES ($1,$2,'Danh mục thử',true)`, [categoryId, `C${categoryId.slice(0, 8)}`]);
@@ -181,6 +186,9 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
   /** The technician takes the claim, comes, finds the labour line (and the part, when one is swapped) faulty: a re-service starts. */
   async function startRework(k: Case, who: Actor, faultyPartId?: string) {
     await technician.accept(k.claimId, { scheduledAt: new Date(Date.now() + 3600_000).toISOString() }, who);
+    await inspect(k, who, faultyPartId);
+  }
+  async function inspect(k: Case, who: Actor, faultyPartId?: string) {
     await technician.checkIn(k.claimId, {}, who);
     const installed: Array<{ id: string }> = await db.query(`SELECT id FROM order_part_declarations WHERE service_order_id=$1 AND status='installed'`, [k.orderId]);
     const photo = ['https://img.example.test/a.jpg'];
@@ -394,6 +402,30 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       expect(told(notifier.toManagers).some((text) => /chưa chi 100\.000 ₫/.test(text))).toBe(true);
     });
 
+    it('C is told before he buys or works, at the handover and again when his conclusion is approved by itself; so are the managers', async () => {
+      const { k, ofB } = await disputedAfterB();
+      const before = await ledger(k);
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await assign(k.claimId, k.c);
+      const toC = () => told(notifier.toUser).filter((text) => text.startsWith(k.c.id));
+      expect(toC()).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước.*trước khi mua linh kiện/)]);
+      expect(told(notifier.toManagers)).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước/)]);
+
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await startRework(k, k.c, ofB);
+      expect((await db.query('SELECT status::text AS s FROM warranty_claims WHERE id=$1', [k.claimId]))[0].s).toBe('in_progress');
+      expect(toC()).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước.*trước khi mua linh kiện/)]);
+      expect(told(notifier.toManagers)).toEqual([expect.stringMatching(/tự động duyệt.*đã chi cho kỹ thuật viên trước/)]);
+      expect(await ledger(k)).toEqual(before);
+    });
+
+    it('a claim whose payout is still free says nothing of the kind', async () => {
+      const k = await claimed();
+      await assign(k.claimId, k.b);
+      await startRework(k, k.b);
+      expect(told(notifier.toUser).concat(told(notifier.toManagers)).filter((text) => /đã chi cho/.test(text))).toEqual([]);
+    });
+
     it('a manager who approves the work does not promise C a payout that is already used', async () => {
       const { k } = await disputedAfterB();
       const approve = async () => {
@@ -532,6 +564,116 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       read.mockRestore();
       expect(await change(k.a)).toBe(-100_000);
     });
+
+    const HOUR = 3_600_000;
+    const close = (k: Case) => db.query(`UPDATE warranty_claims SET status='resolved', resolved_at=now() WHERE id=$1`, [k.claimId]);
+    const inView = async (k: Case, view: string) => {
+      const { data, total, counts } = await manager.list({ view, search: k.claimId } as never);
+      expect(counts.all).toBe(counts.needs_action + counts.following + counts.closed);
+      expect(counts[view as 'closed']).toBe(total);
+      return data.some((row) => row.id === k.claimId);
+    };
+    const badge = async (k: Case) => (await db.query(
+      `SELECT count(*)::int AS n FROM warranty_claims claim LEFT JOIN users technician ON technician.id = claim.technician_id WHERE ${NEEDS_ACTION_SQL} AND claim.id = $1`, [k.claimId]))[0].n;
+
+    it('a closed claim stays in "needs action" and its counts until the reason is judged, waiting since A gave it', async () => {
+      const k = await handedWithReason();
+      await startRework(k, k.b);
+      await finish(k, k.b);
+      await close(k);
+      const [{ at }] = await db.query(`SELECT "before"->>'declinedAt' AS at FROM audit_logs WHERE resource_type='warranty_claim' AND resource_id=$1 AND action='WARRANTY_DECLINE_CARRIED'`, [k.claimId]);
+      expect(await manager.get(k.claimId)).toMatchObject({ status: 'resolved', needsAction: true, needsActionReason: 'declined', needsActionSince: at, declineReview: 'pending', declineReasonCode: 'on_leave' });
+      expect([await inView(k, 'needs_action'), await inView(k, 'following'), await inView(k, 'closed'), await badge(k)]).toEqual([true, false, false, 1]);
+      await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+      expect(await manager.get(k.claimId)).toMatchObject({ needsAction: false, needsActionReason: null, needsActionSince: null });
+      expect([await inView(k, 'needs_action'), await inView(k, 'following'), await inView(k, 'closed'), await badge(k)]).toEqual([false, false, true, 0]);
+    });
+
+    it('nobody judged it in time: the managers are reminded once, open or closed, and the claim row is not touched', async () => {
+      const [open, closed, judged] = [await handedWithReason(), await handedWithReason(), await handedWithReason()];
+      await close(closed);
+      await manager.reviewDecline(judged.claimId, verdict(true), sm);
+      const rows = () => db.query('SELECT * FROM warranty_claims WHERE id = ANY($1) ORDER BY id', [[open.claimId, closed.claimId]]);
+      const before = await rows();
+      const reminded = (k: Case) => notifier.toManagers.mock.calls.filter((call) => call[4] === k.claimId).length;
+      notifier.toManagers.mockClear();
+      await sweep.sweepFormerReviewOverdue(new Date(Date.now() + 11 * HOUR));
+      expect([open, closed, judged].map(reminded)).toEqual([0, 0, 0]);
+      // Two sweeps at once, then more: one reminder each. (Several batches: other tests leave reasons waiting too.)
+      for (let i = 0; i < 3; i += 1) await Promise.all([1, 2].map(() => sweep.sweepFormerReviewOverdue(new Date(Date.now() + 13 * HOUR))));
+      expect([open, closed, judged].map(reminded)).toEqual([1, 1, 0]);
+      expect(await rows()).toEqual(before);
+      // Reminded is not judged.
+      expect([await waiting(open), await waiting(closed)]).toEqual([true, true]);
+    });
+
+    it('B said he could not come but came and finished: once the claim is past judging B, A\'s reason is the one shown and judged', async () => {
+      const k = await handedWithReason();
+      await technician.accept(k.claimId, { scheduledAt: new Date(Date.now() + HOUR).toISOString() }, k.b);
+      await technician.reportUnavailable(k.claimId, busy, k.b);
+      expect(await detail.get(k.claimId)).toMatchObject({ declineReasonCode: 'busy', detail: { declined: { by: { id: k.b.id } } } });
+      await inspect(k, k.b);
+      await finish(k, k.b);
+      const ofA = { declineReview: 'pending', declineReasonCode: 'on_leave', declineNote: 'Ốm sốt cao, có giấy khám', detail: { declined: { by: { id: k.a.id }, reasonCode: 'on_leave' } } };
+      expect(await detail.get(k.claimId)).toMatchObject(ofA);
+      await close(k);
+      expect(await detail.get(k.claimId)).toMatchObject({ ...ofA, needsAction: true });
+      await expect(manager.reviewDecline(k.claimId, verdict(true, k.b.id), sm)).rejects.toMatchObject(conflict);
+      // An older web names nobody: the verdict lands on the reason it was shown.
+      await manager.reviewDecline(k.claimId, verdict(true), sm);
+      expect(await ledger(k)).toEqual(expect.arrayContaining([['WARRANTY_HANDOVER_REFUND:1', 'A', 100_000]]));
+      expect(await change(k.a)).toBe(0);
+      expect(await inView(k, 'needs_action')).toBe(false);
+      await expect(manager.reviewDecline(k.claimId, verdict(true), sm)).rejects.toMatchObject(conflict);
+    });
+
+    it('B was flagged silent, then accepted and finished: on the closed claim A\'s reason is shown and judged, and B\'s flag alone never keeps it in the queue', async () => {
+      const flagB = async (k: Case) => {
+        await db.query(`UPDATE warranty_claims SET tech_reminded_at = now() - interval '30 days' WHERE id=$1`, [k.claimId]);
+        for (let i = 0; i < 5; i += 1) await sweep.sweepUnresponded(new Date());
+        expect((await db.query('SELECT decline_review AS r, decline_reason_code AS c, declined_by_technician_id AS who FROM warranty_claims WHERE id=$1', [k.claimId]))[0])
+          .toEqual({ r: 'pending', c: 'no_response', who: k.b.id });
+        await startRework(k, k.b);
+        await finish(k, k.b);
+        await close(k);
+      };
+      const k = await handedWithReason();
+      await flagB(k);
+      expect(await detail.get(k.claimId)).toMatchObject({ declineReview: 'pending', declineReasonCode: 'on_leave', needsAction: true, needsActionReason: 'declined', detail: { declined: { by: { id: k.a.id } } } });
+      await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+      expect(await change(k.a)).toBe(0);
+
+      const flagOnly = await claimed();
+      await assign(flagOnly.claimId, flagOnly.b);
+      await flagB(flagOnly);
+      for (const each of [k, flagOnly]) {
+        expect((await manager.get(each.claimId)).needsAction).toBe(false);
+        expect([await inView(each, 'needs_action'), await inView(each, 'closed'), await badge(each)]).toEqual([false, true, 0]);
+      }
+    });
+
+    it('reads the history through its (resource_type, resource_id) index, whatever the size of the log', async () => {
+      await seed(async (q) => {
+        await q(`INSERT INTO warranty_claims(id,service_order_id,customer_id,technician_id,description,status,handover_count)
+                 SELECT gen_random_uuid(), gen_random_uuid(), $1, $1, 'Nhiều yêu cầu', (ARRAY['resolved','rejected','accepted','in_progress'])[1 + n % 4]::warranty_claim_status_enum, (n % 5 = 0)::int FROM generate_series(1, 3000) n`, [sm.id]);
+        await q(`INSERT INTO audit_logs(action,resource_type,resource_id) SELECT 'WARRANTY_CLAIM_ASSIGNED', 'warranty_claim', c.id::text FROM warranty_claims c CROSS JOIN generate_series(1, 10)`);
+        await q(`INSERT INTO audit_logs(action,resource_type,resource_id) SELECT 'BOOKING_UPDATED', 'booking', gen_random_uuid()::text FROM generate_series(1, 20000)`);
+      });
+      await db.query('ANALYZE warranty_claims'); await db.query('ANALYZE audit_logs');
+      const from = 'FROM warranty_claims claim LEFT JOIN users technician ON technician.id = claim.technician_id';
+      for (const [sql, params] of [
+        [`SELECT count(*) ${from} WHERE ${NEEDS_ACTION_SQL}`, []],
+        [`SELECT count(*) FILTER (WHERE ${NEEDS_ACTION_SQL}), count(*) FILTER (WHERE ${FOLLOWING_SQL}), count(*) FILTER (WHERE ${CLOSED_SQL}) ${from}`, []],
+        [FORMER_DECLINE_DUE_SQL, [new Date(), 20]],
+      ] as Array<[string, unknown[]]>) {
+        const plan = (await db.query(`EXPLAIN (ANALYZE, COSTS OFF) ${sql}`, params)).map((r: Record<string, string>) => r['QUERY PLAN']).join('\n');
+        expect(plan).not.toMatch(/Seq Scan on audit_logs/);
+        // Both columns in the index condition: one claim's history at a time, never the whole warranty part of the log.
+        const conditions = plan.match(/Index Cond: .*resource_type.*/g) ?? [];
+        expect(conditions.length).toBeGreaterThan(0);
+        for (const line of conditions) expect(line).toContain('resource_id');
+      }
+    }, 60000);
 
     it('a flag the sweep set is not a reason: handing over ends it, as before', async () => {
       const k = await claimed();

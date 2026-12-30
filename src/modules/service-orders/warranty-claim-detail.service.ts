@@ -17,7 +17,7 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
-import { waitingFormerDeclines } from './warranty-former-decline';
+import { ownDeclineJudgeable, waitingFormerDeclines } from './warranty-former-decline';
 import { WarrantyVisitProofService, type WarrantyEvidenceItemView } from './warranty-visit-proof.service';
 import type { PartDeclarationView } from './part-records';
 
@@ -101,8 +101,8 @@ export class WarrantyClaimDetailService {
     const otherIds = others.flatMap((c) => [...(c.coveredCoverageIds ?? []), c.warrantyCoverageId]).filter((id): id is string => !!id);
     const otherCoverages = otherIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(otherIds) } }) : [];
 
-    // The same review the view shows: the current technician's, else an earlier one's still to be judged.
-    const formerDecline = claim.declineReview !== 'pending' && (claim.handoverCount ?? 0) >= 1
+    // The same review the view shows: the current technician's while it can be judged, else an earlier one's still to be judged.
+    const formerDecline = !ownDeclineJudgeable(claim) && (claim.handoverCount ?? 0) >= 1
       ? (await waitingFormerDeclines(manager, [claim.id])).get(claim.id)?.[0]
       : undefined;
 

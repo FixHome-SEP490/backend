@@ -27,7 +27,7 @@ import { SYSTEM_FLAGS } from './warranty-claim.mapper';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
-import { WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
+import { WORK_PAID_TO_OTHER_MANAGER_NOTICE, WORK_PAID_TO_OTHER_NOTICE, WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import type { OrderActor } from './order-access';
@@ -308,9 +308,14 @@ export class WarrantyClaimsTechnicianService {
       );
     });
     if (auto) {
+      // The work starts now with nobody approving it: the one who holds the claim must know whether a payout is still left for him.
+      const alreadyPaid = await this.cost?.workPaidToOther(claim, this.claimRepo.manager) ?? false;
+      if (alreadyPaid) {
+        await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành được tự động duyệt', WORK_PAID_TO_OTHER_NOTICE, 'WARRANTY_APPROVED', claim.serviceOrderId, claim.id);
+      }
       await this.notifier.toManagers(
         'Yêu cầu bảo hành được tự động duyệt',
-        'Kỹ thuật viên kết luận thuộc phạm vi bảo hành: sửa lại miễn phí, không cần duyệt. Xem lại khi cần.',
+        `Kỹ thuật viên kết luận thuộc phạm vi bảo hành: sửa lại miễn phí, không cần duyệt. Xem lại khi cần.${alreadyPaid ? ` ${WORK_PAID_TO_OTHER_MANAGER_NOTICE}` : ''}`,
         'WARRANTY_AUTO_APPROVED',
         claim.serviceOrderId, claim.id,
       );
