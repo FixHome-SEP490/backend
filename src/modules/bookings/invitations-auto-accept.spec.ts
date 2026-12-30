@@ -18,7 +18,7 @@ function setup(rows: Array<{ id: string; technicianId: string }>) {
 }
 
 describe('auto-accept of invitations', () => {
-  it('accepts as the technician, marks it automatic and tells them', async () => {
+  it('accepts as the technician, marked automatic; telling them belongs to the accept itself', async () => {
     const s = setup([{ id: 'inv-1', technicianId: 'tech-1' }]);
     s.respond.mockResolvedValue({ invitation: {} as never, serviceOrder: { id: 'order-1', code: 'FH-1' } as never });
 
@@ -26,9 +26,8 @@ describe('auto-accept of invitations', () => {
 
     expect(s.query).toHaveBeenCalledWith(expect.stringContaining('auto_accept_invitations'), ['booking-1', InvitationStatus.PENDING]);
     expect(s.respond).toHaveBeenCalledWith('inv-1', 'ACCEPT', { id: 'tech-1', role: Role.TECHNICIAN }, { auto: true });
-    expect(s.createNotification).toHaveBeenCalledWith(expect.objectContaining({
-      userId: 'tech-1', type: 'INVITATION_AUTO_ACCEPTED', referenceId: 'order-1', referenceType: 'SERVICE_ORDER',
-    }));
+    // respond() may have replayed an accept made by hand or by another worker (P2-02).
+    expect(s.createNotification).not.toHaveBeenCalled();
   });
 
   it('leaves the invitation to the technician when accepting fails', async () => {

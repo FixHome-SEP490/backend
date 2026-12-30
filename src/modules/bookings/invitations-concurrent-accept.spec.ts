@@ -238,6 +238,29 @@ describe('BE-MATCH first valid Accept is the only winner', () => {
   });
 });
 
+describe('"Tự nhận việc" notice (P2-02)', () => {
+  const told = (notifier: { createNotification: ReturnType<typeof vi.fn> }) =>
+    notifier.createNotification.mock.calls.map(([notice]) => notice).filter((notice) => notice.type === 'INVITATION_AUTO_ACCEPTED');
+
+  it('is sent once by the automatic accept that took the job, never by its replay', async () => {
+    const notifier = { createNotification: vi.fn(async () => undefined) };
+    const s = scenario(1, undefined, notifier);
+    const { serviceOrder } = await s.service.respond('invitation-1', 'ACCEPT', s.actor(1), { auto: true });
+    await s.service.respond('invitation-1', 'ACCEPT', s.actor(1), { auto: true });
+    expect(told(notifier)).toEqual([expect.objectContaining({
+      userId: 'tech-1', referenceId: serviceOrder!.id, referenceType: 'SERVICE_ORDER', message: expect.stringContaining(`#${serviceOrder!.code}`),
+    })]);
+  });
+
+  it('is not sent when the technician accepted by hand and a worker replays it', async () => {
+    const notifier = { createNotification: vi.fn(async () => undefined) };
+    const s = scenario(1, undefined, notifier);
+    await s.service.respond('invitation-1', 'ACCEPT', s.actor(1));
+    await s.service.respond('invitation-1', 'ACCEPT', s.actor(1), { auto: true });
+    expect(told(notifier)).toEqual([]);
+  });
+});
+
 describe('Technician greeting after Accept', () => {
   it('sends the greeting once, after the accept commits, and not on decline or replay', async () => {
     const greeting = { send: vi.fn(async () => undefined) };

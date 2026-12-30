@@ -9,14 +9,25 @@ import { AuditLogService } from '../modules/audit-log/audit-log.service';
 import { AuditLog } from '../modules/audit-log/entities/audit-log.entity';
 import { AuthService } from '../modules/auth/auth.service';
 import { OtpVerification } from '../modules/auth/entities/otp-verification.entity';
+import { Booking } from '../modules/bookings/entities/booking.entity';
+import { BookingInvitation } from '../modules/bookings/entities/booking-invitation.entity';
+import { InvitationsService } from '../modules/bookings/invitations.service';
 import { ChatAttachmentStorage } from '../modules/messaging/chat-attachment-storage.service';
 import { Conversation } from '../modules/messaging/entities/conversation.entity';
 import { Message } from '../modules/messaging/entities/message.entity';
 import { ConversationsController } from '../modules/messaging/messaging.controller';
 import { MessagingService } from '../modules/messaging/messaging.service';
 import { CustomerVerification } from '../modules/customer-verifications/entities/customer-verification.entity';
+import { Notification } from '../modules/notifications/entities/notification.entity';
+import { NotificationsService } from '../modules/notifications/notifications.service';
 import { User } from '../modules/users/entities/user.entity';
 import { UsersService } from '../modules/users/users.service';
+
+// Who may take a job is covered by its own specs; here every invited technician may, so only the locking decides.
+vi.mock('../modules/bookings/technician-eligibility', async (original) => ({
+  ...await original<typeof import('../modules/bookings/technician-eligibility')>(),
+  technicianEligibility: async () => ({ eligible: true }),
+}));
 
 /**
  * Races between a slow outside call and a change of the same record, on a real PostgreSQL 16. Opt-in only: a fresh database
@@ -332,6 +343,125 @@ describe.skipIf(!PG)('access races on isolated PostgreSQL', () => {
       await e.send(s, s.customer, 'tap-1');
       await e.send(s, s.customer, 'tap-1');
       expect((await thread(s)).messages).toBe(1);
+    });
+  });
+
+  describe('P2-02: "tự nhận việc" is announced once, and only when it is what took the job', () => {
+    const config = { getInt: async (_key: string, fallback: number) => fallback, getString: async (_key: string, fallback: string) => fallback };
+    /** One backend process of its own. */
+    const worker = () => new InvitationsService(repo(BookingInvitation), repo(Booking), db, config as never, audit,
+      new MessagingService(db.getRepository(Conversation), db.getRepository(Message)), new NotificationsService(repo(Notification)));
+
+    /** A booking, or a visit of several devices whose lead has the highest id, waiting on a technician who takes jobs automatically. */
+    async function waitingJob(devices = 1) {
+      const customer = await account(Role.CUSTOMER), technician = await account(Role.TECHNICIAN);
+      const groupId = devices > 1 ? randomUUID() : null, invitationId = randomUUID();
+      const bookingIds = Array.from({ length: devices }, () => randomUUID()).sort().reverse();
+      await seed(async (q) => {
+        await q(`INSERT INTO technician_profiles(user_id,auto_accept_invitations) VALUES ($1,true)`, [technician.id]);
+        if (groupId) await q(`INSERT INTO visit_groups(id,customer_id,address_id,booking_mode,preferred_start_at,preferred_end_at)
+          VALUES ($1,$2,$3,'urgent',now(),now() + interval '4 hours')`, [groupId, customer.id, randomUUID()]);
+        for (const [index, id] of bookingIds.entries()) {
+          const serviceId = randomUUID();
+          await q(`INSERT INTO bookings(id,customer_id,service_id,description,pricing_mode_snapshot,status,address_text_snapshot,visit_group_id,preferred_start_at,preferred_end_at)
+            VALUES ($1,$2,$3,'Máy không chạy','inspection_required','matching','Địa chỉ thử',$4,now(),now() + interval '4 hours')`, [id, customer.id, serviceId, groupId]);
+          if (groupId) await q('INSERT INTO visit_group_items(group_id,sequence,booking_id,service_id) VALUES ($1,$2,$3,$4)', [groupId, index + 1, id, serviceId]);
+        }
+        await q(`INSERT INTO booking_invitations(id,booking_id,technician_id,priority_order,status,invited_at,expires_at)
+          VALUES ($1,$2,$3,1,'pending',now(),now() + interval '30 minutes')`, [invitationId, bookingIds[0], technician.id]);
+      });
+      return { customer, technician, groupId, bookingIds, leadId: bookingIds[0], invitationId };
+    }
+    type Job = Awaited<ReturnType<typeof waitingJob>>;
+
+    const orders = (job: Job): Promise<Array<{ id: string; bookingId: string }>> => db.query('SELECT id, booking_id AS "bookingId" FROM service_orders WHERE booking_id = ANY($1::uuid[])', [job.bookingIds]);
+    const notices = (userId: string): Promise<Array<{ type: string; referenceId: string }>> => db.query('SELECT type, reference_id AS "referenceId" FROM notifications WHERE user_id=$1', [userId]);
+    /** The notices leave after the commit, without being waited for. */
+    const settled = () => new Promise((done) => setTimeout(done, 150));
+
+    /** Queues the calls, in this order, behind the booking row, then lets them race. */
+    async function queued<T>(job: Job, calls: Array<() => Promise<T>>): Promise<Array<PromiseSettledResult<T>>> {
+      const first = await rival();
+      try {
+        await first.q('SELECT id FROM bookings WHERE id=$1 FOR UPDATE', [job.leadId]);
+        const running: Array<Promise<T>> = [];
+        for (const call of calls) {
+          running.push(call());
+          await waiting(running.length);
+        }
+        await first.commit();
+        const results = await Promise.allSettled(running);
+        await settled();
+        return results;
+      } finally {
+        await first.close();
+      }
+    }
+
+    async function assigned(job: Job, automatic: boolean) {
+      const made = await orders(job);
+      expect(made.map((order) => order.bookingId).sort()).toEqual([...job.bookingIds].sort());
+      const lead = made.find((order) => order.bookingId === job.leadId)!.id;
+      expect(await notices(job.technician.id)).toEqual(automatic ? [{ type: 'INVITATION_AUTO_ACCEPTED', referenceId: lead }] : []);
+      expect(await notices(job.customer.id)).toEqual([{ type: 'TECHNICIAN_ASSIGNED', referenceId: lead }]);
+      expect(await db.query('SELECT count(*)::int AS n FROM technician_assignments WHERE service_order_id = ANY($1::uuid[])', [made.map((order) => order.id)])).toEqual([{ n: job.bookingIds.length }]);
+    }
+
+    it.each([1, 3])('two workers at once on %i device(s): one order each, one notice', async (devices) => {
+      const job = await waitingJob(devices);
+      const results = await queued(job, [worker(), worker()].map((service) => () => service.autoAcceptPending(job.leadId)));
+      expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+      await assigned(job, true);
+    });
+
+    it('the technician accepts by hand first: the worker behind says nothing', async () => {
+      const job = await waitingJob();
+      const results = await queued<unknown>(job, [
+        () => worker().respond(job.invitationId, 'ACCEPT', job.technician),
+        () => worker().autoAcceptPending(job.leadId),
+      ]);
+      expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+      await assigned(job, false);
+    });
+
+    it('the worker takes it first: the hand accept behind gets the same order, still one notice', async () => {
+      const job = await waitingJob();
+      const [, manual] = await queued<unknown>(job, [
+        () => worker().autoAcceptPending(job.leadId),
+        () => worker().respond(job.invitationId, 'ACCEPT', job.technician),
+      ]);
+      expect(manual).toMatchObject({ status: 'fulfilled', value: { serviceOrder: { bookingId: job.leadId } } });
+      await assigned(job, true);
+    });
+
+    it('a retry after the commit, and one that rolls back, announce nothing', async () => {
+      const job = await waitingJob();
+      expect(await worker().autoAcceptPending(job.leadId)).toBe(true);
+      await worker().autoAcceptPending(job.leadId);
+      await worker().respond(job.invitationId, 'ACCEPT', job.technician, { auto: true });
+      await settled();
+      await assigned(job, true);
+
+      const failing = await waitingJob(), broken = worker();
+      Object.assign(broken, { messagingService: { ensureConversation: async () => { throw new Error('no thread'); } }, logger: { warn: vi.fn() } });
+      expect(await broken.autoAcceptPending(failing.leadId)).toBe(false);
+      await settled();
+      expect(await orders(failing)).toEqual([]);
+      expect(await notices(failing.technician.id)).toEqual([]);
+      expect(await notices(failing.customer.id)).toEqual([]);
+    });
+
+    // The clients open the booking the notice names and go on to its visit, so any device of the visit is a good target.
+    it('a visit closed past its window tells the customer once, naming a booking of that visit', async () => {
+      const job = await waitingJob(3);
+      await db.query('DELETE FROM booking_invitations WHERE id=$1', [job.invitationId]);
+      await db.query(`UPDATE bookings SET status='submitted', preferred_start_at=now() - interval '3 hours', preferred_end_at=now() - interval '1 hour' WHERE id = ANY($1::uuid[])`, [job.bookingIds]);
+      await Promise.all([worker().closeUnsentPastWindow(), worker().closeUnsentPastWindow()]);
+      const told = await notices(job.customer.id);
+      expect(told).toHaveLength(1);
+      expect(told[0]).toMatchObject({ type: 'BOOKING_CLOSED' });
+      expect(told[0].referenceId).not.toBe(job.leadId);
+      expect(await db.query('SELECT visit_group_id AS "groupId" FROM bookings WHERE id=$1', [told[0].referenceId])).toEqual([{ groupId: job.groupId }]);
     });
   });
 });

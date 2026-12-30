@@ -155,16 +155,6 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
       try {
         const { serviceOrder } = await this.respond(row.id, 'ACCEPT', { id: row.technicianId, role: Role.TECHNICIAN }, { auto: true });
         accepted ||= !!serviceOrder;
-        if (serviceOrder && this.notificationsService) {
-          await this.notificationsService.createNotification({
-            userId: row.technicianId,
-            title: 'Đã tự nhận đơn mới',
-            message: `Hệ thống đã nhận đơn #${serviceOrder.code} cho bạn theo chế độ tự nhận việc. Xem lịch hẹn và chuẩn bị đi làm nhé.`,
-            type: 'INVITATION_AUTO_ACCEPTED',
-            referenceId: serviceOrder.id,
-            referenceType: 'SERVICE_ORDER',
-          }).catch(() => undefined);
-        }
       } catch (error) {
         this.logger.warn(`auto-accept left invitation ${row.id} to the technician: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -374,6 +364,17 @@ export class InvitationsService implements OnModuleInit, OnModuleDestroy {
           title: 'Đã có Kỹ thuật viên nhận đơn!',
           message: `Kỹ thuật viên đã đồng ý tiếp nhận đơn hàng #${code}. Kỹ thuật viên sẽ di chuyển và liên hệ với bạn theo đúng lịch hẹn.`,
           type: 'TECHNICIAN_ASSIGNED',
+          referenceId: serviceOrder.id,
+          referenceType: 'SERVICE_ORDER',
+        });
+      }
+      // Only here, where this call took the job: a replay or a worker that lost the race returns the order above, silently.
+      if (opts.auto) {
+        notices.push({
+          userId: technician.id,
+          title: 'Đã tự nhận đơn mới',
+          message: `Hệ thống đã nhận đơn #${code} cho bạn theo chế độ tự nhận việc. Xem lịch hẹn và chuẩn bị đi làm nhé.`,
+          type: 'INVITATION_AUTO_ACCEPTED',
           referenceId: serviceOrder.id,
           referenceType: 'SERVICE_ORDER',
         });
