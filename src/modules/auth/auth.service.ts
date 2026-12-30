@@ -518,7 +518,18 @@ export class AuthService {
     if (user.isPhoneVerified)
       throw new BadRequestException('Số điện thoại này đã được xác thực');
     await this.assertSmsOtp(user.phoneNumber, dto.otp);
-    await this.userRepository.update(userId, { isPhoneVerified: true });
+    // The check above calls the SMS provider: the customer may have changed the number meanwhile, and this code proves only the old one.
+    const verified = await this.userRepository
+      .createQueryBuilder()
+      .update(User)
+      .set({ isPhoneVerified: true })
+      .where(`id = :userId AND regexp_replace(btrim(phone_number), '^\\+84', '0') = :phone`, {
+        userId,
+        phone: normalizePhone(user.phoneNumber),
+      })
+      .execute();
+    if (!verified.affected)
+      throw new ConflictException('Số điện thoại vừa được thay đổi. Vui lòng gửi mã OTP đến số mới để xác thực.');
     return { isEmailVerified: user.isEmailVerified, isPhoneVerified: true };
   }
 

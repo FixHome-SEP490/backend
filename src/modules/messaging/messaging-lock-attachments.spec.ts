@@ -61,7 +61,7 @@ function harness(closedOrderIds: string[] = [], closedStatus = 'completed') {
     save: vi.fn(async (value: Partial<Message>) => ({ id: 'm1', createdAt: new Date('2026-10-18T02:00:00Z'), editedAt: null, deletedAt: null, isAutomated: false, ...value })),
     createQueryBuilder: vi.fn(),
     // The client-id check and save run under one advisory lock in a transaction.
-    manager: { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ query: vi.fn(async () => []), getRepository: () => messageRepo })) },
+    manager: { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({ query, getRepository: (entity: unknown) => (entity === Conversation ? conversationRepo : messageRepo) })) },
   };
   const storage = {
     inspect: vi.fn((file: { buffer: Buffer; mimetype: string; size: number }) => new ChatAttachmentStorage(null).inspect(file)),
@@ -241,6 +241,20 @@ describe('Chat photos and videos (PO 18/10/2026)', () => {
     expect(await errorCode(service.attachmentVideoLink('m2', OUTSIDER))).toBe(ErrorCodes.OWNERSHIP_DENIED);
     row.attachmentKind = 'image';
     expect(await errorCode(service.attachmentVideoLink('m2', CUSTOMER))).toBe(ErrorCodes.OWNERSHIP_DENIED);
+  });
+
+  it.each(['completed', 'cancelled'])('saves nothing and removes the file when the order is %s while the photo uploads (P1-04)', async (status) => {
+    for (const clientMessageId of [undefined, 'tap-1']) {
+      const closedOrders: string[] = [];
+      const { service, storage, conversationRepo, messageRepo } = harness(closedOrders, status);
+      const discard = vi.fn(async () => undefined);
+      Object.assign(storage, { discard });
+      storage.upload.mockImplementation(async () => { closedOrders.push(ORDER_ID); return 'cloudinary://chat-media/x'; });
+      expect(await errorCode(service.sendAttachment(CONVERSATION_ID, CUSTOMER, { clientMessageId }, file(JPEG, 'image/jpeg')))).toBe(ErrorCodes.CONVERSATION_CLOSED);
+      expect(discard).toHaveBeenCalledExactlyOnceWith('cloudinary://chat-media/x', CONVERSATION_ID);
+      expect(messageRepo.save).not.toHaveBeenCalled();
+      expect(conversationRepo.update).not.toHaveBeenCalled();
+    }
   });
 
   // Review 18/10/2026: a resend that overlaps its first try must not leave two bubbles.
