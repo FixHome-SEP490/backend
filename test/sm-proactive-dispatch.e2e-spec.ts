@@ -674,6 +674,12 @@ describe('R4.42 native two-connection PostgreSQL concurrency & VisitGroup races'
     // Once matching starts the devices move from submitted to matching (the group status is read from them): still one unit.
     await dbA!.query(`UPDATE bookings SET status = 'matching' WHERE visit_group_id = $1`, [group.visitGroup!.id]);
     expect(await agree(group.visitGroup!.id)).toMatchObject({ all: 1, waiting: 1, active_matching: 1 });
+    // The overdue card is a work bucket: a unit past its window counts while it still waits, not once it is cancelled.
+    await dbA!.query(`UPDATE bookings SET preferred_start_at = now() - interval '3 hours', preferred_end_at = now() - interval '1 hour' WHERE id = $1`, [solo.booking.id]);
+    expect(await agree(solo.booking.id)).toMatchObject({ all: 1, waiting: 1, overdue: 1 });
+    await dbA!.query(`UPDATE bookings SET status = 'cancelled' WHERE id = $1`, [solo.booking.id]);
+    expect(await agree(solo.booking.id)).toMatchObject({ all: 1, waiting: 0, overdue: 0 });
+    expect((await matchingA.queue(group.sm1.id, { search: solo.booking.id, overdue: true, bucket: 'all', page: 1, pageSize: 20 } as never)).meta.total).toBe(1);
     // Without booking:read_all the counts are refused, like the queue.
     await dbA!.query(`INSERT INTO user_scopes (user_id, permission_overrides) VALUES ($1, '{"booking:read_all": false}'::jsonb)
       ON CONFLICT (user_id) DO UPDATE SET permission_overrides = EXCLUDED.permission_overrides`, [solo.sm2.id]);

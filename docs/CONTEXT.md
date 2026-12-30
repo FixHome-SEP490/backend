@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-30 00:47 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/fee-snapshot-earnings
+> Cập nhật lần cuối: 2026-12-30 11:31 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/sm-overdue-open-only
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-30 11:31 (UTC+7) | ToanAltF4 | fix/sm-overdue-open-only | Hàng đợi điều phối: thẻ Quá hạn cửa sổ hẹn chỉ đếm đơn vị còn chờ thợ (submitted/matching); đơn đã nhận, huỷ, đóng không còn tính. Ô lọc Quá hạn vẫn tìm mọi trạng thái.
 - 2026-12-30 00:47 (UTC+7) | ToanAltF4 | fix/fee-snapshot-earnings | Tiền (PO 30/12): 471 số nợ thợ = platform due còn chờ trừ (gồm phí linh kiện) trừ phần hoa hồng tự trả; 467/468 hoá đơn lập lại lúc bàn giao giữ tỷ lệ phí của lần lập đầu, lần lập đầu luôn ghi tỷ lệ phí linh kiện; phí linh kiện tính trên mọi dòng linh kiện có trên bill; 469 Thu nhập thêm inspectionFees, guaranteeCompensation, otherEarnings (dòng riêng); 470 guarantee view có retainSplit cho staff khi còn giữ; (d) technicianNetPreview có estimate + commissionBps, bàn giao mở lại tính theo tỷ lệ hoá đơn
 - 2026-12-28 22:55 (UTC+7) | hoangtruong01 | hoang_p28 | Hoạt động của khách: đơn thợ dừng tại nhà đếm, lọc và xếp vào nhóm đã hủy, không còn ở đang xử lý (FH-P08). Chỉ phần đọc. Chưa UAT.
 - 2026-12-28 12:21 (UTC+7) | ToanAltF4 | fix/admin-escalated-account-help | Hỗ trợ tài khoản trên hồ sơ: quản trị viên dùng được khi hồ sơ đang chờ quản trị viên (đọc người cần hỗ trợ, gửi mã đặt lại mật khẩu, sửa họ tên chưa xác minh), câu từ chối chỉ đúng bước cho quản trị viên
