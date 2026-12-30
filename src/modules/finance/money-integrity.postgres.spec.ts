@@ -398,6 +398,21 @@ describe.skipIf(!PG)('money integrity on isolated PostgreSQL', () => {
       expect(await state(link)).toEqual({ ...held, settled: 1, paid: 1, customerPaid: 1, credits: 1 });
     });
 
+    it.each([
+      ['ended', `ends_at=now() - interval '1 minute', starts_at=now() - interval '1 day'`],
+      ['paused', `active=false, status='PAUSED'`],
+    ])('voucher: a hold is still read back, and paid, once its campaign has %s', async (_name, change) => {
+      const o = await handedOver(120000), reservation = await voucherOn(o.customer, o.orderId);
+      const before = await vouchers.getHold(o.customer, o.orderId);
+      await seed((q) => q(`UPDATE voucher_campaigns SET ${change} WHERE id=(SELECT campaign_id FROM voucher_reservations WHERE id=$1)`, [reservation.id]));
+      expect(await vouchers.getHold(o.customer, o.orderId)).toEqual(before);
+      expect(before).toMatchObject({ reservation: { id: reservation.id }, preview: { originalGrossVnd: 120000, customerDueVnd: 110000 } });
+      // Nobody else can start using it.
+      await expect(vouchers.checkoutPreview(o.customer, before!.reservation.claimId, o.orderId)).rejects.toThrow();
+      await finance.payInvoiceWithWallet(o.invoiceId, o.customer, reservation.id);
+      expect((await db.query('SELECT state::text AS state FROM voucher_reservations WHERE id=$1', [reservation.id]))[0].state).toBe('REDEEMED');
+    });
+
     it('voucher: the hold and its link expire under the wallet payment: the evidence is quarantined and the money held once', async () => {
       const o = await handedOver(120000), reservation = await voucherOn(o.customer, o.orderId);
       const query = ipnFor((await finance.createVnpayPaymentUrl(o.invoiceId, o.customer, '127.0.0.1', 'web', undefined, reservation.id)).paymentUrl);
