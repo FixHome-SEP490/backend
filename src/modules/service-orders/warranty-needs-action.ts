@@ -1,5 +1,6 @@
 import { AccountStatus, WarrantyClaimStatus } from '../../shared/enums';
 import type { WarrantyClaim } from './entities/warranty-claim.entity';
+import { FORMER_DECLINE_SINCE_SQL, FORMER_DECLINE_WAITING_SQL } from './warranty-former-decline';
 
 /**
  * Why a warranty claim waits for a service manager (L05). The queue filter (SQL), the reason and the wait start shown on
@@ -31,8 +32,11 @@ type ClaimLike = Pick<WarrantyClaim, 'status' | 'declineReview' | 'declineReason
   | 'customerResponse' | 'customerRespondedAt' | 'awaitingPrompt' | 'submittedAt' | 'updatedAt'>
   & { technician?: { status: string; isActive: boolean } | null };
 
-/** Facts read from other tables: `inspectedAt` is when the latest inspected visit was reported (its updated_at). */
-export interface NeedsActionContext { inspectedAt?: DateLike }
+/**
+ * Facts read from other tables: `inspectedAt` is when the latest inspected visit was reported (its updated_at),
+ * `formerDecline` the oldest reason of an earlier technician still to be judged.
+ */
+export interface NeedsActionContext { inspectedAt?: DateLike; formerDecline?: { declinedAt: DateLike } | null }
 
 type DateLike = Date | string | null | undefined;
 const at = (value: DateLike): Date | null => (value ? new Date(value) : null);
@@ -45,7 +49,7 @@ interface NeedsActionRule {
   /** SQL expression for the start of the wait. */
   since: string;
   /** The same predicate on a loaded claim (`technician` relation loaded for technician_locked). */
-  matches: (c: ClaimLike) => boolean;
+  matches: (c: ClaimLike, ctx: NeedsActionContext) => boolean;
   /** The same wait start on a loaded claim. */
   sinceOf: (c: ClaimLike, ctx: NeedsActionContext) => Date | null;
 }
@@ -127,6 +131,15 @@ export const WARRANTY_NEEDS_ACTION_RULES: ReadonlyArray<NeedsActionRule> = [
     matches: (c) => c.status === WarrantyClaimStatus.AWAITING_CUSTOMER && c.customerResponse === 'agreed' && !c.awaitingPrompt,
     sinceOf: (c) => at(c.customerRespondedAt) ?? at(c.updatedAt),
   },
+  {
+    // The claim moved on before anyone judged why the previous technician could not come: his advance waits on the verdict.
+    // Last, so what the claim itself waits for is named first.
+    reason: 'declined',
+    where: FORMER_DECLINE_WAITING_SQL,
+    since: FORMER_DECLINE_SINCE_SQL,
+    matches: (_c, ctx) => !!ctx.formerDecline,
+    sinceOf: (_c, ctx) => at(ctx.formerDecline?.declinedAt),
+  },
 ];
 
 const OPEN_SQL = `claim.status NOT IN ${CLOSED_STATUSES_SQL}`;
@@ -154,7 +167,7 @@ export function warrantyNeedsAction(
   ctx: NeedsActionContext = {},
 ): { needsAction: boolean; reason: WarrantyNeedsActionReason | null; since: Date | null } {
   if ((WARRANTY_CLOSED_STATUSES as readonly WarrantyClaimStatus[]).includes(claim.status)) return { needsAction: false, reason: null, since: null };
-  const rule = WARRANTY_NEEDS_ACTION_RULES.find((r) => r.matches(claim));
+  const rule = WARRANTY_NEEDS_ACTION_RULES.find((r) => r.matches(claim, ctx));
   return rule ? { needsAction: true, reason: rule.reason, since: rule.sinceOf(claim, ctx) } : { needsAction: false, reason: null, since: null };
 }
 

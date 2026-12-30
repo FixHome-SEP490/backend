@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
+import { IsNull } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../../common/decorators/require-permission.decorator';
@@ -20,6 +21,7 @@ import {
   ReviewWarrantyDeclineDto,
 } from './dto/warranty-claim.dto';
 import { WarrantyClaimsManagerController } from './warranty-claims-manager.controller';
+import { FORMER_DECLINE_WAITING_SQL } from './warranty-former-decline';
 import { NEEDS_ACTION_SQL, WarrantyClaimsManagerService } from './warranty-claims-manager.service';
 import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL } from './warranty-needs-action';
 
@@ -223,7 +225,7 @@ describe('manager warranty queue', () => {
     expect(queryBuilder.leftJoinAndSelect).toHaveBeenCalledWith('claim.technician', 'technician');
     expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(1, 'claim.status = :status', { status: WarrantyClaimStatus.SUBMITTED });
     expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(2, 'claim.technician_id = :technicianId', { technicianId: 'tech-1' });
-    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(3, 'claim.decline_review = :declineReview', { declineReview: 'pending' });
+    expect(queryBuilder.andWhere).toHaveBeenNthCalledWith(3, `(claim.decline_review = :declineReview OR ${FORMER_DECLINE_WAITING_SQL})`, { declineReview: 'pending' });
     expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('lower(left(claim.id::text, length(:search))) = lower(:search)');
     expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('serviceOrder.code');
     expect(queryBuilder.andWhere.mock.calls[3][0]).toContain('customer.full_name');
@@ -326,7 +328,7 @@ describe('manager assign', () => {
     await service.assign('claim-1', { technicianId: 'tech-2' }, SM);
 
     expect(claimTx.update).toHaveBeenCalledWith(
-      { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED, technicianId: 'tech-1' },
+      { id: 'claim-1', status: WarrantyClaimStatus.ACCEPTED, technicianId: 'tech-1', declineReview: IsNull() },
       expect.objectContaining({
         technicianId: 'tech-2', status: WarrantyClaimStatus.SUBMITTED, lastReminderAt: null, techRemindedAt: null, unfixableReportedAt: null, unfixableNote: null,
         unfixableEvidenceRefs: null, customerSlotRequired: false, declineReview: null, noShowFlaggedAt: null, customerResponse: null, awaitingPrompt: null,
@@ -531,7 +533,7 @@ describe('manager review of a decline or missed response', () => {
   it('costs the technician reputation only when the manager says the decline was not justified', async () => {
     const invalid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, technicianId: null, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
     await invalid.service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: false, note: 'Lịch của kỹ thuật viên còn trống.' }), SM);
-    expect(invalid.claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, expect.objectContaining({ declineReview: 'invalid', techRemindedAt: null }));
+    expect(invalid.claimRepo.update).toHaveBeenCalledWith(expect.objectContaining({ id: 'claim-1', declineReview: 'pending', status: WarrantyClaimStatus.SUBMITTED }), expect.objectContaining({ declineReview: 'invalid', techRemindedAt: null }));
     expect(invalid.cost.penalize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 'claim-1' }), 'decline', 'sm-1', expect.any(String));
     // The customer is told it is being handled (and not that anyone was judged).
     expect(invalid.notifier.toUser).toHaveBeenCalledWith('customer-1', expect.any(String), expect.not.stringContaining('trừ điểm'), 'WARRANTY_DECISION_MADE', 'order-1', expect.anything());
@@ -539,7 +541,7 @@ describe('manager review of a decline or missed response', () => {
     const valid = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declinedByTechnicianId: 'tech-1' }) });
     await valid.service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Có đơn xin nghỉ được duyệt.' }), SM);
     expect(valid.claimRepo.update).toHaveBeenCalledWith(
-      { id: 'claim-1', declineReview: 'pending' },
+      expect.objectContaining({ id: 'claim-1', declineReview: 'pending', technicianId: 'tech-1', declinedByTechnicianId: 'tech-1' }),
       expect.objectContaining({ declineReview: 'valid', customerSlotRequired: true, status: WarrantyClaimStatus.SUBMITTED }),
     );
     expect(valid.claimRepo.update).toHaveBeenCalledWith({ warrantyClaimId: 'claim-1', status: WarrantyVisitStatus.SCHEDULED }, { status: WarrantyVisitStatus.CANCELLED });
@@ -550,7 +552,7 @@ describe('manager review of a decline or missed response', () => {
   it('lets an excused silent technician keep the claim without asking the customer for a new session', async () => {
     const { claimRepo, service, notifier } = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.SUBMITTED, declineReview: 'pending', declineReasonCode: 'no_response' }) });
     await service.reviewDecline('claim-1', Object.assign(new ReviewWarrantyDeclineDto(), { valid: true, note: 'Mất sóng điện thoại.' }), SM);
-    expect(claimRepo.update).toHaveBeenCalledWith({ id: 'claim-1', declineReview: 'pending' }, expect.objectContaining({ declineReview: 'valid', techRemindedAt: null, lastReminderAt: null }));
+    expect(claimRepo.update).toHaveBeenCalledWith(expect.objectContaining({ id: 'claim-1', declineReview: 'pending', status: WarrantyClaimStatus.SUBMITTED }), expect.objectContaining({ declineReview: 'valid', techRemindedAt: null, lastReminderAt: null }));
     expect(notifier.toUser).not.toHaveBeenCalledWith('customer-1', expect.anything(), expect.anything(), 'WARRANTY_SLOT_REQUIRED', expect.anything());
   });
 
@@ -586,7 +588,7 @@ describe('manager close: the item could not be fixed', () => {
   it('lets the manager hand a claim the technician reported unfixable to another technician, and clears the report', async () => {
     const h = makeService({ claim: makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, unfixableReportedAt: new Date() }) });
     await h.service.assign('claim-1', { technicianId: 'tech-2' }, SM);
-    expect(h.claimTx.update).toHaveBeenCalledWith({ id: 'claim-1', status: WarrantyClaimStatus.IN_PROGRESS, technicianId: 'tech-1' }, expect.objectContaining({ unfixableReportedAt: null, status: WarrantyClaimStatus.SUBMITTED }));
+    expect(h.claimTx.update).toHaveBeenCalledWith({ id: 'claim-1', status: WarrantyClaimStatus.IN_PROGRESS, technicianId: 'tech-1', declineReview: IsNull() }, expect.objectContaining({ unfixableReportedAt: null, status: WarrantyClaimStatus.SUBMITTED }));
   });
 
   const inProgress = () => makeClaim({ status: WarrantyClaimStatus.IN_PROGRESS, handoverCount: 1, finalResult: WarrantyInspectionResult.COVERED_WORKMANSHIP, reviewedByManagerId: 'sm-1' });

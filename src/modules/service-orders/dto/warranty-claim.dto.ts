@@ -646,6 +646,7 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
     serviceName: string;
     addressSummary: string;
     customerName: string;
+    /** Always a string. '' when the reader may not call: an invitation not accepted yet, a closed claim, a claim handed to another technician. */
     customerPhone: string;
     /** Part lines of the original invoice: the technician names the faulty ones when proposing a part fault. */
     partLines: { id: string; name: string; quantity: number; partSource: string | null }[];
@@ -775,7 +776,7 @@ export class QueryWarrantyClaimsDto extends PaginationDto {
   @IsIn(WARRANTY_QUEUE_VIEWS)
   view?: WarrantyQueueView;
 
-  @ApiPropertyOptional({ enum: ['pending'], description: 'Only claims whose decline or missed response still waits for a manager' })
+  @ApiPropertyOptional({ enum: ['pending'], description: 'Only claims whose decline or missed response still waits for a manager, that of an earlier technician included' })
   @IsOptional()
   @IsIn(['pending'])
   declineReview?: 'pending';
@@ -791,6 +792,13 @@ export class ReviewWarrantyDeclineDto {
   @ApiProperty({ description: 'true: the decline was justified; false: it was not, and the technician loses reputation points' })
   @IsBoolean()
   valid: boolean;
+
+  @ApiPropertyOptional({ format: 'uuid', description:
+      'The technician whose reason is judged (detail.declined.by.id). Send it: a claim that moved on can hold the reason of an earlier '
+      + 'technician and of the current one. Without it the review shown on the claim is judged: the current technician\'s first, then the oldest' })
+  @IsOptional()
+  @IsCanonicalUuid()
+  technicianId?: string;
 
   @ApiProperty()
   @IsString()

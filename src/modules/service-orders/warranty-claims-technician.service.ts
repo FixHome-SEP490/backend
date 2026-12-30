@@ -27,7 +27,7 @@ import { SYSTEM_FLAGS } from './warranty-claim.mapper';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
-import { WarrantyCostService } from './warranty-cost.service';
+import { WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import type { OrderActor } from './order-access';
@@ -66,11 +66,11 @@ export class WarrantyClaimsTechnicianService {
   async getMine(claimId: string, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.claimRepo.findOne({ where: { id: claimId, technicianId: technician.id }, relations: ['technician'] });
     if (!claim) {
-      // A technician the claim was handed away from still reads it (and what it cost him), but no longer acts on it.
+      // A technician the claim was handed away from still reads it (and what it cost him), but no longer acts on it or reads the customer's phone.
       const past = await this.claimRepo.findOne({ where: { id: claimId }, relations: ['technician'] });
       const held = past ? await this.claimRepo.manager.query(`SELECT 1 FROM warranty_handovers WHERE warranty_claim_id = $1 AND from_technician_id = $2 LIMIT 1`, [claimId, technician.id]) as unknown[] : [];
       if (!past || !held.length) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
-      const [view] = await this.reader.toStaffViews([past], { hideFaceSimilarity: true });
+      const [view] = await this.reader.toStaffViews([past], { hideFaceSimilarity: true, formerTechnician: true });
       return { ...view, reassignedAway: true };
     }
     const [view] = await this.reader.toStaffViews([claim], { hideFaceSimilarity: true });
@@ -345,6 +345,7 @@ export class WarrantyClaimsTechnicianService {
     await this.assertFaultyPartsReplaced(claim.serviceOrderId, visit);
     const lineCompletions = this.lineCompletionsOf(dto, visit);
 
+    const payout = { withheld: 0 };
     await this.claimRepo.manager.transaction(async (manager) => {
       const updated = await manager.getRepository(WarrantyClaim).update(
         { id: claim.id, status: WarrantyClaimStatus.IN_PROGRESS, technicianId: technician.id },
@@ -358,7 +359,7 @@ export class WarrantyClaimsTechnicianService {
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       // A claim handed over to this technician: FixHome pays the labour (the original technician was charged the advance).
-      await this.cost?.payReplacement(manager, claim, 'work');
+      await this.cost?.payReplacement(manager, claim, 'work', payout);
       await manager.getRepository(WarrantyVisit).update(
         { id: visit.id, status: WarrantyVisitStatus.INSPECTED },
         {
@@ -371,6 +372,7 @@ export class WarrantyClaimsTechnicianService {
       );
     });
     await this.proof.recordCompletionPosition(visit, claim, dto);
+    await tellPayoutWithheld(this.notifier, claim, payout.withheld);
     await this.notifier.toUser(
       claim.customerId,
       'Vui lòng xác nhận bảo hành đã hoàn tất',

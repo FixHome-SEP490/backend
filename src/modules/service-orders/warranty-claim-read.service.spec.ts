@@ -242,7 +242,7 @@ describe('WarrantyClaimReadService face match', () => {
     return new WarrantyClaimReadService(
       { find: vi.fn().mockResolvedValue([{ id: 'order-1', code: 'SO-1', bookingId: 'b-1' }]), manager: MANAGER() } as any,
       { find: vi.fn().mockResolvedValue([{ id: 'b-1', customerId: 'c-1' }]) } as any,
-      { find: vi.fn().mockResolvedValue([]) } as any,
+      { find: vi.fn().mockResolvedValue([{ id: 'c-1', fullName: 'Khách A', phoneNumber: '0911' }]) } as any,
       { find: vi.fn().mockResolvedValue([]) } as any,
       { find: vi.fn().mockResolvedValue([{ id: 'visit-1', warrantyClaimId: 'claim-1', status: 'checked_in', createdAt: new Date() }]) } as any,
       { find: vi.fn().mockResolvedValue([]) } as any,
@@ -255,6 +255,19 @@ describe('WarrantyClaimReadService face match', () => {
     expect(manager.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: 82 });
     const [technician] = await build().toStaffViews([claim], { hideFaceSimilarity: true });
     expect(technician.visit?.proof).toMatchObject({ faceStatus: 'approved', faceSimilarity: null });
+  });
+
+  it('P1-03: blanks the customer phone for a technician once the claim is closed or handed away, never for managers', async () => {
+    const phone = async (status: string, options?: Parameters<WarrantyClaimReadService['toStaffViews']>[1]) =>
+      (await build().toStaffViews([{ ...claim, status }], options))[0].order.customerPhone;
+    for (const status of ['accepted', 'inspected', 'in_progress', 'awaiting_customer', 'disputed']) {
+      expect(await phone(status, { hideFaceSimilarity: true })).toBe('0911');
+      expect(await phone(status, { hideFaceSimilarity: true, formerTechnician: true })).toBe('');
+    }
+    for (const status of ['resolved', 'rejected']) {
+      expect(await phone(status, { hideFaceSimilarity: true })).toBe('');
+      expect(await phone(status)).toBe('0911');
+    }
   });
 
   it('keeps the manager-queue fields out of technician reads', async () => {
