@@ -198,42 +198,71 @@ export class WarrantyCostService {
       description: kind === 'work' ? `Tiền công${parts > 0 ? ' và linh kiện' : ''} bảo hành thay thế đơn #${order?.code ?? ''}` : `Phí đi lại bảo hành không thuộc bảo hành đơn #${order?.code ?? ''}`,
       allowNegative: true, manager,
     });
-    await this.fundFromOriginalTechnician(manager, claim, order?.code ?? '', amount, replacements);
+    await this.fundFromOriginalTechnician(manager, claim, order?.code ?? '', replacements);
     return amount;
   }
 
   /**
-   * What the new technician was paid comes first from the original technician (the labour advance taken at handover, plus
-   * the old part's price up to the new part's); FixHome bears the rest and it is recorded on the handover (PO 21/12/2026).
+   * What the new technician was paid comes first from the original technician (the labour advance taken at the first
+   * handover, plus the old part's price up to the new part's); FixHome bears the rest (PO 21/12/2026). The advance is read
+   * from the claim, whoever holds it now: after A to B to C it is still A's. Excused or refunded, nothing is taken from him.
    */
-  private async fundFromOriginalTechnician(manager: EntityManager, claim: WarrantyClaim, orderCode: string, paid: number, replacements: OrderPartDeclaration[]): Promise<void> {
-    const rows = await manager.query(
-      `SELECT from_technician_id, advance_amount FROM warranty_handovers
-        WHERE warranty_claim_id = $1 AND to_technician_id = $2 AND charged AND refunded_at IS NULL ORDER BY sequence DESC LIMIT 1`,
-      [claim.id, claim.technicianId],
-    ) as Array<{ from_technician_id: string | null; advance_amount: string }>;
-    const handover = rows[0];
-    let collected = handover ? Number(handover.advance_amount) : 0;
-    const oldIds = replacements.map((d) => d.replacesId).filter((id): id is string => !!id);
-    if (handover?.from_technician_id && oldIds.length) {
-      const olds = await manager.find(OrderPartDeclaration, { where: { id: In(oldIds) } });
-      const oldPrice = olds.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
+  private async fundFromOriginalTechnician(manager: EntityManager, claim: WarrantyClaim, orderCode: string, replacements: OrderPartDeclaration[]): Promise<void> {
+    const [advance] = await manager.query(
+      `SELECT from_technician_id FROM warranty_handovers
+        WHERE warranty_claim_id = $1 AND charged AND refunded_at IS NULL ORDER BY sequence LIMIT 1`,
+      [claim.id],
+    ) as Array<{ from_technician_id: string | null }>;
+    if (advance?.from_technician_id && replacements.length) {
+      const oldPrice = (await this.originalParts(manager, claim.id, replacements)).reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
       const newPrice = replacements.reduce((sum, d) => sum + Number(d.referencePriceVnd), 0);
       const charge = Math.min(oldPrice, newPrice);
       if (charge > 0) {
-        const wallet = await this.walletService.getOrCreateWallet(handover.from_technician_id, manager);
+        const wallet = await this.walletService.getOrCreateWallet(advance.from_technician_id, manager);
         await this.walletService.mutateBalance({
           walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, debit: true, amount: charge,
           referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `WARRANTY_PARTS_CHARGE:${claim.id}`,
           description: `Thu tiền linh kiện bảo hành giao cho kỹ thuật viên khác, đơn #${orderCode}`, allowNegative: true, manager,
         });
-        collected += charge;
       }
     }
+    await this.recordPlatformShare(manager, claim.id);
+  }
+
+  /** The parts of the original job behind these replacements: a part an earlier technician fitted in this same claim is not the original technician's. */
+  private async originalParts(manager: EntityManager, claimId: string, replacements: OrderPartDeclaration[]): Promise<OrderPartDeclaration[]> {
+    const originals: OrderPartDeclaration[] = [];
+    let ids = replacements.map((d) => d.replacesId).filter((id): id is string => !!id);
+    while (ids.length) {
+      const olds = await manager.find(OrderPartDeclaration, { where: { id: In(ids) } });
+      const fittedHere = olds.filter((d) => d.warrantyClaimId === claimId && !!d.replacesId);
+      originals.push(...olds.filter((d) => !fittedHere.includes(d)));
+      ids = fittedHere.map((d) => d.replacesId as string);
+    }
+    return originals;
+  }
+
+  /**
+   * What FixHome bears, on the handover of the technician paid last: everything the ledger paid out for the claim, less what was
+   * really taken from the original technician and not given back, less what earlier handovers already record. Reading totals
+   * keeps an advance that paid one technician from being counted again for the next, and a second run writes the same figure.
+   */
+  private async recordPlatformShare(manager: EntityManager, claimId: string): Promise<void> {
     await manager.query(
-      `UPDATE warranty_handovers SET platform_covered_amount = $3
-        WHERE warranty_claim_id = $1 AND to_technician_id = $2 AND sequence = (SELECT max(sequence) FROM warranty_handovers WHERE warranty_claim_id = $1 AND to_technician_id = $2)`,
-      [claim.id, claim.technicianId, Math.max(0, paid - collected)],
+      `WITH paid AS (
+         SELECT t.amount, w.technician_id FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id
+          WHERE t.idempotency_key IN ('WARRANTY_PAYOUT:' || $1::text, 'WARRANTY_VISIT:' || $1::text)
+       ), last_paid AS (
+         SELECT h.id FROM warranty_handovers h JOIN paid p ON p.technician_id = h.to_technician_id
+          WHERE h.warranty_claim_id = $1::uuid ORDER BY h.sequence DESC LIMIT 1
+       )
+       UPDATE warranty_handovers h SET platform_covered_amount = GREATEST(0,
+           (SELECT COALESCE(sum(amount), 0) FROM paid)
+         - (SELECT COALESCE(sum(a.advance_amount), 0) FROM warranty_handovers a WHERE a.warranty_claim_id = $1::uuid AND a.charged AND a.refunded_at IS NULL)
+         - (SELECT COALESCE(sum(t.amount), 0) FROM wallet_transactions t WHERE t.idempotency_key = 'WARRANTY_PARTS_CHARGE:' || $1::text)
+         - (SELECT COALESCE(sum(o.platform_covered_amount), 0) FROM warranty_handovers o WHERE o.warranty_claim_id = $1::uuid AND o.id <> h.id))
+        FROM last_paid WHERE h.id = last_paid.id`,
+      [claimId],
     );
   }
 

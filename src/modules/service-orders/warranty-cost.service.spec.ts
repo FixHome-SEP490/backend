@@ -202,7 +202,7 @@ describe('handover money', () => {
     const m = make();
     m.manager.findOne = vi.fn(async (e: { name: string }) => (e.name === 'Invoice' ? { id: 'inv-1', laborTotal: '300000' } : null));
     // The new part cost 250.000 and replaces a 200.000 part; the labour advance charged at handover was 100.000.
-    m.manager.query = vi.fn(async (sql: string) => (sql.includes('SELECT from_technician_id') ? [{ from_technician_id: 'tech-1', advance_amount: '100000' }] : []));
+    m.manager.query = vi.fn(async (sql: string) => (sql.includes('SELECT from_technician_id') ? [{ from_technician_id: 'tech-1' }] : []));
     m.manager.find = vi.fn(async (e: { name: string; }, o?: any) => (e.name === 'OrderPartDeclaration'
       ? (o?.where?.warrantyClaimId ? [{ id: 'new-1', referencePriceVnd: '250000', replacesId: 'old-1' }] : [{ id: 'old-1', referencePriceVnd: '200000' }]) : []));
 
@@ -211,7 +211,7 @@ describe('handover money', () => {
     expect(m.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ walletId: 'wallet-of-tech-2', amount: 550_000, idempotencyKey: 'WARRANTY_PAYOUT:claim-1' }));
     // The old technician pays the old part's price (the lower of the two), not the extra 50.000.
     expect(m.walletService.mutateBalance).toHaveBeenCalledWith(expect.objectContaining({ walletId: 'wallet-of-tech-1', debit: true, amount: 200_000, idempotencyKey: 'WARRANTY_PARTS_CHARGE:claim-1' }));
-    // 550.000 paid - 100.000 advance - 200.000 old part = 250.000 borne by FixHome.
-    expect(m.manager.query).toHaveBeenCalledWith(expect.stringContaining('platform_covered_amount'), ['claim-1', 'tech-2', 250_000]);
+    // FixHome's share is worked out in SQL from the ledger: its figures are proven in warranty-handover-money.postgres.spec.ts.
+    expect(m.manager.query).toHaveBeenCalledWith(expect.stringContaining('platform_covered_amount'), ['claim-1']);
   });
 });
