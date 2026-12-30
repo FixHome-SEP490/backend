@@ -338,6 +338,8 @@ describe.skipIf(!PG)('money integrity on isolated PostgreSQL', () => {
       credits: await count('wallet_transactions t JOIN wallets w ON w.id=t.wallet_id WHERE w.technician_id=$1', [link.technician.id]),
     });
 
+    const entriesOf = async (userId: string) => (await db.query(`SELECT t.amount::int AS amount FROM customer_wallet_transactions t JOIN customer_wallets w ON w.id=t.wallet_id WHERE w.user_id=$1 AND t.type='invoice_payment'`, [userId])).map((r: { amount: number }) => r.amount);
+
     for (const kind of ['solo', 'visit'] as const) {
       it(`${kind}: the wallet pays while the callback waits: one settlement, one held payment, one case, also after replays`, async () => {
         const link = await links[kind]();
@@ -372,6 +374,29 @@ describe.skipIf(!PG)('money integrity on isolated PostgreSQL', () => {
         expect(await state(link)).toMatchObject({ attempt: { status: 'verified', code: null }, cases: 0, audits: 0, settled: n, paid: n, customerPaid: 0, credits: n });
       });
     }
+
+    it('solo: the invoice was reissued at 320.000đ while the 120.000đ link was still pending: the money is held once, the new invoice stays unpaid', async () => {
+      const link = await soloLink();
+      await orders.requestHandoverUpdate(link.orderId, 'Thiếu một linh kiện', link.customer);
+      await seed((q) => q(`INSERT INTO order_part_declarations(service_order_id,quotation_id,name,quantity,source,billed,reference_price_vnd,status,no_serial,no_old_part,installed_at)
+        SELECT $1,(SELECT id FROM quotations WHERE service_order_id=$1 LIMIT 1),'Tụ điện',1,(enum_range(NULL::part_declaration_source_enum))[1],true,200000,'installed',true,true,now()`, [link.orderId]));
+      await orders.requestCompletion(link.orderId, {}, link.technician);
+      expect(await state(link)).toMatchObject({ attempt: { status: 'pending', code: null }, cases: 0 });
+      expect((await finance.handleVnpayIpn({ ...link.query, vnp_SecureHash: '0'.repeat(128) })).RspCode).toBe('97');
+      const url = `https://pay.example.test/?${new URLSearchParams({ vnp_TxnRef: link.query.vnp_TxnRef, vnp_Amount: '32000000', vnp_CreateDate: link.query.vnp_PayDate })}`;
+      expect((await finance.handleVnpayIpn(ipnFor(url))).RspCode).toBe('04');
+      expect(await state(link)).toMatchObject({ attempt: { status: 'pending', code: null }, cases: 0, audits: 0 });
+
+      const held = { attempt: { status: 'cancelled', code: 'VNPAY_PAID_AFTER_CLOSE' }, reference: link.query.vnp_TransactionNo, cases: 1, audits: 1, settled: 0, paid: 0, customerPaid: 0, credits: 0 };
+      for (const answer of await Promise.all([finance.handleVnpayIpn(link.query), finance.handleVnpayIpn(link.query)])) expect(['00', '02']).toContain(answer.RspCode);
+      expect(await state(link)).toEqual(held);
+      expect((await finance.handleVnpayIpn(link.query)).RspCode).toBe('02');
+      expect(await state(link)).toEqual(held);
+      // The reissued invoice is still the customer's to pay, in full and by any rail.
+      await finance.payInvoiceWithWallet(link.invoiceId, link.customer);
+      expect(await entriesOf(link.customer.id)).toEqual([320000]);
+      expect(await state(link)).toEqual({ ...held, settled: 1, paid: 1, customerPaid: 1, credits: 1 });
+    });
 
     it('voucher: the hold and its link expire under the wallet payment: the evidence is quarantined and the money held once', async () => {
       const o = await handedOver(120000), reservation = await voucherOn(o.customer, o.orderId);

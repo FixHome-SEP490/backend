@@ -1399,7 +1399,7 @@ export class FinanceService implements GuaranteeSettler {
         },
         PaymentMode.LIVE,
       );
-      // Closed since it was read above (link expired, paid another way): the money goes to staff like any other late payment.
+      // Closed since it was read above (link expired, paid another way), or the bill is not this amount any more: the money goes to staff like any other late payment.
       if (applied?.status === PaymentAttemptStatus.CANCELLED) {
         await this.holdLateVnpayPayment('payment', payment.id, query);
       }
@@ -2612,7 +2612,9 @@ export class FinanceService implements GuaranteeSettler {
         const order = await manager.findOne(ServiceOrder, { where: { id: invoice.serviceOrderId } });
         const due = await this.dueForInvoice(manager, order ? { id: order.bookingId } : null, invoice);
         if (due.dueVnd !== Number(current.amount)) {
-          current.status = PaymentAttemptStatus.FAILED;
+          // The bill changed after the link was made (reissued at handover). VNPay already has the money, so the attempt is
+          // closed, not failed: only a closed one is held for staff (holdLateVnpayPayment), like ALLOCATION_CHANGED of a visit.
+          current.status = current.provider === 'vnpay' ? PaymentAttemptStatus.CANCELLED : PaymentAttemptStatus.FAILED;
           current.failureCode = ErrorCodes.PAYMENT_AMOUNT_MISMATCH;
           return paymentRepository.save(current);
         }
