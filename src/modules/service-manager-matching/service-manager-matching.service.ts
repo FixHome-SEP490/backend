@@ -54,7 +54,9 @@ const BUCKET_SQL: Record<MatchingBucket, string | null> = {
   active_matching: `f.booking_status='matching'`,
   exhausted: VERIFIED_EXHAUSTION_SQL,
   closed_other: `f.booking_status='closed' AND NOT (${VERIFIED_EXHAUSTION_SQL})`,
-  overdue: `f.overdue`,
+  // A work bucket: only units still waiting for a technician. Units already matched, cancelled or closed whose window has
+  // passed need nothing from the SM (the overdue checkbox still finds them in any status).
+  overdue: `f.overdue AND f.booking_status IN ('submitted','matching')`,
   // Still open (the notice's candidates: no technician yet), over the refused/expired threshold, plus "the customer is
   // labelled high risk", bound per request from highRiskCustomerIds (the label is not SQL).
   high_risk: `${HIGH_RISK_OPEN_SQL} AND ${HIGH_RISK_MISSES_SQL}`,
