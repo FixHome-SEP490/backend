@@ -324,4 +324,89 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       expect([await ledger(k), await borne(k)]).toEqual(before);
     });
   });
+
+  describe('A-NEW-02 a claim whose one payout already went to B never reports C as paid', () => {
+    /** B did the work with a new part, was paid, and the customer disputes it. */
+    async function disputedAfterB() {
+      const k = await claimed();
+      await handOverAtAdvance(k, k.b);
+      await startRework(k, k.b, k.oldPartId);
+      const ofB = await swapPart(k, k.oldPartId, 250_000);
+      await finish(k, k.b);
+      await db.query(`UPDATE warranty_claims SET status='disputed', customer_response='disputed', customer_responded_at=now() WHERE id=$1`, [k.claimId]);
+      return { k, ofB };
+    }
+    const told = (mock: { mock: { calls: unknown[][] } }) => mock.mock.calls.map((call) => call.join(' | '));
+
+    it('C finishes the work: no money moves, FixHome\'s share stays B\'s, and C and the managers are told', async () => {
+      const { k, ofB } = await disputedAfterB();
+      const before = await ledger(k);
+      await assign(k.claimId, k.c);
+      await startRework(k, k.c, ofB);
+      await swapPart(k, ofB, 260_000);
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await finish(k, k.c);
+
+      expect(await ledger(k)).toEqual(before);
+      expect([await change(k.a), await change(k.b), await change(k.c)]).toEqual([-300_000, 550_000, 0]);
+      expect(await borne(k)).toEqual([250_000, 0]);
+      // The claim itself goes on: the customer is asked to confirm the work.
+      expect((await db.query('SELECT status::text AS s FROM warranty_claims WHERE id=$1', [k.claimId]))[0].s).toBe('awaiting_customer');
+      expect(told(notifier.toUser).filter((text) => text.startsWith(k.c.id))).toEqual([expect.stringMatching(/chưa chi 560\.000 ₫/)]);
+      expect(told(notifier.toManagers)).toEqual([expect.stringMatching(/chưa chi 560\.000 ₫/)]);
+      expect(await db.query(`SELECT "after" FROM audit_logs WHERE action='WARRANTY_PAYOUT_WITHHELD' AND resource_id=$1`, [k.claimId]))
+        .toEqual([{ after: { technicianId: k.c.id, kind: 'work', amount: 560_000, paidToTechnicianId: k.b.id } }]);
+    });
+
+    it('answers 0 for C and the amount really posted for B, however often it is asked', async () => {
+      const { k } = await disputedAfterB();
+      const repo = db.getRepository(WarrantyClaim);
+      const pay = async () => db.transaction(async (tx) => cost.payReplacement(tx, await repo.findOneByOrFail({ id: k.claimId }), 'work'));
+      expect(await pay()).toBe(550_000);
+      await assign(k.claimId, k.c);
+      const before = await ledger(k);
+      expect([await pay(), await pay()]).toEqual([0, 0]);
+      expect(await ledger(k)).toEqual(before);
+    });
+
+    it('two visits concluded not covered: the fee paid to B is not reported as paid to C', async () => {
+      const k = await claimed();
+      const visit = async (who: Actor) => {
+        await technician.accept(k.claimId, { scheduledAt: new Date(Date.now() + 3600_000).toISOString() }, who);
+        await technician.checkIn(k.claimId, {}, who);
+        const photo = 'https://img.example.test/a.jpg';
+        await technician.propose(k.claimId, { result: 'not_covered', notCoveredReasonCode: 'customer_misuse', findings: 'Khách tự tháo máy ra', evidenceRefs: [photo],
+          partChecks: [{ declarationId: k.oldPartId, sealStatus: 'intact', photoRef: photo }] } as never, who);
+        await manager.approve(k.claimId, { customerNote: 'Lỗi do tự tháo máy' }, sm);
+      };
+      await handOverAtAdvance(k, k.b);
+      await visit(k.b);
+      await db.query(`UPDATE warranty_claims SET status='disputed', customer_response='disputed' WHERE id=$1`, [k.claimId]);
+      await assign(k.claimId, k.c);
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await visit(k.c);
+      expect([await change(k.a), await change(k.b), await change(k.c)]).toEqual([-100_000, 100_000, 0]);
+      expect(told(notifier.toUser).some((text) => text.startsWith(k.c.id) && /chưa chi 100\.000 ₫/.test(text))).toBe(true);
+      expect(told(notifier.toManagers).some((text) => /chưa chi 100\.000 ₫/.test(text))).toBe(true);
+    });
+
+    it('a manager who approves the work does not promise C a payout that is already used', async () => {
+      const { k } = await disputedAfterB();
+      const approve = async () => {
+        await db.query(`UPDATE warranty_claims SET status='inspected' WHERE id=$1`, [k.claimId]);
+        await seed(async (q) => {
+          await q(`INSERT INTO warranty_visits(warranty_claim_id,technician_id,status,scheduled_at,proposed_result) SELECT id, technician_id, 'inspected', now(), 'covered_workmanship' FROM warranty_claims WHERE id=$1`, [k.claimId]);
+        });
+        notifier.toUser.mockClear();
+        await manager.approve(k.claimId, {}, sm);
+        return told(notifier.toUser).filter((text) => /đã được duyệt/.test(text));
+      };
+      await assign(k.claimId, k.c);
+      expect(await approve()).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước/)]);
+      const fresh = await claimed();
+      await handOverAtAdvance(fresh, fresh.b);
+      k.claimId = fresh.claimId;
+      expect(await approve()).toEqual([expect.stringMatching(/FixHome trả công và linh kiện/)]);
+    });
+  });
 });

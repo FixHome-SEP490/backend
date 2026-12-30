@@ -9,6 +9,7 @@ import {
   WalletTransactionType,
   WarrantyStatus,
 } from '../../shared/enums';
+import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { Booking } from '../bookings/entities/booking.entity';
 import { CustomerWalletService } from '../customer-wallet/customer-wallet.service';
 import { ReputationService } from '../reputation/reputation.service';
@@ -23,6 +24,7 @@ import { TechnicianAssignment } from './entities/technician-assignment.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { OrderPartDeclaration } from './entities/order-part-declaration.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
+import type { WarrantyNotifier } from './warranty-notifier.service';
 
 const REFERENCE = 'WARRANTY_CLAIM';
 
@@ -37,6 +39,23 @@ export function technicianShareOfRefund(invoice: Pick<Invoice, 'laborTotal' | 'c
     + Math.round(Math.max(0, refunded - labor) * (1 - Number(invoice.partsWarrantyOpsRateSnapshot ?? 0)));
   return Math.max(0, Math.min(share, payout));
 }
+
+/** A replacement technician finished but the claim's one payout is already used: say so to him and to the managers, who decide. */
+export async function tellPayoutWithheld(notifier: Pick<WarrantyNotifier, 'toUser' | 'toManagers'>, claim: Pick<WarrantyClaim, 'id' | 'serviceOrderId' | 'technicianId'>, withheld: number): Promise<void> {
+  if (withheld <= 0) return;
+  const amount = `${withheld.toLocaleString('vi-VN')} ₫`;
+  await notifier.toUser(
+    claim.technicianId, 'Lượt bảo hành này chưa được chi trả',
+    `Yêu cầu bảo hành này đã chi một lần cho kỹ thuật viên trước nên hệ thống chưa chi ${amount} cho bạn. Quản lý dịch vụ đã nhận được thông tin để xem xét.`,
+    'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id,
+  );
+  await notifier.toManagers(
+    'Có lượt bảo hành chưa được chi trả',
+    `Yêu cầu bảo hành đã chi một lần cho kỹ thuật viên trước nên hệ thống chưa chi ${amount} cho kỹ thuật viên đang phụ trách. Vui lòng xem xét.`,
+    'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id,
+  );
+}
+
 const invalid = (message: string) => new BusinessException(ErrorCodes.VALIDATION_FAILED, message);
 
 /**
@@ -174,8 +193,12 @@ export class WarrantyCostService {
   /**
    * The replacement technician is paid by FixHome: labour of the faulty lines (capped) when the work is reported done, a fixed
    * visit fee when the claim is concluded not covered. Only claims that were handed over; once per claim.
+   *
+   * Returns what this technician really has in the ledger. The key is per claim, so when an earlier technician was already paid
+   * the ledger answers with that entry: this one gets nothing, nobody is charged for it, and `out.withheld` says how much was
+   * not paid, for the caller to tell (tellPayoutWithheld).
    */
-  async payReplacement(manager: EntityManager, claim: WarrantyClaim, kind: 'work' | 'visit'): Promise<number> {
+  async payReplacement(manager: EntityManager, claim: WarrantyClaim, kind: 'work' | 'visit', out?: { withheld: number }): Promise<number> {
     if (!claim.technicianId || (claim.handoverCount ?? 0) < 1) return 0;
     const labour = kind === 'work' ? await this.laborOf(manager, claim, true) : await this.config.getInt('warranty.replacement_visit_fee', 100000);
     // The new technician also gets the price of the parts they bought and documented (PO 21/12/2026).
@@ -192,14 +215,33 @@ export class WarrantyCostService {
     if (amount <= 0) return 0;
     const order = await manager.findOneBy(ServiceOrder, { id: claim.serviceOrderId });
     const wallet = await this.walletService.getOrCreateWallet(claim.technicianId, manager);
-    await this.walletService.mutateBalance({
+    const { transaction: posted } = await this.walletService.mutateBalance({
       walletId: wallet.id, type: WalletTransactionType.ADJUSTMENT, amount,
       referenceType: REFERENCE, referenceId: claim.id, idempotencyKey: `${kind === 'work' ? 'WARRANTY_PAYOUT' : 'WARRANTY_VISIT'}:${claim.id}`,
       description: kind === 'work' ? `Tiền công${parts > 0 ? ' và linh kiện' : ''} bảo hành thay thế đơn #${order?.code ?? ''}` : `Phí đi lại bảo hành không thuộc bảo hành đơn #${order?.code ?? ''}`,
       allowNegative: true, manager,
     });
+    const paid = posted.walletId === wallet.id && posted.referenceType === REFERENCE && posted.referenceId === claim.id ? Number(posted.amount) : 0;
+    if (out) out.withheld = Math.max(0, amount - paid);
+    if (paid === 0) {
+      const [earlier] = await manager.query('SELECT technician_id FROM wallets WHERE id = $1', [posted.walletId]) as Array<{ technician_id: string }>;
+      await manager.insert(AuditLog, {
+        actorUserId: null, actorRole: null, action: 'WARRANTY_PAYOUT_WITHHELD', resourceType: 'warranty_claim', resourceId: claim.id,
+        after: { technicianId: claim.technicianId, kind, amount, paidToTechnicianId: earlier?.technician_id ?? null },
+      });
+      return 0;
+    }
     await this.fundFromOriginalTechnician(manager, claim, order?.code ?? '', replacements);
-    return amount;
+    return paid;
+  }
+
+  /** The claim's one payout for the work already went to another technician: whoever holds it now is not promised one. */
+  async workPaidToOther(claim: Pick<WarrantyClaim, 'id' | 'technicianId'>, manager: EntityManager): Promise<boolean> {
+    const rows = await manager.query(
+      `SELECT 1 FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id WHERE t.idempotency_key = $1 AND w.technician_id IS DISTINCT FROM $2`,
+      [`WARRANTY_PAYOUT:${claim.id}`, claim.technicianId],
+    ) as unknown[];
+    return rows.length > 0;
   }
 
   /**

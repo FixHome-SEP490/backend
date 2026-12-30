@@ -29,7 +29,7 @@ import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
-import { WarrantyCostService } from './warranty-cost.service';
+import { WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
 import { listEligibleWarrantyTechnicians, warrantyIneligibility, type WarrantyEligibilityContext } from './warranty-technician-eligibility';
@@ -280,6 +280,7 @@ export class WarrantyClaimsManagerService {
       throw invalid('Kết luận lỗi linh kiện cần kỹ thuật viên chọn linh kiện bị lỗi.');
     }
 
+    const payout = { withheld: 0 };
     // The decision is one commit.
     await this.dataSource.transaction(async (tx) => {
       // The lines the claim covers: what the manager sets, else what the technician found when the result is unchanged.
@@ -308,12 +309,17 @@ export class WarrantyClaimsManagerService {
       );
       if (updated.affected !== 1) throw conflict('Yêu cầu bảo hành đã được xử lý.');
       // A replacement technician who came and found nothing covered is paid the fixed visit fee; the customer pays nothing.
-      if (!covered) await this.cost.payReplacement(tx, claim, 'visit');
+      if (!covered) await this.cost.payReplacement(tx, claim, 'visit', payout);
     });
 
     await this.audit(manager, 'WARRANTY_PROPOSAL_APPROVED', claim, { proposed }, { final, reasonCode, overridden: final !== proposed, overrideReason: dto.overrideReason ?? null });
+    await tellPayoutWithheld(this.notifier, claim, payout.withheld);
     if (covered) {
-      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', claim.handoverCount >= 1
+      const handed = claim.handoverCount >= 1;
+      const alreadyPaid = handed && await this.cost.workPaidToOther(claim, this.claimRepo.manager);
+      await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', alreadyPaid
+        ? 'Vui lòng xử lý bảo hành. Tiền công của yêu cầu này đã chi cho kỹ thuật viên trước; hãy trao đổi với quản lý dịch vụ về phần của bạn trước khi làm.'
+        : handed
         ? 'Vui lòng xử lý bảo hành. FixHome trả công và linh kiện thay thế theo giá thật có hóa đơn.'
         : 'Vui lòng xử lý bảo hành. Công thay lại và linh kiện thay thế do bạn chịu, không tính tiền khách.', 'WARRANTY_APPROVED', claim.serviceOrderId, claim.id);
       await this.notifier.toUser(claim.customerId, 'Yêu cầu bảo hành được chấp nhận', 'Kỹ thuật viên sẽ xử lý bảo hành cho bạn, bạn không phải trả thêm chi phí.', 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);

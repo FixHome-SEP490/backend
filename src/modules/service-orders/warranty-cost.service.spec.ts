@@ -33,7 +33,8 @@ const make = (options: { paid?: boolean; grandTotal?: number; refunded?: number;
   };
   const walletService = {
     getOrCreateWallet: vi.fn(async (technicianId: string) => ({ id: `wallet-of-${technicianId}` })),
-    mutateBalance: vi.fn().mockResolvedValue({}),
+    // The ledger answers with the entry it holds for the key; here always a new one.
+    mutateBalance: vi.fn(async (entry: Record<string, unknown>) => ({ transaction: entry })),
   };
   const customerWallet = { refundedForOrder: vi.fn().mockResolvedValue(options.refunded ?? 0), apply: vi.fn().mockResolvedValue({}) };
   const reputation = { penalizeWarranty: vi.fn().mockResolvedValue(null) };
