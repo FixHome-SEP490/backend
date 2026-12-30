@@ -646,6 +646,7 @@ export class StaffWarrantyClaimDto extends WarrantyClaimViewDto {
     serviceName: string;
     addressSummary: string;
     customerName: string;
+    /** Always a string. '' when the reader may not call: an invitation not accepted yet, a closed claim, a claim handed to another technician. */
     customerPhone: string;
     /** Part lines of the original invoice: the technician names the faulty ones when proposing a part fault. */
     partLines: { id: string; name: string; quantity: number; partSource: string | null }[];

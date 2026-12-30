@@ -66,11 +66,11 @@ export class WarrantyClaimsTechnicianService {
   async getMine(claimId: string, technician: OrderActor): Promise<StaffWarrantyClaimDto> {
     const claim = await this.claimRepo.findOne({ where: { id: claimId, technicianId: technician.id }, relations: ['technician'] });
     if (!claim) {
-      // A technician the claim was handed away from still reads it (and what it cost him), but no longer acts on it.
+      // A technician the claim was handed away from still reads it (and what it cost him), but no longer acts on it or reads the customer's phone.
       const past = await this.claimRepo.findOne({ where: { id: claimId }, relations: ['technician'] });
       const held = past ? await this.claimRepo.manager.query(`SELECT 1 FROM warranty_handovers WHERE warranty_claim_id = $1 AND from_technician_id = $2 LIMIT 1`, [claimId, technician.id]) as unknown[] : [];
       if (!past || !held.length) throw new BusinessException(ErrorCodes.NOT_FOUND, 'Không tìm thấy yêu cầu bảo hành.');
-      const [view] = await this.reader.toStaffViews([past], { hideFaceSimilarity: true });
+      const [view] = await this.reader.toStaffViews([past], { hideFaceSimilarity: true, formerTechnician: true });
       return { ...view, reassignedAway: true };
     }
     const [view] = await this.reader.toStaffViews([claim], { hideFaceSimilarity: true });

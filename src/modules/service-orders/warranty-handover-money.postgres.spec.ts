@@ -540,4 +540,47 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       expect(await waiting(k)).toBe(false);
     });
   });
+
+  describe('P1-03 who reads the customer\'s phone on a warranty claim', () => {
+    const phoneOf = async (who: Actor) => (await db.query('SELECT phone_number AS p FROM users WHERE id=$1', [who.id]))[0].p as string;
+    const setStatus = (k: Case, status: string) => db.query('UPDATE warranty_claims SET status=$2 WHERE id=$1', [k.claimId, status]);
+
+    it('active claim: its technician and the managers read it, in the list and the detail', async () => {
+      const k = await claimed(), phone = await phoneOf(k.customer);
+      expect(phone).toMatch(/^09\d{8}$/);
+      for (const status of ['accepted', 'inspected', 'in_progress', 'awaiting_customer', 'disputed']) {
+        await setStatus(k, status);
+        expect((await technician.getMine(k.claimId, k.a)).order.customerPhone).toBe(phone);
+        expect((await technician.listMine(k.a)).items[0].order.customerPhone).toBe(phone);
+        expect((await manager.get(k.claimId)).order.customerPhone).toBe(phone);
+      }
+    });
+
+    it('closed claim: blank for its technician, history kept; the managers still read it', async () => {
+      const k = await claimed(), phone = await phoneOf(k.customer);
+      for (const status of ['resolved', 'rejected']) {
+        await setStatus(k, status);
+        for (const view of [await technician.getMine(k.claimId, k.a), (await technician.listMine(k.a)).items[0]]) {
+          expect(view.order).toMatchObject({ customerPhone: '', customerName: 'Tài khoản thử', addressSummary: '1 Đường Thử, Huyện Thử, Tỉnh Thử' });
+          expect(JSON.stringify(view)).not.toContain(phone);
+        }
+        expect((await manager.get(k.claimId)).order.customerPhone).toBe(phone);
+        expect((await detail.get(k.claimId)).order.customerPhone).toBe(phone);
+      }
+    });
+
+    it('handed over: the former technician reads the history without the phone at every step, the current one keeps it, a stranger finds nothing', async () => {
+      const k = await claimed(), phone = await phoneOf(k.customer);
+      await assign(k.claimId, k.b);
+      for (const status of ['accepted', 'in_progress', 'awaiting_customer', 'disputed', 'resolved']) {
+        await setStatus(k, status);
+        const past = await technician.getMine(k.claimId, k.a);
+        expect(past).toMatchObject({ reassignedAway: true, status, order: { customerPhone: '', customerName: 'Tài khoản thử' } });
+        expect(JSON.stringify(past)).not.toContain(phone);
+        expect((await technician.getMine(k.claimId, k.b)).order.customerPhone).toBe(status === 'resolved' ? '' : phone);
+      }
+      expect((await technician.listMine(k.a)).items).toEqual([]);
+      await expect(technician.getMine(k.claimId, k.c)).rejects.toMatchObject({ response: { code: 'NOT_FOUND' } });
+    });
+  });
 });

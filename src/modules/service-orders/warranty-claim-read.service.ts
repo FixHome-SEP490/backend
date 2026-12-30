@@ -19,7 +19,7 @@ import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
 import { technicianShareOfRefund } from './warranty-cost.service';
 import { waitingFormerDeclines } from './warranty-former-decline';
-import { warrantyNeedsAction } from './warranty-needs-action';
+import { WARRANTY_CLOSED_STATUSES, warrantyNeedsAction } from './warranty-needs-action';
 
 /** Bug 441: before a technician accepts a warranty invitation they see the area, not the street address (same as an order invitation). */
 export function invitationArea(address: string | null | undefined): string {
@@ -41,8 +41,11 @@ export class WarrantyClaimReadService {
     @Optional() private readonly partRecords?: PartRecordsService,
   ) {}
 
-  /** `hideFaceSimilarity`: the technician sees whether the face was accepted, not the match score. */
-  async toStaffViews(claims: WarrantyClaim[], options: { hideFaceSimilarity?: boolean } = {}): Promise<StaffWarrantyClaimDto[]> {
+  /**
+   * `hideFaceSimilarity`: a technician reads (whether the face was accepted, not the match score). `formerTechnician`: one the
+   * claim was handed away from, who reads its history but no longer reaches the customer.
+   */
+  async toStaffViews(claims: WarrantyClaim[], options: { hideFaceSimilarity?: boolean; formerTechnician?: boolean } = {}): Promise<StaffWarrantyClaimDto[]> {
     if (!claims.length) return [];
     const unique = <T>(values: T[]) => [...new Set(values)];
 
@@ -140,6 +143,10 @@ export class WarrantyClaimReadService {
         : { review: claim.declineReview, reasonCode: claim.declineReasonCode, note: claim.declineNote, evidenceRefs: claim.declineEvidenceRefs };
       // Bug 441: the technician's view of an invitation not accepted yet hides who and exactly where.
       const masked = options.hideFaceSimilarity === true && claim.status === WarrantyClaimStatus.SUBMITTED;
+      // P1-03: a technician has the customer's number while he is on the claim. Closed or handed away, it is blank ('' as in
+      // hideParticipantPhones: the apps require a string); names and address stay for the history.
+      const phoneHidden = masked || options.formerTechnician === true
+        || (options.hideFaceSimilarity === true && WARRANTY_CLOSED_STATUSES.some((status) => status === claim.status));
       return {
         ...toClaimView(claim),
         order: {
@@ -167,7 +174,7 @@ export class WarrantyClaimReadService {
           serviceName: booking?.serviceNameSnapshot ?? '',
           addressSummary: masked ? invitationArea(booking?.addressTextSnapshot) : booking?.addressTextSnapshot ?? '',
           customerName: masked ? 'Khách hàng' : customer?.fullName ?? '',
-          customerPhone: masked ? '' : customer?.phoneNumber ?? '',
+          customerPhone: phoneHidden ? '' : customer?.phoneNumber ?? '',
           partLines: partLines
             .filter((line) => orderOfInvoice.get(line.invoiceId) === claim.serviceOrderId)
             // the id the technician picks as faulty is the part declaration the line was made from
