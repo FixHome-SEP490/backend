@@ -394,6 +394,30 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       expect(told(notifier.toManagers).some((text) => /chưa chi 100\.000 ₫/.test(text))).toBe(true);
     });
 
+    it('C is told before he buys or works, at the handover and again when his conclusion is approved by itself; so are the managers', async () => {
+      const { k, ofB } = await disputedAfterB();
+      const before = await ledger(k);
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await assign(k.claimId, k.c);
+      const toC = () => told(notifier.toUser).filter((text) => text.startsWith(k.c.id));
+      expect(toC()).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước.*trước khi mua linh kiện/)]);
+      expect(told(notifier.toManagers)).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước/)]);
+
+      notifier.toUser.mockClear(); notifier.toManagers.mockClear();
+      await startRework(k, k.c, ofB);
+      expect((await db.query('SELECT status::text AS s FROM warranty_claims WHERE id=$1', [k.claimId]))[0].s).toBe('in_progress');
+      expect(toC()).toEqual([expect.stringMatching(/đã chi cho kỹ thuật viên trước.*trước khi mua linh kiện/)]);
+      expect(told(notifier.toManagers)).toEqual([expect.stringMatching(/tự động duyệt.*đã chi cho kỹ thuật viên trước/)]);
+      expect(await ledger(k)).toEqual(before);
+    });
+
+    it('a claim whose payout is still free says nothing of the kind', async () => {
+      const k = await claimed();
+      await assign(k.claimId, k.b);
+      await startRework(k, k.b);
+      expect(told(notifier.toUser).concat(told(notifier.toManagers)).filter((text) => /đã chi cho/.test(text))).toEqual([]);
+    });
+
     it('a manager who approves the work does not promise C a payout that is already used', async () => {
       const { k } = await disputedAfterB();
       const approve = async () => {

@@ -31,7 +31,7 @@ import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { resolveCoveredLines } from './warranty-covered-lines';
 import { SYSTEM_FLAGS } from './warranty-claim.mapper';
 import { FORMER_DECLINE_WAITING_SQL, carriedDecline, judgedDecline, waitingFormerDeclines, type FormerDecline } from './warranty-former-decline';
-import { WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
+import { WORK_PAID_TO_OTHER_MANAGER_NOTICE, WORK_PAID_TO_OTHER_NOTICE, WarrantyCostService, tellPayoutWithheld } from './warranty-cost.service';
 import { WarrantyNotifier } from './warranty-notifier.service';
 import { CLOSED_SQL, FOLLOWING_SQL, NEEDS_ACTION_SINCE_SQL, NEEDS_ACTION_SQL } from './warranty-needs-action';
 import { listEligibleWarrantyTechnicians, warrantyIneligibility, type WarrantyEligibilityContext } from './warranty-technician-eligibility';
@@ -249,15 +249,21 @@ export class WarrantyClaimsManagerService {
       if (unjudged) await this.auditLog.logWithManagerStrict(tx, carriedDecline(manager, unjudged));
     });
     await this.audit(manager, 'WARRANTY_CLAIM_ASSIGNED', claim, { technicianId: previousTechnicianId }, { technicianId: technician.id, advance, justified });
+    // An earlier technician already took the claim's one payout: the new one is told before he accepts, buys parts or works.
+    const alreadyPaid = await this.cost.workPaidToOther({ id: claim.id, technicianId: technician.id, handoverCount: (claim.handoverCount ?? 0) + 1 }, this.claimRepo.manager);
+    const assignedMessage = claim.preferredSlot
+      ? 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Khách sẽ chọn lại buổi hẹn; bạn nhận được khi khách chọn xong.'
+      : 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.';
     await this.notifier.toUser(
       technician.id,
       'Bạn được giao một yêu cầu bảo hành',
-      claim.preferredSlot
-        ? 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Khách sẽ chọn lại buổi hẹn; bạn nhận được khi khách chọn xong.'
-        : 'Quản lý dịch vụ đã giao yêu cầu bảo hành cho bạn. Vui lòng nhận và hẹn lịch kiểm tra.',
+      alreadyPaid ? `${assignedMessage} ${WORK_PAID_TO_OTHER_NOTICE}` : assignedMessage,
       'WARRANTY_INSPECTION_ASSIGNED',
       claim.serviceOrderId, claim.id,
     );
+    if (alreadyPaid) {
+      await this.notifier.toManagers('Lượt bảo hành mới chưa có khoản chi trả', WORK_PAID_TO_OTHER_MANAGER_NOTICE, 'WARRANTY_DECISION_MADE', claim.serviceOrderId, claim.id);
+    }
     if (previousTechnicianId) {
       await this.notifier.toUser(
         previousTechnicianId, 'Yêu cầu bảo hành đã giao cho kỹ thuật viên khác',
@@ -328,9 +334,9 @@ export class WarrantyClaimsManagerService {
     await tellPayoutWithheld(this.notifier, claim, payout.withheld);
     if (covered) {
       const handed = claim.handoverCount >= 1;
-      const alreadyPaid = handed && await this.cost.workPaidToOther(claim, this.claimRepo.manager);
+      const alreadyPaid = await this.cost.workPaidToOther(claim, this.claimRepo.manager);
       await this.notifier.toUser(claim.technicianId, 'Yêu cầu bảo hành đã được duyệt', alreadyPaid
-        ? 'Vui lòng xử lý bảo hành. Tiền công của yêu cầu này đã chi cho kỹ thuật viên trước; hãy trao đổi với quản lý dịch vụ về phần của bạn trước khi làm.'
+        ? `Vui lòng xử lý bảo hành. ${WORK_PAID_TO_OTHER_NOTICE}`
         : handed
         ? 'Vui lòng xử lý bảo hành. FixHome trả công và linh kiện thay thế theo giá thật có hóa đơn.'
         : 'Vui lòng xử lý bảo hành. Công thay lại và linh kiện thay thế do bạn chịu, không tính tiền khách.', 'WARRANTY_APPROVED', claim.serviceOrderId, claim.id);

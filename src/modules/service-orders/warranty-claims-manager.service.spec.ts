@@ -117,7 +117,7 @@ const makeService = (options: { claim?: unknown; visits?: unknown[]; technician?
     find: vi.fn().mockResolvedValue([]),
   };
   const dataSource = { transaction: vi.fn(async (cb: any) => cb(decisionTx)) };
-  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined), handover: vi.fn().mockResolvedValue(0), refundHandover: vi.fn().mockResolvedValue(undefined), payReplacement: vi.fn().mockResolvedValue(0) };
+  const cost = { settleUnfixed: vi.fn().mockResolvedValue(25000), penalize: vi.fn().mockResolvedValue(undefined), handover: vi.fn().mockResolvedValue(0), refundHandover: vi.fn().mockResolvedValue(undefined), payReplacement: vi.fn().mockResolvedValue(0), workPaidToOther: vi.fn().mockResolvedValue(false) };
   const reader = { toStaffViews: vi.fn().mockImplementation(async (claims: any[]) => claims.map((c) => ({ id: c.id }))) };
   const notifier = { toUser: vi.fn().mockResolvedValue(undefined), toManagers: vi.fn() };
   const auditLog = { log: vi.fn().mockResolvedValue(undefined) };
