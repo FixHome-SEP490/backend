@@ -448,4 +448,50 @@ describe.skipIf(!PG)('money integrity on isolated PostgreSQL', () => {
       expect(await recorded(o.invoiceId)).toBe(1);
     });
   });
+
+  describe('P2-01: the wallet list agrees with the wallet detail on who can take jobs', () => {
+    it('active, exited and returned technicians under, at and over the minimum: flag, filter and count match the summary', async () => {
+      settings['wallet.minimum_balance'] = '200000';
+      const people: Array<{ id: string; cooperation: string; balance: number }> = [];
+      for (const cooperation of ['none', 'ACTIVE', 'EXITED', 'RETURNED']) {
+        for (const balance of [199999, 200000, 200001]) {
+          const { id } = await account(Role.TECHNICIAN);
+          await seed(async (q) => {
+            await q('INSERT INTO wallets(technician_id,balance) VALUES ($1,$2)', [id, balance]);
+            // A technician who came back is ACTIVE again; the old exit stays as history.
+            if (cooperation === 'EXITED' || cooperation === 'RETURNED') {
+              await q(`INSERT INTO technician_exit_episodes(technician_id,preview_id,request_id,request_fingerprint,reason_code,policy_version,config_snapshot,obligation_snapshot,receipt_no,confirmed_at,ended_at)
+                VALUES ($1,$2,$3,repeat('a',64),'OTHER','T1','{}','{}',$4,now() - interval '2 days',$5)`, [id, randomUUID(), randomUUID(), `T-${id.slice(0, 20)}`, cooperation === 'RETURNED' ? new Date() : null]);
+            }
+            if (cooperation !== 'none') {
+              await q(`INSERT INTO technician_cooperations(technician_id,state,current_episode_id) SELECT $1::uuid,$2::varchar,CASE WHEN $2::varchar='EXITED' THEN (SELECT id FROM technician_exit_episodes WHERE technician_id=$1::uuid) END`,
+                [id, cooperation === 'EXITED' ? 'EXITED' : 'ACTIVE']);
+            }
+          });
+          people.push({ id, cooperation, balance });
+        }
+      }
+      const list = async (eligible?: string) => {
+        const rows: Array<{ technicianId: string; eligibleForJobs: boolean; balance: number }> = [];
+        let total = 0;
+        for (let page = 1; page === 1 || rows.length < total; page += 1) {
+          const read = await technicianWallets.listWallets({ page, limit: 5, eligible });
+          expect(read.data.length).toBeGreaterThan(0);
+          rows.push(...read.data);
+          total = read.total;
+        }
+        expect(rows).toHaveLength(total);
+        return rows;
+      };
+      const [all, yes, no] = [await list(), await list('true'), await list('false')];
+      expect(yes.length + no.length).toBe(all.length);
+      for (const p of people) {
+        const expected = p.cooperation !== 'EXITED' && p.balance >= 200000;
+        const summary = await technicianWallets.getWalletSummary(p.id);
+        expect(summary, `${p.cooperation} ${p.balance}`).toMatchObject({ eligibleForJobs: expected, balance: p.balance });
+        expect(all.find((row) => row.technicianId === p.id), `${p.cooperation} ${p.balance}`).toMatchObject({ eligibleForJobs: expected, balance: p.balance });
+        expect([yes.some((row) => row.technicianId === p.id), no.some((row) => row.technicianId === p.id)]).toEqual([expected, !expected]);
+      }
+    });
+  });
 });
