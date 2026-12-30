@@ -23,6 +23,7 @@ import { ServiceOrder } from './entities/service-order.entity';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyCoverage } from './entities/warranty-coverage.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
+import { WarrantyClaimDetailService } from './warranty-claim-detail.service';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { WarrantyClaimsManagerService } from './warranty-claims-manager.service';
 import { WarrantyClaimsTechnicianService } from './warranty-claims-technician.service';
@@ -63,6 +64,7 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
   let cost: WarrantyCostService;
   let manager: WarrantyClaimsManagerService;
   let technician: WarrantyClaimsTechnicianService;
+  let detail: WarrantyClaimDetailService;
   let sm: Actor;
   const serviceId = randomUUID();
   const notifier = { toUser: vi.fn(async (..._args: unknown[]) => undefined), toManagers: vi.fn(async (..._args: unknown[]) => undefined) };
@@ -103,6 +105,8 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
     const proof = { enforced: false, assertReadyForProposal: async () => undefined, assertReadyForCompletion: async () => undefined, recordCompletionPosition: async () => undefined };
     manager = new WarrantyClaimsManagerService(repo(WarrantyClaim), repo(WarrantyVisit), repo(User), reader, notifier as never, audit, db, cost);
     technician = new WarrantyClaimsTechnicianService(repo(WarrantyClaim), repo(WarrantyVisit), reader, notifier as never, proof as never, cost);
+
+    detail = new WarrantyClaimDetailService(db, repo(WarrantyClaim), reader);
 
     const categoryId = randomUUID();
     await db.query(`INSERT INTO service_categories(id,code,name,is_active) VALUES ($1,$2,'Danh mục thử',true)`, [categoryId, `C${categoryId.slice(0, 8)}`]);
@@ -407,6 +411,133 @@ describe.skipIf(!PG)('warranty handover money on isolated PostgreSQL', () => {
       await handOverAtAdvance(fresh, fresh.b);
       k.claimId = fresh.claimId;
       expect(await approve()).toEqual([expect.stringMatching(/FixHome trả công và linh kiện/)]);
+    });
+  });
+
+  describe('A-NEW-03 the reason A gave survives the handover and is judged against A, once', () => {
+    const sick = { reason: 'on_leave', note: 'Ốm sốt cao, có giấy khám', evidenceRefs: ['https://img.example.test/s.jpg'] } as never;
+    const busy = { reason: 'busy', note: 'Đang kẹt một đơn khác', evidenceRefs: ['https://img.example.test/t.jpg'] } as never;
+    const verdict = (valid: boolean, technicianId?: string) => ({ valid, note: 'Đã xem giấy tờ kèm theo', ...(technicianId ? { technicianId } : {}) });
+    const conflict = { response: { code: 'CONFLICT' } };
+    /** A says why he cannot come; the claim goes to B before anyone judges it. */
+    async function handedWithReason() {
+      const k = await claimed();
+      await technician.reportUnavailable(k.claimId, sick, k.a);
+      await handOverAtAdvance(k, k.b);
+      return k;
+    }
+    const waiting = async (k: Case) => (await manager.list({ declineReview: 'pending', limit: 100 } as never)).data.some((row) => row.id === k.claimId);
+
+    it('stays in front of the manager with its reason, note and photo, and out of B\'s sight', async () => {
+      const k = await handedWithReason();
+      const view = await detail.get(k.claimId);
+      expect(view).toMatchObject({ declineReview: 'pending', declineReasonCode: 'on_leave', declineNote: 'Ốm sốt cao, có giấy khám', declineEvidenceRefs: ['https://img.example.test/s.jpg'],
+        needsAction: true, needsActionReason: 'declined', technician: { id: k.b.id }, detail: { declined: { by: { id: k.a.id }, reasonCode: 'on_leave' } } });
+      expect(await waiting(k)).toBe(true);
+      expect((await manager.list({ view: 'needs_action', limit: 100 } as never)).data.map((row) => row.id)).toContain(k.claimId);
+      expect(await technician.getMine(k.claimId, k.b)).toMatchObject({ declineReview: null, declineReasonCode: null, declineNote: null, declineEvidenceRefs: null });
+    });
+
+    it('valid: A gets exactly the advance back, once; B, the claim and the appointment are untouched', async () => {
+      const k = await handedWithReason();
+      const before = await db.query('SELECT status, technician_id, customer_slot_required, decline_review FROM warranty_claims WHERE id=$1', [k.claimId]);
+      await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+      expect(await ledger(k)).toEqual([['WARRANTY_HANDOVER:1', 'A', -100_000], ['WARRANTY_HANDOVER_REFUND:1', 'A', 100_000]]);
+      expect([await change(k.a), await change(k.b)]).toEqual([0, 0]);
+      expect(await db.query('SELECT status, technician_id, customer_slot_required, decline_review FROM warranty_claims WHERE id=$1', [k.claimId])).toEqual(before);
+      await expect(manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm)).rejects.toMatchObject(conflict);
+      await expect(manager.reviewDecline(k.claimId, verdict(false), sm)).rejects.toMatchObject(conflict);
+      expect(await change(k.a)).toBe(0);
+      expect(await waiting(k)).toBe(false);
+    });
+
+    it('not valid: no refund, and the penalty is A\'s', async () => {
+      const k = await handedWithReason();
+      await manager.reviewDecline(k.claimId, verdict(false), sm);
+      expect([await change(k.a), await change(k.b)]).toEqual([-100_000, 0]);
+      expect(await db.query('SELECT user_id, warranty_cause FROM reputation_events WHERE warranty_claim_id=$1', [k.claimId])).toEqual([{ user_id: k.a.id, warranty_cause: 'decline' }]);
+      expect(await waiting(k)).toBe(false);
+    });
+
+    it('judged before the handover: A is not charged, and there is nothing left to judge or give back', async () => {
+      const k = await claimed();
+      await technician.reportUnavailable(k.claimId, sick, k.a);
+      await manager.reviewDecline(k.claimId, verdict(true), sm);
+      await handOverAtAdvance(k, k.b);
+      expect(await ledger(k)).toEqual([]);
+      await expect(manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm)).rejects.toMatchObject(conflict);
+    });
+
+    it('B gives a reason too: each verdict lands on its own technician', async () => {
+      const k = await handedWithReason();
+      await technician.reportUnavailable(k.claimId, busy, k.b);
+      // The current technician's comes first on the screen; A's is still reachable by name.
+      expect(await detail.get(k.claimId)).toMatchObject({ declineReasonCode: 'busy', detail: { declined: { by: { id: k.b.id } } } });
+      await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+      expect(await change(k.a)).toBe(0);
+      expect((await db.query('SELECT decline_review AS r, declined_by_technician_id AS who FROM warranty_claims WHERE id=$1', [k.claimId]))[0]).toEqual({ r: 'pending', who: k.b.id });
+
+      const other = await handedWithReason();
+      await technician.reportUnavailable(other.claimId, busy, other.b);
+      await assign(other.claimId, other.c);
+      await manager.reviewDecline(other.claimId, verdict(false, other.b.id), sm);
+      await manager.reviewDecline(other.claimId, verdict(true, other.a.id), sm);
+      expect([await change(other.a), await change(other.b), await change(other.c)]).toEqual([0, 0, 0]);
+      expect(await waiting(other)).toBe(false);
+    });
+
+    it('judged after C was paid out of the advance, even on a closed claim: A gets it back and FixHome bears it', async () => {
+      const k = await handedWithReason();
+      await assign(k.claimId, k.c);
+      await startRework(k, k.c);
+      await finish(k, k.c);
+      expect(await borne(k)).toEqual([0, 200_000]);
+      await db.query(`UPDATE warranty_claims SET status='resolved', resolved_at=now() WHERE id=$1`, [k.claimId]);
+      await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+      expect([await change(k.a), await change(k.b), await change(k.c)]).toEqual([0, 0, 300_000]);
+      expect(await borne(k)).toEqual([0, 300_000]);
+    });
+
+    it('two managers judge A at the same moment: one verdict, one refund', async () => {
+      const k = await handedWithReason();
+      const results = await Promise.allSettled([1, 2, 3].map(() => manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm)));
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      for (const r of results) if (r.status === 'rejected') expect(r.reason).toMatchObject(conflict);
+      expect(await change(k.a)).toBe(0);
+    });
+
+    it('a verdict and a handover at the same moment: whichever wins, a valid A ends up not charged', async () => {
+      for (let i = 0; i < 6; i += 1) {
+        const k = await claimed();
+        settings['warranty.replacement_labor_cap'] = '100000';
+        await technician.reportUnavailable(k.claimId, sick, k.a);
+        const [judged, assigned] = await Promise.allSettled([manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm), assign(k.claimId, k.b)]);
+        for (const r of [judged, assigned]) if (r.status === 'rejected') expect(r.reason).toMatchObject(conflict);
+        // The one that lost is asked again, as the message tells the manager to.
+        if (assigned.status === 'rejected') await assign(k.claimId, k.b);
+        if (judged.status === 'rejected') await manager.reviewDecline(k.claimId, verdict(true, k.a.id), sm);
+        expect([await change(k.a), await change(k.b)]).toEqual([0, 0]);
+        expect(await waiting(k)).toBe(false);
+      }
+    });
+
+    it('a verdict meant for A never lands on the reason B gave meanwhile', async () => {
+      const k = await claimed();
+      await technician.reportUnavailable(k.claimId, sick, k.a);
+      const stale = await db.getRepository(WarrantyClaim).findOneOrFail({ where: { id: k.claimId }, relations: ['technician'] });
+      await handOverAtAdvance(k, k.b);
+      await technician.reportUnavailable(k.claimId, busy, k.b);
+      const read = vi.spyOn(db.getRepository(WarrantyClaim), 'findOne').mockResolvedValueOnce(stale);
+      await expect(manager.reviewDecline(k.claimId, verdict(true), sm)).rejects.toMatchObject(conflict);
+      read.mockRestore();
+      expect(await change(k.a)).toBe(-100_000);
+    });
+
+    it('a flag the sweep set is not a reason: handing over ends it, as before', async () => {
+      const k = await claimed();
+      await db.query(`UPDATE warranty_claims SET decline_review='pending', decline_reason_code='no_response', declined_by_technician_id=$2, declined_at=now() WHERE id=$1`, [k.claimId, k.a.id]);
+      await handOverAtAdvance(k, k.b);
+      expect(await waiting(k)).toBe(false);
     });
   });
 });

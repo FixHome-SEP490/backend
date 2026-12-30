@@ -17,6 +17,7 @@ import { WarrantyVisit } from './entities/warranty-visit.entity';
 import { WarrantyClaimReadService } from './warranty-claim-read.service';
 import { toVisitView } from './warranty-claim.mapper';
 import { effectiveWarrantyStatus } from './warranty-coverage-status';
+import { waitingFormerDeclines } from './warranty-former-decline';
 import { WarrantyVisitProofService, type WarrantyEvidenceItemView } from './warranty-visit-proof.service';
 import type { PartDeclarationView } from './part-records';
 
@@ -100,9 +101,14 @@ export class WarrantyClaimDetailService {
     const otherIds = others.flatMap((c) => [...(c.coveredCoverageIds ?? []), c.warrantyCoverageId]).filter((id): id is string => !!id);
     const otherCoverages = otherIds.length ? await manager.find(WarrantyCoverage, { where: { id: In(otherIds) } }) : [];
 
+    // The same review the view shows: the current technician's, else an earlier one's still to be judged.
+    const formerDecline = claim.declineReview !== 'pending' && (claim.handoverCount ?? 0) >= 1
+      ? (await waitingFormerDeclines(manager, [claim.id])).get(claim.id)?.[0]
+      : undefined;
+
     const userIds = [...new Set([
       ...assignments.map((a) => a.technicianId), ...visits.map((v) => v.technicianId),
-      claim.reviewedByManagerId, claim.declinedByTechnicianId,
+      claim.reviewedByManagerId, claim.declinedByTechnicianId, formerDecline?.technicianId,
     ].filter((id): id is string => !!id))];
     const users = userIds.length ? await manager.find(User, { where: { id: In(userIds) }, select: ['id', 'fullName'] }) : [];
     const person = (id?: string | null): Person => {
@@ -136,7 +142,9 @@ export class WarrantyClaimDetailService {
           escalatedSupportCaseId: claim.escalatedSupportCaseId ?? null,
           customerResponseNote: claim.customerResponseNote ?? null,
         },
-        declined: claim.declinedAt || claim.declinedByTechnicianId
+        declined: formerDecline
+          ? { by: person(formerDecline.technicianId), at: formerDecline.declinedAt ? new Date(formerDecline.declinedAt) : null, reasonCode: formerDecline.reasonCode, note: formerDecline.note }
+          : claim.declinedAt || claim.declinedByTechnicianId
           ? { by: person(claim.declinedByTechnicianId), at: claim.declinedAt ?? null, reasonCode: claim.declineReasonCode ?? null, note: claim.declineNote ?? null }
           : null,
         originalJob: {

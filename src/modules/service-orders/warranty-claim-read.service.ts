@@ -18,6 +18,7 @@ import { WarrantyVisitProofService } from './warranty-visit-proof.service';
 import { PartRecordsService } from './part-records.service';
 import { partSuggestion } from './part-records';
 import { technicianShareOfRefund } from './warranty-cost.service';
+import { waitingFormerDeclines } from './warranty-former-decline';
 import { warrantyNeedsAction } from './warranty-needs-action';
 
 /** Bug 441: before a technician accepts a warranty invitation they see the area, not the street address (same as an order invitation). */
@@ -114,6 +115,10 @@ export class WarrantyClaimReadService {
     const partsByOrder = this.partRecords ? await this.partRecords.installedByOrder(orderIds) : new Map();
     const replacedByOrder = this.partRecords ? await this.partRecords.replacedByOrder(orderIds) : new Map();
 
+    // Staff only: a reason of an earlier technician still to be judged. The technician who holds the claim now does not read it.
+    const handed = options.hideFaceSimilarity ? [] : claims.filter((c) => (c.handoverCount ?? 0) >= 1).map((c) => c.id);
+    const formerDeclines = await waitingFormerDeclines(manager, handed);
+
     const views = claims.map((claim) => {
       const order = orderById.get(claim.serviceOrderId);
       const booking = order ? bookingById.get(order.bookingId) : undefined;
@@ -127,7 +132,12 @@ export class WarrantyClaimReadService {
       });
       const visit = latestVisit.get(claim.id);
       // L05: the same rule as the queue view and the inbox badge (callers load claim.technician for technician_locked).
-      const waiting = warrantyNeedsAction(claim, { inspectedAt: inspectedAt.get(claim.id) });
+      const formerDecline = formerDeclines.get(claim.id)?.[0] ?? null;
+      const waiting = warrantyNeedsAction(claim, { inspectedAt: inspectedAt.get(claim.id), formerDecline });
+      // One review at a time, in the fields the manager's screens already read: the current technician's first, then the earlier one's.
+      const decline = formerDecline && claim.declineReview !== 'pending'
+        ? { review: 'pending' as const, reasonCode: formerDecline.reasonCode, note: formerDecline.note, evidenceRefs: formerDecline.evidenceRefs }
+        : { review: claim.declineReview, reasonCode: claim.declineReasonCode, note: claim.declineNote, evidenceRefs: claim.declineEvidenceRefs };
       // Bug 441: the technician's view of an invitation not accepted yet hides who and exactly where.
       const masked = options.hideFaceSimilarity === true && claim.status === WarrantyClaimStatus.SUBMITTED;
       return {
@@ -170,13 +180,13 @@ export class WarrantyClaimReadService {
         replacedPartRecords: replacedByOrder.get(claim.serviceOrderId) ?? [],
         partChecks: visit?.partChecks ?? null,
         partSuggestion: partSuggestion(visit?.partChecks),
-        declineReview: claim.declineReview ?? null,
-        declineReasonCode: claim.declineReasonCode ?? null,
-        declineNote: claim.declineNote ?? null,
+        declineReview: decline.review ?? null,
+        declineReasonCode: decline.reasonCode ?? null,
+        declineNote: decline.note ?? null,
         unfixableReportedAt: claim.unfixableReportedAt ? new Date(claim.unfixableReportedAt).toISOString() : null,
         unfixableNote: claim.unfixableNote ?? null,
         unfixableEvidenceRefs: claim.unfixableEvidenceRefs ?? null,
-        declineEvidenceRefs: claim.declineEvidenceRefs ?? null,
+        declineEvidenceRefs: decline.evidenceRefs ?? null,
         technicianLocked: !!claim.technician && (claim.technician.status !== AccountStatus.ACTIVE || !claim.technician.isActive),
         handoverCount: claim.handoverCount ?? 0,
         outcomeCode: claim.outcomeCode ?? null,

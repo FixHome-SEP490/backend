@@ -170,9 +170,9 @@ export class WarrantyCostService {
     return advance;
   }
 
-  /** The manager judged the technician's reason valid after the claim was handed over: give the charge back, once. */
-  async refundHandover(manager: EntityManager, claimId: string, technicianId: string | null): Promise<void> {
-    if (!technicianId) return;
+  /** The manager judged the technician's reason valid after the claim was handed over: give the charge back, once. Returns what was given back. */
+  async refundHandover(manager: EntityManager, claimId: string, technicianId: string | null): Promise<number> {
+    if (!technicianId) return 0;
     // For UPDATE ... RETURNING the Postgres driver answers [rows, rowCount], not the rows.
     const [rows] = await manager.query(
       `UPDATE warranty_handovers SET refunded_at = now()
@@ -188,6 +188,9 @@ export class WarrantyCostService {
         description: 'Hoàn lại tiền công bảo hành vì lý do được xác nhận chính đáng', allowNegative: true, manager,
       });
     }
+    // The next technician may have been paid out of this advance already: FixHome bears it now.
+    if (rows.length) await this.recordPlatformShare(manager, claimId);
+    return rows.reduce((sum, row) => sum + Number(row.advance_amount), 0);
   }
 
   /**
