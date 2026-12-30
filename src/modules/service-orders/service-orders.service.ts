@@ -245,6 +245,8 @@ const PAID_SWEEP_RETRY_MS = 15 * 60_000;
 const HANDOVER_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Audit action of a reopened handover that timed out; a customer may report missing parts once per order, so it also marks "used up". */
 const HANDOVER_UPDATE_EXPIRED_ACTION = 'HANDOVER_UPDATE_EXPIRED';
+/** Audit action of an invoice whose parts rate was recorded as 0%; an older invoice that recorded no rate also reads 0 and has no such row. */
+const PARTS_RATE_RECORDED_ACTION = 'INVOICE_PARTS_RATE_RECORDED';
 
 export interface DelayNoticeView { minutes: number; noticedAt: Date; decision: DelayDecision | null; reasonCode: string | null; /** The absolute end of the agreed wait; null until the customer chooses to wait. */ waitUntil: Date | null }
 /** A notice to send once the transaction that decided it has committed. */
@@ -3035,10 +3037,11 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
     const commissionBps = open.length ? await this.configService.getInt('commission.rate_bps', 1000) : 0;
     const opsFeeBps = open.length ? await this.configService.getInt('parts.warranty_ops_fee_bps', 150) : 0;
+    const zeroRateRecorded = await zeroPartsRateRecorded(manager, reopened.map(o => invoiceOf.get(o.id)!));
     for (const order of orders) {
       const inv = invoiceOf.get(order.id);
       if (inv && reopened.includes(order)) {
-        const rates = await invoiceRates(inv, (key, fallback) => this.configService.getInt(key, fallback));
+        const rates = await invoiceRates(inv, (key, fallback) => this.configService.getInt(key, fallback), zeroRateRecorded.has(inv.id));
         const labor = Number(inv.laborTotal);
         const partsTotal = (legacyPartsOf.get(order.id) ?? 0) + (partsByOrder.get(order.id) ?? 0);
         const commission = Math.round(labor * rates.commissionRate);
@@ -3206,7 +3209,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     // PO 30/12/2026). The parts rate is recorded even with no parts yet, so parts added at handover
     // carry the rate of the first issue (bug 468). Only an invoice issued before this rule, with no
     // parts and so no recorded parts rate, takes the current one.
-    const rates = await invoiceRates(reissue, (key, fallback) => this.configService.getInt(key, fallback));
+    const zeroRateRecorded = !!reissue && (await zeroPartsRateRecorded(manager, [reissue])).has(reissue.id);
+    const rates = await invoiceRates(reissue, (key, fallback) => this.configService.getInt(key, fallback), zeroRateRecorded);
     // The parts fee is on every part the technician bills, quoted, added or declared (bug, PO 30/12/2026):
     // parts that reach the bill and are paid for carry the fee; nothing outside a bill does.
     const partsWarrantyOpsRate = rates.partsWarrantyOpsRate;
@@ -3231,6 +3235,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await manager.query("SELECT set_config('app.invoice_reissue', 'off', true)");
       for (const item of invoiceItems) await manager.insert(InvoiceItem, { ...item, invoiceId: reissue.id });
       await manager.update(ServiceOrder, orderId, { laborTotal, partsTotal, grandTotal });
+      if (partsWarrantyOpsRate === 0 && !zeroRateRecorded) await this.recordZeroPartsRate(manager, reissue.id);
       return manager.findOneByOrFail(Invoice, { id: reissue.id });
     }
 
@@ -3271,8 +3276,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       partsTotal,
       grandTotal,
     });
+    if (partsWarrantyOpsRate === 0) await this.recordZeroPartsRate(manager, savedInvoice.id);
 
     return savedInvoice;
+  }
+
+  /** A 0% parts rate looks like no rate at all in the invoice column, so it is also written down, or the invoice is not issued. */
+  private async recordZeroPartsRate(manager: EntityManager, invoiceId: string): Promise<void> {
+    await this.auditLogService.logWithManagerStrict(manager, { actorUserId: null, actorRole: 'system', action: PARTS_RATE_RECORDED_ACTION,
+      resourceType: 'invoice', resourceId: invoiceId, after: { partsWarrantyOpsRateBps: 0 } });
   }
 
   /**
@@ -3389,20 +3401,30 @@ export function openOrderLabor(order: Pick<ServiceOrder, 'laborTotal'>, b: Pick<
 /**
  * The two fee rates of an invoice (BR-026): read from the configuration at the first issue; a reissue
  * keeps the ones of the invoice it replaces (bug 467). An older invoice that had no parts recorded no
- * parts rate (0), so a reissue that now has parts takes the current one.
+ * parts rate (0), so a reissue that now has parts takes the current one; `zeroRateRecorded` says the 0 is
+ * a real 0% (P1-01, see zeroPartsRateRecorded).
  */
 export async function invoiceRates(
   reissue: Pick<Invoice, 'commissionRateSnapshot' | 'partsWarrantyOpsRateSnapshot' | 'technicianPartsTotal'> | undefined,
   configInt: (key: string, fallback: number) => Promise<number>,
+  zeroRateRecorded = false,
 ): Promise<{ commissionRate: number; partsWarrantyOpsRate: number }> {
   const current = async (key: string, fallback: number) => (await configInt(key, fallback)) / 10000;
   if (!reissue) return { commissionRate: await current('commission.rate_bps', 1000), partsWarrantyOpsRate: await current('parts.warranty_ops_fee_bps', 150) };
   const kept = Number(reissue.partsWarrantyOpsRateSnapshot ?? 0);
-  const unrecorded = kept === 0 && Number(reissue.technicianPartsTotal ?? 0) === 0;
+  const unrecorded = !zeroRateRecorded && kept === 0 && Number(reissue.technicianPartsTotal ?? 0) === 0;
   return {
     commissionRate: Number(reissue.commissionRateSnapshot),
     partsWarrantyOpsRate: unrecorded ? await current('parts.warranty_ops_fee_bps', 150) : kept,
   };
+}
+
+/** Which of these invoices recorded a 0% parts rate on purpose. Reads nothing when every rate is above 0. */
+async function zeroPartsRateRecorded(manager: EntityManager, invoices: Array<Pick<Invoice, 'id' | 'partsWarrantyOpsRateSnapshot'>>): Promise<Set<string>> {
+  const ids = invoices.filter(i => Number(i.partsWarrantyOpsRateSnapshot ?? 0) === 0).map(i => i.id);
+  if (!ids.length) return new Set();
+  const rows = await manager.find(AuditLog, { select: { id: true, resourceId: true }, where: { resourceType: 'invoice', resourceId: In(ids), action: PARTS_RATE_RECORDED_ACTION } });
+  return new Set(rows.map(r => r.resourceId!));
 }
 
 /** Bug 423: the preview of an issued invoice, the same sum the settlement credits (grand total less commission, FixHome parts, shipping and the parts fee). */

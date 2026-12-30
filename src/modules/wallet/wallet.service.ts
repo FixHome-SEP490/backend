@@ -1,4 +1,5 @@
 import { cooperationWalletState } from '../technician-cooperation/cooperation-reads';
+import { TechnicianCooperation } from '../technician-cooperation/entities/technician-cooperation.entity';
 import {
   BadRequestException,
   HttpException,
@@ -11,7 +12,7 @@ import {
 import { maskAccountNumbersInText } from '../../shared/utils/bank-account-mask';
 import { vnDayRange } from '../../shared/utils/vn-time';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
 import {
@@ -519,10 +520,12 @@ export class WalletService {
 
     andWhereTextMatches(qb, options.fullContact ? ['u.fullName', 'u.phoneNumber', 'u.email'] : ['u.fullName'], query.search);
 
+    // P2-01: the rule of getWalletSummary: a technician who stopped cooperating takes no jobs, whatever the balance.
+    const eligibleSql = `(w.balance >= :min AND NOT EXISTS (SELECT 1 FROM technician_cooperations tc WHERE tc.technician_id = w.technicianId AND tc.state = 'EXITED'))`;
     if (query.eligible === 'true') {
-      qb.andWhere('w.balance >= :min', { min: minimumBalance });
+      qb.andWhere(eligibleSql, { min: minimumBalance });
     } else if (query.eligible === 'false') {
-      qb.andWhere('w.balance < :min', { min: minimumBalance });
+      qb.andWhere(`NOT ${eligibleSql}`, { min: minimumBalance });
     }
 
     qb.orderBy('w.updatedAt', 'DESC')
@@ -530,6 +533,9 @@ export class WalletService {
       .take(limit);
 
     const [wallets, total] = await qb.getManyAndCount();
+    const exited = new Set(wallets.length ? (await this.walletRepo.manager.find(TechnicianCooperation, {
+      select: { technicianId: true }, where: { technicianId: In(wallets.map((w) => w.technicianId)), state: 'EXITED' },
+    })).map((c) => c.technicianId) : []);
 
     const data = wallets.map((w) => {
       const balance = Number(w.balance);
@@ -538,7 +544,7 @@ export class WalletService {
         technicianId: w.technicianId,
         balance,
         minimumBalance,
-        eligibleForJobs: balance >= minimumBalance,
+        eligibleForJobs: !exited.has(w.technicianId) && balance >= minimumBalance,
         technician: w.technician
           ? {
               id: w.technician.id,
