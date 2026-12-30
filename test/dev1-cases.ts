@@ -2963,6 +2963,17 @@ export function registerDev1Cases(context: () => Context) {
         const thread = async (session: Session) => unwrap((await get('/conversations', session).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
         const conversation = await thread(f.owner);
         expect(conversation).toMatchObject({ canSend: true, closedReason: null });
+        // PO 30/12/2026: while the job runs each side has the other's phone; once it ends neither does, until a claim opens.
+        await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', ['0905550101', f.owner.user.id]);
+        await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', ['0905550202', f.tech.user.id]);
+        const phones = async () => {
+          const forOwner = unwrap((await get(`/service-orders/${order.id}`, f.owner).expect(200)).body);
+          const forTech = unwrap((await get(`/service-orders/${order.id}`, f.tech).expect(200)).body);
+          const ownerRow = unwrap((await get('/service-orders/my?page=1&pageSize=20', f.owner).expect(200)).body).find((o: any) => o.id === order.id);
+          const techRow = unwrap((await get('/service-orders/my?page=1&pageSize=20', f.tech).expect(200)).body).find((o: any) => o.id === order.id);
+          return [forOwner.technician?.phoneNumber, ownerRow.technician?.phoneNumber, forTech.customerPhone, techRow.customerPhone];
+        };
+        expect(await phones()).toEqual(['0905550202', '0905550202', '0905550101', '0905550101']);
 
         // Photos and videos go into the thread while the job runs.
         const sent = await request(context().app.getHttpServer()).post(`/api/v1/conversations/${conversation.id}/attachments`).set('Authorization', `Bearer ${f.owner.accessToken}`)
@@ -3001,6 +3012,7 @@ export function registerDev1Cases(context: () => Context) {
         await post(`/invoices/${invoice.id}/pay-with-wallet`, f.owner).expect(200);
         expect(await thread(f.owner)).toMatchObject({ canSend: false, closedReason: 'order_completed', status: 'active' });
         expect(await thread(f.tech)).toMatchObject({ canSend: false, closedReason: 'order_completed' });
+        expect(await phones()).toEqual(['', '', '', '']);
         for (const session of [f.owner, f.tech]) {
           const refused = await post(`/conversations/${conversation.id}/messages`, session, { content: 'Còn đó không?' });
           expect(refused.status).toBe(409);
@@ -3019,6 +3031,7 @@ export function registerDev1Cases(context: () => Context) {
         const picked = sessions.find((s: { available: boolean }) => s.available);
         const claim = unwrap((await post(`/service-orders/${order.id}/warranty-claims`, f.owner, { warrantyCoverageId: coverage.id, description: 'Vòi lại rỉ nước sau hai ngày', preferredDate: picked.date, preferredSlot: picked.slot }).expect(201)).body);
         expect(await thread(f.owner)).toMatchObject({ canSend: true, closedReason: null });
+        expect(await phones()).toEqual(['0905550202', '0905550202', '0905550101', '0905550101']);
         // The warranties page reads a whole page of orders at once, exactly as the two per-order endpoints answer.
         const bulk = unwrap((await get(`/warranties/mine?orderIds=${order.id},${order.id.toUpperCase()}`, f.owner).expect(200)).body);
         expect(bulk).toEqual([{ orderId: order.id,
@@ -3063,6 +3076,44 @@ export function registerDev1Cases(context: () => Context) {
       } finally {
         spies.forEach((spy) => spy.mockRestore());
       }
+    });
+
+    it('closes chat, calls and both phones once the order is cancelled; staff still see the phones (PO 30/12/2026)', async () => {
+      const f = await fixture(), db = context().db;
+      await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', ['0905550303', f.owner.user.id]);
+      await db.query('UPDATE users SET phone_number = $1 WHERE id = $2', ['0905550404', f.tech.user.id]);
+      const { order } = await accept(f);
+      const thread = async (session: Session) => unwrap((await get('/conversations', session).expect(200)).body).find((c: any) => c.serviceOrderId === order.id);
+      const conversation = await thread(f.owner);
+      expect(conversation).toMatchObject({ canSend: true, closedReason: null });
+      expect(unwrap((await get(`/service-orders/${order.id}`, f.owner).expect(200)).body).technician?.phoneNumber).toBe('0905550404');
+      await post(`/conversations/${conversation.id}/messages`, f.tech, { content: 'Em đang chuẩn bị qua ạ' }).expect(201);
+
+      await post(`/service-orders/${order.id}/cancel`, f.owner, { reason: 'Đổi ý' }).expect(200);
+      for (const session of [f.owner, f.tech]) {
+        expect(await thread(session)).toMatchObject({ canSend: false, closedReason: 'order_cancelled', status: 'active' });
+        const refused = await post(`/conversations/${conversation.id}/messages`, session, { content: 'Alo anh ơi' });
+        expect(refused.status).toBe(409);
+        expect(refused.body.error.code).toBe('CONVERSATION_CLOSED');
+        // History stays readable.
+        expect(unwrap((await get(`/conversations/${conversation.id}/messages`, session).expect(200)).body).length).toBeGreaterThan(0);
+      }
+      const forOwner = unwrap((await get(`/service-orders/${order.id}`, f.owner).expect(200)).body);
+      expect(forOwner.status).toBe('cancelled');
+      expect(forOwner.technician?.phoneNumber ?? '').toBe('');
+      expect(unwrap((await get('/service-orders/my?page=1&pageSize=20', f.owner).expect(200)).body).find((o: any) => o.id === order.id).technician?.phoneNumber ?? '').toBe('');
+      expect(JSON.stringify(unwrap((await get(`/service-orders/${order.id}`, f.tech).expect(200)).body))).not.toContain('0905550303');
+      // The guest lookup by code and phone shows no technician number either.
+      const tracked = await request(context().app.getHttpServer()).post('/api/v1/service-orders/public/track').send({ orderCode: order.code, phone: '0905550303' });
+      expect(tracked.status, JSON.stringify(tracked.body)).toBeLessThan(300);
+      expect(unwrap(tracked.body).code).toBe(order.code);
+      expect(JSON.stringify(tracked.body)).not.toContain('0905550404');
+      // Staff keep both numbers.
+      const manager = await context().register();
+      await db.query('UPDATE users SET role = $1 WHERE id = $2', ['service_manager', manager.user.id]);
+      const forManager = unwrap((await get(`/service-orders/${order.id}`, manager).expect(200)).body);
+      expect(forManager.customerPhone).toBeTruthy();
+      expect(forManager.customerPhone).not.toBe('');
     });
 
     it("puts a paid order's share in the technician wallet once a completion hold is lifted, once only (PO 18/10/2026)", async () => {

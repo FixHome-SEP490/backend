@@ -86,6 +86,7 @@ import {
   CashSettlementResponseDto,
 } from '../finance/dto';
 import type { EntityManager } from 'typeorm';
+import { contactClosedOrders, hideParticipantPhones } from './order-contact-lock';
 import { OrderEvidenceStorage, EvidenceFile, evidenceStampText } from '../media/order-evidence-storage.service';
 import { expireAdditionalCosts } from './expire-additional-costs';
 import { presentCoverages } from './warranty-coverage-status';
@@ -873,7 +874,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const [data, total] = await qb.getManyAndCount();
     // Only a customer gets here: staff read the board.
     if (role !== Role.TECHNICIAN) {
-      const rows = await this.withGuarantees(await this.presentOrders(data, false), false);
+      const rows = await this.withContactLock(await this.withGuarantees(await this.presentOrders(data, false), false));
       const byId = new Map(data.map(o => [o.id, o]));
       // FH-03: a row reads as its detail does; only cancelled orders cost a read.
       const reasons = await Promise.all(rows.map(row => this.cancellationOf(byId.get(row.id)!, { id: userId, role }, false)));
@@ -894,7 +895,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const customerOf = new Map(owners.map(b => [b.id, b.customerId]));
     const risk = await customerHighRiskMap(this.dataSource.manager, owners.map(b => b.customerId));
     const guarantees = await technicianGuarantees(this.dataSource.manager, owners);
-    const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, {
+    const full = new Map((await this.withContactLock(await this.presentOrders(heldOrders))).map(o => [o.id, {
       ...o, technicianNetPreview: previews.get(o.id), customerHighRisk: risk.get(customerOf.get(o.bookingId) ?? '') === true,
       ...(guarantees.get(o.bookingId) ?? UNKNOWN_GUARANTEE), quoteDeclined: null, cancellation: null,
     } as ServiceOrder]));
@@ -948,7 +949,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true, visitGroupId: true } }).catch(() => null);
         const customerHighRisk = owner ? await isCustomerHighRisk(this.dataSource.manager, owner.customerId) : false;
         const guarantee = (owner && (await technicianGuarantees(this.dataSource.manager, [owner])).get(owner.id)) || UNKNOWN_GUARANTEE;
-        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null, cancellation: null } as ServiceOrder;
+        return { ...(await this.withContactLock([await this.presentOrder(order)]))[0], technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null, cancellation: null } as ServiceOrder;
       }
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
@@ -958,7 +959,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
     await this.checkOrderAccess(order, actor);
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
-    const presented = await this.presentOrder(order, staff);
+    // Staff keep both phones; the customer and the technician lose them once the order has ended.
+    const presented = staff ? await this.presentOrder(order, staff) : (await this.withContactLock([await this.presentOrder(order, staff)]))[0];
     const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
     return Object.assign(presented, { guarantee: guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff),
       cancellation: await this.cancellationOf(order, actor, staff) });
@@ -996,7 +998,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     if (!customer || customer.phoneNumber !== normalizePhone(phone)) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
     }
-    const presented = await this.presentOrder(order);
+    const [presented] = await this.withContactLock([await this.presentOrder(order)]);
     const trackableStatus = presented.status === ServiceOrderStatus.EN_ROUTE || presented.status === ServiceOrderStatus.UNDER_REPAIR;
     return {
       code: presented.code,
@@ -1015,6 +1017,17 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * Transition to EN_ROUTE.
    */
+  /**
+   * PO 30/12/2026: the customer and the technician reach each other only while the order is going on.
+   * On a completed or cancelled order with no warranty claim in progress, a participant's view carries
+   * no phone of the other side (names stay), so the app has no number to call. Staff views skip this.
+   * One query per page, and none when every order on it is still going on.
+   */
+  private async withContactLock<T extends ServiceOrder>(views: T[]): Promise<T[]> {
+    const closed = await contactClosedOrders(this.dataSource.manager, views);
+    return closed.size ? views.map(view => (closed.has(view.id) ? hideParticipantPhones(view) : view)) : views;
+  }
+
   private async presentOrder(order: ServiceOrder, includePartFlags = false): Promise<ServiceOrder> {
     const manager = this.dataSource.manager;
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });

@@ -41,11 +41,11 @@ function conversation(overrides: Partial<Conversation> = {}): Conversation {
  * opens it again. The database answers which orders are closed; this harness
  * stands in for that query with the set of closed order ids.
  */
-function harness(closedOrderIds: string[] = []) {
-  const query = vi.fn(async (sql: string, params: unknown[]) => {
+function harness(closedOrderIds: string[] = [], closedStatus = 'completed') {
+  const query = vi.fn(async (sql: string, params: unknown[]): Promise<Array<{ id: string; status?: string }>> => {
     if (sql.includes('FROM service_orders so')) {
       const ids = params[0] as string[];
-      return ids.filter((id) => closedOrderIds.includes(id)).map((id) => ({ id }));
+      return ids.filter((id) => closedOrderIds.includes(id)).map((id) => ({ id, status: closedStatus }));
     }
     return [];
   });
@@ -90,7 +90,7 @@ describe('Chat closes when the order is completed (PO 18/10/2026)', () => {
     // The query is the one deciding: completed orders without an open claim, the claim statuses passed in.
     const [sql, params] = closed.query.mock.calls.find(([text]) => String(text).includes('FROM service_orders so'))!;
     expect(sql).toContain("NOT EXISTS");
-    expect(params).toEqual([[ORDER_ID], 'completed', [...WARRANTY_CLAIM_ACTIVE_STATUSES]]);
+    expect(params).toEqual([[ORDER_ID], ['completed', 'cancelled'], [...WARRANTY_CLAIM_ACTIVE_STATUSES]]);
 
     const open = harness([]);
     const [reopened] = await open.service.listMyConversations(CUSTOMER);
@@ -149,6 +149,18 @@ describe('Chat closes when the order is completed (PO 18/10/2026)', () => {
     storage.upload.mockImplementation(async () => { lapse(true); return 'cloudinary://chat-media/x'; });
     expect(await errorCode(service.sendAttachment(CONVERSATION_ID, TECHNICIAN, {}, { buffer: JPEG, mimetype: 'image/jpeg', size: JPEG.length } as never))).toBe(ErrorCodes.CONFLICT);
     expect(discard).toHaveBeenCalledOnce();
+    expect(messageRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('closes the thread of a cancelled order the same way, with its own reason (PO 30/12/2026)', async () => {
+    const { service, messageRepo } = harness([ORDER_ID], 'cancelled');
+    for (const actor of [CUSTOMER, TECHNICIAN]) {
+      expect((await service.listMyConversations(actor))[0]).toMatchObject({ canSend: false, closedReason: 'order_cancelled', status: ConversationStatus.ACTIVE });
+      expect(await service.getConversation(CONVERSATION_ID, actor)).toMatchObject({ canSend: false, closedReason: 'order_cancelled' });
+      expect(await errorCode(service.sendMessage(CONVERSATION_ID, actor, { content: 'Alo anh ơi' }))).toBe(ErrorCodes.CONVERSATION_CLOSED);
+      expect(await service.resolveCallPeer(CONVERSATION_ID, actor.id)).toBeNull();
+      expect(await service.canWrite(CONVERSATION_ID, actor.id)).toBe(false);
+    }
     expect(messageRepo.save).not.toHaveBeenCalled();
   });
 

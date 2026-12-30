@@ -1,6 +1,6 @@
 # Context repo backend — FixHome
 
-> Cập nhật lần cuối: 2026-12-30 11:31 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/sm-overdue-open-only
+> Cập nhật lần cuối: 2026-12-30 15:23 (UTC+7) · Người cập nhật (git): ToanAltF4 · Nhánh: fix/chat-call-active-order-only
 
 ## 0. Quy tắc cập nhật file này (bắt buộc)
 
@@ -659,6 +659,7 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - Bảo hành (L05): `needsActionSince` của no_technician và technician_locked là lúc khách gửi yêu cầu, vì không lưu thời điểm khoá thợ; nếu PO cần xếp hàng theo lúc khoá thợ thì phải thêm mốc thời gian trên users (cần migration). Chưa làm theo BA 24/12/2026.
 
 ## 9. Nhật ký cập nhật context
+- 2026-12-30 15:23 (UTC+7) | ToanAltF4 | fix/chat-call-active-order-only | Chat, gọi và SĐT hai bên chỉ mở khi đơn đang diễn ra: đơn xong hoặc huỷ thì khoá (closedReason order_cancelled mới), bảo hành đang mở thì mở lại; nhân viên vẫn thấy SĐT
 - 2026-12-30 11:31 (UTC+7) | ToanAltF4 | fix/sm-overdue-open-only | Hàng đợi điều phối: thẻ Quá hạn cửa sổ hẹn chỉ đếm đơn vị còn chờ thợ (submitted/matching); đơn đã nhận, huỷ, đóng không còn tính. Ô lọc Quá hạn vẫn tìm mọi trạng thái.
 - 2026-12-30 00:47 (UTC+7) | ToanAltF4 | fix/fee-snapshot-earnings | Tiền (PO 30/12): 471 số nợ thợ = platform due còn chờ trừ (gồm phí linh kiện) trừ phần hoa hồng tự trả; 467/468 hoá đơn lập lại lúc bàn giao giữ tỷ lệ phí của lần lập đầu, lần lập đầu luôn ghi tỷ lệ phí linh kiện; phí linh kiện tính trên mọi dòng linh kiện có trên bill; 469 Thu nhập thêm inspectionFees, guaranteeCompensation, otherEarnings (dòng riêng); 470 guarantee view có retainSplit cho staff khi còn giữ; (d) technicianNetPreview có estimate + commissionBps, bàn giao mở lại tính theo tỷ lệ hoá đơn
 - 2026-12-28 22:55 (UTC+7) | hoangtruong01 | hoang_p28 | Hoạt động của khách: đơn thợ dừng tại nhà đếm, lọc và xếp vào nhóm đã hủy, không còn ở đang xử lý (FH-P08). Chỉ phần đọc. Chưa UAT.
@@ -696,4 +697,3 @@ Kiểm soát hồ sơ hỗ trợ: quản lý chỉ kết luận hồ sơ chưa �
 - 2026-12-24 09:52 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D2: migration `1799200000004-AssistedBookingDrafts` (+ dev-release, CI, replayExcludedNames), mã `booking:draft_assist` theo tài khoản, SM soạn/xem trước/sửa/rút bản nháp đặt lịch, khách chấp nhận (tạo lịch qua luồng cũ, so giá theo snapshot) hoặc từ chối, đóng hồ sơ vô hiệu bản nháp chờ. Gate tĩnh/unit; PG/e2e NOT RUN.
 - 2026-12-24 09:48 (UTC+7) | hoangtruong01 | hoang_sm_r4_d10 | D10: `POST /support/cases/general` trả 400 khi thợ gửi `category = booking_help` (nhóm "Đặt dịch vụ" chỉ cho khách), không ghi case/tin; ghi vào mục N01 của `docs/V4-SM-CONSOLE-CONTRACT.md`. Không migration. Gate tĩnh/unit; PG NOT RUN.
 - 2026-12-24 09:38 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D3 bước 2: migration `1799200000003-SupportCaseRefundProposals` (+ dev-release, CI, replayExcludedNames), propose/approve/reject/withdraw và hàng chờ duyệt, thực hiện hoàn tiền trong cùng transaction với SAVEPOINT, chặn resolve chung khi có đề xuất. Gate tĩnh/unit; PG/e2e NOT RUN.
-- 2026-12-24 09:31 (UTC+7) | hoangtruong01 | hoang_sm_r4 | D3 bước 1: mã quyền chỉ cấp theo tài khoản SM (`refund:propose`, `refund:approve`), không lấy từ role, PUT theo tài khoản ghi override + audit strict cùng transaction; ghi §8 ba mục N01 còn nợ. Gate tĩnh/unit; PG NOT RUN.
