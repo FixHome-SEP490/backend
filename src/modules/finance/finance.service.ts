@@ -1399,7 +1399,8 @@ export class FinanceService implements GuaranteeSettler {
         },
         PaymentMode.LIVE,
       );
-      if (applied?.status === PaymentAttemptStatus.CANCELLED && applied.failureCode === 'INVOICE_ALREADY_PAID') {
+      // Closed since it was read above (link expired, paid another way): the money goes to staff like any other late payment.
+      if (applied?.status === PaymentAttemptStatus.CANCELLED) {
         await this.holdLateVnpayPayment('payment', payment.id, query);
       }
     } else {
@@ -3668,7 +3669,8 @@ export class FinanceService implements GuaranteeSettler {
    * A verified VNPay visit payment pays every invoice it froze, in one
    * transaction. When the split no longer matches (an invoice was paid some
    * other way meanwhile) nothing is applied: the attempt is closed as cancelled
-   * with ALLOCATION_CHANGED and 'held' is returned, so the caller opens a support
+   * with ALLOCATION_CHANGED and 'held' is returned, as it is for an attempt
+   * someone else closed before this lock, so the caller opens a support
    * case through holdLateVnpayPayment (FIN-04); never a double payment.
    */
   private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<'applied' | 'held' | 'skipped'> {
@@ -3679,6 +3681,8 @@ export class FinanceService implements GuaranteeSettler {
       await lockGuaranteeCustomer(manager, { visitGroupId: ref.visitGroupId });
       await manager.findOne(VisitGroup, { where: { id: ref.visitGroupId }, lock: { mode: 'pessimistic_write' } });
       const payment = await manager.findOne(VisitGroupPayment, { where: { id: paymentId }, lock: { mode: 'pessimistic_write' } });
+      // Closed since the caller read it (link expired, paid another way): the money still arrived.
+      if (payment?.status === 'cancelled') return 'held';
       if (!payment || payment.status !== 'pending') return 'skipped';
       const due = await this.dueForVisit(manager, payment.visitGroupId, await loadVisitCharge(manager, payment.visitGroupId, true));
       if (!sameAllocations(payment.allocations, due.allocations)) {
