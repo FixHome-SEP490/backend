@@ -86,6 +86,7 @@ import {
   CashSettlementResponseDto,
 } from '../finance/dto';
 import type { EntityManager } from 'typeorm';
+import { BOOST_PENDING_SQL } from './boost-pending';
 import { contactClosedOrders, hideParticipantPhones } from './order-contact-lock';
 import { OrderEvidenceStorage, EvidenceFile, evidenceStampText } from '../media/order-evidence-storage.service';
 import { expireAdditionalCosts } from './expire-additional-costs';
@@ -190,9 +191,6 @@ export interface CancellationCounts {
   /** Not reviewed yet and eligible for a Priority Boost (the list's boostEligible). */
   boostReviewPending: number;
 }
-/** isPriorityBoostEligible plus "not reviewed, assignment recorded", in SQL: one fragment for the filter and the count. */
-const BOOST_PENDING_SQL = `c.reviewed_by_user_id IS NULL AND c.technician_assignment_id IS NOT NULL AND c.reason <> 'SUPPORT_REBOOK_CONSENT'
-  AND (c.compensation_status = '${CompensationStatus.ELIGIBLE}' OR (c.actor = '${CancelActor.CUSTOMER}' AND c.state_at_cancel = '${ServiceOrderStatus.UNDER_REPAIR}'))`;
 
 export function assignmentAtCancel(
   row: Pick<Cancellation, 'serviceOrderId' | 'technicianAssignmentId' | 'assignmentRecorded'>,

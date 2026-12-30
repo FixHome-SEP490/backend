@@ -636,6 +636,8 @@ export function registerDev1Cases(context: () => Context) {
       expect(Object.values(counts.byActor as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(counts.all);
       const pending = (await get('/cancellations?pageSize=100&boostPending=true', manager).expect(200)).body;
       expect(pending.meta.total).toBe(pending.meta.counts.boostReviewPending);
+      // 30/12/2026: the dashboard row reads the same number as the Boost tab, not every unreviewed cancellation.
+      expect(unwrap((await get('/dashboard/operations', manager).expect(200)).body).pendingCancellations).toBe(pending.meta.counts.boostReviewPending);
       expect(unwrap(pending).every((r: any) => r.boostEligible === true)).toBe(true);
       denied(await get('/cancellations?actor=nobody', manager));
     });

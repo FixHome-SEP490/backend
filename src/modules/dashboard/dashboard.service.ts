@@ -3,7 +3,7 @@ import { initialRating } from '../technicians/initial-rating';
 import { completedOrderEarnings, displayRating, earningNet, startOfVietnamMonth } from '../technicians/technician-earnings';
 import { ForbiddenException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { Booking } from '../bookings/entities/booking.entity';
 import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { BookingInvitation } from '../bookings/entities/booking-invitation.entity';
@@ -11,6 +11,7 @@ import { TechnicianAssignment } from '../service-orders/entities/technician-assi
 import { Invoice } from '../service-orders/entities/invoice.entity';
 import { Cancellation } from '../service-orders/entities/cancellation.entity';
 import { NO_DEPARTURE_CANCEL_REASON } from '../service-orders/no-departure';
+import { BOOST_PENDING_SQL } from '../service-orders/boost-pending';
 import { User } from '../users/entities/user.entity';
 import { TechnicianProfile } from '../technicians/entities/technician-profile.entity';
 import {
@@ -449,10 +450,12 @@ export class DashboardService {
       0,
     );
 
-    // IsNull(): a plain null in a TypeORM where is dropped, which counted every cancellation.
-    const pendingCancellations = await this.cancellationRepo.count({
-      where: { reviewedByUserId: IsNull() },
-    });
+    // 30/12/2026: the cancellations a manager still has to review are the Boost ones, the same rule as the
+    // cancellation list's "Chờ xét Boost" tab; counting every unreviewed cancellation read 102 against a tab of 0.
+    const [boostPending] = await this.cancellationRepo.manager.query(
+      `SELECT COUNT(*)::int AS "boostPending" FROM cancellations c WHERE ${BOOST_PENDING_SQL}`,
+    ) as Array<{ boostPending: number | string }>;
+    const pendingCancellations = Number(boostPending?.boostPending ?? 0);
 
     const matchingBookings = await this.bookingRepo.count({
       where: [
