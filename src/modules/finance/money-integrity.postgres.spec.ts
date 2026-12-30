@@ -4,7 +4,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DataSource, type EntityManager, type EntityTarget, type ObjectLiteral } from 'typeorm';
-import { CostItemType, Role, ServiceOrderStatus } from '../../shared/enums';
+import { CostItemType, Role } from '../../shared/enums';
 import { AuditLogService } from '../audit-log/audit-log.service';
 import { AuditLog } from '../audit-log/entities/audit-log.entity';
 import { BookingsService } from '../bookings/bookings.service';
@@ -44,9 +44,7 @@ import { Address } from '../users/entities/address.entity';
 import { User } from '../users/entities/user.entity';
 import { VisitGroup } from '../visit-groups/entities/visit-group.entity';
 import { VisitGroupItem } from '../visit-groups/entities/visit-group-item.entity';
-import { VisitGroupPayment } from '../visit-groups/entities/visit-group-payment.entity';
 import { VisitGroupsService } from '../visit-groups/visit-groups.service';
-import { VoucherFundingEntry, VoucherPaymentLink } from '../vouchers/entities/voucher-funding.entity';
 import { RepairFailureVoucherEvidence } from '../vouchers/repair-failure-voucher-evidence';
 import { VouchersService } from '../vouchers/vouchers.service';
 import { Wallet } from '../wallet/entities/wallet.entity';
@@ -387,6 +385,67 @@ describe.skipIf(!PG)('money integrity on isolated PostgreSQL', () => {
       expect(await state(link)).toEqual({ attempt: { status: 'cancelled', code: 'VNPAY_PAID_AFTER_EXPIRY' }, reference: query.vnp_TransactionNo, cases: 1, audits: 1, settled: 1, paid: 1, customerPaid: 1, credits: 1 });
       expect(await count(`voucher_funding_entries e JOIN voucher_payment_links l ON l.id=e.link_id WHERE l.reservation_id=$1 AND e.kind='QUARANTINED'`, [reservation.id])).toBe(1);
       expect((await db.query('SELECT state::text AS state FROM voucher_reservations WHERE id=$1', [reservation.id]))[0].state).toBe('EXPIRED');
+    });
+  });
+
+  describe('P1-01: the parts rate of the first issue follows the invoice', () => {
+    const figures = async (orderId: string) => (await db.query(`SELECT parts_total::int AS parts, parts_warranty_ops_fee::int AS fee,
+      parts_warranty_ops_rate_snapshot::float AS rate, commission_amount::int AS commission FROM invoices WHERE service_order_id=$1`, [orderId]))[0];
+    const recorded = (invoiceId: string) => count(`audit_logs WHERE resource_type='invoice' AND resource_id=$1 AND action='INVOICE_PARTS_RATE_RECORDED'`, [invoiceId]);
+    const preview = async (orderId: string) => (orders as any).technicianNetPreview(await db.getRepository(ServiceOrder).findOneByOrFail({ id: orderId })) as Promise<Record<string, number>>;
+    const reopen = (o: { orderId: string; customer: Customer }) => orders.requestHandoverUpdate(o.orderId, 'Thiếu một linh kiện', o.customer);
+    /** 100.000đ of labour handed over at this parts rate; reopened, a 200.000đ part installed, the rate now 3%. */
+    async function reopenedWithPart(bps: number, legacy = false) {
+      settings['parts.warranty_ops_fee_bps'] = String(bps);
+      const o = await handedOver(100000);
+      // What an invoice issued before the rate was always recorded looks like: 0 and no record.
+      if (legacy) {
+        await seed(async (q) => {
+          await q('UPDATE invoices SET parts_warranty_ops_rate_snapshot=0 WHERE id=$1', [o.invoiceId]);
+          await q(`DELETE FROM audit_logs WHERE resource_id=$1`, [o.invoiceId]);
+        });
+      }
+      settings['parts.warranty_ops_fee_bps'] = '300';
+      await reopen(o);
+      await seed((q) => q(`INSERT INTO order_part_declarations(service_order_id,quotation_id,name,quantity,source,billed,reference_price_vnd,status,no_serial,no_old_part,installed_at)
+        SELECT $1,(SELECT id FROM quotations WHERE service_order_id=$1 LIMIT 1),'Tụ điện',1,(enum_range(NULL::part_declaration_source_enum))[1],true,200000,'installed',true,true,now()`, [o.orderId]));
+      return o;
+    }
+
+    for (const [name, bps, legacy, fee, rate] of [
+      ['issued at 0%: stays 0%', 0, false, 0, 0], ['issued at 1,5%: stays 1,5%', 150, false, 3000, 0.015], ['issued before rates were recorded: takes the current 3%', 150, true, 6000, 0.03],
+    ] as const) {
+      for (const rail of ['wallet', 'cash'] as const) {
+        it(`${name}; the preview, the reissued invoice and the ${rail} ledger agree`, async () => {
+          const o = await reopenedWithPart(bps, legacy);
+          const net = 100000 + 200000 - 10000 - fee;
+          expect(await preview(o.orderId)).toMatchObject({ partsTotal: 200000, partsWarrantyOpsFee: fee, partsWarrantyOpsFeeBps: rate * 10000, net, estimate: true });
+          await orders.requestCompletion(o.orderId, {}, o.technician);
+          expect(await figures(o.orderId)).toEqual({ parts: 200000, fee, rate, commission: 10000 });
+          expect(await preview(o.orderId)).toMatchObject({ partsWarrantyOpsFee: fee, net, estimate: false });
+          if (rail === 'wallet') await finance.payInvoiceWithWallet(o.invoiceId, o.customer);
+          else {
+            await finance.declareCashSettlement(o.orderId, { declaredAmount: 300000 } as never, o.technician);
+            await finance.confirmCashSettlement(o.orderId, { agreed: true } as never, o.customer);
+          }
+          const [{ balance }] = await db.query('SELECT balance::int AS balance FROM wallets WHERE technician_id=$1', [o.technician.id]);
+          expect(balance).toBe(rail === 'wallet' ? net : -10000 - fee);
+          expect(await recorded(o.invoiceId)).toBe(bps === 0 ? 1 : 0);
+        });
+      }
+    }
+
+    it('issued at 0%, the part added and then taken off again: a third issue still knows the 0%', async () => {
+      const o = await reopenedWithPart(0);
+      await orders.requestCompletion(o.orderId, {}, o.technician);
+      await reopen(o);
+      await seed((q) => q(`UPDATE order_part_declarations SET billed=false WHERE service_order_id=$1`, [o.orderId]));
+      await orders.requestCompletion(o.orderId, {}, o.technician);
+      await reopen(o);
+      await seed((q) => q(`UPDATE order_part_declarations SET billed=true WHERE service_order_id=$1`, [o.orderId]));
+      await orders.requestCompletion(o.orderId, {}, o.technician);
+      expect(await figures(o.orderId)).toEqual({ parts: 200000, fee: 0, rate: 0, commission: 10000 });
+      expect(await recorded(o.invoiceId)).toBe(1);
     });
   });
 });
