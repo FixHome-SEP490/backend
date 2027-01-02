@@ -6,9 +6,20 @@ export type RequestStage = (typeof REQUEST_STAGES)[number];
 export const REPAIR_STAGES = ['in_progress', 'completed', 'cancelled'] as const;
 export type RepairStage = (typeof REPAIR_STAGES)[number];
 
-/** An order waiting for a replacement technician: accepted or en route with nobody active on it. */
+const nobodyActive = (order: string) =>
+  `NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = ${order}.id AND ta.is_active = true)`;
+
+/**
+ * Work the technician stopped on site (ONSITE_STOP_ACTION, the spec keeps the two equal): the technician was released
+ * and nobody comes back to it, though the order keeps en_route / under_repair for its history (FH-P08).
+ */
+export function stoppedOrderSql(order = 'o'): string {
+  return `(${order}.status IN ('en_route', 'under_repair') AND ${nobodyActive(order)} AND EXISTS (SELECT 1 FROM technician_assignments sa WHERE sa.service_order_id = ${order}.id AND sa.is_active = false AND sa.unassign_reason = 'TECHNICIAN_ONSITE_STOP_FINALIZED'))`;
+}
+
+/** An order waiting for a replacement technician: accepted or en route with nobody active on it, and not stopped on site. */
 export function replacementOrderSql(order = 'o'): string {
-  return `(${order}.status IN ('accepted', 'en_route') AND NOT EXISTS (SELECT 1 FROM technician_assignments ta WHERE ta.service_order_id = ${order}.id AND ta.is_active = true))`;
+  return `(${order}.status IN ('accepted', 'en_route') AND ${nobodyActive(order)} AND NOT ${stoppedOrderSql(order)})`;
 }
 
 const hasReplacementOrder = (booking: string) =>
@@ -36,9 +47,9 @@ export function orderStageSql(stage: RepairStage, order = 'o'): string {
     case 'completed':
       return `${order}.status = 'completed'`;
     case 'cancelled':
-      return `${order}.status = 'cancelled'`;
+      return `(${order}.status = 'cancelled' OR ${stoppedOrderSql(order)})`;
     case 'in_progress':
-      return `(${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${replacementOrderSql(order)})`;
+      return `(${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${replacementOrderSql(order)} AND NOT ${stoppedOrderSql(order)})`;
   }
 }
 
@@ -48,11 +59,11 @@ export interface CustomerActivityCounts {
 }
 
 // Customer lists put what is still going on first (PO 19/11/2026): 0 for a request still
-// waiting for a technician or an order being worked on, 1 for done or cancelled. Each
+// waiting for a technician or an order being worked on, 1 for done, cancelled or stopped on site. Each
 // group stays newest first; the callers add created_at DESC and id DESC after it.
 export const ACTIVE_RANK_ALIAS = 'active_rank';
 export const orderActiveRankSql = (order = 'o') =>
-  `CASE WHEN ${order}.status IN ('accepted', 'en_route', 'under_repair') THEN 0 ELSE 1 END`;
+  `CASE WHEN ${order}.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${stoppedOrderSql(order)} THEN 0 ELSE 1 END`;
 export const bookingActiveRankSql = (booking = 'b') =>
   `CASE WHEN ${booking}.status IN ('submitted', 'matching', 'closed') THEN 0 ELSE 1 END`;
 export const visitActiveRankSql = (statusSql: string) =>

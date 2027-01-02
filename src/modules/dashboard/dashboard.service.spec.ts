@@ -81,6 +81,10 @@ function makeHarness(options: HarnessOptions = {}) {
       if (options.supportError) throw options.supportError;
       return [{ open: '7', inReview: '3', replacementOpen: '2', replacementInReview: '1' }];
     }
+    if (sql.includes('AS "boostPending" FROM cancellations')) {
+      queryLog.push('boost-pending');
+      return [{ boostPending: '2' }];
+    }
     if (sql.includes('FROM cancellations')) {
       queryLog.push('no-departure');
       if (options.noDepartureError) throw options.noDepartureError;
@@ -158,7 +162,12 @@ describe('DashboardService.getOperationalDashboard', () => {
     expect(trendCall?.[0]).toContain('created_at >= $1::timestamptz');
     expect(trendCall?.[0]).toContain('created_at < $2::timestamptz');
     expect(trendCall?.[1]).toEqual(['2026-11-13T00:00:00.000+07:00', '2026-12-13T00:00:00.000+07:00']);
-    const noDepartureCall = h.query.mock.calls.find(([sql]) => sql.includes('FROM cancellations'));
+    const noDepartureCall = h.query.mock.calls.find(([sql]) => sql.includes('FROM cancellations') && !sql.includes('boostPending'));
+    // 30/12/2026: "pending" is the Boost review rule of the cancellation list, not every unreviewed cancellation.
+    const boostCall = h.query.mock.calls.find(([sql]) => sql.includes('AS "boostPending" FROM cancellations'));
+    expect(boostCall?.[0]).toContain("c.compensation_status = 'eligible'");
+    expect(boostCall?.[0]).toContain('c.reviewed_by_user_id IS NULL');
+    expect(h.cancellationRepo.count).not.toHaveBeenCalled();
     expect(noDepartureCall?.[0]).toContain("interval '168 hours'");
     expect(noDepartureCall?.[1]).toEqual([NOW.toISOString(), expect.any(String)]);
     expect(h.orderRepo.count).not.toHaveBeenCalled();

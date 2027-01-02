@@ -11,6 +11,7 @@ import {
   WARRANTY_NEEDS_ACTION_SINCE_SUBMISSION,
   warrantyNeedsAction,
 } from './warranty-needs-action';
+import { FORMER_DECLINE_WAITING_SQL } from './warranty-former-decline';
 import { NEEDS_ACTION_SQL as MANAGER_NEEDS_ACTION_SQL } from './warranty-claims-manager.service';
 
 const SUBMITTED_AT = new Date('2026-12-01T01:00:00.000Z');
@@ -77,9 +78,12 @@ describe('L05 warranty needs-action rules', () => {
         expect(warrantyNeedsAction({ ...flags, status })).toEqual({ needsAction: false, reason: null, since: null });
       }
     }
-    expect(NEEDS_ACTION_SQL.startsWith(`(claim.status NOT IN ('resolved', 'rejected') AND (`)).toBe(true);
-    expect(NEEDS_ACTION_REASON_SQL.startsWith(`CASE WHEN claim.status NOT IN ('resolved', 'rejected') THEN CASE `)).toBe(true);
-    expect(NEEDS_ACTION_SINCE_SQL.startsWith(`CASE WHEN claim.status NOT IN ('resolved', 'rejected') THEN CASE `)).toBe(true);
+    // One exception: the reason an earlier technician left behind, whose advance waits on the verdict.
+    expect(warrantyNeedsAction(pendingDecline('busy', { status: WarrantyClaimStatus.RESOLVED }), { formerDecline: { declinedAt: RESPONDED_AT } }))
+      .toEqual({ needsAction: true, reason: 'declined', since: RESPONDED_AT });
+    const [former, ...own] = [...WARRANTY_NEEDS_ACTION_RULES].reverse();
+    expect(former.where).toBe(FORMER_DECLINE_WAITING_SQL);
+    for (const rule of own) expect(rule.where.startsWith(`(claim.status NOT IN ('resolved', 'rejected') AND `)).toBe(true);
   });
 
   it('shows the first matching rule: dispute before a pending decline, no-show before a plain refusal, unfixable before a locked technician', () => {
@@ -87,7 +91,11 @@ describe('L05 warranty needs-action rules', () => {
     expect(warrantyNeedsAction(pendingDecline('no_show', { status: WarrantyClaimStatus.INSPECTED })).reason).toBe('inspected');
     expect(warrantyNeedsAction(pendingDecline('no_response', { status: WarrantyClaimStatus.SUBMITTED, technicianId: null, technician: null })).reason).toBe('no_response');
     expect(warrantyNeedsAction(claim({ status: WarrantyClaimStatus.IN_PROGRESS, unfixableReportedAt: UNFIXABLE_AT, technician: { status: AccountStatus.LOCKED, isActive: true } })).reason).toBe('unfixable');
-    expect(WARRANTY_NEEDS_ACTION_RULES.map((r) => r.reason)).toEqual([...WARRANTY_NEEDS_ACTION_REASONS]);
+    // Last comes the reason an earlier technician left behind (A-NEW-03), told with the same word as the current one's.
+    const formerDecline = { declinedAt: DECLINED_AT };
+    expect(warrantyNeedsAction(claim(), { formerDecline })).toEqual({ needsAction: true, reason: 'declined', since: DECLINED_AT });
+    expect(warrantyNeedsAction(claim({ status: WarrantyClaimStatus.INSPECTED }), { formerDecline }).reason).toBe('inspected');
+    expect(WARRANTY_NEEDS_ACTION_RULES.map((r) => r.reason)).toEqual([...WARRANTY_NEEDS_ACTION_REASONS, 'declined']);
     expect(WARRANTY_NEEDS_ACTION_REASONS).toEqual(['disputed', 'inspected', 'no_show', 'no_response', 'declined', 'unfixable', 'no_technician', 'technician_locked', 'customer_agreed']);
   });
 
@@ -105,8 +113,8 @@ describe('L05 warranty needs-action rules', () => {
     positions(NEEDS_ACTION_REASON_SQL, WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN '${r.reason}'`));
     positions(NEEDS_ACTION_SINCE_SQL, WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN ${r.since}`));
     expect(NEEDS_ACTION_SQL.match(/\n {2}OR /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length - 1);
-    expect(NEEDS_ACTION_REASON_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length + 1);
-    expect(NEEDS_ACTION_SINCE_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length + 1);
+    expect(NEEDS_ACTION_REASON_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length);
+    expect(NEEDS_ACTION_SINCE_SQL.match(/ WHEN /g)).toHaveLength(WARRANTY_NEEDS_ACTION_RULES.length);
   });
 
   it('keeps every earlier branch and adds only the legacy agreed one', () => {
@@ -125,7 +133,7 @@ describe('L05 warranty needs-action rules', () => {
     const columns = new Set([...[NEEDS_ACTION_SQL, NEEDS_ACTION_SINCE_SQL, FOLLOWING_SQL, CLOSED_SQL].join(' ').matchAll(/\b(claim|technician)\.([a-z_]+)/g)].map((m) => `${m[1]}.${m[2]}`));
     expect([...columns].sort()).toEqual([
       'claim.awaiting_prompt', 'claim.customer_responded_at', 'claim.customer_response', 'claim.decline_reason_code', 'claim.decline_review',
-      'claim.declined_at', 'claim.id', 'claim.status', 'claim.submitted_at', 'claim.technician_id', 'claim.unfixable_reported_at', 'claim.updated_at',
+      'claim.declined_at', 'claim.handover_count', 'claim.id', 'claim.status', 'claim.submitted_at', 'claim.technician_id', 'claim.unfixable_reported_at', 'claim.updated_at',
       'technician.id', 'technician.is_active', 'technician.status',
     ]);
   });
@@ -136,7 +144,7 @@ describe('L05 warranty needs-action rules', () => {
 
   it('splits open claims into needs_action and following with a NULL-safe negation, closed apart', () => {
     expect(FOLLOWING_SQL).toBe(`(claim.status NOT IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
-    expect(CLOSED_SQL).toBe(`claim.status IN ('resolved', 'rejected')`);
+    expect(CLOSED_SQL).toBe(`(claim.status IN ('resolved', 'rejected') AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`);
   });
 });
 
@@ -180,7 +188,9 @@ describe('L05 wait start does not move with unrelated writes', () => {
  * NEEDS_ACTION_REASON_SQL on a row the way PostgreSQL would, so the split is proven on the SQL itself, not on mocked counts.
  */
 type Sql = string | boolean | null;
-function evalSql(sql: string, row: Record<string, Sql>): Sql {
+function evalSql(raw: string, row: Record<string, Sql>): Sql {
+  // The one predicate read from another table is a fact of the row here; its SQL runs in warranty-handover-money.postgres.spec.ts.
+  const sql = raw.replaceAll(FORMER_DECLINE_WAITING_SQL, 'claim.former_decline');
   const tokens = sql.match(/'[^']*'|[A-Za-z_][A-Za-z_0-9]*\.[a-z_]+|<>|[=(),]|[A-Za-z_]+/g) ?? [];
   let i = 0;
   const peek = (word?: string) => (word ? tokens[i]?.toUpperCase() === word : tokens[i]);
@@ -255,7 +265,8 @@ describe('L05 views split every claim with no gap or overlap (truth table on the
               for (const awaitingPrompt of [null, WarrantyCustomerPrompt.CONCLUSION])
                 states.push(claim({ status, declineReview, declineReasonCode, unfixableReportedAt, ...tech, customerResponse, awaitingPrompt } as Partial<Claim>));
 
-  const rowOf = (c: Claim): Record<string, Sql> => ({
+  const rowOf = (c: Claim, former = false): Record<string, Sql> => ({
+    'claim.former_decline': former,
     'claim.status': c.status,
     'claim.decline_review': c.declineReview ?? null,
     'claim.decline_reason_code': c.declineReasonCode ?? null,
@@ -270,13 +281,14 @@ describe('L05 views split every claim with no gap or overlap (truth table on the
 
   it('puts each state in exactly one of needs_action, following and closed, as the loaded-claim rule does', () => {
     const seen = { needs_action: 0, following: 0, closed: 0 };
-    for (const state of states) {
-      const row = rowOf(state);
+    const cases = states.flatMap((state) => [{ state, former: false }, { state, former: true }]);
+    for (const { state, former } of cases) {
+      const row = rowOf(state, former);
       const views = { needs_action: evalSql(NEEDS_ACTION_SQL, row), following: evalSql(FOLLOWING_SQL, row), closed: evalSql(CLOSED_SQL, row) };
       const hits = Object.entries(views).filter(([, v]) => v === true).map(([k]) => k as keyof typeof seen);
       expect(hits, JSON.stringify(row)).toHaveLength(1);
       seen[hits[0]] += 1;
-      const loaded = warrantyNeedsAction(state);
+      const loaded = warrantyNeedsAction(state, { formerDecline: former ? { declinedAt: DECLINED_AT } : null });
       expect(views.needs_action === true, JSON.stringify(row)).toBe(loaded.needsAction);
       expect(evalSql(NEEDS_ACTION_REASON_SQL, row), JSON.stringify(row)).toBe(loaded.reason);
     }
@@ -284,7 +296,7 @@ describe('L05 views split every claim with no gap or overlap (truth table on the
     expect(seen.needs_action).toBeGreaterThan(0);
     expect(seen.following).toBeGreaterThan(0);
     expect(seen.closed).toBeGreaterThan(0);
-    expect(seen.needs_action + seen.following + seen.closed).toBe(states.length);
+    expect(seen.needs_action + seen.following + seen.closed).toBe(cases.length);
   });
 
   it('needs the NULL-safe negation: a plain NOT would leave NULL rows in no view', () => {

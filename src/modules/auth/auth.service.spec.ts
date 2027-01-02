@@ -566,14 +566,62 @@ describe('AuthService', () => {
       expect(userRepository.save).not.toHaveBeenCalled();
     });
 
-    it('verifies the phone from the profile', async () => {
-      userRepository.findOne.mockResolvedValue({ ...mockUser, isPhoneVerified: false });
-      userRepository.update = vi.fn().mockResolvedValue({ affected: 1 });
+    /** One stored account; the conditional UPDATE matches it on id and normalised phone, as PostgreSQL does. */
+    function storedAccount(phoneNumber: string) {
+      const row = { ...mockUser, phoneNumber, isPhoneVerified: false };
+      userRepository.findOne.mockImplementation(async () => ({ ...row }));
+      userRepository.update = vi.fn(async (_id: string, set: object) => { Object.assign(row, set); return { affected: 1 }; });
+      userRepository.createQueryBuilder = vi.fn(() => {
+        let set = {};
+        let match: { userId?: string; phone?: string } = {};
+        const chain = {
+          update: () => chain,
+          set: (value: object) => { set = value; return chain; },
+          where: (_sql: string, params: typeof match) => { match = params; return chain; },
+          execute: async () => {
+            const hit = match.userId === row.id && match.phone === row.phoneNumber.replace(/^\+84/, '0');
+            if (hit) Object.assign(row, set);
+            return { affected: hit ? 1 : 0 };
+          },
+        };
+        return chain;
+      });
+      return row;
+    }
 
-      const result = await authService.confirmPhoneVerification(mockUser.id, { otp: '123456' });
+    it('verifies the phone from the profile, also when it is stored with +84', async () => {
+      for (const phone of ['0912345678', '+84912345678']) {
+        const row = storedAccount(phone);
+        const result = await authService.confirmPhoneVerification(mockUser.id, { otp: '123456' });
+        expect(result.isPhoneVerified).toBe(true);
+        expect(row.isPhoneVerified).toBe(true);
+      }
+    });
 
-      expect(result.isPhoneVerified).toBe(true);
-      expect(userRepository.update).toHaveBeenCalledWith(mockUser.id, { isPhoneVerified: true });
+    it('a code for the old number never verifies the number the customer changed to meanwhile (B-NEW-01)', async () => {
+      const row = storedAccount('0912345678');
+      smsService.checkOtp.mockImplementationOnce(async () => {
+        Object.assign(row, { phoneNumber: '0987654321', isPhoneVerified: false });
+        return true;
+      });
+
+      const refused = await authService.confirmPhoneVerification(mockUser.id, { otp: '123456' }).catch((error: unknown) => error);
+
+      expect(refused).toBeInstanceOf(ConflictException);
+      expect(String((refused as Error).message)).not.toContain('123456');
+      expect(row).toMatchObject({ phoneNumber: '0987654321', isPhoneVerified: false });
+
+      // The new number is verified by its own code.
+      await expect(authService.confirmPhoneVerification(mockUser.id, { otp: '654321' })).resolves.toMatchObject({ isPhoneVerified: true });
+      expect(smsService.checkOtp).toHaveBeenLastCalledWith('0987654321', '654321');
+      expect(row.isPhoneVerified).toBe(true);
+    });
+
+    it('a wrong, expired or used code verifies nothing', async () => {
+      const row = storedAccount('0912345678');
+      smsService.checkOtp.mockResolvedValue(false);
+      await expect(authService.confirmPhoneVerification(mockUser.id, { otp: '000000' })).rejects.toThrow(BadRequestException);
+      expect(row.isPhoneVerified).toBe(false);
     });
 
     it('verifies the email from the profile with its own OTP purpose', async () => {

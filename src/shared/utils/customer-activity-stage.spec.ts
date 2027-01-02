@@ -3,7 +3,8 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { BookingListQueryDto } from '../../modules/bookings/dto/booking-list-query.dto';
 import { OrderListQueryDto } from '../../modules/service-orders/dto/order-list-query.dto';
-import { bookingStageSql, orderStageSql, replacementOrderSql } from './customer-activity-stage';
+import { ONSITE_STOP_ACTION } from '../../modules/service-orders/onsite-interruption';
+import { bookingStageSql, orderStageSql, replacementOrderSql, stoppedOrderSql } from './customer-activity-stage';
 
 describe('customer activity stages', () => {
   it('a replacement order is accepted or en route with no active technician', () => {
@@ -18,7 +19,17 @@ describe('customer activity stages', () => {
     expect(sql).toContain("'under_repair'");
     expect(sql).toContain(`NOT ${replacementOrderSql('o')}`);
     expect(orderStageSql('completed')).toBe("o.status = 'completed'");
-    expect(orderStageSql('cancelled')).toBe("o.status = 'cancelled'");
+    expect(orderStageSql('cancelled')).toContain("o.status = 'cancelled'");
+  });
+
+  // FH-P08: the technician stopped on site and was released, but the order keeps en_route / under_repair for its history.
+  it('an order stopped on site counts with the cancelled ones: not in progress, not waiting for a replacement', () => {
+    const sql = stoppedOrderSql('o');
+    expect(sql).toContain("o.status IN ('en_route', 'under_repair')");
+    expect(sql).toContain(`unassign_reason = '${ONSITE_STOP_ACTION}'`);
+    expect(orderStageSql('cancelled')).toBe(`(o.status = 'cancelled' OR ${sql})`);
+    expect(orderStageSql('in_progress')).toContain(`NOT ${sql}`);
+    expect(replacementOrderSql('ro')).toContain(`NOT ${stoppedOrderSql('ro')}`);
   });
 
   it('requests without a technician are closed bookings or bookings whose order lost its technician', () => {
@@ -52,7 +63,7 @@ describe('customer activity stages', () => {
 describe('active first ranking (PO 19/11)', () => {
   it('ranks waiting and running work 0, the rest 1', async () => {
     const { orderActiveRankSql, bookingActiveRankSql, visitActiveRankSql } = await import('./customer-activity-stage');
-    expect(orderActiveRankSql('o')).toBe("CASE WHEN o.status IN ('accepted', 'en_route', 'under_repair') THEN 0 ELSE 1 END");
+    expect(orderActiveRankSql('o')).toBe(`CASE WHEN o.status IN ('accepted', 'en_route', 'under_repair') AND NOT ${stoppedOrderSql('o')} THEN 0 ELSE 1 END`);
     expect(bookingActiveRankSql('b')).toBe("CASE WHEN b.status IN ('submitted', 'matching', 'closed') THEN 0 ELSE 1 END");
     const visit = visitActiveRankSql('X');
     for (const s of ['submitted', 'matching', 'no_technician', 'accepted', 'en_route', 'under_repair']) expect(visit).toContain(`'${s}'`);

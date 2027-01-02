@@ -9,11 +9,13 @@ import { Booking } from '../bookings/entities/booking.entity';
 import { User } from '../users/entities/user.entity';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { ErrorCodes } from '../../shared/constants';
-import { BookingStatus, ConversationStatus, InvitationStatus, Role, ServiceOrderStatus, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
+import { BookingStatus, ConversationStatus, InvitationStatus, Role, WARRANTY_CLAIM_ACTIVE_STATUSES } from '../../shared/enums';
 import { EditMessageDto, ListMessagesQueryDto, SendAttachmentDto, SendMessageDto } from './messaging.dto';
 import { Service } from '../services/entities/service.entity';
 import { buildAcceptGreeting } from './accept-greeting';
 import { ChatAttachmentContent, ChatAttachmentFile, ChatAttachmentStorage } from './chat-attachment-storage.service';
+import { contactClosedReason, ORDER_CONTACT_CLOSED_STATUSES } from '../service-orders/order-contact-lock';
+import type { OrderContactClosedReason } from '../service-orders/order-contact-lock';
 import { MediaStreamTokens, VideoUnavailableError } from '../../shared/cloudinary';
 import type { VideoStream } from '../../shared/cloudinary';
 import type { VideoMimeType } from '../../shared/utils/media-signature';
@@ -56,9 +58,10 @@ export interface ConversationView {
   /**
    * Why a participant cannot write although the thread is still the active one:
    * `order_completed` once the order is completed and no warranty claim is open
-   * on it (PO 18/10/2026). Null otherwise.
+   * on it (PO 18/10/2026), `order_cancelled` once it is cancelled (PO 30/12/2026).
+   * Null otherwise.
    */
-  closedReason: 'order_completed' | null;
+  closedReason: OrderContactClosedReason | null;
 }
 
 export interface MessageAttachmentView {
@@ -166,8 +169,9 @@ export class MessagingService {
   private async loadReadable(
     conversationId: string,
     actor: ChatActor,
+    tx?: EntityManager,
   ): Promise<Conversation> {
-    const conversation = await this.conversationRepo.findOne({
+    const conversation = await (tx ? tx.getRepository(Conversation) : this.conversationRepo).findOne({
       where: { id: conversationId },
       relations: ['customer', 'technician'],
     });
@@ -190,8 +194,9 @@ export class MessagingService {
   private async loadWritable(
     conversationId: string,
     actor: ChatActor,
+    tx?: EntityManager,
   ): Promise<Conversation> {
-    const conversation = await this.loadReadable(conversationId, actor);
+    const conversation = await this.loadReadable(conversationId, actor, tx);
     if (!this.isParticipant(conversation, actor)) {
       throw new BusinessException(
         ErrorCodes.RBAC_FORBIDDEN,
@@ -204,20 +209,35 @@ export class MessagingService {
         'This conversation is read-only',
       );
     }
-    if (await this.isClosedByCompletion(conversation.serviceOrderId)) {
+    const closed = await this.closedReasonOf(conversation.serviceOrderId, tx);
+    if (closed) {
       throw new BusinessException(
         ErrorCodes.CONVERSATION_CLOSED,
-        'The order is completed; the chat opens again while a warranty claim is in progress',
+        closed === 'order_cancelled'
+          ? 'The order is cancelled; the chat is closed'
+          : 'The order is completed; the chat opens again while a warranty claim is in progress',
       );
     }
-    await this.refuseLapsedInvitation(conversation);
+    if (await this.isInvitationLapsed(conversation, tx)) {
+      throw new BusinessException(ErrorCodes.CONFLICT, 'This conversation is read-only');
+    }
     return conversation;
   }
 
-  private async refuseLapsedInvitation(conversation: Conversation): Promise<void> {
-    if (await this.isInvitationLapsed(conversation)) {
-      throw new BusinessException(ErrorCodes.CONFLICT, 'This conversation is read-only');
+  /**
+   * loadWritable() at the moment of saving, inside the saving transaction: the order, and the warranty claim that keeps an
+   * ended one open, stay locked until it commits, so neither can close in between. Rows are taken in the order every
+   * cancel takes them (customer, order, then the technician through the message's sender), so the two never deadlock.
+   */
+  private async assertStillWritable(conversationId: string, actor: ChatActor, tx: EntityManager): Promise<void> {
+    if (actor.role === Role.CUSTOMER) await tx.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [actor.id]);
+    const { serviceOrderId } = await this.loadReadable(conversationId, actor, tx);
+    if (serviceOrderId) {
+      await tx.query('SELECT id FROM service_orders WHERE id = $1 FOR SHARE', [serviceOrderId]);
+      await tx.query('SELECT id FROM warranty_claims WHERE service_order_id = $1 AND status::text = ANY($2::text[]) FOR SHARE',
+        [serviceOrderId, [...WARRANTY_CLAIM_ACTIVE_STATUSES]]);
     }
+    await this.loadWritable(conversationId, actor, tx);
   }
 
   /**
@@ -225,10 +245,10 @@ export class MessagingService {
    * that invitation is answered, expired or replaced, or the booking stops matching, unless this technician got the job.
    * Worked out each time, because an invitation expires on the clock with no row changing. Returns the lapsed threads.
    */
-  private async lapsedInvitations(conversations: Array<Pick<Conversation, 'id' | 'serviceOrderId'>>): Promise<Set<string>> {
+  private async lapsedInvitations(conversations: Array<Pick<Conversation, 'id' | 'serviceOrderId'>>, tx: EntityManager = this.conversationRepo.manager): Promise<Set<string>> {
     const ids = conversations.filter((conversation) => !conversation.serviceOrderId).map((conversation) => conversation.id);
     if (ids.length === 0) return new Set();
-    const rows: Array<{ id: string }> | undefined = await this.conversationRepo.manager.query(
+    const rows: Array<{ id: string }> | undefined = await tx.query(
       `SELECT c.id
          FROM conversations c
          JOIN bookings b ON b.id = c.booking_id
@@ -246,30 +266,34 @@ export class MessagingService {
     return new Set((rows ?? []).map((row) => row.id));
   }
 
-  private async isInvitationLapsed(conversation: Pick<Conversation, 'id' | 'serviceOrderId'>): Promise<boolean> {
-    return (await this.lapsedInvitations([conversation])).has(conversation.id);
+  private async isInvitationLapsed(conversation: Pick<Conversation, 'id' | 'serviceOrderId'>, tx?: EntityManager): Promise<boolean> {
+    return (await this.lapsedInvitations([conversation], tx)).has(conversation.id);
   }
 
   /**
    * PO 18/10/2026: a completed order closes the chat between the customer and
    * the technician; it opens again while a warranty claim on that order is in
-   * progress, and closes once the claim is resolved or rejected. Worked out from
+   * progress, and closes once the claim is resolved or rejected. PO 30/12/2026:
+   * a cancelled order closes it the same way (chat and call). Worked out from
    * the order and its claims each time, so it can never drift from them.
    */
-  private async closedByCompletion(serviceOrderIds: Array<string | null | undefined>): Promise<Set<string>> {
+  private async closedByCompletion(serviceOrderIds: Array<string | null | undefined>, tx: EntityManager = this.conversationRepo.manager): Promise<Map<string, OrderContactClosedReason>> {
     const ids = [...new Set(serviceOrderIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
-    if (ids.length === 0) return new Set();
-    const rows: Array<{ id: string }> = await this.conversationRepo.manager.query(
-      `SELECT so.id
+    if (ids.length === 0) return new Map();
+    const rows: Array<{ id: string; status: string }> | undefined = await tx.query(
+      `SELECT so.id, so.status::text AS status
          FROM service_orders so
         WHERE so.id = ANY($1::uuid[])
-          AND so.status::text = $2
+          AND so.status::text = ANY($2::text[])
           AND NOT EXISTS (
                 SELECT 1 FROM warranty_claims wc
                  WHERE wc.service_order_id = so.id AND wc.status::text = ANY($3::text[]))`,
-      [ids, ServiceOrderStatus.COMPLETED, [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
+      [ids, [...ORDER_CONTACT_CLOSED_STATUSES], [...WARRANTY_CLAIM_ACTIVE_STATUSES]],
     );
-    return new Set(rows.map((row) => row.id));
+    return new Map((rows ?? []).flatMap((row) => {
+      const reason = contactClosedReason(row.status);
+      return reason ? [[row.id, reason] as const] : [];
+    }));
   }
 
   /** Order codes by order id, one query for the whole thread list. */
@@ -283,9 +307,9 @@ export class MessagingService {
     return new Map((rows ?? []).map((row) => [row.id, row.code]));
   }
 
-  private async isClosedByCompletion(serviceOrderId: string | null | undefined): Promise<boolean> {
-    if (!serviceOrderId) return false;
-    return (await this.closedByCompletion([serviceOrderId])).has(serviceOrderId);
+  private async closedReasonOf(serviceOrderId: string | null | undefined, tx?: EntityManager): Promise<OrderContactClosedReason | null> {
+    if (!serviceOrderId) return null;
+    return (await this.closedByCompletion([serviceOrderId], tx)).get(serviceOrderId) ?? null;
   }
 
   /** Rooms the socket may join. Membership is resolved server-side, never trusted from the client. */
@@ -328,7 +352,7 @@ export class MessagingService {
     });
     if (!conversation) return null;
     if (conversation.status !== ConversationStatus.ACTIVE) return null;
-    if (await this.isClosedByCompletion(conversation.serviceOrderId)) return null;
+    if (await this.closedReasonOf(conversation.serviceOrderId)) return null;
     if (await this.isInvitationLapsed(conversation)) return null;
     if (conversation.customerId === userId) return conversation.technicianId;
     if (conversation.technicianId === userId) return conversation.customerId;
@@ -372,7 +396,7 @@ export class MessagingService {
         conversation,
         actor,
         unread.get(conversation.id) ?? 0,
-        !!conversation.serviceOrderId && closed.has(conversation.serviceOrderId),
+        conversation.serviceOrderId ? closed.get(conversation.serviceOrderId) ?? null : null,
         conversation.serviceOrderId ? codes.get(conversation.serviceOrderId) ?? null : null,
         lapsed.has(conversation.id),
       ),
@@ -386,7 +410,7 @@ export class MessagingService {
     const conversation = await this.loadReadable(conversationId, actor);
     const [unread, closed, codes, lapsed] = await Promise.all([
       this.unreadCountsFor(actor.id),
-      this.isClosedByCompletion(conversation.serviceOrderId),
+      this.closedReasonOf(conversation.serviceOrderId),
       this.orderCodes([conversation.serviceOrderId]),
       this.isInvitationLapsed(conversation),
     ]);
@@ -524,20 +548,24 @@ export class MessagingService {
   /**
    * Saves a message once per (thread, sender, client id). Without a client id it simply saves.
    * With one, a transaction-scoped advisory lock serialises overlapping tries, so the second
-   * finds the first instead of inserting a twin.
+   * finds the first instead of inserting a twin. `guard` runs in the same transaction, right before the insert.
    */
   private async saveOnce(
     conversationId: string,
     senderId: string,
     clientMessageId: string | undefined,
     insert: (repo: Repository<Message>) => Promise<Message>,
+    guard?: (tx: EntityManager) => Promise<void>,
   ): Promise<{ message: Message; replayed: boolean }> {
-    if (!clientMessageId) return { message: await insert(this.messageRepo), replayed: false };
+    if (!clientMessageId && !guard) return { message: await insert(this.messageRepo), replayed: false };
     return this.messageRepo.manager.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`chat-message:${conversationId}:${senderId}:${clientMessageId}`]);
       const repo = tx.getRepository(Message);
-      const first = await repo.findOneBy({ conversationId, senderId, clientMessageId });
-      if (first) return { message: first, replayed: true };
+      if (clientMessageId) {
+        await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`chat-message:${conversationId}:${senderId}:${clientMessageId}`]);
+        const first = await repo.findOneBy({ conversationId, senderId, clientMessageId });
+        if (first) return { message: first, replayed: true };
+      }
+      await guard?.(tx);
       return { message: await insert(repo), replayed: false };
     });
   }
@@ -592,13 +620,7 @@ export class MessagingService {
     }
 
     const reference = await this.attachmentStorage.upload(conversation.id, detected.kind, file as ChatAttachmentFile);
-    // The upload takes seconds, long enough for the invitation to end meanwhile.
-    try {
-      await this.refuseLapsedInvitation(conversation);
-    } catch (error) {
-      await this.attachmentStorage.discard(reference, conversation.id);
-      throw error;
-    }
+    let allowed = false;
     // A resend on a weak connection can overlap its first try (the upload takes seconds): the first saved wins.
     const result = await this.saveOnce(conversationId, actor.id, dto.clientMessageId, (repo) =>
       repo.save(
@@ -613,7 +635,15 @@ export class MessagingService {
           attachmentSize: (file as ChatAttachmentFile).size,
         }),
       ),
-    );
+    async (tx) => {
+      // Long enough, too, for the order or the invitation to end, or for another technician to take over.
+      await this.assertStillWritable(conversationId, actor, tx);
+      allowed = true;
+    }).catch(async (error: unknown) => {
+      // Refused before the insert: nothing points at the file.
+      if (!allowed) await this.attachmentStorage!.discard(reference, conversation.id);
+      throw error;
+    });
     if (result.replayed) {
       await this.attachmentStorage.discard(reference, conversation.id);
       return { message: this.toMessageView(result.message), conversation };
@@ -843,7 +873,7 @@ export class MessagingService {
     conversation: Conversation,
     actor: ChatActor,
     unreadCount: number,
-    closedByCompletion = false,
+    closedReason: OrderContactClosedReason | null = null,
     orderCode: string | null = null,
     invitationLapsed = false,
   ): ConversationView {
@@ -866,10 +896,10 @@ export class MessagingService {
       canSend:
         conversation.status === ConversationStatus.ACTIVE &&
         this.isParticipant(conversation, actor) &&
-        !closedByCompletion &&
+        !closedReason &&
         !invitationLapsed,
       closedReason:
-        conversation.status === ConversationStatus.ACTIVE && closedByCompletion ? 'order_completed' : null,
+        conversation.status === ConversationStatus.ACTIVE ? closedReason : null,
     };
   }
 

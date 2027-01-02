@@ -1399,7 +1399,8 @@ export class FinanceService implements GuaranteeSettler {
         },
         PaymentMode.LIVE,
       );
-      if (applied?.status === PaymentAttemptStatus.CANCELLED && applied.failureCode === 'INVOICE_ALREADY_PAID') {
+      // Closed since it was read above (link expired, paid another way), or the bill is not this amount any more: the money goes to staff like any other late payment.
+      if (applied?.status === PaymentAttemptStatus.CANCELLED) {
         await this.holdLateVnpayPayment('payment', payment.id, query);
       }
     } else {
@@ -2611,7 +2612,9 @@ export class FinanceService implements GuaranteeSettler {
         const order = await manager.findOne(ServiceOrder, { where: { id: invoice.serviceOrderId } });
         const due = await this.dueForInvoice(manager, order ? { id: order.bookingId } : null, invoice);
         if (due.dueVnd !== Number(current.amount)) {
-          current.status = PaymentAttemptStatus.FAILED;
+          // The bill changed after the link was made (reissued at handover). VNPay already has the money, so the attempt is
+          // closed, not failed: only a closed one is held for staff (holdLateVnpayPayment), like ALLOCATION_CHANGED of a visit.
+          current.status = current.provider === 'vnpay' ? PaymentAttemptStatus.CANCELLED : PaymentAttemptStatus.FAILED;
           current.failureCode = ErrorCodes.PAYMENT_AMOUNT_MISMATCH;
           return paymentRepository.save(current);
         }
@@ -3668,7 +3671,8 @@ export class FinanceService implements GuaranteeSettler {
    * A verified VNPay visit payment pays every invoice it froze, in one
    * transaction. When the split no longer matches (an invoice was paid some
    * other way meanwhile) nothing is applied: the attempt is closed as cancelled
-   * with ALLOCATION_CHANGED and 'held' is returned, so the caller opens a support
+   * with ALLOCATION_CHANGED and 'held' is returned, as it is for an attempt
+   * someone else closed before this lock, so the caller opens a support
    * case through holdLateVnpayPayment (FIN-04); never a double payment.
    */
   private async applyVisitVnpay(paymentId: string, providerReference: string): Promise<'applied' | 'held' | 'skipped'> {
@@ -3679,6 +3683,8 @@ export class FinanceService implements GuaranteeSettler {
       await lockGuaranteeCustomer(manager, { visitGroupId: ref.visitGroupId });
       await manager.findOne(VisitGroup, { where: { id: ref.visitGroupId }, lock: { mode: 'pessimistic_write' } });
       const payment = await manager.findOne(VisitGroupPayment, { where: { id: paymentId }, lock: { mode: 'pessimistic_write' } });
+      // Closed since the caller read it (link expired, paid another way): the money still arrived.
+      if (payment?.status === 'cancelled') return 'held';
       if (!payment || payment.status !== 'pending') return 'skipped';
       const due = await this.dueForVisit(manager, payment.visitGroupId, await loadVisitCharge(manager, payment.visitGroupId, true));
       if (!sameAllocations(payment.allocations, due.allocations)) {

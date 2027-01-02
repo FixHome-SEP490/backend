@@ -801,7 +801,8 @@ export class VouchersService implements OnModuleInit, OnModuleDestroy {
       if (!opts.ownHold && claim.sourceKind === 'ADMIN_GRANT' && (await this.revokedClaimIds(manager, [claim.id])).has(claim.id)) this.unavailable();
       const campaign = await manager.findOneBy(VoucherCampaign, { id: claim.campaignId });
       if (!campaign) this.unavailable();
-      this.available(campaign, await this.now(manager));
+      // A hold already given stays payable until it expires, also when the campaign ends or is paused meanwhile.
+      if (!opts.ownHold) this.available(campaign, await this.now(manager));
       // Preview must check the same unavailable quota as apply, without reserving or releasing anything.
       // Unverified (even overdue) RESERVED holds remain unavailable until safely released.
       const held = await manager.count(VoucherReservation, {

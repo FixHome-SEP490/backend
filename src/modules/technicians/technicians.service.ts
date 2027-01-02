@@ -1,6 +1,6 @@
 // src/modules/technicians/technicians.service.ts
 import { availabilityNow, type AvailabilityNow } from './availability-now';
-import { completedOrderEarnings, displayRating, earningGross, earningNet, earningPlatformFee, vietnamDayStart } from './technician-earnings';
+import { completedOrderEarnings, displayRating, earningGross, earningNet, earningPlatformFee, otherEarnings, pendingPlatformDues, vietnamDayStart } from './technician-earnings';
 import {
   BadRequestException,
   ForbiddenException,
@@ -21,7 +21,6 @@ import { ServiceOrder } from '../service-orders/entities/service-order.entity';
 import { CommissionDue } from '../service-orders/entities/commission-due.entity';
 import { maxLaborWarrantyDays } from '../service-orders/labor-warranty';
 import {
-  CommissionDueStatus,
   OnboardingStatus,
   ServicePricingMode,
   VerificationStatus,
@@ -560,9 +559,10 @@ export class TechniciansService {
     // #21: amounts come from the invoice snapshot, only for orders this
     // technician held to completion; parts never count as labour.
     const earnings = await completedOrderEarnings(this.assignmentRepo.manager, userId, range);
-    const commissionDues = await this.commissionDueRepo.find({
-      where: { technicianId: userId },
-    });
+    // Bug 469: inspection fees and kept-guarantee shares, apart from the orders (PO 30/12/2026).
+    const extras = await otherEarnings(this.assignmentRepo.manager, userId, range);
+    // Bug 471: the whole platform due still to be taken, not the service fee alone.
+    const pending = await pendingPlatformDues(this.assignmentRepo.manager, userId);
 
     let totalGrossLabor = 0;
     let totalCommission = 0;
@@ -611,8 +611,11 @@ export class TechniciansService {
     const payouts = paged ? allPayouts.slice((page - 1) * pageSize, page * pageSize) : allPayouts;
     const commissionRateBps = await this.commissionRateBps();
 
-    const pendingDues = commissionDues.filter((d) => d.status === CommissionDueStatus.PENDING);
-    const pendingDueTotal = pendingDues.reduce((acc, cur) => acc + Number(cur.dueAmount || 0), 0);
+    const inspection = extras.filter((row) => row.kind === 'INSPECTION_FEE');
+    const compensation = extras.filter((row) => row.kind === 'GUARANTEE_COMPENSATION');
+    const sum = (rows: typeof extras, pick: (row: (typeof extras)[number]) => number) => rows.reduce((acc, row) => acc + pick(row), 0);
+    const ordersNet = totalGrossLabor - totalCommission - totalShippingShare;
+    const extrasNet = sum(extras, (row) => row.net);
 
     return {
       from: query.from ?? null,
@@ -626,11 +629,27 @@ export class TechniciansService {
       totalServiceFee,
       totalPartsFee,
       totalShippingShare,
-      totalNet: totalGrossLabor - totalCommission - totalShippingShare,
+      totalNet: ordersNet,
+      /** Bug 469: own lines, never mixed into the completed-order totals above. */
+      inspectionFees: { count: inspection.length, gross: sum(inspection, (r) => r.gross), serviceFee: sum(inspection, (r) => r.platformFee), net: sum(inspection, (r) => r.net) },
+      guaranteeCompensation: { count: compensation.length, amount: sum(compensation, (r) => r.net) },
+      totalNetWithOther: ordersNet + extrasNet,
+      otherEarnings: extras.map((row) => ({
+        kind: row.kind,
+        referenceId: row.referenceId,
+        orderCode: row.orderCode,
+        date: row.at ? formatVnDate(row.at) : null,
+        at: row.at ? row.at.toISOString() : null,
+        customer: row.customerName ?? '',
+        serviceName: row.serviceName ?? '',
+        gross: row.gross,
+        platformFee: row.platformFee,
+        net: row.net,
+      })),
       totalOrderValue,
       paidOrders,
-      pendingDueCount: pendingDues.length,
-      pendingDueAmount: pendingDueTotal,
+      pendingDueCount: pending.count,
+      pendingDueAmount: pending.amount,
       rating: displayRating(profile.averageRating, profile.ratingCount),
       initialRating: initialRating(profile, profile.user),
       ratingCount: profile.ratingCount || 0,

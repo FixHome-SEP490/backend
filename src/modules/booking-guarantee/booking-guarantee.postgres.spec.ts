@@ -139,6 +139,10 @@ describe.skipIf(!PG)('booking guarantee on isolated PostgreSQL', () => {
     const entities = await classesIn(src, /\.entity\.ts$/, true);
     db = await new DataSource({ ...connection, database, migrations, entities, migrationsTransactionMode: 'each', extra: { max: 12 } }).initialize();
     await db.runMigrations();
+    // A migration sets the database time zone, which only new sessions take. Reconnect: otherwise the session
+    // that migrated stays on UTC and prints the same timestamps differently from the rest of the pool.
+    await db.destroy();
+    await db.initialize();
     await seedRbac(db);
     seededConfig = await db.query(`SELECT key, value FROM system_configs WHERE key LIKE 'booking_guarantee.%' OR key IN ('invitation_contact.enabled', 'inspection_fee.enabled') ORDER BY key`);
 

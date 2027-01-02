@@ -17,7 +17,7 @@ function setup() {
   qb.andWhere = vi.fn((sql: string, params: Record<string, unknown>) => { where.push({ sql, params }); return qb; });
   qb.getManyAndCount = vi.fn(async () => [[{ id: 'w-1', technicianId: 'tech-1', balance: 1000, technician }], 1]);
   const service = Object.create(WalletService.prototype) as WalletService;
-  Object.assign(service, { walletRepo: { createQueryBuilder: () => qb }, getMinimumBalance: async () => 0,
+  Object.assign(service, { walletRepo: { createQueryBuilder: () => qb, manager: { find: async () => [] } }, getMinimumBalance: async () => 0,
     listWithdrawals: vi.fn(async () => ({ data: [withdrawal], total: 1 })) });
   const controller = new ServiceManagerWalletController(service, { reconcile: vi.fn(async () => withdrawal) } as never, {} as never);
   return { controller, where };

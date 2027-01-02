@@ -241,6 +241,14 @@ describe('who sees what', () => {
     expect(guaranteeView(guarantee({ status: 'REVIEW_PENDING', supportCaseId: 's1' }), true)).toMatchObject({ technicianShareVnd: 45000, platformShareVnd: 5000, supportCaseId: 's1' });
   });
 
+  it('bug 470: while held, staff see what keeping it would pay from the share agreed at booking, never a fixed 90/10', () => {
+    const held = guarantee({ status: 'HELD', technicianShareBps: 8000, amountVnd: 60000 });
+    expect(guaranteeView(held, true)).toMatchObject({ technicianShareVnd: 0, platformShareVnd: 0, retainSplit: { technicianShareBps: 8000, technicianShareVnd: 48000, platformShareVnd: 12000 } });
+    expect(guaranteeView(held, false)).not.toHaveProperty('retainSplit');
+    expect(guaranteeView(guarantee({ status: 'RETAINED', retainedVnd: 50000, technicianShareVnd: 45000, platformShareVnd: 5000 }), true)?.retainSplit).toBeNull();
+    expect(guaranteeView(guarantee({ status: 'RELEASED' }), true)?.retainSplit).toBeNull();
+  });
+
   /** Answers the two reads technicianGuarantees makes: the held rows, then the flag. */
   const reader = (rows: unknown, flag: string | null) => ({ query: vi.fn(async (sql: string) => (sql.includes('system_configs') ? (flag === null ? [] : [{ value: flag }]) : rows)) });
   const seen = async (rows: unknown, flag: string | null, scope = { id: 'b1' } as { id: string; visitGroupId?: string | null }) =>

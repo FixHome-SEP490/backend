@@ -1,12 +1,14 @@
 import { AccountStatus, WarrantyClaimStatus } from '../../shared/enums';
 import type { WarrantyClaim } from './entities/warranty-claim.entity';
+import { FORMER_DECLINE_SINCE_SQL, FORMER_DECLINE_WAITING_SQL } from './warranty-former-decline';
 
 /**
  * Why a warranty claim waits for a service manager (L05). The queue filter (SQL), the reason and the wait start shown on
  * each claim and the support-inbox badge all come from the one RULES list below, so they cannot drift apart. Order
  * matters: the first matching rule is the reason. `since` is when the wait began, so the queue can put the longest wait
- * first. A closed claim (resolved, rejected) never waits for a manager, whatever flag it still carries: a pending decline
- * on a closed claim cannot be judged any more (reviewDecline refuses it), so it must not sit in the queue or the badge.
+ * first. A closed claim (resolved, rejected) does not wait for a manager, whatever flag it still carries: a pending decline
+ * on a closed claim cannot be judged any more (reviewDecline refuses it), so it must not sit in the queue or the badge. The
+ * one exception is the reason an earlier technician left behind: it decides his advance, open or closed, and can be judged.
  *
  * `since` never reads claim.updated_at where a steadier time exists: every write to the claim moves updated_at (a sweep
  * reminder, a technician's unfixable report), which would push a claim that already waits down the queue. An inspected
@@ -31,8 +33,11 @@ type ClaimLike = Pick<WarrantyClaim, 'status' | 'declineReview' | 'declineReason
   | 'customerResponse' | 'customerRespondedAt' | 'awaitingPrompt' | 'submittedAt' | 'updatedAt'>
   & { technician?: { status: string; isActive: boolean } | null };
 
-/** Facts read from other tables: `inspectedAt` is when the latest inspected visit was reported (its updated_at). */
-export interface NeedsActionContext { inspectedAt?: DateLike }
+/**
+ * Facts read from other tables: `inspectedAt` is when the latest inspected visit was reported (its updated_at),
+ * `formerDecline` the oldest reason of an earlier technician still to be judged.
+ */
+export interface NeedsActionContext { inspectedAt?: DateLike; formerDecline?: { declinedAt: DateLike } | null }
 
 type DateLike = Date | string | null | undefined;
 const at = (value: DateLike): Date | null => (value ? new Date(value) : null);
@@ -45,7 +50,7 @@ interface NeedsActionRule {
   /** SQL expression for the start of the wait. */
   since: string;
   /** The same predicate on a loaded claim (`technician` relation loaded for technician_locked). */
-  matches: (c: ClaimLike) => boolean;
+  matches: (c: ClaimLike, ctx: NeedsActionContext) => boolean;
   /** The same wait start on a loaded claim. */
   sinceOf: (c: ClaimLike, ctx: NeedsActionContext) => Date | null;
 }
@@ -56,7 +61,7 @@ interface NeedsActionRule {
  */
 const INSPECTED_AT_SQL = `(SELECT v.updated_at FROM warranty_visits v WHERE v.warranty_claim_id = claim.id AND v.status = 'inspected' ORDER BY v.created_at DESC LIMIT 1)`;
 
-export const WARRANTY_NEEDS_ACTION_RULES: ReadonlyArray<NeedsActionRule> = [
+const OPEN_CLAIM_RULES: ReadonlyArray<NeedsActionRule> = [
   {
     reason: 'disputed',
     where: `claim.status = 'disputed'`,
@@ -130,31 +135,47 @@ export const WARRANTY_NEEDS_ACTION_RULES: ReadonlyArray<NeedsActionRule> = [
 ];
 
 const OPEN_SQL = `claim.status NOT IN ${CLOSED_STATUSES_SQL}`;
+const isClosed = (c: ClaimLike) => (WARRANTY_CLOSED_STATUSES as readonly WarrantyClaimStatus[]).includes(c.status);
+
+export const WARRANTY_NEEDS_ACTION_RULES: ReadonlyArray<NeedsActionRule> = [
+  ...OPEN_CLAIM_RULES.map((rule) => ({
+    ...rule, where: `(${OPEN_SQL} AND ${rule.where})`, matches: (c: ClaimLike, ctx: NeedsActionContext) => !isClosed(c) && rule.matches(c, ctx),
+  })),
+  {
+    // The claim moved on, or closed, before anyone judged why the previous technician could not come: his advance waits on the
+    // verdict. Last, so what the claim itself waits for is named first.
+    reason: 'declined',
+    where: FORMER_DECLINE_WAITING_SQL,
+    since: FORMER_DECLINE_SINCE_SQL,
+    matches: (_c, ctx) => !!ctx.formerDecline,
+    sinceOf: (_c, ctx) => at(ctx.formerDecline?.declinedAt),
+  },
+];
 
 /**
  * Needs the `claim` and `technician` aliases. Can be NULL (not only false) for a claim that needs nothing, because the
  * columns it compares are nullable: negate it with `IS NOT TRUE`, never with NOT (see FOLLOWING_SQL).
  */
-export const NEEDS_ACTION_SQL = `(${OPEN_SQL} AND (\n  ${WARRANTY_NEEDS_ACTION_RULES.map((r) => r.where).join('\n  OR ')}\n))`;
+export const NEEDS_ACTION_SQL = `(\n  ${WARRANTY_NEEDS_ACTION_RULES.map((r) => r.where).join('\n  OR ')}\n)`;
 
 /** Reason (first matching rule) as a SQL expression, NULL when nothing waits for a manager. */
-export const NEEDS_ACTION_REASON_SQL = `CASE WHEN ${OPEN_SQL} THEN CASE ${WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN '${r.reason}'`).join(' ')} END END`;
+export const NEEDS_ACTION_REASON_SQL = `CASE ${WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN '${r.reason}'`).join(' ')} END`;
 
 /** Start of the wait (first matching rule) as a SQL expression, NULL when nothing waits for a manager. */
-export const NEEDS_ACTION_SINCE_SQL = `CASE WHEN ${OPEN_SQL} THEN CASE ${WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN ${r.since}`).join(' ')} END END`;
+export const NEEDS_ACTION_SINCE_SQL = `CASE ${WARRANTY_NEEDS_ACTION_RULES.map((r) => `WHEN ${r.where} THEN ${r.since}`).join(' ')} END`;
 
 /** Open claims that do not wait for a manager (the technician or the customer has the next step). */
 export const FOLLOWING_SQL = `(${OPEN_SQL} AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`;
 
-export const CLOSED_SQL = `claim.status IN ${CLOSED_STATUSES_SQL}`;
+/** Closed claims with nothing left for a manager; one whose former technician's reason still waits is in needs_action until judged. */
+export const CLOSED_SQL = `(claim.status IN ${CLOSED_STATUSES_SQL} AND ${NEEDS_ACTION_SQL} IS NOT TRUE)`;
 
 /** The same decision on a claim already loaded (with its `technician` relation); kept equal to the SQL by its spec. */
 export function warrantyNeedsAction(
   claim: ClaimLike,
   ctx: NeedsActionContext = {},
 ): { needsAction: boolean; reason: WarrantyNeedsActionReason | null; since: Date | null } {
-  if ((WARRANTY_CLOSED_STATUSES as readonly WarrantyClaimStatus[]).includes(claim.status)) return { needsAction: false, reason: null, since: null };
-  const rule = WARRANTY_NEEDS_ACTION_RULES.find((r) => r.matches(claim));
+  const rule = WARRANTY_NEEDS_ACTION_RULES.find((r) => r.matches(claim, ctx));
   return rule ? { needsAction: true, reason: rule.reason, since: rule.sinceOf(claim, ctx) } : { needsAction: false, reason: null, since: null };
 }
 

@@ -11,6 +11,7 @@ import {
 import { BusinessConfigService } from '../system-config/business-config.service';
 import { WarrantyClaim } from './entities/warranty-claim.entity';
 import { WarrantyVisit } from './entities/warranty-visit.entity';
+import { FORMER_DECLINE_DUE_SQL, markFormerDeclinesReminded } from './warranty-former-decline';
 import { WarrantyNotifier } from './warranty-notifier.service';
 
 const BATCH = 20;
@@ -56,6 +57,7 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
       ['remind', (at) => this.sweepRemind(at)],
       ['unresponded', (at) => this.sweepUnresponded(at)],
       ['review overdue', (at) => this.sweepReviewOverdue(at)],
+      ['former review overdue', (at) => this.sweepFormerReviewOverdue(at)],
       ['unassigned', (at) => this.sweepUnassigned(at)],
       ['stalled re-service', (at) => this.sweepStalled(at)],
       ['no-show', (at) => this.sweepNoShow(at)],
@@ -187,6 +189,28 @@ export class WarrantySweepService implements OnModuleInit, OnModuleDestroy {
           'Có yêu cầu bảo hành chờ xem xét quá hạn',
           'Một trường hợp kỹ thuật viên không đến được hoặc không phản hồi đang chờ bạn xem xét. Khách hàng đang chờ.',
           'WARRANTY_REASSIGN_NEEDED', claim.serviceOrderId, claim.id,
+        );
+      }
+    }
+  }
+
+  /**
+   * The same deadline for the reason of a technician the claim was handed away from, open or closed. Counted from when he gave
+   * it, and remembered in the claim's history: writing it on the claim would move the current technician's clocks.
+   */
+  async sweepFormerReviewOverdue(now: Date): Promise<void> {
+    const cutoff = new Date(now.getTime() - (await this.hours('warranty.unavailable_review_hours', 12)) * HOUR_MS);
+    const due = await this.dataSource.query(FORMER_DECLINE_DUE_SQL, [cutoff, BATCH]) as Array<{ id: string }>;
+    for (const { id } of due) {
+      const claim = await this.dataSource.transaction(async (tx) => {
+        const row = await tx.findOne(WarrantyClaim, { where: { id }, lock: { mode: 'pessimistic_write' } });
+        return row && await markFormerDeclinesReminded(tx, id, cutoff) ? row : null;
+      });
+      if (claim) {
+        await this.notifier.toManagers(
+          'Có lý do của kỹ thuật viên trước chờ xem xét quá hạn',
+          'Một kỹ thuật viên đã báo không đến được trước khi yêu cầu bảo hành được giao cho người khác. Lý do này vẫn chờ bạn xem xét để quyết định tiền công đã ứng.',
+          'WARRANTY_TECHNICIAN_UNAVAILABLE', claim.serviceOrderId, claim.id,
         );
       }
     }

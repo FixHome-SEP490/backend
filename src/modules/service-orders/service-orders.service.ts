@@ -86,6 +86,8 @@ import {
   CashSettlementResponseDto,
 } from '../finance/dto';
 import type { EntityManager } from 'typeorm';
+import { BOOST_PENDING_SQL } from './boost-pending';
+import { contactClosedOrders, hideParticipantPhones } from './order-contact-lock';
 import { OrderEvidenceStorage, EvidenceFile, evidenceStampText } from '../media/order-evidence-storage.service';
 import { expireAdditionalCosts } from './expire-additional-costs';
 import { presentCoverages } from './warranty-coverage-status';
@@ -189,9 +191,6 @@ export interface CancellationCounts {
   /** Not reviewed yet and eligible for a Priority Boost (the list's boostEligible). */
   boostReviewPending: number;
 }
-/** isPriorityBoostEligible plus "not reviewed, assignment recorded", in SQL: one fragment for the filter and the count. */
-const BOOST_PENDING_SQL = `c.reviewed_by_user_id IS NULL AND c.technician_assignment_id IS NOT NULL AND c.reason <> 'SUPPORT_REBOOK_CONSENT'
-  AND (c.compensation_status = '${CompensationStatus.ELIGIBLE}' OR (c.actor = '${CancelActor.CUSTOMER}' AND c.state_at_cancel = '${ServiceOrderStatus.UNDER_REPAIR}'))`;
 
 export function assignmentAtCancel(
   row: Pick<Cancellation, 'serviceOrderId' | 'technicianAssignmentId' | 'assignmentRecorded'>,
@@ -246,6 +245,8 @@ const PAID_SWEEP_RETRY_MS = 15 * 60_000;
 const HANDOVER_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Audit action of a reopened handover that timed out; a customer may report missing parts once per order, so it also marks "used up". */
 const HANDOVER_UPDATE_EXPIRED_ACTION = 'HANDOVER_UPDATE_EXPIRED';
+/** Audit action of an invoice whose parts rate was recorded as 0%; an older invoice that recorded no rate also reads 0 and has no such row. */
+const PARTS_RATE_RECORDED_ACTION = 'INVOICE_PARTS_RATE_RECORDED';
 
 export interface DelayNoticeView { minutes: number; noticedAt: Date; decision: DelayDecision | null; reasonCode: string | null; /** The absolute end of the agreed wait; null until the customer chooses to wait. */ waitUntil: Date | null }
 /** A notice to send once the transaction that decided it has committed. */
@@ -873,7 +874,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const [data, total] = await qb.getManyAndCount();
     // Only a customer gets here: staff read the board.
     if (role !== Role.TECHNICIAN) {
-      const rows = await this.withGuarantees(await this.presentOrders(data, false), false);
+      const rows = await this.withContactLock(await this.withGuarantees(await this.presentOrders(data, false), false));
       const byId = new Map(data.map(o => [o.id, o]));
       // FH-03: a row reads as its detail does; only cancelled orders cost a read.
       const reasons = await Promise.all(rows.map(row => this.cancellationOf(byId.get(row.id)!, { id: userId, role }, false)));
@@ -894,7 +895,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const customerOf = new Map(owners.map(b => [b.id, b.customerId]));
     const risk = await customerHighRiskMap(this.dataSource.manager, owners.map(b => b.customerId));
     const guarantees = await technicianGuarantees(this.dataSource.manager, owners);
-    const full = new Map((await this.presentOrders(heldOrders)).map(o => [o.id, {
+    const full = new Map((await this.withContactLock(await this.presentOrders(heldOrders))).map(o => [o.id, {
       ...o, technicianNetPreview: previews.get(o.id), customerHighRisk: risk.get(customerOf.get(o.bookingId) ?? '') === true,
       ...(guarantees.get(o.bookingId) ?? UNKNOWN_GUARANTEE), quoteDeclined: null, cancellation: null,
     } as ServiceOrder]));
@@ -948,7 +949,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
         const owner = await this.dataSource.manager.findOne(Booking, { where: { id: order.bookingId }, select: { id: true, customerId: true, visitGroupId: true } }).catch(() => null);
         const customerHighRisk = owner ? await isCustomerHighRisk(this.dataSource.manager, owner.customerId) : false;
         const guarantee = (owner && (await technicianGuarantees(this.dataSource.manager, [owner])).get(owner.id)) || UNKNOWN_GUARANTEE;
-        return { ...(await this.presentOrder(order)), technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null, cancellation: null } as ServiceOrder;
+        return { ...(await this.withContactLock([await this.presentOrder(order)]))[0], technicianNetPreview: await this.technicianNetPreview(order), customerHighRisk, ...guarantee, quoteDeclined: null, cancellation: null } as ServiceOrder;
       }
       const historical = await this.dataSource.manager.findOneBy(TechnicianAssignment, {
         serviceOrderId: id, technicianId: actor.id,
@@ -958,7 +959,8 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
     await this.checkOrderAccess(order, actor);
     const staff = [Role.SERVICE_MANAGER, Role.ADMIN].includes(actor.role as Role);
-    const presented = await this.presentOrder(order, staff);
+    // Staff keep both phones; the customer and the technician lose them once the order has ended.
+    const presented = staff ? await this.presentOrder(order, staff) : (await this.withContactLock([await this.presentOrder(order, staff)]))[0];
     const booking = await this.dataSource.manager.findOneBy(Booking, { id: order.bookingId });
     return Object.assign(presented, { guarantee: guaranteeView(await guaranteeOf(this.dataSource.manager, booking), staff),
       cancellation: await this.cancellationOf(order, actor, staff) });
@@ -996,7 +998,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     if (!customer || customer.phoneNumber !== normalizePhone(phone)) {
       throw new BusinessException(ErrorCodes.OWNERSHIP_DENIED, 'Order not found');
     }
-    const presented = await this.presentOrder(order);
+    const [presented] = await this.withContactLock([await this.presentOrder(order)]);
     const trackableStatus = presented.status === ServiceOrderStatus.EN_ROUTE || presented.status === ServiceOrderStatus.UNDER_REPAIR;
     return {
       code: presented.code,
@@ -1015,6 +1017,17 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
   /**
    * Transition to EN_ROUTE.
    */
+  /**
+   * PO 30/12/2026: the customer and the technician reach each other only while the order is going on.
+   * On a completed or cancelled order with no warranty claim in progress, a participant's view carries
+   * no phone of the other side (names stay), so the app has no number to call. Staff views skip this.
+   * One query per page, and none when every order on it is still going on.
+   */
+  private async withContactLock<T extends ServiceOrder>(views: T[]): Promise<T[]> {
+    const closed = await contactClosedOrders(this.dataSource.manager, views);
+    return closed.size ? views.map(view => (closed.has(view.id) ? hideParticipantPhones(view) : view)) : views;
+  }
+
   private async presentOrder(order: ServiceOrder, includePartFlags = false): Promise<ServiceOrder> {
     const manager = this.dataSource.manager;
     const booking = await manager.findOneByOrFail(Booking, { id: order.bookingId });
@@ -2994,11 +3007,28 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     const invoices = await manager.find(Invoice, { where: { serviceOrderId: In(ids) } });
     const invoiceOf = new Map(invoices.map(i => [i.serviceOrderId, i]));
     const open = orders.filter(o => !invoiceOf.has(o.id));
+    // A handover the customer reopened: the unpaid invoice will be reissued with the parts as they are now,
+    // at the rates of that invoice (bug 467). Until then the figures are an estimate on the current parts.
+    const reopened = orders.filter(o => o.handoverUpdateRequestedAt && invoiceOf.get(o.id)?.paymentStatus === PaymentStatus.UNPAID);
     const partsByOrder = new Map<string, number>();
     const laborOf = new Map<string, number>();
-    if (open.length) {
-      const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(open.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
+    const legacyPartsOf = new Map<string, number>();
+    if (reopened.length) {
+      // Parts lines approved before parts became declarations stay on the reissued invoice as they are.
+      const lines = await manager.find(InvoiceItem, { where: { invoiceId: In(reopened.map(o => invoiceOf.get(o.id)!.id)), type: CostItemType.PARTS_EQUIPMENT } });
+      const orderOfInvoice = new Map(reopened.map(o => [invoiceOf.get(o.id)!.id, o.id]));
+      for (const line of lines) {
+        if (line.sourceType === 'PART_DECLARATION') continue;
+        const orderId = orderOfInvoice.get(line.invoiceId)!;
+        legacyPartsOf.set(orderId, (legacyPartsOf.get(orderId) ?? 0) + Number(line.lineTotal));
+      }
+    }
+    const declaredFor = [...open, ...reopened];
+    if (declaredFor.length) {
+      const parts = await manager.find(OrderPartDeclaration, { where: { serviceOrderId: In(declaredFor.map(o => o.id)), billed: true, status: PartDeclarationStatus.INSTALLED, warrantyClaimId: IsNull() } });
       for (const d of parts) partsByOrder.set(d.serviceOrderId, (partsByOrder.get(d.serviceOrderId) ?? 0) + Number(d.referencePriceVnd));
+    }
+    if (open.length) {
       // Bugs 422, T5 27/12: a fixed-price order's labor_total holds only the approved extra labour until its invoice;
       // the package price is added on top, as the invoice will. One read for the whole page.
       const bookings = await manager.find(Booking, { where: { id: In([...new Set(open.map(o => o.bookingId))]) }, select: { id: true, pricingModeSnapshot: true, fixedUnitPriceSnapshot: true, quantity: true } });
@@ -3007,14 +3037,28 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
     }
     const commissionBps = open.length ? await this.configService.getInt('commission.rate_bps', 1000) : 0;
     const opsFeeBps = open.length ? await this.configService.getInt('parts.warranty_ops_fee_bps', 150) : 0;
+    const zeroRateRecorded = await zeroPartsRateRecorded(manager, reopened.map(o => invoiceOf.get(o.id)!));
     for (const order of orders) {
       const inv = invoiceOf.get(order.id);
+      if (inv && reopened.includes(order)) {
+        const rates = await invoiceRates(inv, (key, fallback) => this.configService.getInt(key, fallback), zeroRateRecorded.has(inv.id));
+        const labor = Number(inv.laborTotal);
+        const partsTotal = (legacyPartsOf.get(order.id) ?? 0) + (partsByOrder.get(order.id) ?? 0);
+        const commission = Math.round(labor * rates.commissionRate);
+        const opsFee = Math.round(partsTotal * rates.partsWarrantyOpsRate);
+        out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee,
+          partsWarrantyOpsFeeBps: Math.round(rates.partsWarrantyOpsRate * 10000), commissionBps: Math.round(rates.commissionRate * 10000),
+          net: labor + partsTotal - commission - opsFee, estimate: true });
+        continue;
+      }
       if (inv) { out.set(order.id, invoiceNetPreview(inv)); continue; }
+      // Quotes and extras take labour lines only; their parts are declarations, billed here once installed.
       const partsTotal = partsByOrder.get(order.id) ?? 0;
       const labor = laborOf.get(order.id) ?? Number(order.laborTotal);
       const commission = Math.round(labor * commissionBps / 10000);
       const opsFee = Math.round(partsTotal * opsFeeBps / 10000);
-      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, net: labor + partsTotal - commission - opsFee });
+      // (d) PO 30/12/2026: no invoice yet, so the figures follow today's rates and are an estimate.
+      out.set(order.id, { laborTotal: labor, partsTotal, commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: opsFeeBps, commissionBps, net: labor + partsTotal - commission - opsFee, estimate: true });
     }
     return out;
   }
@@ -3160,12 +3204,21 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       });
     }
     const partsTotal = technicianPartsTotal;
-    const partsWarrantyOpsRate = declaredPartsTotal > 0 ? (await this.configService.getInt('parts.warranty_ops_fee_bps', 150)) / 10000 : 0;
-    const partsWarrantyOpsFee = Math.round(declaredPartsTotal * partsWarrantyOpsRate);
+    // Both rates are taken once, at the first issue, and kept on the invoice (BR-026). A reissue at
+    // handover keeps the rates of the invoice it replaces, whatever an admin set since (bug 467,
+    // PO 30/12/2026). The parts rate is recorded even with no parts yet, so parts added at handover
+    // carry the rate of the first issue (bug 468). Only an invoice issued before this rule, with no
+    // parts and so no recorded parts rate, takes the current one.
+    const zeroRateRecorded = !!reissue && (await zeroPartsRateRecorded(manager, [reissue])).has(reissue.id);
+    const rates = await invoiceRates(reissue, (key, fallback) => this.configService.getInt(key, fallback), zeroRateRecorded);
+    // The parts fee is on every part the technician bills, quoted, added or declared (bug, PO 30/12/2026):
+    // parts that reach the bill and are paid for carry the fee; nothing outside a bill does.
+    const partsWarrantyOpsRate = rates.partsWarrantyOpsRate;
+    const partsWarrantyOpsFee = Math.round(technicianPartsTotal * partsWarrantyOpsRate);
 
-    // Spec v1.4 BRX-026: Platform commission is 10% on Final Labor Total. 0% on parts. Rate snapshotted.
+    // Spec v1.4 BRX-026: commission on the final labour total only, never on parts. Rate snapshotted.
     const commissionBase = 'LABOR';
-    const commissionRateSnapshot = (await this.configService.getInt('commission.rate_bps', 1000)) / 10000;
+    const commissionRateSnapshot = rates.commissionRate;
     if (commissionRateSnapshot < 0 || commissionRateSnapshot > 1) throw new BusinessException(ErrorCodes.VALIDATION_FAILED, 'Invalid commission configuration');
     const commissionAmount = Math.round(laborTotal * commissionRateSnapshot);
 
@@ -3182,6 +3235,7 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       await manager.query("SELECT set_config('app.invoice_reissue', 'off', true)");
       for (const item of invoiceItems) await manager.insert(InvoiceItem, { ...item, invoiceId: reissue.id });
       await manager.update(ServiceOrder, orderId, { laborTotal, partsTotal, grandTotal });
+      if (partsWarrantyOpsRate === 0 && !zeroRateRecorded) await this.recordZeroPartsRate(manager, reissue.id);
       return manager.findOneByOrFail(Invoice, { id: reissue.id });
     }
 
@@ -3222,8 +3276,15 @@ export class ServiceOrdersService implements OnModuleInit, OnModuleDestroy {
       partsTotal,
       grandTotal,
     });
+    if (partsWarrantyOpsRate === 0) await this.recordZeroPartsRate(manager, savedInvoice.id);
 
     return savedInvoice;
+  }
+
+  /** A 0% parts rate looks like no rate at all in the invoice column, so it is also written down, or the invoice is not issued. */
+  private async recordZeroPartsRate(manager: EntityManager, invoiceId: string): Promise<void> {
+    await this.auditLogService.logWithManagerStrict(manager, { actorUserId: null, actorRole: 'system', action: PARTS_RATE_RECORDED_ACTION,
+      resourceType: 'invoice', resourceId: invoiceId, after: { partsWarrantyOpsRateBps: 0 } });
   }
 
   /**
@@ -3337,12 +3398,42 @@ export function openOrderLabor(order: Pick<ServiceOrder, 'laborTotal'>, b: Pick<
   return fixedPackageLabor(b) + recorded;
 }
 
+/**
+ * The two fee rates of an invoice (BR-026): read from the configuration at the first issue; a reissue
+ * keeps the ones of the invoice it replaces (bug 467). An older invoice that had no parts recorded no
+ * parts rate (0), so a reissue that now has parts takes the current one; `zeroRateRecorded` says the 0 is
+ * a real 0% (P1-01, see zeroPartsRateRecorded).
+ */
+export async function invoiceRates(
+  reissue: Pick<Invoice, 'commissionRateSnapshot' | 'partsWarrantyOpsRateSnapshot' | 'technicianPartsTotal'> | undefined,
+  configInt: (key: string, fallback: number) => Promise<number>,
+  zeroRateRecorded = false,
+): Promise<{ commissionRate: number; partsWarrantyOpsRate: number }> {
+  const current = async (key: string, fallback: number) => (await configInt(key, fallback)) / 10000;
+  if (!reissue) return { commissionRate: await current('commission.rate_bps', 1000), partsWarrantyOpsRate: await current('parts.warranty_ops_fee_bps', 150) };
+  const kept = Number(reissue.partsWarrantyOpsRateSnapshot ?? 0);
+  const unrecorded = !zeroRateRecorded && kept === 0 && Number(reissue.technicianPartsTotal ?? 0) === 0;
+  return {
+    commissionRate: Number(reissue.commissionRateSnapshot),
+    partsWarrantyOpsRate: unrecorded ? await current('parts.warranty_ops_fee_bps', 150) : kept,
+  };
+}
+
+/** Which of these invoices recorded a 0% parts rate on purpose. Reads nothing when every rate is above 0. */
+async function zeroPartsRateRecorded(manager: EntityManager, invoices: Array<Pick<Invoice, 'id' | 'partsWarrantyOpsRateSnapshot'>>): Promise<Set<string>> {
+  const ids = invoices.filter(i => Number(i.partsWarrantyOpsRateSnapshot ?? 0) === 0).map(i => i.id);
+  if (!ids.length) return new Set();
+  const rows = await manager.find(AuditLog, { select: { id: true, resourceId: true }, where: { resourceType: 'invoice', resourceId: In(ids), action: PARTS_RATE_RECORDED_ACTION } });
+  return new Set(rows.map(r => r.resourceId!));
+}
+
 /** Bug 423: the preview of an issued invoice, the same sum the settlement credits (grand total less commission, FixHome parts, shipping and the parts fee). */
-export function invoiceNetPreview(inv: Pick<Invoice, 'laborTotal' | 'partsTotal' | 'grandTotal' | 'commissionAmount' | 'fixHomePartsTotal' | 'shippingFee' | 'partsWarrantyOpsFee' | 'partsWarrantyOpsRateSnapshot'>) {
+export function invoiceNetPreview(inv: Pick<Invoice, 'laborTotal' | 'partsTotal' | 'grandTotal' | 'commissionAmount' | 'fixHomePartsTotal' | 'shippingFee' | 'partsWarrantyOpsFee' | 'partsWarrantyOpsRateSnapshot'> & Partial<Pick<Invoice, 'commissionRateSnapshot'>>) {
   const commission = Number(inv.commissionAmount || 0);
   const opsFee = Number(inv.partsWarrantyOpsFee || 0);
   const net = Number(inv.grandTotal) - commission - Number(inv.fixHomePartsTotal || 0) - Number(inv.shippingFee || 0) - opsFee;
-  return { laborTotal: Number(inv.laborTotal), partsTotal: Number(inv.partsTotal), commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: Math.round(Number(inv.partsWarrantyOpsRateSnapshot || 0) * 10000), net: Math.max(0, net) };
+  return { laborTotal: Number(inv.laborTotal), partsTotal: Number(inv.partsTotal), commissionAmount: commission, partsWarrantyOpsFee: opsFee, partsWarrantyOpsFeeBps: Math.round(Number(inv.partsWarrantyOpsRateSnapshot || 0) * 10000),
+    commissionBps: Math.round(Number(inv.commissionRateSnapshot || 0) * 10000), net: Math.max(0, net), estimate: false };
 }
 
 /** The order as the apps read it, one shape for the detail and for every list. */
